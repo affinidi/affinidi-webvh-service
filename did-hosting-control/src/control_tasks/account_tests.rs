@@ -1322,3 +1322,94 @@ async fn an_owner_whose_did_is_hosted_here_is_verified_from_the_stored_log() {
     .await;
     assert_eq!(code(&reply), "proofInvalid");
 }
+
+/// The management UI signs as its session's subject with the session's bound
+/// `did:key`, which no stored log names. An owner whose own DID this host
+/// holds must still be served: its stored log authenticates its own keys
+/// only, and the session delegate is verified as for any other subject.
+#[tokio::test]
+async fn a_hosted_owners_ui_session_key_is_accepted() {
+    use did_hosting_common::tasks::did_management::did::{
+        list as did_list, register as did_register,
+    };
+    let (vtc, _) = crate::signing::test_util::did_key_signer(&[9; 32]);
+    let (state, _dir, admin) = guest_state(&vtc).await;
+
+    let r = registrant("owners/ui").await;
+    let reply = call(
+        &state,
+        Via::Https,
+        &admin,
+        did_register::v0_1::Payload::TYPE_URI,
+        json!({ "path": r.path, "method": "webvh", "didData": r.log, "domain": DOMAIN }),
+    )
+    .await;
+    ok(&reply, did_register::v0_1::Payload::TYPE_URI);
+    did_hosting_common::server::acl::store_acl_entry(
+        &state.acl_ks,
+        &did_hosting_common::server::acl::AclEntry {
+            did: r.did.clone(),
+            role: Role::Owner,
+            label: None,
+            created_at: 1,
+            max_total_size: None,
+            max_did_count: None,
+            domains: did_hosting_common::server::domain::DomainScope::All,
+        },
+    )
+    .await
+    .unwrap();
+
+    // The session's key, as the login flow binds it into the JWT.
+    let mut session_key = Secret::generate_ed25519(None, Some(&[21; 32]));
+    let pk = session_key.get_public_keymultibase().unwrap();
+    session_key.id = format!("did:key:{pk}#{pk}");
+    let sign_with_session_key = |doc: Value| {
+        let key = session_key.clone();
+        async move {
+            let typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(doc).unwrap();
+            let mut canonical = serde_json::to_value(&typed).unwrap();
+            let proof = affinidi_data_integrity::DataIntegrityProof::sign(
+                &canonical,
+                &key,
+                affinidi_data_integrity::SignOptions::new().with_proof_purpose("authentication"),
+            )
+            .await
+            .unwrap();
+            canonical["proof"] = serde_json::to_value(&proof).unwrap();
+            canonical
+        }
+    };
+    let bearer = |session_pubkey_b58btc: Option<String>| crate::auth::AuthClaims {
+        did: r.did.clone(),
+        role: Role::Owner,
+        session_id: "s".into(),
+        session_pubkey_b58btc,
+        amr: vec!["did".into()],
+        acr: String::new(),
+    };
+
+    let doc = sign_with_session_key(request(
+        did_list::v0_2::Payload::TYPE_URI,
+        &r.did,
+        json!({}),
+    ))
+    .await;
+    let reply = https(&state, Some(bearer(Some(pk.clone()))), doc).await;
+    conforms(&reply);
+
+    // The same key without the session that binds it is no one's.
+    let doc = sign_with_session_key(request(
+        did_list::v0_2::Payload::TYPE_URI,
+        &r.did,
+        json!({}),
+    ))
+    .await;
+    let reply = https(&state, Some(bearer(None)), doc).await;
+    assert!(
+        reply["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("https://trusttasks.org/spec/trust-task-error/")),
+        "expected a refusal, got {reply}"
+    );
+}
