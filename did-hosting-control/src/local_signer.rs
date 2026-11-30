@@ -104,10 +104,12 @@ fn slot_of(webvh_did: &str) -> Option<String> {
 /// When `doc` is signed by a DID this host holds, that DID and the document
 /// its stored log implies.
 ///
-/// `Ok(None)`: no issuer, a DID of another method or host, a `did:scid` with
-/// no `src` to locate it, or no live slot holding exactly this DID — the
-/// signer is verified as any other is. `Err`: the slot holds it, and its log
-/// authenticates no one (deactivated, or not usable).
+/// `Ok(None)`: no issuer, a proof not by one of the issuer's own keys (a
+/// bearer session's `did:key` delegate, which only the shared verifier's
+/// per-request delegate can accept), a DID of another method or host, a
+/// `did:scid` with no `src` to locate it, or no live slot holding exactly
+/// this DID — the signer is verified as any other is. `Err`: the slot holds
+/// it, and its log authenticates no one (deactivated, or not usable).
 pub(crate) async fn local_signer(
     state: &AppState,
     doc: &TrustTask<Value>,
@@ -115,6 +117,21 @@ pub(crate) async fn local_signer(
     let Some(issuer) = doc.issuer.as_deref() else {
         return Ok(None);
     };
+    // Only a proof by the issuer's own key is checked against its stored log.
+    // A management-UI session signs as its subject with the session's bound
+    // `did:key`; the stored document cannot know that key, and refusing it
+    // here would lock every hosted-DID admin out of the UI.
+    let self_signed = doc.proof.as_ref().is_some_and(|p| {
+        scid::same_reference(
+            did_hosting_common::server::trust_tasks::verifier::controller_did(
+                &p.verification_method,
+            ),
+            issuer,
+        )
+    });
+    if !self_signed {
+        return Ok(None);
+    }
     let subject = scid::identity(issuer);
     let as_scid = issuer.starts_with("did:scid:");
     // The did:webvh the signer's log is published as: the issuer itself, the

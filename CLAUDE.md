@@ -334,7 +334,9 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   stored log** (`crate::local_signer`, `Authentication`-rule rows), not by
   resolving it back to this host: only the servable (witnessed) part of the
   log, a deactivated log authenticates no one, and a disabled slot does not
-  lock its holder out (authority is the ACL entry's). Approvals
+  lock its holder out (authority is the ACL entry's). Only a proof by the
+  signer's own key takes this path; a UI session's `did:key` delegate goes
+  through the shared verifier. Approvals
   (`AssertionMethod`) keep the resolving path. A slot that is gone or does not
   hold exactly the signer's DID falls back to resolution.
 - **A proof failing against a cached DID document is re-resolved once**
