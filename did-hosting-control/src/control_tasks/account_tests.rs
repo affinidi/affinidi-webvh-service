@@ -1389,14 +1389,22 @@ async fn a_hosted_owners_ui_session_key_is_accepted() {
         acr: String::new(),
     };
 
-    let doc =
-        sign_with_session_key(request(did_list::v0_2::Payload::TYPE_URI, &r.did, json!({}))).await;
+    let doc = sign_with_session_key(request(
+        did_list::v0_2::Payload::TYPE_URI,
+        &r.did,
+        json!({}),
+    ))
+    .await;
     let reply = https(&state, Some(bearer(Some(pk.clone()))), doc).await;
     conforms(&reply);
 
     // The same key without the session that binds it is no one's.
-    let doc =
-        sign_with_session_key(request(did_list::v0_2::Payload::TYPE_URI, &r.did, json!({}))).await;
+    let doc = sign_with_session_key(request(
+        did_list::v0_2::Payload::TYPE_URI,
+        &r.did,
+        json!({}),
+    ))
+    .await;
     let reply = https(&state, Some(bearer(None)), doc).await;
     assert!(
         reply["type"]
