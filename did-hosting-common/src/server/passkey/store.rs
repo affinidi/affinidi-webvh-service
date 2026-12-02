@@ -155,14 +155,6 @@ pub async fn take_ceremony(ks: &KeyspaceHandle, id: &str) -> Result<Option<Cerem
 // Authentication state (temporary, during a login ceremony)
 // ---------------------------------------------------------------------------
 
-pub async fn store_auth_state(
-    ks: &KeyspaceHandle,
-    id: &str,
-    state: &PasskeyAuthentication,
-) -> Result<(), AppError> {
-    ks.insert(auth_state_key(id), state).await
-}
-
 /// Atomically retrieve and delete an auth state.
 pub async fn take_auth_state(
     ks: &KeyspaceHandle,
@@ -257,16 +249,4 @@ pub async fn get_passkey_user_by_did(
     let uuid = Uuid::parse_str(&uuid_str)
         .map_err(|e| AppError::Internal(format!("invalid DID index UUID: {e}")))?;
     get_passkey_user(ks, &uuid).await
-}
-
-/// Every credential in `ks` (for discoverable login, over the login store).
-pub async fn get_all_passkeys(ks: &KeyspaceHandle) -> Result<Vec<Passkey>, AppError> {
-    let entries = ks.prefix_iter_raw("pk_user:").await?;
-    let mut passkeys = Vec::new();
-    for (_key, value) in entries {
-        if let Ok(user) = serde_json::from_slice::<PasskeyUser>(&value) {
-            passkeys.extend(user.credentials);
-        }
-    }
-    Ok(passkeys)
 }

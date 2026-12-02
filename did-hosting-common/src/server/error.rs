@@ -423,15 +423,6 @@ impl AppError {
             _ => QuotaKind::Count,
         }
     }
-
-    /// The message of a [`AppError::Validation`], `None` for any other
-    /// variant.
-    pub fn validation_message(&self) -> Option<&str> {
-        match self {
-            AppError::Validation { message, .. } => Some(message),
-            _ => None,
-        }
-    }
 }
 
 /// Maximum length of a user-facing error message in an HTTP response

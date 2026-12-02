@@ -146,6 +146,8 @@ pub(crate) async fn issue_challenge(
         }
         return Err(e);
     }
+    #[cfg(feature = "metrics")]
+    did_hosting_common::server::metrics::inc_auth_challenge();
     Ok(resp)
 }
 

@@ -148,7 +148,6 @@ webauthn-rs = { version = "0.5", features = [
   "danger-allow-state-serialisation",
   "conditional-ui",
 ] }
-webauthn-rs-proto = "0.5"
 # Passkey enrolment invites: the claim code is short enough to type, so it is
 # stored only as a slow, salted Argon2id hash (`auth/passkey/enroll/invite/0.2`
 # Conformance item 4). No `password-hash`: the salt and parameters are kept

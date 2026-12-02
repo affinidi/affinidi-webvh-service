@@ -793,6 +793,8 @@ async fn after_registration(
     // without this, updates would only surface via stats-sync from a remote
     // edge and sit at zero in self-hosted deployments.
     state.stats_collector.record_update(path);
+    #[cfg(feature = "metrics")]
+    did_hosting_common::server::metrics::inc_update();
 
     info!(
         did = %auth.did,

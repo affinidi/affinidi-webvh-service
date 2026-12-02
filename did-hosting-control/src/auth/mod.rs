@@ -15,4 +15,4 @@ pub mod extractor {
 }
 
 pub use backend::DidHostingControlAuthBackend;
-pub use extractor::{AdminAuth, AuthClaims, ServiceAuth, StepUpAuth};
+pub use extractor::{AdminAuth, AuthClaims, ServiceAuth};

@@ -75,7 +75,8 @@ pub struct AuthClaims {
     /// very next request rather than waiting for the token to be refreshed.
     pub amr: Vec<String>,
     /// Assurance level on the session (`"aal1"` base, `"aal2"` after a
-    /// step-up). Gated by [`StepUpAuth`]. `"aal2"` only when the JWT, the
+    /// step-up). An operation that needs step-up refuses `"aal1"` with
+    /// [`AppError::StepUpRequired`]. `"aal2"` only when the JWT, the
     /// session row, and (for a passkey-holding subject) the row's `amr`
     /// all agree — see the extractor impl for the exact rule.
     pub acr: String,
@@ -301,37 +302,6 @@ impl<S: AuthState> FromRequestParts<S> for AdminAuth {
                 warn!(did = %claims.did, role = %claims.role, "auth rejected: admin role required");
                 Err(AppError::Forbidden("admin role required".into()))
             }
-        }
-    }
-}
-
-/// Extractor that requires a **stepped-up** session (`acr == "aal2"`).
-///
-/// Use on sensitive operations that demand a second factor beyond the
-/// base did:key login:
-/// ```ignore
-/// async fn delete_did(auth: StepUpAuth, ...) { }
-/// ```
-/// A base (`aal1`) session is rejected with [`AppError::StepUpRequired`]
-/// (403, body `{ "error": "step_up_required", "required_acr": "aal2" }`)
-/// — a distinct signal the wallet uses to trigger a step-up ceremony,
-/// rather than the generic `forbidden` it would get from a role gate.
-#[derive(Debug, Clone)]
-pub struct StepUpAuth(pub AuthClaims);
-
-impl<S: AuthState> FromRequestParts<S> for StepUpAuth {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let claims = AuthClaims::from_request_parts(parts, state).await?;
-
-        if claims.acr == "aal2" {
-            Ok(StepUpAuth(claims))
-        } else {
-            warn!(did = %claims.did, acr = %claims.acr, "auth rejected: step-up (aal2) required");
-            Err(AppError::StepUpRequired(
-                "operation requires a stepped-up (aal2) session".into(),
-            ))
         }
     }
 }

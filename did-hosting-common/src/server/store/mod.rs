@@ -53,16 +53,7 @@ use super::error::AppError;
 // t5:<mnemonic>:<slot> — fine time-series ring slot (`stats_tiers`)
 // ---------------------------------------------------------------------------
 pub mod key_prefix {
-    pub const SESSION: &str = "session:";
-    pub const REFRESH: &str = "refresh:";
     pub const DID: &str = "did:";
-    pub const CONTENT: &str = "content:";
-    pub const OWNER: &str = "owner:";
-    pub const WATCHER_SYNC: &str = "watcher_sync:";
-    pub const PASSKEY: &str = "passkey:";
-    pub const ACL: &str = "acl:";
-    pub const STATS: &str = "stats:";
-    pub const TIMESERIES: &str = "ts:";
 }
 
 // ---------------------------------------------------------------------------

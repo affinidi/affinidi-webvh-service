@@ -1,7 +1,6 @@
 //! Passkeys (WebAuthn): credentials, enrolment invites and ceremony state.
 
 pub mod invite;
-pub mod routes;
 pub mod store;
 
 use url::Url;
