@@ -75,7 +75,8 @@ pub struct AuthClaims {
     /// very next request rather than waiting for the token to be refreshed.
     pub amr: Vec<String>,
     /// Assurance level on the session (`"aal1"` base, `"aal2"` after a
-    /// step-up). Gated by [`StepUpAuth`]. `"aal2"` only when the JWT, the
+    /// step-up). An operation that needs step-up refuses `"aal1"` with
+    /// [`AppError::StepUpRequired`]. `"aal2"` only when the JWT, the
     /// session row, and (for a passkey-holding subject) the row's `amr`
     /// all agree — see the extractor impl for the exact rule.
     pub acr: String,
