@@ -134,7 +134,6 @@ affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-didcomm-service = { workspace = true }
 affinidi-tdk = { workspace = true }
 axum = { workspace = true }
-base64 = { workspace = true }
 clap = { workspace = true }
 dialoguer = { workspace = true }
 reqwest = { workspace = true }
@@ -147,7 +146,6 @@ toml = { workspace = true }
 tower-http = { workspace = true, features = ["trace"] }
 tower = { workspace = true, features = ["util"], optional = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 vta-sdk = { workspace = true }
 
 # ── Allocator ────────────────────────────────────────────────────────────

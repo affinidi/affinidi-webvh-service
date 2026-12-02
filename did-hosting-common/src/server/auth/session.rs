@@ -899,53 +899,6 @@ fn generate_tokens(
     ))
 }
 
-/// Upgrade an existing `ChallengeSent` session to `Authenticated`, generating
-/// tokens and storing the refresh index. Used by DIDComm auth which preserves
-/// the original session_id from the challenge phase.
-pub async fn finalize_challenge_session(
-    sessions: &KeyspaceHandle,
-    jwt_keys: &JwtKeys,
-    session: &mut Session,
-    role: &Role,
-    access_expiry: u64,
-    refresh_expiry: u64,
-) -> Result<TokenResponse, AppError> {
-    let (access_token, access_expires_at, refresh_token, refresh_expires_at, token_id) =
-        generate_tokens(
-            jwt_keys,
-            &session.did,
-            &session.session_id,
-            role,
-            access_expiry,
-            refresh_expiry,
-            None,
-        )?;
-
-    // Persist AAL on the session row so refresh re-mints at the same
-    // level (challenge-response is aal1; passkey / VTA step-up
-    // elevates via `elevate_session` which records the higher value).
-    session.state = SessionState::Authenticated;
-    session.refresh_token = Some(refresh_token_digest(&refresh_token));
-    session.refresh_expires_at = Some(refresh_expires_at);
-    session.token_id = Some(token_id);
-    session.amr = vec!["did".to_string()];
-    session.acr = "aal1".to_string();
-    store_session_with_refresh(sessions, session, &refresh_token, None).await?;
-
-    Ok(TokenResponse {
-        session_id: session.session_id.clone(),
-        subject: session.did.clone(),
-        access_token,
-        access_expires_at,
-        refresh_token,
-        refresh_expires_at,
-        issued_at: now_epoch(),
-        // DIDComm challenge-response: single DID-key factor.
-        amr: vec!["did".to_string()],
-        acr: "aal1".to_string(),
-    })
-}
-
 /// Create a new authenticated session, returning access + refresh tokens.
 ///
 /// Reusable across DIDComm and passkey authentication flows.

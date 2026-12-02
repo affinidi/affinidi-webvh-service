@@ -195,24 +195,6 @@ fn env_get_parsed<T: std::str::FromStr>(prefix: &str, name: &str) -> Option<T> {
 // Header lookup
 // ---------------------------------------------------------------------------
 
-/// Peek at `[deployment].service` without fully validating. Useful when a
-/// binary wants to confirm the recipe targets it before doing anything
-/// expensive (e.g. probing the secret store).
-pub fn peek_service(path: &Path) -> Result<ServiceKind, RecipeError> {
-    let raw = std::fs::read_to_string(path).map_err(|source| RecipeError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    // Parse only the deployment section. `serde(deny_unknown_fields)`
-    // doesn't apply here because we're using a sub-struct.
-    #[derive(serde::Deserialize)]
-    struct OnlyDeployment {
-        deployment: super::schema::DeploymentSection,
-    }
-    let only: OnlyDeployment = toml::from_str(&raw)?;
-    Ok(only.deployment.service)
-}
-
 /// Refuse to apply a recipe that targets a different service than the
 /// binary we're running in. Saves the operator from copy-paste mistakes
 /// (running `did-hosting-server setup --from daemon-build.toml`).

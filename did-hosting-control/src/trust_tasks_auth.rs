@@ -833,8 +833,13 @@ async fn authenticate_v3_arm(
             audience: vti_common::auth::AudienceBinding::Transport,
         },
     )
-    .await
-    .map_err(|e| denied(&doc, "authenticate", e))?;
+    .await;
+    #[cfg(feature = "metrics")]
+    match &resp {
+        Ok(_) => did_hosting_common::server::metrics::inc_auth_success(),
+        Err(_) => did_hosting_common::server::metrics::inc_auth_failure(),
+    }
+    let resp = resp.map_err(|e| denied(&doc, "authenticate", e))?;
 
     state.pending_challenges.release_session(&session_id);
 

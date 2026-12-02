@@ -151,33 +151,6 @@ pub struct AuthenticateResponse {
     pub tokens: TokenBundle,
 }
 
-#[cfg(feature = "server-core")]
-impl AuthenticateResponse {
-    /// Absolute Unix-second expiry of the access token, computed from
-    /// `session.issued_at + tokens.expires_in`. Returns `None` if
-    /// `session.issued_at` fails to parse as RFC 3339. Feature-gated
-    /// on `server-core` because chrono lives there in did-hosting-common.
-    pub fn access_expires_at_epoch(&self) -> Option<u64> {
-        let issued = chrono::DateTime::parse_from_rfc3339(&self.session.issued_at).ok()?;
-        let issued_epoch = u64::try_from(issued.timestamp()).ok()?;
-        Some(issued_epoch.saturating_add(self.tokens.expires_in))
-    }
-
-    /// Absolute Unix-second expiry of the refresh token, when issued.
-    pub fn refresh_expires_at_epoch(&self) -> Option<u64> {
-        let refresh_secs = self.tokens.refresh_expires_in?;
-        let issued = chrono::DateTime::parse_from_rfc3339(&self.session.issued_at).ok()?;
-        let issued_epoch = u64::try_from(issued.timestamp()).ok()?;
-        Some(issued_epoch.saturating_add(refresh_secs))
-    }
-}
-
-/// Refresh shares the authenticate shape — same canonical
-/// `{ session, tokens }` body. Kept as a distinct type alias so
-/// handlers and clients can be explicit about which endpoint they're
-/// talking to without losing the wire-shape contract.
-pub type RefreshResponse = AuthenticateResponse;
-
 /// Convert a Unix-epoch second timestamp to the RFC 3339 / ISO-8601
 /// string the canonical wire format uses. Feature-gated on
 /// `server-core` because chrono is server-only in this crate.
@@ -192,17 +165,6 @@ pub fn epoch_to_rfc3339(epoch_secs: u64) -> String {
 // ---------------------------------------------------------------------------
 // DID management types
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CreateDidRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CheckNameRequest {
-    pub path: String,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CheckNameResponse {
@@ -569,16 +531,6 @@ mod did_register_request_tests {
     }
 }
 
-/// Atomic register response. `mnemonic` equals `path` (custom paths are
-/// their own mnemonic on the server side); included for symmetry with
-/// `RequestUriResponse`.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DidRegisterResponse {
-    pub mnemonic: String,
-    pub did_url: String,
-}
-
 // ---------------------------------------------------------------------------
 // DID list / stats types
 // ---------------------------------------------------------------------------
@@ -657,23 +609,6 @@ pub struct DidStatsDelta {
     pub last_resolved_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_updated_at: Option<u64>,
-}
-
-/// Payload sent by did-hosting-server to the control plane with per-DID deltas.
-///
-/// Pushed periodically (configurable via `stats.sync_interval_secs`).
-/// Only sent when there are actual changes — empty syncs are skipped.
-/// The control plane merges these deltas into its persistent per-DID stats.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StatsSyncPayload {
-    /// DID of the reporting server.
-    pub server_did: String,
-    /// Monotonic sequence number (incremented on each sync). Used by the
-    /// control plane to detect replayed or out-of-order payloads.
-    pub seq: u64,
-    /// Per-DID counter deltas since the last sync.
-    pub did_deltas: Vec<DidStatsDelta>,
 }
 
 /// The `server/stats-sync/0.1` payload as edges before #449 sent it — not the

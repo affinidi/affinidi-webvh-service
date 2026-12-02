@@ -76,13 +76,11 @@ affinidi-messaging-didcomm-service = { workspace = true }
 # TSP control-message type for `ServerTspHandler::handle_control`'s signature;
 # the accept policy itself lives in `did_hosting_common::server::tsp_relationship`.
 affinidi-tsp = { workspace = true }
-affinidi-tdk-common = { workspace = true }
 affinidi-messaging-didcomm = { workspace = true }
 affinidi-secrets-resolver = { workspace = true }
 tokio-util = { workspace = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 axum = { workspace = true }
-axum-extra = { workspace = true }
 base64 = { workspace = true }
 bip39 = "3"
 chrono = { workspace = true }
@@ -90,15 +88,11 @@ clap = { workspace = true }
 dialoguer = { workspace = true }
 didwebvh-rs = { workspace = true }
 url = { workspace = true }
-ed25519-dalek = { workspace = true }
 hex = "0.4"
 ipnetwork = "0.21"
-jsonwebtoken = { workspace = true }
-multibase = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 toml = { workspace = true }
