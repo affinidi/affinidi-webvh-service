@@ -616,7 +616,13 @@ fn pick_request_options(public_key: &Value) -> Value {
         "userVerification",
         "extensions",
     ] {
-        if let Some(v) = public_key.get(k).filter(|v| !v.is_null()) {
+        // An empty `allowCredentials` (the discoverable ceremony's) is left
+        // out: it names nothing, and the generated response type keeps an
+        // empty array on the wire rather than dropping it.
+        if let Some(v) = public_key
+            .get(k)
+            .filter(|v| !v.is_null() && !v.as_array().is_some_and(|a| a.is_empty()))
+        {
             out.insert(k.into(), v.clone());
         }
     }

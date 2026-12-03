@@ -115,14 +115,18 @@ fn pick(v: &Value, keys: &[&str]) -> Value {
 }
 
 fn descriptors(v: Option<&Value>) -> Option<Value> {
-    v.and_then(Value::as_array).map(|items| {
-        Value::Array(
-            items
-                .iter()
-                .map(|d| pick(d, &["type", "id", "transports"]))
-                .collect(),
-        )
-    })
+    // An empty list names nothing and is left out, as it was when the
+    // generated types still read `[]` as absent.
+    v.and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .map(|items| {
+            Value::Array(
+                items
+                    .iter()
+                    .map(|d| pick(d, &["type", "id", "transports"]))
+                    .collect(),
+            )
+        })
 }
 
 /// Creation options in the shape the shared WebAuthn schema allows. The
