@@ -505,7 +505,7 @@ pub(crate) async fn invite(
     };
     let role = match purpose {
         Purpose::StepUp => {
-            if p.role.is_some() || !p.scopes.is_empty() {
+            if p.role.is_some() || p.scopes.as_ref().is_some_and(|s| !s.is_empty()) {
                 return Err(TaskError::Standard(
                     StandardCode::MalformedRequest,
                     "a stepUp invite confers nothing: role and scopes must be absent".into(),
@@ -520,7 +520,7 @@ pub(crate) async fn invite(
             None
         }
         Purpose::Session => {
-            if !p.scopes.is_empty() {
+            if p.scopes.as_ref().is_some_and(|s| !s.is_empty()) {
                 return Err(TaskError::Declared(
                     error_codes::ROLE_NOT_PERMITTED,
                     "this service grants no scopes".into(),

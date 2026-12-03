@@ -193,6 +193,7 @@ pub(crate) async fn admin_register(
     let served_domains = p
         .served_domains
         .iter()
+        .flatten()
         .map(|d| normalize_domain_name(d))
         .collect::<Result<Vec<_>, _>>()?;
     let now = crate::auth::session::now_epoch();
