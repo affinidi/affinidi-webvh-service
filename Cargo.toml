@@ -25,20 +25,20 @@ rust-version = "1.95.0"
 [workspace.dependencies]
 
 # Affinidi Trust Development Kit
-# Moves in lockstep with vta-sdk / vti-common: vta-sdk 0.94 and vti-common
-# 0.70 both depend on affinidi-tdk ^0.50, so all three resolve to a single
+# Moves in lockstep with vta-sdk / vti-common: vta-sdk 0.102 and vti-common
+# 0.78 both depend on affinidi-tdk ^0.53, so all three resolve to a single
 # affinidi-tdk copy. This number is not chosen independently — read it off
 # whichever vta-sdk/vti-common pair the block below pins, and move it in the
 # same commit. A plain `cargo update` that floats vti-common on its own is how
 # a second affinidi-tdk copy gets added; see the vta-sdk note.
-affinidi-tdk = "0.50"
+affinidi-tdk = "0.53"
 # `tsp` feature: routes inbound TSP frames on the shared mediator socket
 # to the `TspHandler`. Without it the handler is stored but never invoked
 # (the crate compiles TSP support out).
-affinidi-messaging-didcomm-service = { version = "0.39.0", features = ["tsp"] }
-affinidi-tdk-common = "0.8"
-affinidi-messaging-didcomm = "0.16.0"
-affinidi-secrets-resolver = "0.6.0"
+affinidi-messaging-didcomm-service = { version = "0.42.0", features = ["tsp"] }
+affinidi-tdk-common = "0.9"
+affinidi-messaging-didcomm = "0.17.0"
+affinidi-secrets-resolver = "0.7.0"
 
 
 # Cancellation token for DIDComm service
@@ -180,9 +180,9 @@ maxminddb = { version = "0.32", default-features = false }
 # gated on `method-webs`: that feature decides whether this host *hosts*
 # did:webs, not whether it accepts requests from one. vta-sdk 0.92 happens to
 # turn the feature on as well; it is declared here so that this requirement
-# does not depend on what vta-sdk enables. 0.9 is the affinidi-tdk 0.49
-# generation, on `affinidi-did-webs` ^0.14 (below).
-affinidi-did-resolver-cache-sdk = { version = "0.9.0", features = ["did-webs"] }
+# does not depend on what vta-sdk enables. 0.10 is the affinidi-tdk 0.53
+# generation, on `affinidi-did-webs` ^0.15 (below).
+affinidi-did-resolver-cache-sdk = { version = "0.10.0", features = ["did-webs"] }
 
 # HTTP client
 reqwest = { version = "0.13", features = ["json"] }
@@ -194,7 +194,7 @@ anyhow = "1"
 # Agent names (DID shortcuts) — parsing, canonicalisation and the
 # alsoKnownAs verification rule. Shared with the resolver side so both
 # normalise identically.
-agent-names = "0.2.0"
+agent-names = "0.3.0"
 # 0.7 because `affinidi-did-resolver-cache-sdk` 0.8.39 (pulled by affinidi-tdk
 # 0.21) is on it; staying on 0.6 put two copies in the shipped graph.
 #
@@ -208,9 +208,9 @@ agent-names = "0.2.0"
 # wide range resolves to the same copies ours do. If a future release widens
 # it again past what the workspace is on, `cargo tree -d` shows a second
 # `affinidi-data-integrity` / `affinidi-secrets-resolver`; that is the sign.
-didwebvh-rs = "0.8.3"
+didwebvh-rs = "0.8.5"
 # DID URL helpers, including the `src` locator of a did:scid (`scid`).
-affinidi-did-common = "0.5.0"
+affinidi-did-common = "0.6.0"
 
 # DID webs — `did:web` discovery with KERI-verified key state.
 #
@@ -222,24 +222,24 @@ affinidi-did-common = "0.5.0"
 # derive the document the log implies. That is the default feature set, and
 # it keeps `affinidi-keri` (and its LMDB store) out of the dep graph.
 #
-# 0.14 is the affinidi-tdk 0.49 generation (affinidi-did-common 0.5). The
+# 0.15 is the affinidi-tdk 0.53 generation (affinidi-did-common 0.6). The
 # 0.13.9 floor it replaces still matters for anyone reading history: earlier
 # versions compared a service's
 # `type` as raw JSON, so the `"X"` a key event log designates and the `["X"]`
 # a `did.json` rendered from a `Document` carries (this host's own, among
 # them) mismatched, and every did:webs designating a service failed
 # resolution with `DocumentMismatch`.
-affinidi-did-webs = "0.14.0"
+affinidi-did-webs = "0.15.0"
 
-# VTA SDK — 0.94 on crates.io, bumped in lockstep with vti-common 0.70
-# (which re-pins onto vta-sdk ^0.94), vti-secrets 0.43 (on vti-common ^0.70)
-# and trust-tasks-rs 0.41. vta-sdk 0.94 is on affinidi-messaging-sdk 0.51 /
-# affinidi-tdk 0.50 / trust-tasks 0.41 / affinidi-crypto 0.4, the same line
-# `-didcomm-service` 0.39 and the test mediator 0.56 are built on, so the
+# VTA SDK — 0.102 on crates.io, bumped in lockstep with vti-common 0.78
+# (which re-pins onto vta-sdk ^0.102), vti-secrets 0.51 (on vti-common ^0.78)
+# and trust-tasks-rs 0.44. vta-sdk 0.102 is on affinidi-messaging-sdk 0.54 /
+# affinidi-tdk 0.53 / trust-tasks 0.44 / affinidi-crypto 0.5, the same line
+# `-didcomm-service` 0.42 and the test mediator 0.60 are built on, so the
 # graph holds one copy of each of those, trust-tasks included (`cargo tree
 # -d` lists no affinidi-*, trust-tasks-*, vta-* or vti-* duplicate).
 #
-# vta-sdk 0.94 / vti-common 0.70 turn on no prebuilt spec family of
+# vta-sdk 0.102 / vti-common 0.78 turn on no prebuilt spec family of
 # `trust-tasks-rs`, only its `validate` feature (which, unified across the
 # graph, every crate here is then built with).
 # Carries the canonical SIOPv2 /
@@ -248,7 +248,7 @@ affinidi-did-webs = "0.14.0"
 # cross-repo auth-architecture work introduced. vta-sdk and vti-common
 # share these types and MUST move together — a mismatched pair resolves
 # to two vta-sdk copies and fails to compile (E0308 on AuthenticateResponse).
-# The `vti-common = "0.70"` declarations in did-hosting-{common,control,
+# The `vti-common = "0.78"` declarations in did-hosting-{common,control,
 # server} and the `vti-secrets` pin in did-hosting-common are the other half
 # of that pin; move them all together. `vti-secrets` belongs in this set: its
 # 0.4.9 patch release re-pinned onto vti-common 0.30 / vta-sdk 0.57, and an
@@ -320,7 +320,7 @@ affinidi-did-webs = "0.14.0"
 # (`session::TspPingSession`, `atm.tsp().send/unpack`) that the TSP
 # transport binding rides on. Pulls `affinidi-tdk/tsp` +
 # `affinidi-messaging-sdk/tsp`.
-vta-sdk = { version = "0.94.0", features = [
+vta-sdk = { version = "0.102.1", features = [
   "session",
   "provision-integration",
   "provision-client",
@@ -352,6 +352,16 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # `did-hosting-common/` run `trust-tasks add <slug>/<M.N>` (or `update`), and
 # commit trust-tasks.toml, trust-tasks.lock and trust-tasks/ together. CI runs
 # `trust-tasks check`. The UI generates its TypeScript types from the same lock.
+#
+# What 0.41 → 0.44 changed for us: moves with affinidi-tdk 0.53, vta-sdk
+# 0.102 / vti-common 0.78 / vti-secrets 0.51, `-https` 0.45, `-didcomm` 0.46,
+# `-proof` 0.44.5 and trust-tasks-build 0.3. Build 0.3 keeps an absent member
+# apart from an empty one, so optional arrays / objects in the generated
+# `did_hosting_common::tasks` types are now `Option<…>`; the handlers treat
+# absent and empty alike, as before. trust-tasks-proof's and didwebvh-rs's wide
+# requirements let a lock keep the 0.49 generation (resolver-cache-sdk 0.9,
+# did-common 0.5, …) beside the new one; collapse it with targeted
+# `cargo update -p <crate>@<old>` and check `cargo tree -d`.
 #
 # What 0.39 → 0.41 changed for us (#486): no source change from the family
 # itself. It moves with vta-sdk 0.92 / vti-common 0.68 / vti-secrets 0.41,
@@ -677,15 +687,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # `AcceptUnvalidated` (see `run_pipeline` in did-hosting-common): re-enable
 # more broadly only if a future spec's constraints are similarly
 # unrepresentable and need the same treatment.
-trust-tasks-rs = { version = "0.41.2", default-features = false }
-trust-tasks-https = { version = "0.41", default-features = false, features = ["server", "client", "jwt"] }
-trust-tasks-didcomm = { version = "0.41", default-features = false }
-trust-tasks-proof = { version = "0.41", default-features = false, features = ["affinidi"] }
-trust-tasks-build = "0.2.2"
+trust-tasks-rs = { version = "0.44.7", default-features = false }
+trust-tasks-https = { version = "0.45", default-features = false, features = ["server", "client", "jwt"] }
+trust-tasks-didcomm = { version = "0.46", default-features = false }
+trust-tasks-proof = { version = "0.44.5", default-features = false, features = ["affinidi"] }
+trust-tasks-build = "0.3.1"
 # Trust Spanning Protocol implementation for the Affinidi TDK. Consumed
 # directly for the outbound TSP send path and VID/envelope helpers. `messaging-core` pulls the
 # protocol-agnostic `affinidi-messaging-core` traits shared with DIDComm.
-affinidi-tsp = { version = "0.5", features = ["messaging-core"] }
+affinidi-tsp = { version = "0.6", features = ["messaging-core"] }
 # Affinidi Messaging SDK — named directly only for the durable TSP relationship
 # store types (`RelationshipKv`, `PersistentRelationshipStore`,
 # `RelationshipStore`) that back `server::tsp_relationship_store`. Not a new
@@ -693,12 +703,12 @@ affinidi-tsp = { version = "0.5", features = ["messaging-core"] }
 # already resolves (transitively via vta-sdk / -didcomm-service), pinned here so
 # a crate can name it. Moves with that family; `tsp` feature exposes the store
 # surface.
-affinidi-messaging-sdk = { version = "0.51.0", features = ["tsp"] }
+affinidi-messaging-sdk = { version = "0.54.0", features = ["tsp"] }
 # Pinned to the same major.minor `trust-tasks-proof`'s `affinidi` feature
 # resolves, so the lock keeps a single copy (avoids the crypto-stack diamond).
 # Used directly by `did-hosting-common`'s `TransportBoundVerifier` for the
 # signature-only-when-issuer-absent path.
-affinidi-data-integrity = "0.9.2"
+affinidi-data-integrity = "0.10.0"
 
 # Global allocator of the service binaries (did-hosting-server, -control,
 # -daemon, webvh-witness, webvh-watcher); see any of their Cargo.toml.

@@ -171,14 +171,9 @@ pub(crate) async fn do_server_register(
 
     // Parse the capability declaration. Backwards-compat: servers that
     // predate it don't send these fields; default to webvh-only.
-    let enabled_methods: Vec<String> = if payload.enabled_methods.is_empty() {
-        vec!["webvh".to_string()]
-    } else {
-        payload
-            .enabled_methods
-            .iter()
-            .map(|m| m.to_string())
-            .collect()
+    let enabled_methods: Vec<String> = match payload.enabled_methods.as_deref() {
+        None | Some([]) => vec!["webvh".to_string()],
+        Some(methods) => methods.iter().map(|m| m.to_string()).collect(),
     };
     let served_domains = assigned_served_domains(
         state,

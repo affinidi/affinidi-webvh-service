@@ -115,14 +115,18 @@ fn pick(v: &Value, keys: &[&str]) -> Value {
 }
 
 fn descriptors(v: Option<&Value>) -> Option<Value> {
-    v.and_then(Value::as_array).map(|items| {
-        Value::Array(
-            items
-                .iter()
-                .map(|d| pick(d, &["type", "id", "transports"]))
-                .collect(),
-        )
-    })
+    // An empty list names nothing and is left out, as it was when the
+    // generated types still read `[]` as absent.
+    v.and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .map(|items| {
+            Value::Array(
+                items
+                    .iter()
+                    .map(|d| pick(d, &["type", "id", "transports"]))
+                    .collect(),
+            )
+        })
 }
 
 /// Creation options in the shape the shared WebAuthn schema allows. The
@@ -505,7 +509,7 @@ pub(crate) async fn invite(
     };
     let role = match purpose {
         Purpose::StepUp => {
-            if p.role.is_some() || !p.scopes.is_empty() {
+            if p.role.is_some() || p.scopes.as_ref().is_some_and(|s| !s.is_empty()) {
                 return Err(TaskError::Standard(
                     StandardCode::MalformedRequest,
                     "a stepUp invite confers nothing: role and scopes must be absent".into(),
@@ -520,7 +524,7 @@ pub(crate) async fn invite(
             None
         }
         Purpose::Session => {
-            if !p.scopes.is_empty() {
+            if p.scopes.as_ref().is_some_and(|s| !s.is_empty()) {
                 return Err(TaskError::Declared(
                     error_codes::ROLE_NOT_PERMITTED,
                     "this service grants no scopes".into(),

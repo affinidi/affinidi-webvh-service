@@ -240,7 +240,7 @@ pub fn read_stats_sync(body: &Value) -> Result<StatsSync, String> {
 
     let payload: stats_sync::Payload =
         serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
-    if !payload.buckets.is_empty() {
+    if payload.buckets.as_ref().is_some_and(|b| !b.is_empty()) {
         return Err("`buckets` is not read by this service: date entries in \
                     `ext.vnd.affinidi.webvh.lastSeen` instead"
             .into());

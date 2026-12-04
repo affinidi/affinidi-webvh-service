@@ -482,13 +482,13 @@ async fn verify_delegation_evidence(
 ) -> Result<Option<u64>, String> {
     match evidence.kind.as_str() {
         MANDATE_EVIDENCE_KIND => {
-            if evidence.credential.is_empty() {
+            let Some(credential) = evidence.credential.as_ref().filter(|c| !c.is_empty()) else {
                 return Err("mandateCredential requires an inline credential".into());
-            }
-            let mandate: TrustTask<Value> = serde_json::from_value(Value::Object(
-                evidence.credential.clone(),
-            ))
-            .map_err(|e| format!("credential does not parse as a Trust Task document: {e}"))?;
+            };
+            let mandate: TrustTask<Value> =
+                serde_json::from_value(Value::Object(credential.clone())).map_err(|e| {
+                    format!("credential does not parse as a Trust Task document: {e}")
+                })?;
 
             if mandate.type_uri.to_string() != MANDATE_EVIDENCE_TYPE_URI {
                 return Err("credential is not a did-hosting-auth-mandate document".into());
@@ -531,11 +531,11 @@ async fn verify_delegation_evidence(
             Ok(Some(expires_at))
         }
         SIOP_ID_TOKEN_EVIDENCE_KIND => {
-            if evidence.credential.is_empty() {
+            let Some(credential) = evidence.credential.as_ref().filter(|c| !c.is_empty()) else {
                 return Err("siopIdToken requires an inline credential".into());
-            }
+            };
             let cred: SiopIdTokenCredential =
-                serde_json::from_value(Value::Object(evidence.credential.clone()))
+                serde_json::from_value(Value::Object(credential.clone()))
                     .map_err(|e| format!("credential is not a siopIdToken payload: {e}"))?;
             // Refused before anything is resolved unless the token at least
             // claims to be the principal's: the only DID it may make this
