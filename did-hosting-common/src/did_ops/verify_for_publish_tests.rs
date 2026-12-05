@@ -400,9 +400,12 @@ fn servable_fails_open_on_content_it_cannot_parse() {
 }
 
 // ---- verify_witness_proof_for_version (SEC finding #165) ----
+//
+// `verify_witness_proof_for_version` is behind `server-core`, so these are too.
 
 /// A proof from the log's own configured witness, over the genesis
 /// versionId, verifies.
+#[cfg(feature = "server-core")]
 #[tokio::test]
 async fn witness_proof_for_version_accepts_a_proof_from_the_named_witness() {
     let key = signing_key();
@@ -434,6 +437,7 @@ async fn witness_proof_for_version_accepts_a_proof_from_the_named_witness() {
 /// the log's `witness` parameter does not name, must still be refused.
 /// This is the actual fix: a bare signature check alone would accept
 /// this, since a `did:key` proof always "verifies" against itself.
+#[cfg(feature = "server-core")]
 #[tokio::test]
 async fn witness_proof_for_version_rejects_a_proof_from_an_unnamed_key() {
     let key = signing_key();
@@ -465,6 +469,7 @@ async fn witness_proof_for_version_rejects_a_proof_from_an_unnamed_key() {
 /// A proof naming a `versionId` this log has never published is
 /// refused outright — there is no entry to check it against, and
 /// nothing should be persisted for a version that doesn't exist yet.
+#[cfg(feature = "server-core")]
 #[tokio::test]
 async fn witness_proof_for_version_rejects_an_unknown_version_id() {
     let key = signing_key();
@@ -488,6 +493,7 @@ async fn witness_proof_for_version_rejects_an_unknown_version_id() {
 
 /// Malformed `proof` shape (not a `DataIntegrityProof` at all) is
 /// refused before anything else is checked.
+#[cfg(feature = "server-core")]
 #[tokio::test]
 async fn witness_proof_for_version_rejects_a_malformed_proof_shape() {
     let key = signing_key();
