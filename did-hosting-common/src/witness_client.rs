@@ -10,10 +10,7 @@
 //! The witness DID and URL come from configuration, never from a response of
 //! the service being called.
 
-use crate::tasks::webvh::witness::{
-    key::{create::v0_1 as key_create, delete::v0_1 as key_delete, list::v0_1 as key_list},
-    sign::v0_1 as sign,
-};
+use crate::tasks::webvh::witness::{key::create::v0_1 as key_create, sign::v0_1 as sign};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use didwebvh_rs::host_policy::HostPolicy;
@@ -92,11 +89,6 @@ impl WitnessClient {
         .await
     }
 
-    /// `webvh/witness/key/list/0.1`: every witness identity the service holds.
-    pub async fn list_keys(&self) -> Result<key_list::Response> {
-        self.call(key_list::Payload::TYPE_URI, json!({})).await
-    }
-
     /// `webvh/witness/key/create/0.1`: have the service generate a new witness
     /// identity.
     pub async fn create_key(&self, label: Option<&str>) -> Result<key_create::Response> {
@@ -105,15 +97,6 @@ impl WitnessClient {
             None => json!({}),
         };
         self.call(key_create::Payload::TYPE_URI, payload).await
-    }
-
-    /// `webvh/witness/key/delete/0.1`: destroy a witness identity.
-    pub async fn delete_key(&self, witness_id: &str) -> Result<key_delete::Response> {
-        self.call(
-            key_delete::Payload::TYPE_URI,
-            json!({ "witnessId": witness_id }),
-        )
-        .await
     }
 
     /// The witness's Trust Task endpoint this client posts to.
@@ -181,6 +164,7 @@ pub(crate) fn read_reply<R: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::webvh::witness::key::{delete::v0_1 as key_delete, list::v0_1 as key_list};
 
     fn reply(type_uri: &str, payload: Value) -> trust_tasks_rs::TrustTask<Value> {
         serde_json::from_value(json!({

@@ -348,15 +348,10 @@ pub fn build_did_document(
 // Service-type introspection
 // ---------------------------------------------------------------------------
 
-/// HTTP DID-log hosting endpoint (`did-host-http*` templates).
-pub const SERVICE_TYPE_WEBVH_HOSTING: &str = "WebVHHosting";
 /// Trust Spanning Protocol transport (`#tsp`).
 pub const SERVICE_TYPE_TSP: &str = "TSPTransport";
 /// DIDComm v2 transport (`#vta-didcomm`).
 pub const SERVICE_TYPE_DIDCOMM: &str = "DIDCommMessaging";
-/// Trust-Task HTTPS binding endpoint (`#trust-tasks`), HTTPS binding 0.2 §6.
-/// Kept in sync with `vta-sdk`'s `TRUST_TASK_HTTPS_SERVICE_TYPE`.
-pub const SERVICE_TYPE_TRUST_TASK_HTTPS: &str = "TrustTaskHTTPS";
 /// The page where people sign in with a wallet (`#sign-in-portal`), contract
 /// C4 / VTI-LNK-102.
 pub const SERVICE_TYPE_SIGN_IN_PORTAL: &str = "SignInPortal";
