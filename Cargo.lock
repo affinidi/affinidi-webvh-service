@@ -184,9 +184,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.0"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03e4d4eeed6811f5655bafebad36858f5371d35f7dc1f979e8f65b36b8170e57"
+checksum = "8f85ba418eb1124217063733bbde775617a126ccc9c0fb0f526dc075e9a67dd6"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -244,9 +244,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-webs"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dd5bb9fc7d9b8651f3d22e9c9adef321d2eaa7052770f27847bbfe6b04490a2"
+checksum = "85aeada18ad18afd04edad2c53bc610f428746352cab02e0b1f56c927034c340"
 dependencies = [
  "affinidi-cesr",
  "affinidi-crypto",
@@ -283,9 +283,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-keri"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b009ddbfd19f6d61b2ee7bd89602ecd2af21b953dc812dc7e6db8e41ba97ee9"
+checksum = "88951f0d35e2228d25c0bd0238b5a749e2a656a3720d8940f7b9aa2c2afaa4b0"
 dependencies = [
  "affinidi-cesr",
  "affinidi-keri-core",
@@ -294,14 +294,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
 name = "affinidi-keri-core"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0df34f1230bf3053e981ad0fb3512f85cef36462812615d8011314fe70cc98b7"
+checksum = "9604a0632c6db888ac9cbc664f67fcce4b533bfcda6ca69580ab84f318e5f0b4"
 dependencies = [
  "affinidi-cesr",
  "affinidi-keri-crypto",
@@ -312,14 +311,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
 name = "affinidi-keri-crypto"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce6bd958ef704a793e890759c8083edd3875e0a801fa143dfd9176a886e969e3"
+checksum = "1e5709323671506618c8e801bce16adb3da7ac3fe757fd700aabbde22502e86d"
 dependencies = [
  "affinidi-cesr",
  "argon2 0.5.3",
@@ -338,16 +336,12 @@ dependencies = [
 
 [[package]]
 name = "affinidi-keri-db"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4be59b5fdd3252e843a77532d00dff1596d5cd311c136bd2b25bb3d8cc3be60a"
+checksum = "a03ab0ef63244622ccb870ba8d10c493adc9ca389402d7652a8080210cd57edf"
 dependencies = [
- "affinidi-cesr",
- "affinidi-keri-core",
- "affinidi-keri-crypto",
  "heed",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -2872,7 +2866,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -3281,9 +3275,9 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.6.0"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc5e7d73313a8fb2fcf8f6610e2a8d9ca97d39727305d31312a9bcf72c4f3ac0"
+checksum = "4c4f2972f79341450863419cf05074e69c482fe477d74871bf0f274bff936cd9"
 dependencies = [
  "affinidi-did-common",
  "didwebvh-rs",
@@ -3294,9 +3288,9 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.8.5"
+version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddb00f6e7d7d9c205c996cfcb55dec835337053cb2dfdc37fe7daaaa128da1af"
+checksum = "b96c3abe371fb42dd5dcb0c124e45c8320d3f1c69e0ce0a4a61564261326a3a6"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -7547,7 +7541,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43fb82d550b07e6f929a58d7d0935182602f48ddead875f5ee313c41c8f07fe"
 dependencies = [
  "annotate-snippets",
- "base64 0.21.7",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",

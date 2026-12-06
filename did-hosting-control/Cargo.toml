@@ -189,8 +189,8 @@ anyhow.workspace = true
 # their keys. Tests only: the service itself never holds KERI keys, and this
 # brings the KERI store (LMDB) into the test graph alone. The version is the
 # one `affinidi-did-webs` incepts with, so a test's AID is the created one's.
-affinidi-keri = "0.8"
-affinidi-keri-core = "0.8"
+affinidi-keri = "0.9"
+affinidi-keri-core = "0.9"
 # Creates those identifiers whole — inception and the designations naming
 # their DID, which 0.13 requires — as a real controller does (`create`).
 affinidi-did-webs = { workspace = true, features = ["create"] }
