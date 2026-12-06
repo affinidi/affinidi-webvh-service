@@ -181,8 +181,9 @@ maxminddb = { version = "0.32", default-features = false }
 # did:webs, not whether it accepts requests from one. vta-sdk 0.92 happens to
 # turn the feature on as well; it is declared here so that this requirement
 # does not depend on what vta-sdk enables. 0.10 is the affinidi-tdk 0.53
-# generation, on `affinidi-did-webs` ^0.15 (below).
-affinidi-did-resolver-cache-sdk = { version = "0.10.0", features = ["did-webs"] }
+# generation; 0.10.2 is the first on `affinidi-did-webs` ^0.16 (below), so
+# the resolver and this workspace share one did:webs copy.
+affinidi-did-resolver-cache-sdk = { version = "0.10.2", features = ["did-webs"] }
 
 # HTTP client
 reqwest = { version = "0.13", features = ["json"] }
@@ -222,14 +223,15 @@ affinidi-did-common = "0.6.0"
 # derive the document the log implies. That is the default feature set, and
 # it keeps `affinidi-keri` (and its LMDB store) out of the dep graph.
 #
-# 0.15 is the affinidi-tdk 0.53 generation (affinidi-did-common 0.6). The
+# 0.16 is on affinidi-keri 0.9 (still the affinidi-tdk 0.53 generation,
+# affinidi-did-common 0.6). The
 # 0.13.9 floor it replaces still matters for anyone reading history: earlier
 # versions compared a service's
 # `type` as raw JSON, so the `"X"` a key event log designates and the `["X"]`
 # a `did.json` rendered from a `Document` carries (this host's own, among
 # them) mismatched, and every did:webs designating a service failed
 # resolution with `DocumentMismatch`.
-affinidi-did-webs = "0.15.0"
+affinidi-did-webs = "0.16.0"
 
 # VTA SDK — 0.102 on crates.io, bumped in lockstep with vti-common 0.78
 # (which re-pins onto vta-sdk ^0.102), vti-secrets 0.51 (on vti-common ^0.78)
