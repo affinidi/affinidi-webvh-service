@@ -7,7 +7,14 @@
 import { describe, expect, it } from "vitest";
 
 import { formatClaimCode } from "../enrol-flow";
-import { PASSKEY_CANCELLED, STEP_UP_GUIDANCE, errorMessage, isNotFound } from "../errors";
+import {
+  PASSKEY_CANCELLED,
+  SESSION_ENDED,
+  STEP_UP_GUIDANCE,
+  errorMessage,
+  isNotFound,
+  isSessionFailure,
+} from "../errors";
 import { ApiError } from "../http";
 import { loginHref, safeNextPath } from "../next-path";
 import { guardDecision, isPublicRoute } from "../route-guard";
@@ -159,6 +166,25 @@ describe("errorMessage", () => {
     expect(errorMessage(new ApiError(401, ""))).toMatch(/session has ended/);
     expect(errorMessage("plain string")).toBe("plain string");
     expect(errorMessage(null, "fallback")).toBe("fallback");
+  });
+  it("says a session failure in one sentence, never the verifier's words", () => {
+    const proof = rejection("proofInvalid", "proof verification failed");
+    proof.sessionProof = true;
+    expect(isSessionFailure(proof)).toBe(true);
+    expect(errorMessage(proof)).toBe(SESSION_ENDED);
+    expect(isSessionFailure(new ApiError(401, "Not signed in"))).toBe(true);
+    expect(isSessionFailure(rejection("unauthorized"))).toBe(true);
+    expect(isSessionFailure(Object.assign(new Error("x"), { name: "SessionEndedError" }))).toBe(
+      true,
+    );
+  });
+  it("does not take a task's own failure for a session failure", () => {
+    // Not signed as the session (a sign-in's own proof), so not marked.
+    expect(isSessionFailure(rejection("proofInvalid", "proof verification failed"))).toBe(false);
+    expect(isSessionFailure(rejection("permissionDenied"))).toBe(false);
+    expect(isSessionFailure(rejection("did-management:notFound"))).toBe(false);
+    expect(isSessionFailure(new TypeError("Failed to fetch"))).toBe(false);
+    expect(isSessionFailure(null)).toBe(false);
   });
   it("recognises not-found", () => {
     expect(isNotFound(rejection("notFound"))).toBe(true);

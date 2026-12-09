@@ -78,16 +78,24 @@ export const didsApi = {
   },
 
   /** A slot with its log summarised: `did/info` for the record, `did/log` for
-   *  the summary (webvh parameters are read from the log itself). */
+   *  the summary (webvh parameters are read from the log itself).
+   *
+   *  `did/log` is asked only once the record says there is a log to read. A
+   *  reserved slot ("Pending upload", `versionCount` 0) has none, and the
+   *  control plane answers `did/log` for it with `notFound` — a 422 in the
+   *  browser's console on every open of a DID just created, for an answer
+   *  known in advance. */
   getDid: async (mnemonic: string, opts: ReadOptions = {}): Promise<DidDetailResponse> => {
-    const [info, log] = await Promise.all([
-      trustTask<DidInfo.Payload, DidInfo.Response>(T.didInfo, { mnemonic }, opts),
-      didLog(mnemonic, false, opts).catch((e) => {
-        // A slot with no published content has no log; that is not a failure.
-        if (isRejection(e, "notFound")) return null;
-        throw e;
-      }),
-    ]);
+    const info = await trustTask<DidInfo.Payload, DidInfo.Response>(T.didInfo, { mnemonic }, opts);
+    const log =
+      info.record.versionCount > 0
+        ? await didLog(mnemonic, false, opts).catch((e) => {
+            // Content removed since `did/info` read the record: no log, not a
+            // failure.
+            if (isRejection(e, "notFound")) return null;
+            throw e;
+          })
+        : null;
     // The entries are returned too, so a page showing the log does not
     // fetch `did/log` a second time.
     const entries = log ? logEntriesFromWire(log) : [];

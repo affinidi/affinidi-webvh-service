@@ -13,6 +13,7 @@ import {
   SERVER_INFO,
   installControlPlane,
   rejection,
+  seal,
   stubStorage,
   tokenFor,
   type Sent,
@@ -73,7 +74,21 @@ describe("background requests", () => {
   });
 
   it("marks the reads a poll triggers: agent names, DID detail and stats", async () => {
-    const sent = refuseAll();
+    // `did/info` answers with a published slot, so `getDid` goes on to read
+    // its log; everything else is refused.
+    const sent = installControlPlane((req) =>
+      req.type === "https://trusttasks.org/spec/did-management/did/info/0.1"
+        ? seal(req, {
+            record: {
+              mnemonic: "abc",
+              owner: SUBJECT,
+              createdAt: "2026-01-01T00:00:00Z",
+              updatedAt: "2026-01-01T00:00:00Z",
+              versionCount: 1,
+            },
+          })
+        : rejection("notFound"),
+    );
     await api.resolveAgentNames(["did:example:a"], { background: true }).catch(() => undefined);
     await api.getStats("abc", { background: true }).catch(() => undefined);
     await api.getDid("abc", { background: true }).catch(() => undefined);

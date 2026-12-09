@@ -39,6 +39,14 @@ export interface RequestOptions extends RequestInit {
   /** Sent by a timer, not by the operator: marked with
    *  {@link BACKGROUND_REQUEST_HEADER} so it does not keep the session alive. */
   background?: boolean;
+  /**
+   * The body was signed as the session's subject, so it is only good with the
+   * session's bearer. When the session has ended by the time it is sent — a
+   * renewal just ahead of it was refused — it is not sent bare: the control
+   * plane could only answer `proofInvalid`, which says nothing about why. It
+   * fails here as the 401 it is, and raises the "session expired" prompt.
+   */
+  requireSession?: boolean;
 }
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -48,11 +56,17 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   // The token cache lives in memory, restored from IndexedDB lazily — a
   // fresh page load has not populated it yet. No-op after the first call.
   await restoreSession();
-  const { anonymous = false, background = false, ...init } = options;
+  const { anonymous = false, background = false, requireSession = false, ...init } = options;
   if (!anonymous) {
     await renewIfNeeded();
   }
   const token = anonymous ? null : getToken();
+  if (!anonymous && requireSession && !token) {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event("webvh:unauthorized"));
+    }
+    throw new ApiError(401, "Your session has ended. Sign in again.");
+  }
   const headers: Record<string, string> = {
     ...(init.headers as Record<string, string>),
   };
