@@ -132,6 +132,14 @@ export class TrustTaskRejection extends ApiError {
     super(status, message);
     this.name = "TrustTaskRejection";
   }
+
+  /**
+   * Set when the document was signed as the session's subject and was refused
+   * for its proof (`proofInvalid` and the like): the session's signature was
+   * not accepted, which is a session failure rather than a task failure.
+   * Read by `isSessionFailure` in `errors.ts`.
+   */
+  sessionProof = false;
 }
 
 /**
@@ -484,7 +492,7 @@ async function sign(
  */
 async function post<Resp>(
   doc: TrustTaskDocument<unknown>,
-  opts: { anonymous?: boolean; background?: boolean } = {},
+  opts: { anonymous?: boolean; background?: boolean; requireSession?: boolean } = {},
 ): Promise<TrustTaskDocument<Resp>> {
   let reply: TrustTaskDocument<Resp | TrustTaskErrorPayload>;
   try {
@@ -494,6 +502,7 @@ async function post<Resp>(
       body: JSON.stringify(doc),
       anonymous: opts.anonymous,
       background: opts.background,
+      requireSession: opts.requireSession,
     });
   } catch (e) {
     // A rejection is a *document* at a non-2xx status (`status_for_code`:
@@ -533,14 +542,35 @@ async function sendOnce<Req, Resp>(
     issuedAt: new Date().toISOString(),
     payload,
   };
-  const doc = await sign(unsigned, opts.signer ?? "session");
-  const reply = await post<Resp>(doc, {
-    anonymous: opts.anonymous,
-    background: opts.background,
-  });
+  const signer = opts.signer ?? "session";
+  const doc = await sign(unsigned, signer);
+  // Signed as the session's subject: only the session's bearer makes that
+  // proof acceptable, so it is never sent without one (see `requireSession`).
+  const asSubject = signer === "session" && !opts.anonymous;
+  let reply: TrustTaskDocument<Resp>;
+  try {
+    reply = await post<Resp>(doc, {
+      anonymous: opts.anonymous,
+      background: opts.background,
+      requireSession: asSubject,
+    });
+  } catch (e) {
+    if (asSubject && e instanceof TrustTaskRejection && SESSION_PROOF_CODES.has(e.payload.code)) {
+      e.sessionProof = true;
+    }
+    throw e;
+  }
   checkReply(doc, reply, serviceDid);
   return reply.payload;
 }
+
+/**
+ * Framework codes that, on a document signed as the session's subject, mean
+ * the control plane did not accept this session's signature for it: the
+ * session it was bound to has ended or no longer matches. They say nothing
+ * about the task itself.
+ */
+const SESSION_PROOF_CODES = new Set<string>(["proofInvalid", "proofRequired", "identityMismatch"]);
 
 /**
  * Send a document someone else built and signed — the wallet's

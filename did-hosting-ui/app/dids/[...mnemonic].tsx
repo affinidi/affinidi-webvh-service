@@ -17,7 +17,7 @@ import { useDomains } from "../../components/DomainProvider";
 import { RequireAuth } from "../../components/RequireAuth";
 import { Button } from "../../components/Button";
 import { Heading } from "../../components/Heading";
-import { ErrorWithRetry } from "../../components/QueryState";
+import { ErrorWithRetry, useDefersToSessionPrompt } from "../../components/QueryState";
 import { StatsResolutionCard } from "../../components/did/StatsResolutionCard";
 import { LazyUsageChart } from "../../components/LazyUsageChart";
 import { AgentNamesCard } from "../../components/did/AgentNamesCard";
@@ -89,6 +89,7 @@ function DidDetailScreen() {
     { enabled },
   );
   const didDetail = detailQuery.data ?? null;
+  const statsDefers = useDefersToSessionPrompt(stats.error);
   // `getDid` already read the log for its summary; its entries are the
   // log shown here, so the page reads `did/log` once per load.
   const logEntries = didDetail?.entries ?? NO_ENTRIES;
@@ -463,7 +464,11 @@ function DidDetailScreen() {
 
         <DidStatsCard
           stats={stats.data}
-          error={stats.error ? errorMessage(stats.error, "Could not load statistics") : null}
+          error={
+            stats.error && !statsDefers
+              ? errorMessage(stats.error, "Could not load statistics")
+              : null
+          }
         />
 
         {didDetail?.log && <DidDetailsCard detail={didDetail} />}

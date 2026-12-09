@@ -311,8 +311,16 @@ describe("management calls (passkey session)", () => {
     expect(tasks(sent).filter((s) => s.doc.type === `${DM}did/log/0.1`)).toHaveLength(1);
   });
 
-  it("getDid answers a slot with no published log with log: null", async () => {
-    installControlPlane((req) =>
+  it("marks a refused proof on a session-signed call as the session failing", async () => {
+    installControlPlane(() => rejection("proofInvalid"));
+    const err = await api.listAcl().catch((e: unknown) => e);
+    expect(err).toMatchObject({ sessionProof: true });
+  });
+
+  it("getDid does not ask a reserved slot for its log", async () => {
+    // A "Pending upload" slot has no log; asking would only earn a 422
+    // `notFound` in the browser's console.
+    const sent = installControlPlane((req) =>
       req.type === `${DM}did/info/0.1`
         ? seal(req, {
             record: {
@@ -321,6 +329,24 @@ describe("management calls (passkey session)", () => {
               createdAt: "2026-01-01T00:00:00Z",
               updatedAt: "2026-01-01T00:00:00Z",
               versionCount: 0,
+            },
+          })
+        : rejection("notFound"),
+    );
+    await expect(api.getDid("m")).resolves.toMatchObject({ mnemonic: "m", log: null });
+    expect(tasks(sent).map((s) => s.doc.type)).toEqual([`${DM}did/info/0.1`]);
+  });
+
+  it("getDid answers a log gone since the record was read with log: null", async () => {
+    installControlPlane((req) =>
+      req.type === `${DM}did/info/0.1`
+        ? seal(req, {
+            record: {
+              mnemonic: "m",
+              owner: SUBJECT,
+              createdAt: "2026-01-01T00:00:00Z",
+              updatedAt: "2026-01-01T00:00:00Z",
+              versionCount: 1,
             },
           })
         : rejection("notFound"),

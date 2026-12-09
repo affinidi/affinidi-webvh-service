@@ -8,9 +8,10 @@ import {
   type ViewStyle,
 } from "react-native";
 
-import { errorMessage } from "../lib/errors";
+import { errorMessage, isSessionFailure } from "../lib/errors";
 import { colors, fonts, radii, spacing } from "../lib/theme";
 import { formatRelative } from "../lib/time";
+import { useAuth } from "./AuthProvider";
 import { Button } from "./Button";
 
 /** The slice of a `useTrustTaskQuery` result the views below read. */
@@ -23,8 +24,20 @@ export interface QueryLike<T> {
 }
 
 /**
+ * Whether a panel should keep `error` to itself: the session has expired and
+ * the error is that session failing (`isSessionFailure`). The "session
+ * expired" prompt over the screen is then the one message; a panel repeating
+ * it — or worse, the verifier's own words — only competes with it.
+ */
+export function useDefersToSessionPrompt(error: unknown): boolean {
+  const { sessionExpired } = useAuth();
+  return sessionExpired && error != null && isSessionFailure(error);
+}
+
+/**
  * An error with a Retry button — what a read that failed shows in place of
- * its data, so a failure never looks like an empty result.
+ * its data, so a failure never looks like an empty result. Renders nothing for
+ * a session failure while the "session expired" prompt is up.
  */
 export function ErrorWithRetry({
   error,
@@ -40,6 +53,7 @@ export function ErrorWithRetry({
   retrying?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
+  if (useDefersToSessionPrompt(error)) return null;
   return (
     <View role="alert" style={[styles.errorBox, style]}>
       <Text style={styles.errorTitle}>Could not load {what}.</Text>
@@ -121,8 +135,9 @@ export function StaleMarker({
     const t = setInterval(() => setTick((n) => n + 1), 30_000);
     return () => clearInterval(t);
   }, []);
+  const defers = useDefersToSessionPrompt(error);
   if (updatedAt === null) return null;
-  const failing = error != null;
+  const failing = error != null && !defers;
   return (
     <View style={styles.staleRow} aria-live="polite">
       <Text style={[styles.staleText, failing && styles.staleFailing]}>

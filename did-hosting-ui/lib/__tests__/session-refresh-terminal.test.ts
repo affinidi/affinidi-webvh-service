@@ -17,7 +17,8 @@ import {
   renewSessionNow,
 } from "../session";
 import { generateSessionKeypair } from "../session-key";
-import { resetServiceInfo } from "../trust-task";
+import { isSessionFailure, errorMessage, SESSION_ENDED } from "../errors";
+import { resetServiceInfo, trustTask } from "../trust-task";
 import {
   type Doc,
   type Sent,
@@ -131,6 +132,26 @@ describe("a terminal refresh refusal", () => {
     await expect(renewSessionNow()).rejects.toBeInstanceOf(SessionEndedError);
     expect(getToken()).toBeNull();
     expect(unauthorized).toHaveBeenCalledOnce();
+  });
+});
+
+describe("a request whose renewal is refused for good", () => {
+  it("is not sent bare: it fails as the session ending, not as a bad proof", async () => {
+    // The request is signed as the session's subject, then its renewal ends
+    // the session. Sent without the bearer, the control plane could only
+    // answer `proofInvalid` ("proof verification failed"), which a panel
+    // would print under the "session expired" prompt.
+    const LIST = "https://trusttasks.org/spec/did-management/did/list/0.2";
+    const sent = installControlPlane((req) =>
+      req.type === REFRESH ? rejection("permissionDenied", false) : undefined,
+    );
+
+    const err = await trustTask(LIST, { limit: 10 }).catch((e: unknown) => e);
+
+    expect(isSessionFailure(err)).toBe(true);
+    expect(errorMessage(err)).toBe(SESSION_ENDED);
+    expect(sent.filter((s) => s.doc.type === LIST)).toHaveLength(0);
+    expect(unauthorized).toHaveBeenCalled();
   });
 });
 

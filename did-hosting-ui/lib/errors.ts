@@ -35,10 +35,13 @@ export const STEP_UP_GUIDANCE =
 /** A browser WebAuthn prompt that was dismissed, timed out or refused. */
 export const PASSKEY_CANCELLED = "Passkey prompt was cancelled or timed out.";
 
+/** What a session failure says, wherever it surfaces. */
+export const SESSION_ENDED = "Your session has ended. Sign in again.";
+
 const CODE_MESSAGES: Record<string, string> = {
   permissionDenied: "You don't have permission to do this.",
   forbidden: "You don't have permission to do this.",
-  unauthorized: "Your session has ended. Sign in again.",
+  unauthorized: SESSION_ENDED,
   notFound: "Not found — it may have been deleted, or the address is wrong.",
   unknownDomain: "That domain is not hosted here.",
   unavailable: "The control plane is temporarily unavailable. Try again in a moment.",
@@ -65,6 +68,10 @@ function withDetail(human: string, detail: string | null, code: string): string 
  * falls back to its message, then to `fallback`.
  */
 export function errorMessage(e: unknown, fallback = "Something went wrong."): string {
+  // The session is gone, or its signature was not accepted: one sentence,
+  // never the verifier's wording ("proof verification failed").
+  if (isSessionFailure(e)) return SESSION_ENDED;
+
   const code = rejectionCode(e);
   const detail = rejectionDetail(e);
   if (code) {
@@ -91,7 +98,6 @@ export function errorMessage(e: unknown, fallback = "Something went wrong."): st
   }
 
   const status = httpStatus(e);
-  if (status === 401) return CODE_MESSAGES.unauthorized!;
   if (status !== null && status >= 500 && status !== 501 && !message) {
     return CODE_MESSAGES.unavailable!;
   }
@@ -101,4 +107,25 @@ export function errorMessage(e: unknown, fallback = "Something went wrong."): st
 /** Whether `e` says the thing asked for does not exist. */
 export function isNotFound(e: unknown): boolean {
   return rejectionCode(e) === "notFound" || httpStatus(e) === 404;
+}
+
+/**
+ * Whether `e` says the session is over rather than that the request failed:
+ * a 401, a renewal refused for good (`SessionEndedError`), an `unauthorized`
+ * rejection, or a document signed as the session's subject whose proof the
+ * control plane refused (`TrustTaskRejection.sessionProof`).
+ *
+ * A panel that read through such a failure shows nothing of its own while the
+ * "session expired" prompt is up (`ErrorWithRetry`): the prompt is the one
+ * thing to act on, and signing in again reloads the panel.
+ *
+ * Read by shape, not `instanceof`, like the rest of this module.
+ */
+export function isSessionFailure(e: unknown): boolean {
+  if (e == null || typeof e !== "object") return false;
+  const err = e as { name?: unknown; sessionProof?: unknown };
+  if (err.name === "SessionEndedError") return true;
+  if (err.sessionProof === true) return true;
+  if (rejectionCode(e) === "unauthorized") return true;
+  return httpStatus(e) === 401;
 }

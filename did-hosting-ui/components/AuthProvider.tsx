@@ -15,7 +15,7 @@ import {
   restoreSession,
   setToken as storeToken,
 } from "../lib/api";
-import { clearQueryCache } from "../lib/query";
+import { clearQueryCache, invalidateQueries } from "../lib/query";
 
 interface AuthState {
   token: string | null;
@@ -56,6 +56,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [token, setTokenState] = useState<string | null>(null);
   const [restored, setRestored] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const sessionExpiredRef = useRef(false);
+  sessionExpiredRef.current = sessionExpired;
+  // The subject whose reads the cache holds (see the effect on `claims.did`).
+  const lastSubject = useRef<string | null>(null);
   // The token as of the last change, for handlers registered once.
   const tokenRef = useRef<string | null>(null);
 
@@ -107,6 +111,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     tokenRef.current = t;
     setTokenState(t);
     setSessionExpired(false);
+    // Back from an expired session as the same operator: the panels under
+    // the prompt kept their data, but the reads that failed as the session
+    // ended hold nothing to show (`ErrorWithRetry` hid them). Read again.
+    // A different subject's sign-in clears the cache instead (below).
+    if (sessionExpiredRef.current && decodeJwtClaims(t).did === lastSubject.current) {
+      void invalidateQueries([]);
+    }
   }, []);
 
   // While a session has expired, the screen under the sign-in prompt keeps
@@ -126,7 +137,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // in, drop what the last one loaded so it is never painted for the next.
   // Not on expiry — the screen under the sign-in prompt keeps its data until
   // the same operator is back.
-  const lastSubject = useRef<string | null>(null);
   useEffect(() => {
     if (!claims.did) return;
     if (lastSubject.current && lastSubject.current !== claims.did) clearQueryCache();

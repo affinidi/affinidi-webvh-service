@@ -13,6 +13,7 @@ import {
 import { useApi } from "./ApiProvider";
 import { Card } from "./Card";
 import { useDomains } from "./DomainProvider";
+import { useDefersToSessionPrompt } from "./QueryState";
 import { SegmentedControl } from "./SegmentedControl";
 import { errorMessage } from "../lib/errors";
 import { useTrustTaskQuery } from "../lib/query";
@@ -59,6 +60,7 @@ export function UsageChart({ mnemonic }: { mnemonic?: string }) {
         ? api.getDidTimeseries(mnemonic, range, { background })
         : api.getServerTimeseries(range, domain ?? undefined, { background }),
   );
+  const sessionPrompt = useDefersToSessionPrompt(error);
 
   return (
     <Card
@@ -68,7 +70,7 @@ export function UsageChart({ mnemonic }: { mnemonic?: string }) {
         <SegmentedControl label="Time range" options={RANGES} value={range} onChange={setRange} />
       }
     >
-      {error && !data ? (
+      {error && !data && !sessionPrompt ? (
         <Text role="alert" style={styles.errorText}>
           {errorMessage(error)}
         </Text>
