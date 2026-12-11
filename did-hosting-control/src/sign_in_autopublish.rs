@@ -22,12 +22,16 @@
 //!   `public_url` as setup, and changes nothing else: parameters, keys and
 //!   every other service are carried over as they are. A wrong entry is left
 //!   for the operator, and the warning about it stays.
-//! - **One writer.** The publish is the control plane's own
-//!   [`register_did_atomic`]: under the slot's path lock it re-reads the stored
-//!   log and refuses anything that does not extend it, so a second instance
-//!   that built on the same version loses cleanly and its next check finds
-//!   nothing missing. It also queues the edge sync and runs the own-identity
-//!   hook, as for any publish of this DID.
+//! - **One writer.** The publish is the control plane's own register path
+//!   ([`crate::did_ops::register_did_atomic_on_base`]): under the slot's path
+//!   lock it refuses unless the stored log is still exactly the one the entry
+//!   was appended to, so a second instance that built on the same version
+//!   loses with `Conflict` and its next check finds nothing missing. The
+//!   append-only check is not enough on its own: two writers appending the
+//!   same document within the same second produce byte-identical entries
+//!   (Ed25519 is deterministic, `versionTime` is in seconds), which pass as an
+//!   extension. It also queues the edge sync and runs the own-identity hook,
+//!   as for any publish of this DID.
 
 use crate::auth::AuthClaims;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
@@ -41,7 +45,7 @@ use did_hosting_common::server::own_did_entry::{
 };
 use tracing::info;
 
-use crate::did_ops::register_did_atomic;
+use crate::did_ops::register_did_atomic_on_base;
 use crate::server::AppState;
 use crate::sign_in_readiness::{SignInService, with_missing_required};
 
@@ -151,8 +155,11 @@ pub(crate) async fn publish_missing(
     };
 
     let (new_log, _) = append_own_document_entry(&content, signer, &new_doc).await?;
+    // On the base it was built from: a second instance that read the same
+    // version and published first leaves this one refused, not counted twice.
     let published =
-        register_did_atomic(&own_did_claims(), state, &mnemonic, &new_log, false, None).await?;
+        register_did_atomic_on_base(&own_did_claims(), state, &mnemonic, &new_log, &content)
+            .await?;
 
     let names: Vec<&str> = added.iter().map(|s| s.type_name()).collect();
     let entries: Vec<String> = new_doc["service"]
@@ -399,30 +406,47 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_base_loses_to_a_version_already_published() {
-        // Two instances read v1; one publishes. The other's entry, built on
-        // v1, does not extend the stored log and is refused.
+        // Two instances read v1 and build the same entry; one publishes. Built
+        // within the same second the two entries are byte-identical (Ed25519
+        // is deterministic, versionTime is in seconds), so the append-only
+        // check alone would accept the second as a republish and count a
+        // version that adds nothing. The base check refuses it.
         let f = fixture("https://dids.example.com", self_managed()).await;
         let v1 = stored_log(&f).await;
-        publish_missing(&f.state, &f.did, &f.public_url, &f.signer)
-            .await
-            .unwrap();
         let head = own_log_head(&v1, &f.signer).unwrap();
         let (doc, _) = with_missing_required(&head.document, &f.did, &f.public_url).unwrap();
-        let (stale, _) = append_own_document_entry(&v1, &f.signer, &doc)
+        let (first, _) = append_own_document_entry(&v1, &f.signer, &doc)
             .await
             .unwrap();
-        let err = register_did_atomic(
-            &own_did_claims(),
-            &f.state,
-            ".well-known",
-            &stale,
-            false,
-            None,
-        )
-        .await
-        .expect_err("a fork is refused");
-        assert!(err.to_string().contains("extension"), "{err}");
+        let (second, _) = append_own_document_entry(&v1, &f.signer, &doc)
+            .await
+            .unwrap();
+        register_did_atomic_on_base(&own_did_claims(), &f.state, ".well-known", &first, &v1)
+            .await
+            .expect("the first publishes");
+        let err =
+            register_did_atomic_on_base(&own_did_claims(), &f.state, ".well-known", &second, &v1)
+                .await
+                .expect_err("a stale base is refused");
+        assert!(matches!(err, AppError::Conflict(_)), "{err}");
         assert_eq!(entries(&stored_log(&f).await).len(), 2);
+        let record: DidRecord = f
+            .state
+            .dids_ks
+            .get(did_key(".well-known"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.version_count, 2, "no phantom version");
+
+        // And the whole run, racing an already-published version: nothing to
+        // add, nothing written.
+        assert_eq!(
+            publish_missing(&f.state, &f.did, &f.public_url, &f.signer)
+                .await
+                .unwrap(),
+            Outcome::NothingToAdd
+        );
     }
 
     #[tokio::test]

@@ -301,6 +301,38 @@ pub async fn register_did_atomic(
     force: bool,
     domain: Option<&str>,
 ) -> Result<DidRecord, AppError> {
+    register_did_atomic_on(auth, state, path, did_log, force, domain, None).await
+}
+
+/// [`register_did_atomic`], for a caller that built `did_log` by appending to
+/// a log it read earlier, `base`: refused with `Conflict` unless the slot
+/// still holds exactly `base` once its lock is held.
+///
+/// The append-only check alone does not make such a caller safe against a
+/// second writer: two writers that append the same document to the same base
+/// can produce the *same bytes* (Ed25519 signatures are deterministic and
+/// `versionTime` has one-second resolution), and an identical log passes as
+/// an extension — so the second would be counted as a new version that adds
+/// no entry.
+pub(crate) async fn register_did_atomic_on_base(
+    auth: &AuthClaims,
+    state: &AppState,
+    path: &str,
+    did_log: &str,
+    base: &str,
+) -> Result<DidRecord, AppError> {
+    register_did_atomic_on(auth, state, path, did_log, false, None, Some(base)).await
+}
+
+async fn register_did_atomic_on(
+    auth: &AuthClaims,
+    state: &AppState,
+    path: &str,
+    did_log: &str,
+    force: bool,
+    domain: Option<&str>,
+    base: Option<&str>,
+) -> Result<DidRecord, AppError> {
     use crate::auth::session::now_epoch;
 
     validate_register_path(auth, path, did_log)?;
@@ -320,6 +352,15 @@ pub async fn register_did_atomic(
     // already run — and had already decided which entries need a proof —
     // before the lock was ever taken.
     let path_guard = state.path_locks.guard(path).await;
+
+    if let Some(base) = base {
+        let held = state.dids_ks.get_raw(content_log_key(path)).await?;
+        if held.as_deref() != Some(base.as_bytes()) {
+            return Err(AppError::Conflict(
+                "the DID log changed since this version was built on it".into(),
+            ));
+        }
+    }
 
     let (publication, did_id) = verify_registration(state, auth, path, did_log, domain).await?;
 

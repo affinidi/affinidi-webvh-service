@@ -58,8 +58,8 @@ pub use list::{ListFilter, ListPage, list_dids_page, owner_mnemonics_on_domain};
 pub use owner::{
     OWNER_TRANSFER_OFFER_TTL_SECS, OwnerChange, OwnerChangeError, TransferOffer, change_did_owner,
 };
-pub(crate) use register::check_webvh_slot_identifier;
 pub use register::{check_name, create_did, register_did_atomic};
+pub(crate) use register::{check_webvh_slot_identifier, register_did_atomic_on_base};
 pub use resolve::{
     MAX_RESOLVE_DIDS, resolve_agent_name_to_did, resolve_agent_names, resolve_did_or_agent_name,
 };
