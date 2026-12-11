@@ -137,6 +137,8 @@ anyhow.workspace = true
 # `trust-tasks-proof`'s `ProofPurposeResolver` that panics if called.
 affinidi-data-integrity = { workspace = true }
 trust-tasks-proof = { workspace = true }
+# `tests/smoke.rs` publishes ML-DSA-44/65/87 keys in a served document.
+affinidi-secrets-resolver = { workspace = true, features = ["ml-dsa"] }
 # `tests/webs_resolve.rs` re-derives the DID document from the served
 # artifacts with the method crate directly, so the assertion is against
 # an independent implementation rather than against the same code path

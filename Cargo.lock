@@ -3048,10 +3048,12 @@ dependencies = [
 name = "did-hosting-common"
 version = "0.13.0"
 dependencies = [
+ "affinidi-crypto",
  "affinidi-data-integrity",
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-did-webs",
+ "affinidi-encoding",
  "affinidi-messaging-didcomm",
  "affinidi-messaging-didcomm-service",
  "affinidi-messaging-sdk",

@@ -18,20 +18,119 @@ pub const FRESHNESS_WINDOW_SECS: u64 = 300;
 /// and still be accepted, absorbing ordinary clock skew between peers.
 pub const FUTURE_SKEW_SECS: u64 = 60;
 
-/// Resolve an Ed25519 verifying key from a DID document given a key ID (DID URL fragment).
+/// A public key a SIOPv2 `id_token` may be signed with, decoded from the
+/// Multikey its issuer's DID document publishes.
 ///
-/// Rejects verification methods whose `type` declares them as X25519
-/// key-agreement keys. Ed25519 (signing) and X25519 (DH) keys are both 32
-/// bytes, so the length check below would not catch a kid that points at
-/// the wrong key type — the operator would just see a mysterious "unpack
-/// failed" downstream. An explicit type-class check produces a precise
-/// error and avoids confusing-key-purpose attacks where a DID document
-/// publishes both signing and key-agreement keys under predictable
-/// fragments.
+/// The key decides the algorithm: the JWS `alg` header must name the one
+/// algorithm its key verifies under ([`TokenKey::verifies_alg`]), never pick
+/// one. Any other key type is refused when it is decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokenKey {
+    /// Ed25519: JWS `EdDSA` (RFC 8037) or the fully specified `Ed25519`
+    /// (RFC 9864).
+    Ed25519([u8; 32]),
+    /// ML-DSA-44 (FIPS 204), multicodec `0x1210`: JWS `ML-DSA-44` (RFC 9964).
+    MlDsa44(Vec<u8>),
+    /// ML-DSA-65, multicodec `0x1211`: JWS `ML-DSA-65`.
+    MlDsa65(Vec<u8>),
+    /// ML-DSA-87, multicodec `0x1212`: JWS `ML-DSA-87`.
+    MlDsa87(Vec<u8>),
+}
+
+/// The longest Multikey [`TokenKey::from_multikey`] decodes: an ML-DSA-87
+/// key (2592 bytes and a 2-byte multicodec header) is 3543 base58 characters
+/// and the `z`. Anything longer is refused before it is decoded, because
+/// base58 decoding costs the square of the input's length and the value comes
+/// from a document the token's issuer controls.
+const MAX_TOKEN_MULTIKEY_CHARS: usize = 3600;
+
+impl TokenKey {
+    /// Decode a `publicKeyMultibase`, enforcing the key length its multicodec
+    /// fixes. Ed25519 and ML-DSA-44/65/87 only; any other codec is refused.
+    fn from_multikey(multikey: &str) -> Result<Self, AppError> {
+        use affinidi_encoding::Codec;
+        if multikey.len() > MAX_TOKEN_MULTIKEY_CHARS {
+            return Err(AppError::Authentication(
+                "verification method key is longer than any supported key".into(),
+            ));
+        }
+        let (codec, bytes) = affinidi_encoding::decode_multikey_checked(multikey).map_err(|e| {
+            AppError::Authentication(format!("verification method key is not a Multikey: {e}"))
+        })?;
+        match codec {
+            Codec::Ed25519Pub => bytes.try_into().map(Self::Ed25519).map_err(|_| {
+                AppError::Authentication("Ed25519 public key must be 32 bytes".into())
+            }),
+            Codec::MlDsa44Pub => Ok(Self::MlDsa44(bytes)),
+            Codec::MlDsa65Pub => Ok(Self::MlDsa65(bytes)),
+            Codec::MlDsa87Pub => Ok(Self::MlDsa87(bytes)),
+            other => Err(AppError::Authentication(format!(
+                "verification method key type {other:?} cannot sign an id_token; \
+                 Ed25519 or ML-DSA-44/65/87 is required"
+            ))),
+        }
+    }
+
+    /// Whether a JWS whose header names `alg` may be verified with this key.
+    /// Exactly the algorithm the key is for: an ML-DSA-44 key verifies only
+    /// `ML-DSA-44`, never `ML-DSA-65` or `EdDSA`. An `alg` this service does
+    /// not know matches no key, so it is refused.
+    fn verifies_alg(&self, alg: &str) -> bool {
+        match self {
+            Self::Ed25519(_) => matches!(alg, "EdDSA" | "Ed25519"),
+            Self::MlDsa44(_) => alg == "ML-DSA-44",
+            Self::MlDsa65(_) => alg == "ML-DSA-65",
+            Self::MlDsa87(_) => alg == "ML-DSA-87",
+        }
+    }
+
+    /// Verify `signature` over `signing_input` (the ASCII `header.payload`).
+    /// ML-DSA is pure ML-DSA with an empty context string, as RFC 9964 signs.
+    fn verify(&self, signing_input: &[u8], signature: &[u8]) -> Result<(), AppError> {
+        use affinidi_crypto::ml_dsa;
+        let failed = || AppError::Authentication("id_token signature verification failed".into());
+        match self {
+            Self::Ed25519(public_key) => {
+                use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+                let verifying_key = VerifyingKey::from_bytes(public_key).map_err(|e| {
+                    AppError::Authentication(format!("invalid Ed25519 public key: {e}"))
+                })?;
+                let signature = Signature::from_slice(signature).map_err(|e| {
+                    AppError::Authentication(format!("id_token signature malformed: {e}"))
+                })?;
+                verifying_key
+                    .verify(signing_input, &signature)
+                    .map_err(|_| failed())
+            }
+            Self::MlDsa44(public_key) => {
+                ml_dsa::verify_ml_dsa_44(public_key, signing_input, signature).map_err(|_| failed())
+            }
+            Self::MlDsa65(public_key) => {
+                ml_dsa::verify_ml_dsa_65(public_key, signing_input, signature).map_err(|_| failed())
+            }
+            Self::MlDsa87(public_key) => {
+                ml_dsa::verify_ml_dsa_87(public_key, signing_input, signature).map_err(|_| failed())
+            }
+        }
+    }
+}
+
+/// Resolve the key a SIOPv2 `id_token` is verified with from its issuer's DID
+/// document, given its `kid` (a DID URL).
+///
+/// The method must be listed under `authentication` and be a `Multikey`
+/// whose `publicKeyMultibase` is an Ed25519 or ML-DSA-44/65/87 key
+/// ([`TokenKey::from_multikey`]). A `publicKeyJwk` method is not read: an
+/// ML-DSA JWK (`kty: "AKP"`) needs a release of the Affinidi TDK this
+/// service does not yet depend on.
+///
+/// Verification methods whose `type` declares them X25519 key-agreement keys
+/// are refused by name first, so a `kid` pointing at the wrong key class gets
+/// a precise error rather than a decoding one.
 async fn resolve_verifying_key(
     did_resolver: &DIDCacheClient,
     kid: &str,
-) -> Result<[u8; 32], AppError> {
+) -> Result<TokenKey, AppError> {
     let base_did = kid.split('#').next().unwrap_or(kid);
 
     let resolved = did_resolver
@@ -68,28 +167,31 @@ async fn resolve_verifying_key(
         ))
     })?;
 
-    // Reject obvious key-agreement (X25519) types. We don't whitelist Ed25519
-    // types because the spec admits several names (Ed25519VerificationKey2018,
-    // Ed25519VerificationKey2020, Multikey with a z6Mk… prefix, JsonWebKey2020
-    // with crv:Ed25519) — but X25519 has narrow, well-known type names that
-    // are unambiguous to refuse.
+    // Reject obvious key-agreement (X25519) types by name.
     let vm_type = vm.type_.as_str();
     if matches!(
         vm_type,
         "X25519KeyAgreementKey2020" | "X25519KeyAgreementKey2019"
     ) {
         return Err(AppError::Authentication(format!(
-            "verification method {kid} is an X25519 key-agreement key; expected an Ed25519 signing key"
+            "verification method {kid} is an X25519 key-agreement key; expected a signing key"
         )));
     }
-
-    let pk_bytes = vm
-        .get_public_key_bytes()
-        .map_err(|e| AppError::Authentication(format!("failed to get public key bytes: {e}")))?;
-
-    pk_bytes
-        .try_into()
-        .map_err(|_| AppError::Authentication("public key must be 32 bytes".into()))
+    if vm_type != "Multikey" {
+        return Err(AppError::Authentication(format!(
+            "verification method {kid} is a {vm_type}; an id_token key must be a Multikey"
+        )));
+    }
+    let multikey = vm
+        .property_set
+        .get("publicKeyMultibase")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            AppError::Authentication(format!(
+                "verification method {kid} is a Multikey without publicKeyMultibase"
+            ))
+        })?;
+    TokenKey::from_multikey(multikey)
 }
 
 // ---------------------------------------------------------------------------
@@ -100,8 +202,9 @@ async fn resolve_verifying_key(
 ///
 /// Only constructable via [`verify_siop_id_token`]. A function that
 /// takes this type is guaranteed to be looking at a token whose
-/// signature was verified against the `iss` DID's resolved Ed25519
-/// authentication key, with `iss == sub`. Caller-relevant claims are
+/// signature was verified against the `iss` DID's resolved
+/// authentication key (Ed25519 or ML-DSA-44/65/87), under the one JWS
+/// algorithm that key is for, with `iss == sub`. Caller-relevant claims are
 /// surfaced eagerly so consumers don't re-parse the JWS.
 #[derive(Debug, Clone)]
 pub struct VerifiedSiopIdToken {
@@ -131,23 +234,13 @@ struct SiopClaims {
     exp: Option<u64>,
 }
 
-/// Decode the multibase tail of an Ed25519 `did:key` to its raw 32-byte
-/// public key. Rejects anything that isn't `did:key:z…` with the
-/// multicodec `0xed01` (Ed25519) prefix followed by exactly 32 bytes.
-fn ed25519_pubkey_from_did_key(did: &str) -> Result<[u8; 32], AppError> {
-    let multibase = did
+/// The key a `did:key` identifier encodes: the multibase tail of `did`,
+/// decoded as [`TokenKey::from_multikey`] decodes a published key.
+fn token_key_from_did_key(did: &str) -> Result<TokenKey, AppError> {
+    let multikey = did
         .strip_prefix("did:key:")
         .ok_or_else(|| AppError::Authentication("id_token `iss` is not a did:key".into()))?;
-    // did:key uses base58btc multibase (`z` prefix). `multibase::decode`
-    // handles the prefix and returns the raw multicodec-prefixed bytes.
-    let (_base, bytes) = multibase::decode(multibase)
-        .map_err(|e| AppError::Authentication(format!("id_token `iss` multibase invalid: {e}")))?;
-    // Multicodec 0xed01 (varint) = Ed25519 public key, then 32 key bytes.
-    let key = bytes.strip_prefix(&[0xed, 0x01]).ok_or_else(|| {
-        AppError::Authentication("id_token `iss` is not an Ed25519 did:key".into())
-    })?;
-    key.try_into()
-        .map_err(|_| AppError::Authentication("id_token `iss` Ed25519 key is not 32 bytes".into()))
+    TokenKey::from_multikey(multikey)
 }
 
 /// The `iss` a compact SIOPv2 `id_token` claims, read without verifying
@@ -161,7 +254,8 @@ pub fn siop_id_token_claimed_issuer(id_token: &str) -> Option<String> {
     serde_json::from_slice::<SiopClaims>(&bytes).ok()?.iss
 }
 
-/// Verify a SIOPv2 self-issued `id_token` (compact EdDSA JWS).
+/// Verify a SIOPv2 self-issued `id_token`: a compact JWS signed with an
+/// Ed25519 (`EdDSA` / `Ed25519`) or ML-DSA-44/65/87 (RFC 9964) key.
 ///
 /// Performs the cryptographic security checks; envelope/session/TTL
 /// checks (`nonce` ↔ challenge, session state, `iss` ↔ session DID,
@@ -183,7 +277,12 @@ pub fn siop_id_token_claimed_issuer(id_token: &str) -> Option<String> {
 ///    in the DID string, so a header pointing at a foreign DID's key
 ///    cannot impersonate the `iss`. For document-based methods the
 ///    resolved DID document is the authority.
-/// 4. EdDSA-verify the signature over the ASCII `header.payload`.
+/// 4. Require the header's `alg` to be the algorithm the resolved key is
+///    for: the key fixes the algorithm, and the
+///    header only has to agree with it. An unknown `alg`, or one naming
+///    another algorithm or parameter set, is refused before the signature is
+///    looked at.
+/// 5. Verify the signature over the ASCII `header.payload` with that key.
 ///
 /// Returns the [`VerifiedSiopIdToken`] with eagerly-parsed claims.
 pub async fn verify_siop_id_token(
@@ -191,7 +290,6 @@ pub async fn verify_siop_id_token(
     did_resolver: &DIDCacheClient,
 ) -> Result<VerifiedSiopIdToken, AppError> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
     // 1. Split the compact JWS.
     let mut parts = id_token.split('.');
@@ -224,12 +322,15 @@ pub async fn verify_siop_id_token(
         ));
     }
 
-    // 3. Resolve the Ed25519 key. The header `kid` drives the
+    // 3. Resolve the signing key. The header `kid` drives the
     //    verification-method lookup; the resolved key's base DID must be
     //    `iss`. We additionally pin against the key encoded directly in
     //    the `iss` did:key so a `kid` pointing at a foreign DID can't
     //    sneak past resolution.
-    let kid = extract_signer_kid_compact(header_b64)?;
+    let header = read_compact_header(header_b64)?;
+    let kid = header
+        .kid
+        .ok_or_else(|| AppError::Authentication("id_token header missing kid".into()))?;
     let kid_base = kid.split('#').next().unwrap_or(&kid);
     if kid_base != iss {
         return Err(AppError::Authentication(
@@ -244,28 +345,26 @@ pub async fn verify_siop_id_token(
     // document-based methods (`did:webvh`, `did:peer`) the resolved DID
     // document is the authority — there is no in-string key to pin to.
     let resolved_key = resolve_verifying_key(did_resolver, &kid).await?;
-    if iss.starts_with("did:key:") {
-        let did_key_pub = ed25519_pubkey_from_did_key(&iss)?;
-        if resolved_key != did_key_pub {
-            return Err(AppError::Authentication(
-                "id_token `iss` did:key does not match its resolved authentication key".into(),
-            ));
-        }
+    if iss.starts_with("did:key:") && resolved_key != token_key_from_did_key(&iss)? {
+        return Err(AppError::Authentication(
+            "id_token `iss` did:key does not match its resolved authentication key".into(),
+        ));
     }
 
-    // 4. EdDSA-verify the signature over the ASCII `header.payload`
-    //    against the resolved authentication key.
-    let verifying_key = VerifyingKey::from_bytes(&resolved_key)
-        .map_err(|e| AppError::Authentication(format!("invalid Ed25519 public key: {e}")))?;
+    // 4. The key fixes the algorithm; the header must name exactly it.
+    if !resolved_key.verifies_alg(&header.alg) {
+        return Err(AppError::Authentication(format!(
+            "id_token header `alg` {:?} is not the algorithm its key verifies",
+            header.alg
+        )));
+    }
+
+    // 5. Verify the signature over the ASCII `header.payload`.
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
         .map_err(|e| AppError::Authentication(format!("id_token signature not base64url: {e}")))?;
-    let signature = Signature::from_slice(&sig_bytes)
-        .map_err(|e| AppError::Authentication(format!("id_token signature malformed: {e}")))?;
     let signing_input = format!("{header_b64}.{payload_b64}");
-    verifying_key
-        .verify(signing_input.as_bytes(), &signature)
-        .map_err(|_| AppError::Authentication("id_token signature verification failed".into()))?;
+    resolved_key.verify(signing_input.as_bytes(), &sig_bytes)?;
 
     Ok(VerifiedSiopIdToken {
         issuer: iss,
@@ -284,19 +383,16 @@ pub async fn verify_siop_id_token(
     })
 }
 
-/// Extract the `kid` from a base64url-encoded compact-JWS protected
-/// header, the compact serialization SIOPv2 uses.
-fn extract_signer_kid_compact(header_b64: &str) -> Result<String, AppError> {
+/// Parse a base64url-encoded compact-JWS protected header, the compact
+/// serialization SIOPv2 uses. `alg` is required by the header's type.
+fn read_compact_header(header_b64: &str) -> Result<JwsProtectedHeader, AppError> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     let header_bytes = URL_SAFE_NO_PAD
         .decode(header_b64)
         .map_err(|e| AppError::Authentication(format!("id_token header not base64url: {e}")))?;
-    let header: JwsProtectedHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|e| AppError::Authentication(format!("id_token header not JSON: {e}")))?;
-    header
-        .kid
-        .ok_or_else(|| AppError::Authentication("id_token header missing kid".into()))
+    serde_json::from_slice(&header_bytes)
+        .map_err(|e| AppError::Authentication(format!("id_token header not JSON: {e}")))
 }
 
 #[cfg(test)]
@@ -310,7 +406,7 @@ mod tests {
     /// the exact `0xed01 ‖ 32-byte` multicodec shape the verifier pins
     /// `iss` against.
     #[test]
-    fn ed25519_pubkey_from_did_key_round_trips() {
+    fn token_key_from_did_key_round_trips() {
         let pk = [7u8; 32];
         // 0xed01 multicodec prefix + raw key, base58btc multibase.
         let mut multicodec = vec![0xed, 0x01];
@@ -318,29 +414,29 @@ mod tests {
         let multibase = multibase::encode(multibase::Base::Base58Btc, &multicodec);
         assert!(multibase.starts_with("z6Mk"), "got {multibase}");
         let did = format!("did:key:{multibase}");
-        let decoded = ed25519_pubkey_from_did_key(&did).unwrap();
-        assert_eq!(decoded, pk);
+        let decoded = token_key_from_did_key(&did).unwrap();
+        assert_eq!(decoded, TokenKey::Ed25519(pk));
     }
 
     #[test]
-    fn ed25519_pubkey_from_did_key_rejects_non_did_key() {
-        assert!(ed25519_pubkey_from_did_key("did:web:example.com").is_err());
+    fn token_key_from_did_key_rejects_non_did_key() {
+        assert!(token_key_from_did_key("did:web:example.com").is_err());
     }
 
     /// A did:key whose multicodec prefix is X25519 (`0xec01`) must be
-    /// rejected — only Ed25519 (`0xed01`) signing keys are admissible
+    /// rejected — only signing keys (Ed25519, ML-DSA) are admissible
     /// issuers.
     #[test]
-    fn ed25519_pubkey_from_did_key_rejects_x25519_multicodec() {
+    fn token_key_from_did_key_rejects_x25519_multicodec() {
         let mut multicodec = vec![0xec, 0x01];
         multicodec.extend_from_slice(&[9u8; 32]);
         let multibase = multibase::encode(multibase::Base::Base58Btc, &multicodec);
         let did = format!("did:key:{multibase}");
-        assert!(ed25519_pubkey_from_did_key(&did).is_err());
+        assert!(token_key_from_did_key(&did).is_err());
     }
 
     #[test]
-    fn extract_signer_kid_compact_reads_header_kid() {
+    fn read_compact_header_reads_header_kid() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let header = serde_json::json!({
             "alg": "EdDSA",
@@ -348,16 +444,17 @@ mod tests {
             "kid": "did:key:z6MkABC#z6MkABC",
         });
         let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-        let kid = extract_signer_kid_compact(&header_b64).unwrap();
-        assert_eq!(kid, "did:key:z6MkABC#z6MkABC");
+        let header = read_compact_header(&header_b64).unwrap();
+        assert_eq!(header.kid.as_deref(), Some("did:key:z6MkABC#z6MkABC"));
+        assert_eq!(header.alg, "EdDSA");
     }
 
     #[test]
-    fn extract_signer_kid_compact_rejects_missing_kid() {
+    fn a_header_without_alg_is_refused() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let header = serde_json::json!({ "alg": "EdDSA", "typ": "JWT" });
+        let header = serde_json::json!({ "typ": "JWT", "kid": "did:key:z6MkABC#z6MkABC" });
         let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-        assert!(extract_signer_kid_compact(&header_b64).is_err());
+        assert!(read_compact_header(&header_b64).is_err());
     }
 
     /// End-to-end: a wallet-shaped token (EdDSA over `header.payload`,
@@ -483,6 +580,202 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string().contains("not an authentication key"),
+            "{err}"
+        );
+    }
+
+    // ---- ML-DSA id_tokens ----
+
+    /// Signs `data` with an ML-DSA seed, as `affinidi_crypto::ml_dsa` does.
+    type MlDsaSign = fn(&[u8], &[u8]) -> Result<Vec<u8>, affinidi_crypto::CryptoError>;
+
+    /// One ML-DSA parameter set: its JWS `alg` (RFC 9964), its multicodec,
+    /// and how to make a key pair and sign with it.
+    struct MlDsaSet {
+        alg: &'static str,
+        codec: u64,
+        generate: fn(Option<&[u8; 32]>) -> affinidi_crypto::ml_dsa::KeyPair,
+        sign: MlDsaSign,
+    }
+
+    fn ml_dsa_sets() -> [MlDsaSet; 3] {
+        use affinidi_crypto::ml_dsa;
+        [
+            MlDsaSet {
+                alg: "ML-DSA-44",
+                codec: affinidi_encoding::ML_DSA_44_PUB,
+                generate: ml_dsa::generate_ml_dsa_44,
+                sign: ml_dsa::sign_ml_dsa_44,
+            },
+            MlDsaSet {
+                alg: "ML-DSA-65",
+                codec: affinidi_encoding::ML_DSA_65_PUB,
+                generate: ml_dsa::generate_ml_dsa_65,
+                sign: ml_dsa::sign_ml_dsa_65,
+            },
+            MlDsaSet {
+                alg: "ML-DSA-87",
+                codec: affinidi_encoding::ML_DSA_87_PUB,
+                generate: ml_dsa::generate_ml_dsa_87,
+                sign: ml_dsa::sign_ml_dsa_87,
+            },
+        ]
+    }
+
+    /// A resolver holding `did`'s document, which lists `multikey` as
+    /// `#key-1` under `authentication`.
+    async fn resolver_with_key(did: &str, multikey: &str) -> DIDCacheClient {
+        let mut resolver = DIDCacheClient::new(
+            affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+        )
+        .await
+        .unwrap();
+        let doc: affinidi_tdk::did_common::Document = serde_json::from_value(serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#key-1"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": multikey,
+            }],
+            "authentication": [format!("{did}#key-1")],
+        }))
+        .unwrap();
+        resolver.add_did_document(did, doc).await;
+        resolver
+    }
+
+    /// A compact `id_token` for `did` with the header `alg` given, signed by
+    /// `sign` over `header.payload`.
+    fn id_token(did: &str, alg: &str, sign: impl Fn(&[u8]) -> Vec<u8>) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = serde_json::json!({ "alg": alg, "typ": "JWT", "kid": format!("{did}#key-1") });
+        let payload = serde_json::json!({
+            "iss": did, "sub": did, "aud": "did:web:rp.example", "nonce": "n-1",
+            "iat": 1_700_000_000u64, "exp": 1_700_003_600u64,
+        });
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
+        );
+        let signature = sign(signing_input.as_bytes());
+        format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    /// Each ML-DSA parameter set signs an `id_token` that verifies against
+    /// the Multikey (`0x1210` / `0x1211` / `0x1212`) its issuer's document
+    /// publishes, under that set's own RFC 9964 `alg`.
+    #[tokio::test]
+    async fn an_ml_dsa_id_token_verifies_for_each_parameter_set() {
+        for set in ml_dsa_sets() {
+            let did = format!("did:web:{}.example", set.alg.to_lowercase());
+            let pair = (set.generate)(Some(&[3u8; 32]));
+            let multikey = affinidi_encoding::encode_multikey(set.codec, &pair.public_bytes);
+            let resolver = resolver_with_key(&did, &multikey).await;
+            let token = id_token(&did, set.alg, |input| {
+                (set.sign)(&pair.private_bytes, input).unwrap()
+            });
+            let verified = verify_siop_id_token(&token, &resolver)
+                .await
+                .unwrap_or_else(|e| panic!("{} id_token must verify: {e}", set.alg));
+            assert_eq!(verified.issuer, did);
+            assert_eq!(verified.nonce, "n-1");
+        }
+    }
+
+    /// The key fixes the algorithm. A header naming another parameter set,
+    /// EdDSA, an algorithm this service does not know, or `none` is refused
+    /// even when the signature itself is the key's own.
+    #[tokio::test]
+    async fn an_id_token_whose_alg_is_not_its_keys_is_refused() {
+        for set in ml_dsa_sets() {
+            let did = format!("did:web:{}-mismatch.example", set.alg.to_lowercase());
+            let pair = (set.generate)(Some(&[4u8; 32]));
+            let multikey = affinidi_encoding::encode_multikey(set.codec, &pair.public_bytes);
+            let resolver = resolver_with_key(&did, &multikey).await;
+            let others = ml_dsa_sets().map(|other| other.alg);
+            let wrong = others
+                .iter()
+                .copied()
+                .filter(|alg| *alg != set.alg)
+                .chain(["EdDSA", "Ed25519", "ML-DSA", "ES256", "none"]);
+            for alg in wrong {
+                let token = id_token(&did, alg, |input| {
+                    (set.sign)(&pair.private_bytes, input).unwrap()
+                });
+                let err = verify_siop_id_token(&token, &resolver)
+                    .await
+                    .expect_err("a mismatched alg must be refused");
+                assert!(
+                    err.to_string()
+                        .contains("is not the algorithm its key verifies"),
+                    "{} key, alg {alg}: {err}",
+                    set.alg
+                );
+            }
+        }
+
+        // And the converse: an Ed25519 key never verifies an ML-DSA `alg`.
+        let secret =
+            affinidi_secrets_resolver::secrets::Secret::generate_ed25519(None, Some(&[6u8; 32]));
+        let did = "did:web:ed25519-mismatch.example";
+        let resolver = resolver_with_key(did, &secret.get_public_keymultibase().unwrap()).await;
+        let token = id_token(did, "ML-DSA-44", |_| vec![0u8; 2420]);
+        let err = verify_siop_id_token(&token, &resolver).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is not the algorithm its key verifies"),
+            "{err}"
+        );
+    }
+
+    /// A signature by another key of the same parameter set is refused: the
+    /// `alg` agreeing with the key is necessary, not sufficient.
+    #[tokio::test]
+    async fn an_ml_dsa_id_token_signed_by_another_key_is_refused() {
+        for set in ml_dsa_sets() {
+            let did = format!("did:web:{}-forged.example", set.alg.to_lowercase());
+            let published = (set.generate)(Some(&[5u8; 32]));
+            let impostor = (set.generate)(Some(&[9u8; 32]));
+            let multikey = affinidi_encoding::encode_multikey(set.codec, &published.public_bytes);
+            let resolver = resolver_with_key(&did, &multikey).await;
+            let token = id_token(&did, set.alg, |input| {
+                (set.sign)(&impostor.private_bytes, input).unwrap()
+            });
+            let err = verify_siop_id_token(&token, &resolver).await.unwrap_err();
+            assert!(
+                err.to_string().contains("signature verification failed"),
+                "{}: {err}",
+                set.alg
+            );
+        }
+    }
+
+    /// A published key of a type that cannot sign an `id_token` is refused
+    /// whatever `alg` the header names: fail closed on what is not known.
+    #[tokio::test]
+    async fn an_id_token_key_of_another_type_is_refused() {
+        // A P-256 Multikey (compressed point) and an X25519 one.
+        let mut p256 = vec![0x02u8];
+        p256.extend_from_slice(&[7u8; 32]);
+        for multikey in [
+            affinidi_encoding::encode_multikey(affinidi_encoding::P256_PUB, &p256),
+            affinidi_encoding::encode_multikey(affinidi_encoding::X25519_PUB, &[8u8; 32]),
+        ] {
+            let did = "did:web:other-type.example";
+            let resolver = resolver_with_key(did, &multikey).await;
+            for alg in ["ES256", "EdDSA", "ML-DSA-44"] {
+                let token = id_token(did, alg, |_| vec![0u8; 64]);
+                assert!(verify_siop_id_token(&token, &resolver).await.is_err());
+            }
+        }
+        // A Multikey longer than any key this service reads is refused
+        // before it is decoded.
+        let oversized = format!("z{}", "2".repeat(MAX_TOKEN_MULTIKEY_CHARS));
+        let err = TokenKey::from_multikey(&oversized).unwrap_err();
+        assert!(
+            err.to_string().contains("longer than any supported key"),
             "{err}"
         );
     }

@@ -99,6 +99,66 @@ async fn fresh_slot_succeeds_and_writes_atomically() {
     assert!(owner_idx.is_some(), "owner index must be written");
 }
 
+/// `did/register` hosts a document that publishes ML-DSA-44, -65 and -87
+/// verification methods (multicodec `0x1210` / `0x1211` / `0x1212`) beside
+/// the Ed25519 key that signs its log, and stores the log as submitted.
+#[tokio::test]
+async fn a_document_publishing_ml_dsa_keys_registers() {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    use did_hosting_common::did::{DidDocumentOptions, build_did_document, create_log_entry};
+
+    let (state, _dir) = test_state().await;
+    let owner = "did:example:owner";
+    let path = "pq";
+    let signing = Secret::generate_ed25519(None, None);
+    let mut doc = build_did_document(
+        "control.test",
+        path,
+        &signing.get_public_keymultibase().unwrap(),
+        &DidDocumentOptions::default(),
+    );
+    let did = doc["id"].as_str().unwrap().to_string();
+    let ml_dsa = [
+        ("mldsa44", Secret::generate_ml_dsa_44(None, Some(&[1; 32]))),
+        ("mldsa65", Secret::generate_ml_dsa_65(None, Some(&[2; 32]))),
+        ("mldsa87", Secret::generate_ml_dsa_87(None, Some(&[3; 32]))),
+    ];
+    for (fragment, key) in &ml_dsa {
+        let id = format!("{did}#{fragment}");
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": id, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+            }));
+        doc["authentication"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(id));
+    }
+    let (_scid, did_log) = create_log_entry(&doc, &signing)
+        .await
+        .expect("create_log_entry");
+
+    register_did_atomic(&owner_auth(owner), &state, path, &did_log, false, None)
+        .await
+        .expect("a document may publish ML-DSA keys");
+    let stored = state
+        .dids_ks
+        .get_raw(content_log_key(path))
+        .await
+        .unwrap()
+        .expect("log");
+    assert_eq!(stored, did_log.as_bytes());
+    for (fragment, key) in &ml_dsa {
+        assert!(
+            did_log.contains(&key.get_public_keymultibase().unwrap()),
+            "{fragment} is stored with its key"
+        );
+    }
+}
+
 /// The unified daemon's mutations (register, publish, disable, delete —
 /// rollback follows the identical one-line `invalidate_cached_content`
 /// call) must evict the embedded server's resolved-content cache in the

@@ -551,6 +551,23 @@ mod tests {
             verify_bound_key(&doc, PURPOSES).await,
             Err(BoundKeyError::KeyUnsupported)
         ));
+        // An ML-DSA did:key, of any parameter set: the sign-in contract's
+        // keys are Ed25519, so it is refused from the identifier too.
+        for secret in [
+            Secret::generate_ml_dsa_44(None, Some(&[5; 32])),
+            Secret::generate_ml_dsa_65(None, Some(&[5; 32])),
+            Secret::generate_ml_dsa_87(None, Some(&[5; 32])),
+        ] {
+            let (_, mut doc) = signed_by(3, ME).await;
+            doc.issuer = Some(format!(
+                "did:key:{}",
+                secret.get_public_keymultibase().unwrap()
+            ));
+            assert!(matches!(
+                verify_bound_key(&doc, PURPOSES).await,
+                Err(BoundKeyError::KeyUnsupported)
+            ));
+        }
         // Another did:key's proof on this issuer.
         let (other, _) = signed_by(4, ME).await;
         let (_, mut doc) = signed_by(3, ME).await;
