@@ -241,6 +241,7 @@ stops the service, naming the key.
 | --- | --- | --- |
 | `mode` | `vta` | `vta`: a VTA provisions the node's keys. `self-managed`: the node mints its own keys and self-hosts its `did:webvh` (daemon only; env `DID_HOSTING_IDENTITY_MODE` on the daemon). |
 | `rotation_grace_period` | `"1h"` | How long a superseded identity generation stays usable after a rotation; `"0"` retires at once (for a compromised key). A value that does not parse is refused at load, naming the key. |
+| `auto_publish_sign_in_services` | `true` | Self-managed daemon only. When its own DID document lacks the `SignInPortal` or `TrustTaskHTTPS` service wallet sign-in needs, publish a new DID log version adding just those entries (from `public_url`; the portal only for an `https` origin). Nothing else in the document changes, and an entry that is present but wrong is only reported. `false` leaves the document alone and only warns. Never acts on a VTA-provisioned DID: its VTA holds the log, so the warning names the `pnm` command instead. |
 
 See [identity-rotation-design.md](identity-rotation-design.md).
 

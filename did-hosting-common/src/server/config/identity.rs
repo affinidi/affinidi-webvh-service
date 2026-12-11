@@ -63,6 +63,21 @@ pub struct IdentityConfig {
         deserialize_with = "deserialize_rotation_grace_period"
     )]
     pub rotation_grace_period: GracePeriod,
+
+    /// Self-managed mode only: when the service's own DID document lacks the
+    /// `SignInPortal` or `TrustTaskHTTPS` service that wallet sign-in needs
+    /// (a DID minted before they existed), publish a new DID log version that
+    /// adds the missing entries, derived from `public_url`. Additive only:
+    /// nothing already in the document is changed, and an entry that is
+    /// present but wrong is reported, never replaced. On by default; `false`
+    /// leaves the document alone and only warns. A VTA-provisioned DID is
+    /// never changed here: its VTA holds the log and publishes it.
+    #[serde(default = "default_true")]
+    pub auto_publish_sign_in_services: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_rotation_grace_period() -> GracePeriod {
@@ -80,6 +95,7 @@ impl Default for IdentityConfig {
         Self {
             mode: IdentityMode::default(),
             rotation_grace_period: default_rotation_grace_period(),
+            auto_publish_sign_in_services: true,
         }
     }
 }
