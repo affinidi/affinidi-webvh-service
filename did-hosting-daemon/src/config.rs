@@ -5,11 +5,42 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use did_hosting_common::server::config::retired::{
+    self, Applies, Disposition, Registry, RetiredSetting,
+};
 use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, FjallTuning, HostingConfig, IdentityConfig, IdentityMode,
     LogConfig, SecretsConfig, ServerConfig, StoreConfig,
 };
 use did_hosting_common::server::error::AppError;
+
+/// Settings the daemon no longer reads, and what an upgrade does with each
+/// (`did_hosting_common::server::config::retired`).
+pub static DAEMON_RETIRED: &[RetiredSetting] = &[
+    RetiredSetting {
+        path: "watchers",
+        applies: Applies::AnyValue,
+        retired_in: "2026-09-28 (#225)",
+        reason: "watchers are fed by the control plane (`[[registry.watchers]]`), not pushed to",
+        guidance: "Map each watcher in `[[registry.watchers]]`; remove the `[[watchers]]` \
+                   sections.",
+        disposition: Disposition::Ignore,
+        value_is_secret: true,
+    },
+    RetiredSetting {
+        path: "watcher_sync",
+        applies: Applies::AnyValue,
+        retired_in: "2026-09-28 (#232)",
+        reason: "the embedded watcher serves resolution only; sync is a standalone watcher's",
+        guidance: "Remove the section. To mirror DIDs into a watcher, run webvh-watcher and map \
+                   it in `[[registry.watchers]]`.",
+        disposition: Disposition::Ignore,
+        value_is_secret: true,
+    },
+];
+
+/// Every retired setting `did-hosting-daemon` knows.
+pub static RETIRED_SETTINGS: Registry = &[DAEMON_RETIRED, retired::SECRETS_RETIRED];
 
 /// Daemon-level configuration combining all services.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -237,7 +268,8 @@ impl DaemonConfig {
     /// Parse a daemon configuration from its TOML text (as read from `path`)
     /// and apply the environment overrides, exactly as [`Self::load`] does.
     pub fn from_toml(contents: &str, path: PathBuf) -> Result<Self, AppError> {
-        let mut config = toml::from_str::<DaemonConfig>(contents)
+        let contents = retired::tolerate(contents, RETIRED_SETTINGS, &path)?;
+        let mut config = toml::from_str::<DaemonConfig>(&contents)
             .map_err(|e| AppError::Config(format!("failed to parse {}: {e}", path.display())))?;
 
         config.config_path = path;
@@ -603,6 +635,24 @@ context_id = "webvh"
         let mut f = std::fs::File::create(&path).expect("create config");
         f.write_all(contents.as_bytes()).expect("write config");
         (dir, path)
+    }
+
+    /// A config an older daemon wrote, with `[[watchers]]` and
+    /// `[watcher_sync]`, loads; plaintext keys in the file are refused.
+    #[test]
+    fn retired_settings_load_or_are_refused() {
+        let old = format!(
+            "{SELF_MANAGED_TOML}\n[[watchers]]\nurl = \"https://w.example\"\ntoken = \"t\"\n\n\
+             [watcher_sync]\npush_tokens = [\"x\"]\n"
+        );
+        let (_dir, path) = write_temp_config(&old);
+        DaemonConfig::load(Some(path)).expect("retired keys tolerated");
+
+        let refused = format!("{SELF_MANAGED_TOML}\n[secrets.plaintext]\nsigning_key = \"z\"\n");
+        let (_dir, path) = write_temp_config(&refused);
+        let err = DaemonConfig::load(Some(path)).unwrap_err().to_string();
+        assert!(err.contains("[secrets] plaintext"), "{err}");
+        assert!(!err.contains("\"z\""), "no secret in the error: {err}");
     }
 
     /// What the setup wizard and recipe write (a serialised `DaemonConfig`)

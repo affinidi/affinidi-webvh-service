@@ -14,6 +14,7 @@ mod identity;
 mod log;
 mod replay;
 mod resolve;
+pub mod retired;
 mod secrets;
 mod server;
 mod store;

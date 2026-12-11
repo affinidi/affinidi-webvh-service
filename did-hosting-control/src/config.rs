@@ -6,10 +6,51 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 // Re-export shared config types so existing code can still use `crate::config::*`
+use did_hosting_common::server::config::retired::{
+    self, Applies, Disposition, Registry, RetiredSetting,
+};
 pub use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, FjallTuning, HostingConfig, LogConfig, LogFormat, SecretsConfig,
     ServerConfig, StoreConfig, TransportSelection, VtaConfig,
 };
+
+const ENFORCE_PROOFS_REFUSAL: &str = "trust_tasks.enforce_proofs = false is no longer supported: \
+     every privileged trust task must carry a proof bound to its sender. Remove the setting.";
+
+/// Settings the control plane no longer reads, and what an upgrade does with
+/// each (`did_hosting_common::server::config::retired`).
+pub static CONTROL_RETIRED: &[RetiredSetting] = &[
+    RetiredSetting {
+        path: "step_up_trusted_vta_did",
+        applies: Applies::AnyValue,
+        retired_in: "2026-07-07 (#59)",
+        reason: "VTA-vouched step-up was removed; holders step up themselves",
+        guidance: "Remove the line. No VTA can elevate a session any more, which is stricter.",
+        disposition: Disposition::Ignore,
+        value_is_secret: false,
+    },
+    RetiredSetting {
+        path: "trust_tasks.enforce_proofs",
+        applies: Applies::Bool(true),
+        retired_in: "2026-09-25 (#213)",
+        reason: "proofs are always enforced; `true` is the only behaviour",
+        guidance: "Remove the line; proofs are always enforced.",
+        disposition: Disposition::Ignore,
+        value_is_secret: false,
+    },
+    RetiredSetting {
+        path: "trust_tasks.enforce_proofs",
+        applies: Applies::AnyValue,
+        retired_in: "2026-09-25 (#213)",
+        reason: "proofs are always enforced",
+        guidance: ENFORCE_PROOFS_REFUSAL,
+        disposition: Disposition::Refuse,
+        value_is_secret: false,
+    },
+];
+
+/// Every retired setting `did-hosting-control` knows.
+pub static RETIRED_SETTINGS: Registry = &[CONTROL_RETIRED, retired::SECRETS_RETIRED];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -370,10 +411,16 @@ pub struct InstanceConfig {
 }
 
 impl AppConfig {
-    pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
-        let path = config_path
+    /// Where [`Self::load`] reads the configuration: `config_path`, else
+    /// `CONTROL_CONFIG_PATH`, else `config.toml`.
+    pub fn resolve_path(config_path: Option<PathBuf>) -> PathBuf {
+        config_path
             .or_else(|| std::env::var("CONTROL_CONFIG_PATH").ok().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("config.toml"));
+            .unwrap_or_else(|| PathBuf::from("config.toml"))
+    }
+
+    pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
+        let path = Self::resolve_path(config_path);
 
         if !path.exists() {
             return Err(AppError::Config(format!(
@@ -383,17 +430,16 @@ impl AppConfig {
         }
 
         let contents = std::fs::read_to_string(&path).map_err(AppError::Io)?;
+        let contents = retired::tolerate(&contents, RETIRED_SETTINGS, &path)?;
         let mut config = toml::from_str::<AppConfig>(&contents)
             .map_err(|e| AppError::Config(format!("failed to parse {}: {e}", path.display())))?;
 
         config.config_path = path;
 
+        // `enforce_proofs = false` is refused by the registry above; this
+        // stays as a backstop for a config built some other way.
         if !config.trust_tasks.enforce_proofs {
-            return Err(AppError::Config(
-                "trust_tasks.enforce_proofs = false is no longer supported: every privileged \
-                 trust task must carry a proof bound to its sender. Remove the setting."
-                    .into(),
-            ));
+            return Err(AppError::Config(ENFORCE_PROOFS_REFUSAL.into()));
         }
 
         // Apply shared env overrides for common config fields
@@ -473,6 +519,33 @@ impl AppConfig {
 #[cfg(test)]
 mod load_tests {
     use super::*;
+
+    /// A config an older version wrote, with settings since retired, loads;
+    /// the refused one still stops the load, saying why.
+    #[test]
+    fn retired_settings_load_or_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "step_up_trusted_vta_did = \"did:webvh:vta.example\"\n\
+             [features]\nhttp_listener = true\n\
+             [trust_tasks]\nenforce_proofs = true\n",
+        )
+        .unwrap();
+        let loaded = AppConfig::load(Some(path.clone())).expect("retired keys tolerated");
+        assert!(loaded.trust_tasks.enforce_proofs);
+        // Loading does not write the file; startup does.
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("step_up")
+        );
+
+        std::fs::write(&path, "[trust_tasks]\nenforce_proofs = false\n").unwrap();
+        let err = AppConfig::load(Some(path)).unwrap_err().to_string();
+        assert!(err.contains("no longer supported"), "{err}");
+    }
 
     /// What the setup wizard and recipe write (a serialised `AppConfig`)
     /// loads back under the strict parser, with a registry instance's

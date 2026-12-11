@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use did_hosting_common::server::cli::{
-    CliResult, IdentityCommand, KeysCommand, Loader, ServiceConfig, TspCommand, VtaCommand,
+    CliResult, ConfigCommand, IdentityCommand, KeysCommand, Loader, ServiceConfig, TspCommand,
+    VtaCommand,
 };
 use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, HostingConfig, IdentityConfig, SecretsConfig, ServerConfig,
@@ -154,6 +155,8 @@ pub enum Command {
     Keys(KeysCommand),
     #[command(flatten)]
     Vta(VtaCommand),
+    #[command(flatten)]
+    Config(ConfigCommand),
 }
 
 impl ServiceConfig for AppConfig {

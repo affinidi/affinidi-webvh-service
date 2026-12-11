@@ -111,6 +111,11 @@ changes the store format, a minor release may. Before a minor upgrade:
    `<new-binary> --config config.toml health`. Configs are parsed strictly — an
    unknown key stops the service — and `health` names the offending key; it
    exits non-zero on a failed check (`--strict` also fails on warnings).
+   A setting the new version retired does not stop it: a harmless one is
+   commented out of the file at startup (`<new-binary> --config config.toml
+   config-migrate --dry-run` shows which), and one that cannot be dropped
+   safely is refused with the fix
+   ([retired settings](configuration.md#retired-settings)).
 4. **Upgrade.** For a distributed deployment upgrade the control plane and its
    edges in one window. Store migrations run automatically at startup (M-01,
    M-02, the statistics-tier fold, the outbox re-key, and the per-backend steps

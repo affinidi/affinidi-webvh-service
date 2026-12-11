@@ -141,6 +141,14 @@ async fn main() {
         Some(Command::Did(cmd)) => exit_on_error("Error", cmd.run(SERVICE.binary(), load()).await),
         Some(Command::Keys(cmd)) => exit_on_error("Error", cmd.run(SERVICE, load()).await),
         Some(Command::Vta(cmd)) => exit_on_error("Error", cmd.run(SERVICE).await),
+        Some(Command::Config(cmd)) => exit_on_error(
+            "Error",
+            cmd.run(
+                SERVICE,
+                &AppConfig::resolve_path(config_path.clone()),
+                did_hosting_server::config::RETIRED_SETTINGS,
+            ),
+        ),
         None => run_server(config_path).await,
     }
 }
@@ -161,6 +169,13 @@ async fn run_server(config_path: Option<PathBuf>) {
     };
 
     did_hosting_common::server::config::init_tracing(&config.log);
+    // Comment out the retired settings this config loaded without.
+    did_hosting_common::server::config::retired::migrate_at_startup(
+        &config.config_path,
+        did_hosting_server::config::RETIRED_SETTINGS,
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+    );
     for setting in config.ignored_settings() {
         tracing::warn!(
             setting = %setting,

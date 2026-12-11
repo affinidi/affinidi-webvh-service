@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 // Re-export shared config types so existing code can still use `crate::config::*`
+use did_hosting_common::server::config::retired::{
+    self, Applies, Disposition, Registry, RetiredSetting,
+};
 pub use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, FjallTuning, HostingConfig, LogConfig, LogFormat, SecretsConfig,
     ServerConfig, StoreConfig, TransportSelection, VtaConfig,
@@ -218,6 +221,56 @@ impl Default for StatsConfig {
     }
 }
 
+/// Settings an edge no longer reads, and what an upgrade does with each
+/// (`did_hosting_common::server::config::retired`).
+///
+/// The edge's other deprecated keys (`features.http_listener` and the `[auth]`
+/// keys but `cleanup_ttl_minutes`) are not here: they are fields of sections
+/// every service shares, still parse, and setup writes them, so they are
+/// warned about ([`AppConfig::ignored_settings`]) rather than edited.
+pub static EDGE_RETIRED: &[RetiredSetting] = &[
+    RetiredSetting {
+        path: "control_url",
+        applies: Applies::AnyValue,
+        retired_in: "2026-09-28 (#225)",
+        reason: "the edge has no REST link to its control plane; it is driven by `control_did`",
+        guidance: "Remove the line; `control_did` names the control plane.",
+        disposition: Disposition::Ignore,
+        value_is_secret: false,
+    },
+    RetiredSetting {
+        path: "watchers",
+        applies: Applies::AnyValue,
+        retired_in: "2026-09-28 (#225)",
+        reason: "watchers are fed by the control plane (`[[registry.watchers]]`), not by edges",
+        guidance: "Map each watcher in the control plane's `[[registry.watchers]]`; remove the \
+                   `[[watchers]]` sections here.",
+        disposition: Disposition::Ignore,
+        value_is_secret: true,
+    },
+    RetiredSetting {
+        path: "limits.default_max_total_size",
+        applies: Applies::AnyValue,
+        retired_in: "2026-11-17 (#478)",
+        reason: "per-account quotas are the control plane's; an edge never read this",
+        guidance: "Remove the line; set quotas on the control plane.",
+        disposition: Disposition::Ignore,
+        value_is_secret: false,
+    },
+    RetiredSetting {
+        path: "limits.default_max_did_count",
+        applies: Applies::AnyValue,
+        retired_in: "2026-11-17 (#478)",
+        reason: "per-account quotas are the control plane's; an edge never read this",
+        guidance: "Remove the line; set quotas on the control plane.",
+        disposition: Disposition::Ignore,
+        value_is_secret: false,
+    },
+];
+
+/// Every retired setting `did-hosting-server` knows.
+pub static RETIRED_SETTINGS: Registry = &[EDGE_RETIRED, retired::SECRETS_RETIRED];
+
 /// Environment overrides an edge used to read into settings nothing uses.
 const IGNORED_ENV: &[&str] = &[
     "DID_HOSTING_LIMITS_DEFAULT_MAX_TOTAL_SIZE",
@@ -272,14 +325,20 @@ impl AppConfig {
             .unwrap_or_else(|| format!("http://{}:{}", self.server.host, self.server.port))
     }
 
-    pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
-        let path = config_path
+    /// Where [`Self::load`] reads the configuration: `config_path`, else
+    /// `DID_HOSTING_CONFIG_PATH`, else `config.toml`.
+    pub fn resolve_path(config_path: Option<PathBuf>) -> PathBuf {
+        config_path
             .or_else(|| {
                 std::env::var("DID_HOSTING_CONFIG_PATH")
                     .ok()
                     .map(PathBuf::from)
             })
-            .unwrap_or_else(|| PathBuf::from("config.toml"));
+            .unwrap_or_else(|| PathBuf::from("config.toml"))
+    }
+
+    pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
+        let path = Self::resolve_path(config_path);
 
         if !path.exists() {
             return Err(AppError::Config(format!(
@@ -289,6 +348,7 @@ impl AppConfig {
         }
 
         let contents = std::fs::read_to_string(&path).map_err(AppError::Io)?;
+        let contents = retired::tolerate(&contents, RETIRED_SETTINGS, &path)?;
         let mut config = toml::from_str::<AppConfig>(&contents)
             .map_err(|e| AppError::Config(format!("failed to parse {}: {e}", path.display())))?;
 
@@ -425,6 +485,24 @@ impl AppConfig {
 #[allow(unsafe_code)]
 mod tests {
     use super::*;
+
+    /// An edge config an older version wrote (`control_url`, `[[watchers]]`)
+    /// loads.
+    #[test]
+    fn retired_edge_settings_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "control_url = \"https://c.example\"\ncontrol_did = \"did:webvh:c\"\n\
+             [[watchers]]\nurl = \"https://w.example\"\ntoken = \"t\"\n\
+             [limits]\ndefault_max_did_count = 2\n",
+        )
+        .unwrap();
+        let loaded = AppConfig::load(Some(path)).expect("retired keys tolerated");
+        assert_eq!(loaded.control_did.as_deref(), Some("did:webvh:c"));
+        assert!(loaded.limits.default_max_did_count.is_none());
+    }
 
     /// The settings an edge accepts but never reads still load, are named by
     /// `ignored_settings`, and are not written back; a default config names

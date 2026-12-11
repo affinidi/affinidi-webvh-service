@@ -830,6 +830,95 @@ pub fn decode_ed25519_pubkey_multibase(mb: &str) -> Result<[u8; 32], Box<dyn std
 // Air-gapped VTA provisioning
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// The configuration file
+// ---------------------------------------------------------------------------
+
+/// The configuration file itself.
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Comment retired settings out of the config file.
+    ///
+    /// Every setting this version no longer reads and can safely drop is
+    /// commented out in place, under a dated line naming the version and the
+    /// reason; the rest of the file is kept byte for byte, the file is
+    /// replaced atomically with its permissions, and the original is kept
+    /// beside it as `<file>.bak-<date>` (not when a removed line held a
+    /// secret). A service does the same at startup when it can write the
+    /// file. Settings that cannot be dropped safely are listed with the fix,
+    /// and the command exits non-zero. Works offline, without loading the
+    /// configuration.
+    ConfigMigrate {
+        /// Show what would change without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+impl ConfigCommand {
+    /// Run against the config file at `path`, with the binary's `registry`.
+    pub fn run(
+        self,
+        service: Service,
+        path: &Path,
+        registry: super::config::retired::Registry,
+    ) -> CliResult {
+        use super::config::retired::{Stamp, migrate_file, today};
+        let Self::ConfigMigrate { dry_run } = self;
+        let date = today();
+        let stamp = Stamp {
+            date: &date,
+            service: service.binary(),
+            version: env!("CARGO_PKG_VERSION"),
+        };
+        let m = migrate_file(path, registry, &stamp, dry_run)?;
+        let file = path.display();
+        for (s, line) in &m.commented {
+            let verb = if dry_run {
+                "would comment out"
+            } else {
+                "commented out"
+            };
+            println!("{file}:{line}: {verb} {} ({})", s.display(), s.reason);
+        }
+        if let Some(w) = &m.written {
+            match &w.backup {
+                Some(b) => println!(
+                    "wrote {}; the original is at {}",
+                    w.path.display(),
+                    b.display()
+                ),
+                None => println!(
+                    "wrote {}; no copy of the original kept (a removed line held a secret)",
+                    w.path.display()
+                ),
+            }
+        }
+        for (s, line, why) in &m.left {
+            let at = line.map(|l| format!(":{l}")).unwrap_or_default();
+            println!("{file}{at}: left {} ({why}): {}", s.display(), s.guidance);
+        }
+        for s in &m.refused {
+            println!(
+                "{file}: {} must be changed by hand: {}",
+                s.display(),
+                s.guidance
+            );
+        }
+        if m.commented.is_empty() && m.left.is_empty() && m.refused.is_empty() {
+            println!("{file}: no retired settings");
+        }
+        if !m.refused.is_empty() {
+            return Err(format!(
+                "{file} still holds {} setting(s) this version refuses",
+                m.refused.len()
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
 /// The primitives of air-gapped VTA provisioning. Neither reads the
 /// service's configuration.
 #[derive(Debug, Subcommand)]
