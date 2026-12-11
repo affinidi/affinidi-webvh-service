@@ -950,7 +950,7 @@ async fn livez_and_readyz_are_served_and_readyz_follows_the_stores() {
         get("/readyz").await,
         (
             reqwest::StatusCode::OK,
-            serde_json::json!({"status": "ready", "storage": "ok", "serving": "ok"})
+            serde_json::json!({"status": "ready"})
         )
     );
 
@@ -964,7 +964,7 @@ async fn livez_and_readyz_are_served_and_readyz_follows_the_stores() {
     .await;
     assert_eq!(
         get("/readyz").await.1,
-        serde_json::json!({"status": "notReady", "storage": "unavailable", "serving": "unavailable"})
+        serde_json::json!({"status": "notReady"})
     );
     assert_eq!(get("/livez").await, live);
 

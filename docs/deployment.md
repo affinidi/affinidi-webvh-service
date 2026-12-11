@@ -132,9 +132,10 @@ client's address identify it in every per-address limit.
     `200 {"status":"ok"}`. Point `livenessProbe` at it, so storage or
     control-plane trouble never gets a process restarted (on an edge a
     restart would also reset the staleness clock and hide the fault).
-  - `/readyz` answers `200 {"status":"ready","storage":"ok"}`, or `503` with
-    `"status":"notReady"` and the failed check marked `"unavailable"`. Point
-    `readinessProbe` at it. `storage` is every store the binary serves from
+  - `/readyz` answers `200 {"status":"ready"}` or `503 {"status":"notReady"}`.
+    Point `readinessProbe` at it. The body does not say which check failed,
+    since the route is unauthenticated: that is logged at `warn`
+    (`readiness: not ready`, with `storage` and `serving`). `storage` is every store the binary serves from
     (the daemon's main and witness stores): for fjall, that the data
     directory still holds the database and fjall has not been poisoned by an
     I/O error; for the network backends, one point read. It never writes. The
@@ -144,9 +145,11 @@ client's address identify it in every per-address limit.
     watcher check storage only. Mediator connectivity is never part of
     readiness: messaging reconnects on its own, and draining the instance
     would turn a degraded transport into an outage.
-  - The checks run at most once a second (concurrent probes share the
-    answer) and give up after 800 ms, which counts as not ready. The body
-    never carries the cause; that is logged at `warn`.
+  - The checks run at most once a second and give up after 800 ms, which
+    counts as not ready. A probe that arrives while a round is running does
+    not wait for it: it gets the previous round's answer, or `notReady`
+    before the first round finishes. The body never carries the cause; that
+    is logged at `warn`.
 - `<binary> health [--strict]` is an offline diagnostic for an operator or a
   pre-start hook: it exits non-zero when a check fails (`--strict`: also on
   a warning).

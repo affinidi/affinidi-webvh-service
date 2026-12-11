@@ -952,10 +952,7 @@ async fn readyz_follows_the_store_and_the_staleness_bound_and_livez_does_not() {
     assert_eq!(probe(&state, "/livez").await, live);
     assert_eq!(
         probe(&state, "/readyz").await,
-        (
-            StatusCode::OK,
-            json!({"status": "ready", "storage": "ok", "serving": "ok"})
-        )
+        (StatusCode::OK, json!({"status": "ready"}))
     );
 
     let bound = state.config.replication.staleness_bound_secs;
@@ -966,7 +963,7 @@ async fn readyz_follows_the_store_and_the_staleness_bound_and_livez_does_not() {
         probe(&state, "/readyz").await,
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "notReady", "storage": "ok", "serving": "unavailable"})
+            json!({"status": "notReady"})
         )
     );
     assert_eq!(probe(&state, "/livez").await, live);
@@ -979,7 +976,7 @@ async fn readyz_follows_the_store_and_the_staleness_bound_and_livez_does_not() {
         probe(&state, "/readyz").await,
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "notReady", "storage": "unavailable", "serving": "unavailable"})
+            json!({"status": "notReady"})
         )
     );
     assert_eq!(probe(&state, "/livez").await, live);

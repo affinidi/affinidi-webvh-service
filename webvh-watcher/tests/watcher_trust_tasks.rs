@@ -1238,7 +1238,7 @@ async fn readyz_follows_the_store_and_livez_follows_nothing() {
     assert_eq!(probe(&state, "/livez").await, live);
     assert_eq!(
         probe(&state, "/readyz").await,
-        (StatusCode::OK, json!({"status": "ready", "storage": "ok"}))
+        (StatusCode::OK, json!({"status": "ready"}))
     );
 
     std::fs::remove_dir_all(dir.path()).unwrap();
@@ -1246,7 +1246,7 @@ async fn readyz_follows_the_store_and_livez_follows_nothing() {
         probe(&state, "/readyz").await,
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "notReady", "storage": "unavailable"})
+            json!({"status": "notReady"})
         )
     );
     assert_eq!(probe(&state, "/livez").await, live);

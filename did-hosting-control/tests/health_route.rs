@@ -171,10 +171,7 @@ async fn readyz_follows_the_store_and_livez_follows_nothing() {
     assert_eq!(call_probe(&ts, "/livez").await, live);
     assert_eq!(
         call_probe(&ts, "/readyz").await,
-        (
-            StatusCode::OK,
-            serde_json::json!({"status": "ready", "storage": "ok"})
-        )
+        (StatusCode::OK, serde_json::json!({"status": "ready"}))
     );
 
     seed_own_did(&ts, "did:webvh:stale:old-host.example").await;
@@ -189,7 +186,7 @@ async fn readyz_follows_the_store_and_livez_follows_nothing() {
         call_probe(&ts, "/readyz").await,
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({"status": "notReady", "storage": "unavailable"})
+            serde_json::json!({"status": "notReady"})
         )
     );
     assert_eq!(call_probe(&ts, "/livez").await, live);
