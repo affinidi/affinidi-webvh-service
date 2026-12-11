@@ -44,6 +44,7 @@ Commands:
   import-sealed            Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
   vta-request              Write an offline VTA bootstrap request (for air-gapped VTAs)
   vta-open                 Open a sealed VTA bootstrap response (primitive — prefer `setup-offline-complete` for a full wizard-driven finish)
+  config-migrate           Comment retired settings out of the config file
   help                     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -735,6 +736,26 @@ Options:
   -h, --help
           Print help (see a summary with '-h')
 ```
+
+### `did-hosting-server config-migrate`
+
+```text
+Comment retired settings out of the config file.
+
+Every setting this version no longer reads and can safely drop is commented out in place, under a dated line naming the version and the reason; the rest of the file is kept byte for byte, the file is replaced atomically with its permissions, and the original is kept beside it as `<file>.bak-<date>` (not when a removed line held a secret). A service does the same at startup when it can write the file. Settings that cannot be dropped safely are listed with the fix, and the command exits non-zero. Works offline, without loading the configuration.
+
+Usage: did-hosting-server config-migrate [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --dry-run
+          Show what would change without writing
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
 <!-- END did-hosting-server -->
 
 <!-- BEGIN did-hosting-control -->
@@ -772,6 +793,7 @@ Commands:
   import-sealed            Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
   vta-request              Write an offline VTA bootstrap request (for air-gapped VTAs)
   vta-open                 Open a sealed VTA bootstrap response (primitive — prefer `setup-offline-complete` for a full wizard-driven finish)
+  config-migrate           Comment retired settings out of the config file
   help                     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1474,6 +1496,26 @@ Options:
   -h, --help
           Print help (see a summary with '-h')
 ```
+
+### `did-hosting-control config-migrate`
+
+```text
+Comment retired settings out of the config file.
+
+Every setting this version no longer reads and can safely drop is commented out in place, under a dated line naming the version and the reason; the rest of the file is kept byte for byte, the file is replaced atomically with its permissions, and the original is kept beside it as `<file>.bak-<date>` (not when a removed line held a secret). A service does the same at startup when it can write the file. Settings that cannot be dropped safely are listed with the fix, and the command exits non-zero. Works offline, without loading the configuration.
+
+Usage: did-hosting-control config-migrate [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --dry-run
+          Show what would change without writing
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
 <!-- END did-hosting-control -->
 
 <!-- BEGIN did-hosting-daemon -->
@@ -1521,6 +1563,7 @@ Commands:
   import-sealed            Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
   vta-request              Write an offline VTA bootstrap request (for air-gapped VTAs)
   vta-open                 Open a sealed VTA bootstrap response (primitive — prefer `setup-offline-complete` for a full wizard-driven finish)
+  config-migrate           Comment retired settings out of the config file
   help                     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2432,6 +2475,26 @@ Options:
 
       --secrets-out <SECRETS_OUT>
           Where to save the minted private signing + KA key pair plus VTA trust material (authorization VC, pinned VTA DID) as JSON. Defaults to `<service>-secrets.json`
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-daemon config-migrate`
+
+```text
+Comment retired settings out of the config file.
+
+Every setting this version no longer reads and can safely drop is commented out in place, under a dated line naming the version and the reason; the rest of the file is kept byte for byte, the file is replaced atomically with its permissions, and the original is kept beside it as `<file>.bak-<date>` (not when a removed line held a secret). A service does the same at startup when it can write the file. Settings that cannot be dropped safely are listed with the fix, and the command exits non-zero. Works offline, without loading the configuration.
+
+Usage: did-hosting-daemon config-migrate [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --dry-run
+          Show what would change without writing
 
   -h, --help
           Print help (see a summary with '-h')

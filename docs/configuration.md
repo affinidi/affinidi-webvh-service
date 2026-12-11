@@ -20,6 +20,13 @@ hand-editing it. For the recipe format see
    on a witness) stops the service at load with the key's name, rather than
    being silently ignored. The only accepted alias is
    `features.rest_api`, the former name of `features.http_listener`.
+   **Retired settings** are the exception, by name: a key this version no
+   longer reads is listed in the binary's retired-settings registry, with
+   one of two dispositions. *Ignore*: the service loads without it, logs it,
+   and at startup comments the line out of the file in place (see below).
+   *Refuse*: dropping it would weaken a security control or change where keys
+   or data come from, so the service does not start and the error says what
+   to do. See [Retired settings](#retired-settings).
 3. **Environment overrides** are applied after the file, so a set variable
    wins. Boolean variables accept `1`/`true`/`yes`/`on` or
    `0`/`false`/`no`/`off` (any case); anything else is refused at startup,
@@ -370,6 +377,44 @@ its services share one process and one store. Its env overrides are the
 | --- | --- | --- |
 | `source_dids` | `WATCHER_SOURCE_DIDS` (comma-separated) | Control planes whose signed `webvh/sync/*` documents are applied. Empty: nothing is applied. |
 | `[[sync.sources]]` | — | `did` and `domains`: a source restricted to the hosts it may sync. |
+
+## Retired settings
+
+What each binary does with a setting it no longer reads. *Ignore* lines are
+commented out at startup when the file is writable:
+
+```toml
+# 2026-12-10 retired (did-hosting-server 0.13.0): the edge has no REST link to its control plane; it is driven by `control_did`
+# control_url = "https://control.example.com"
+```
+
+The rest of the file is kept byte for byte; it is replaced atomically with
+its permissions and owner, and the original is kept as `<file>.bak-<date>`
+(no copy is kept when a removed line held a secret, whose value is written as
+`<value removed>`). A whole table or array of tables is commented the same
+way, header included. On a read-only file (a Kubernetes ConfigMap) the
+service warns once per setting with the file, line and reason, and carries
+on. Logs name keys and line numbers, never values. `config-migrate
+[--dry-run]` does the same offline and lists any *Refuse* setting with its
+fix, exiting non-zero.
+
+| Binary | Setting | Disposition | Retired |
+| --- | --- | --- | --- |
+| server | `control_url` | Ignore | #225, 2026-09-28 |
+| server, daemon | `[[watchers]]` | Ignore (secret) | #225, 2026-09-28: map watchers in the control plane's `[[registry.watchers]]` |
+| server | `[limits] default_max_total_size`, `default_max_did_count` | Ignore | #478, 2026-11-17: quotas are the control plane's |
+| daemon | `[watcher_sync]` | Ignore (secret) | #232, 2026-09-28: the embedded watcher serves resolution only |
+| control | `step_up_trusted_vta_did` | Ignore | #59, 2026-07-07: VTA-vouched step-up removed (stricter) |
+| control | `[trust_tasks] enforce_proofs = true` | Ignore | #213, 2026-09-25: proofs are always enforced |
+| control | `[trust_tasks] enforce_proofs = false` | **Refuse** | #213: proofs cannot be turned off |
+| all three | `[secrets] plaintext_mode = false` | Ignore | #237, 2026-09-28: was the default |
+| all three | `[secrets] plaintext_mode = true` | **Refuse** | #237: use `backend = "plaintext"` + `confirm_plaintext`, recreate secrets |
+| all three | `[secrets.plaintext]`, `[secrets] plaintext_bootstrap_seed` | **Refuse** (secret) | #237: keys are no longer read from config.toml |
+
+The edge's deprecated `features.http_listener` and `[auth]` keys (all but
+`cleanup_ttl_minutes`) still parse and are only warned about; setup writes
+them, so they are not edited. No settings live in the store, so there is
+nothing to migrate there.
 
 ## Which tables each binary accepts
 

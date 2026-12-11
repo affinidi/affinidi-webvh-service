@@ -228,6 +228,8 @@ enum Command {
     Keys(cli::KeysCommand),
     #[command(flatten)]
     Vta(cli::VtaCommand),
+    #[command(flatten)]
+    Config(cli::ConfigCommand),
 }
 
 const SERVICE: cli::Service = cli::Service::Daemon;
@@ -322,6 +324,14 @@ async fn main() {
         }
         Some(Command::Keys(cmd)) => cli::exit_on_error("Error", cmd.run(SERVICE, load()).await),
         Some(Command::Vta(cmd)) => cli::exit_on_error("Error", cmd.run(SERVICE).await),
+        Some(Command::Config(cmd)) => cli::exit_on_error(
+            "Error",
+            cmd.run(
+                SERVICE,
+                &DaemonConfig::resolve_path(config_path.clone()),
+                config::RETIRED_SETTINGS,
+            ),
+        ),
         None => {
             if let Err(e) = run_daemon(config_path).await {
                 error!("daemon error: {e}");
@@ -375,6 +385,13 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
     };
 
     init_tracing(&config.log);
+    // Comment out the retired settings this config loaded without.
+    did_hosting_common::server::config::retired::migrate_at_startup(
+        &config.config_path,
+        config::RETIRED_SETTINGS,
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+    );
 
     // Load secrets (shared across server, witness, control)
     let secrets = load_secrets(&config).await;
