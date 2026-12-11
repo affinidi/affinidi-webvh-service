@@ -310,7 +310,7 @@ async fn registering_our_own_did_triggers_the_identity_reload() {
     assert_eq!(OWN_DID_RELOADS.with(|n| n.get()), 0);
 
     // Ours: first registration, then a republish — each reloads.
-    let ours = build_test_did_log("scid", "control.test", ".well-known").await;
+    let (ours, ours_v2) = build_test_did_log_and_extension("control.test", ".well-known").await;
     register_did_atomic(
         &admin_auth(admin),
         &state,
@@ -326,12 +326,25 @@ async fn registering_our_own_did_triggers_the_identity_reload() {
         &admin_auth(admin),
         &state,
         ".well-known",
-        &ours,
+        &ours_v2,
         false,
         None,
     )
     .await
     .expect("republish our own DID");
+    assert_eq!(OWN_DID_RELOADS.with(|n| n.get()), 2);
+
+    // Resending the log already held writes nothing, so reloads nothing.
+    register_did_atomic(
+        &admin_auth(admin),
+        &state,
+        ".well-known",
+        &ours_v2,
+        false,
+        None,
+    )
+    .await
+    .expect("an identical re-upload succeeds");
     assert_eq!(OWN_DID_RELOADS.with(|n| n.get()), 2);
 
     // A refused register commits nothing and so reloads nothing.

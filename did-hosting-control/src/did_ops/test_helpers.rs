@@ -158,6 +158,57 @@ pub(super) async fn build_test_did_log(_scid: &str, host_encoded: &str, path: &s
     jsonl
 }
 
+/// A one-entry log as [`build_test_did_log`] builds it, and the same log with
+/// a second entry appended (same document, same key, one second later): a
+/// real new version for the slot to accept.
+pub(super) async fn build_test_did_log_and_extension(
+    host_encoded: &str,
+    path: &str,
+) -> (String, String) {
+    use didwebvh_rs::Multibase;
+    use didwebvh_rs::parameters::Parameters;
+
+    let mut signing = Secret::generate_ed25519(None, None);
+    let pk = signing
+        .get_public_keymultibase()
+        .expect("signing public key multibase");
+    signing.id = format!("did:key:{pk}#{pk}");
+    let doc = build_did_document(host_encoded, path, &pk, &DidDocumentOptions::default());
+    let params = Parameters {
+        update_keys: Some(std::sync::Arc::new(vec![Multibase::new(pk)])),
+        ..Default::default()
+    };
+    // Explicit, one-second-apart `versionTime`s: the chain requires them to
+    // increase, and two entries stamped "now" can land in the same second.
+    let base_time = (chrono::Utc::now() - chrono::Duration::seconds(10)).fixed_offset();
+    let to_jsonl = |state: &didwebvh_rs::DIDWebVHState| {
+        state
+            .log_entries()
+            .iter()
+            .map(|e| serde_json::to_string(&e.log_entry).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut state = didwebvh_rs::DIDWebVHState::default();
+    state
+        .create_log_entry(Some(base_time), &doc, &params, &signing)
+        .await
+        .expect("genesis entry");
+    let v1 = to_jsonl(&state);
+    let v1_doc = state.log_entries().last().unwrap().get_state().clone();
+    state
+        .create_log_entry(
+            Some(base_time + chrono::Duration::seconds(1)),
+            &v1_doc,
+            &Parameters::default(),
+            &signing,
+        )
+        .await
+        .expect("second entry");
+    (v1, to_jsonl(&state))
+}
+
 /// Same as [`build_test_did_log`] but the document advertises the
 /// requested transports, so the `services` cache has something to read.
 pub(super) async fn build_test_did_log_with_transports(

@@ -261,8 +261,11 @@ pub async fn create_did(
 /// Auth model:
 /// - Slot does not exist → caller becomes owner (same as
 ///   reserving a fresh path with [`create_did`]).
-/// - Slot exists, caller is current owner → idempotent re-publish.
-///   Witness is preserved (it's the owner's own).
+/// - Slot exists, caller is current owner → re-publish. Witness is
+///   preserved (it's the owner's own). Resending the log the slot already
+///   holds, byte for byte, is an idempotent no-op: it answers the stored
+///   record and writes nothing — no new version, no `updated_at` change, no
+///   edge sync, no update counted in stats.
 /// - Slot exists, caller is admin AND `force == true` AND owner
 ///   differs → admin takeover. Old witness is cleared (it was
 ///   signed for the prior DID/owner). Old owner-index entry is
@@ -330,6 +333,21 @@ pub async fn register_did_atomic(
     // overwrite the first.
     let existing: Option<DidRecord> = state.dids_ks.get(did_key(path)).await?;
     let owner_changed = authorize_slot(auth, path, force, existing.as_ref())?;
+
+    // The owner resending exactly the log the slot holds appends nothing: an
+    // idempotent re-publish, answered with the record as it stands. Writing
+    // it would count a version that does not exist (`version_count`), move
+    // `updated_at`, and queue an edge sync of content the edges already
+    // hold. Checked under the path lock, after the publication is verified
+    // and the caller authorized, so it answers only what a write would have
+    // accepted.
+    if let Some(record) = existing.as_ref()
+        && !owner_changed
+        && holds_identical_log(state, path, did_log).await?
+    {
+        return Ok(record.clone());
+    }
+
     let quota_guard = hold_register_quota(state, auth, existing.as_ref(), did_log.len()).await?;
 
     let now = now_epoch();
@@ -416,6 +434,17 @@ pub async fn register_did_atomic(
     // eventually consistent store that read can miss the write, and the caller
     // would be told a stored DID failed.
     Ok(new_record)
+}
+
+/// Whether the slot at `path` already holds exactly `did_log`, byte for byte.
+/// The caller holds the slot's path lock.
+async fn holds_identical_log(
+    state: &AppState,
+    path: &str,
+    did_log: &str,
+) -> Result<bool, AppError> {
+    let held = state.dids_ks.get_raw(content_log_key(path)).await?;
+    Ok(held.as_deref() == Some(did_log.as_bytes()))
 }
 
 /// The checks of a registration that need no storage I/O, so a bad request
