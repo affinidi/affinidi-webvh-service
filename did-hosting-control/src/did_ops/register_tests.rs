@@ -735,7 +735,7 @@ async fn register_did_atomic_records_update_stats() {
     let (state, _dir) = test_state().await;
     let owner = "did:example:owner";
     let path = "stats-fresh";
-    let did_log = build_test_did_log("scid-stats", "control.test", path).await;
+    let (did_log, extended) = build_test_did_log_and_extension("control.test", path).await;
 
     let before = state.stats_collector.get_aggregate().total_updates;
     register_did_atomic(&owner_auth(owner), &state, path, &did_log, false, None)
@@ -748,17 +748,92 @@ async fn register_did_atomic_records_update_stats() {
         "fresh atomic register must advance total_updates by 1"
     );
 
-    // A second register by the same owner advances again — the counter
-    // tracks log-write operations, not unique DIDs.
-    register_did_atomic(&owner_auth(owner), &state, path, &did_log, false, None)
+    // A new version by the same owner advances again — the counter tracks
+    // log writes, not unique DIDs.
+    register_did_atomic(&owner_auth(owner), &state, path, &extended, false, None)
         .await
         .unwrap();
     let after_two = state.stats_collector.get_aggregate().total_updates;
     assert_eq!(
         after_two,
         after + 1,
-        "idempotent re-register must also advance total_updates"
+        "a re-register with a new version must also advance total_updates"
     );
+
+    // Resending the log already held writes nothing, so counts nothing.
+    register_did_atomic(&owner_auth(owner), &state, path, &extended, false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.stats_collector.get_aggregate().total_updates,
+        after_two,
+        "an identical re-upload is not an update"
+    );
+}
+
+/// Resending, byte for byte, the log a slot already holds is an idempotent
+/// no-op: it succeeds and answers the stored record, but writes nothing — no
+/// new `version_count`, no `updated_at` change, no edge sync queued. A log
+/// with a new entry, by contrast, is a new version.
+#[tokio::test]
+async fn an_identical_reupload_is_an_idempotent_no_op() {
+    let (state, _dir) = test_state().await;
+    let edge = "did:example:edge-noop";
+    let instance: crate::registry::ServiceInstance = serde_json::from_value(serde_json::json!({
+        "instanceId": crate::registry::instance_id_for(edge),
+        "serviceType": "server",
+        "url": "https://edge.example",
+        "status": "active",
+        "registeredAt": crate::auth::session::now_epoch(),
+        "metadata": { "did": edge },
+    }))
+    .unwrap();
+    crate::registry::register_instance(&state.registry_ks, &instance)
+        .await
+        .unwrap();
+    let drain = async |state: &AppState| -> usize {
+        let pending = crate::outbox::list_pending_for_target(&state.store, edge)
+            .await
+            .unwrap();
+        let n = pending.len();
+        for (key, _) in pending {
+            crate::outbox::remove(&state.store, key).await.unwrap();
+        }
+        n
+    };
+
+    let owner = "did:example:owner";
+    let path = "noop-reupload";
+    let (v1, v2) = build_test_did_log_and_extension("control.test", path).await;
+    register_did_atomic(&owner_auth(owner), &state, path, &v1, false, None)
+        .await
+        .unwrap();
+    assert_eq!(drain(&state).await, 1, "the first publish queues a sync");
+    // Make any `updated_at` change visible at second resolution.
+    let mut held: DidRecord = state.dids_ks.get(did_key(path)).await.unwrap().unwrap();
+    held.updated_at -= 100;
+    state.dids_ks.insert(did_key(path), &held).await.unwrap();
+
+    let answered = register_did_atomic(&owner_auth(owner), &state, path, &v1, false, None)
+        .await
+        .expect("an identical re-upload succeeds");
+    let stored: DidRecord = state.dids_ks.get(did_key(path)).await.unwrap().unwrap();
+    assert_eq!(stored.version_count, 1, "no version is counted");
+    assert_eq!(
+        stored.updated_at, held.updated_at,
+        "updated_at is unchanged"
+    );
+    assert_eq!(answered.version_count, 1);
+    assert_eq!(answered.updated_at, held.updated_at);
+    assert_eq!(drain(&state).await, 0, "no edge sync is queued");
+
+    // A real new version still is one.
+    let published = register_did_atomic(&owner_auth(owner), &state, path, &v2, false, None)
+        .await
+        .unwrap();
+    assert_eq!(published.version_count, 2);
+    assert!(published.updated_at > held.updated_at);
+    assert_eq!(drain(&state).await, 1, "a new version queues a sync");
 }
 
 /// The hosted-DID count follows creates and deletes without a store scan:
@@ -975,7 +1050,7 @@ async fn register_records_and_keeps_the_webvh_domain() {
     let (state, _dir) = test_state().await;
     let owner = "did:example:owner";
     let path = "register-keeps-domain";
-    let did_log = build_test_did_log("scid-keep-domain", "control.test", path).await;
+    let (did_log, extended) = build_test_did_log_and_extension("control.test", path).await;
 
     let first = register_did_atomic(&owner_auth(owner), &state, path, &did_log, false, None)
         .await
@@ -989,7 +1064,7 @@ async fn register_records_and_keeps_the_webvh_domain() {
         &owner_auth(owner),
         &state,
         path,
-        &did_log,
+        &extended,
         false,
         Some("control.test"),
     )
@@ -1057,24 +1132,21 @@ async fn failed_publish_does_not_record_update() {
 }
 
 /// Concurrency: two parallel `register_did_atomic` calls on the same
-/// fresh path serialise via the per-path write lock — exactly one
-/// wins, the other races the lock. Without the lock both could
-/// observe `existing == None`, both build version_count=1 records,
+/// fresh path serialise via the per-path write lock. Without the lock both
+/// could observe `existing == None`, both build version_count=1 records,
 /// and both commit; the second silently overwrites the first.
 ///
-/// We can't deterministically pick which caller wins (the loser
-/// could be either), but we CAN assert (a) both calls succeed
-/// without panicking, (b) the on-disk record reflects exactly one
-/// of the two callers (not a mash-up), (c) the version_count is 2
-/// (the second call's idempotent re-register bumps it from the
-/// first call's 1).
+/// `log_b` extends `log_a` by one entry. Whichever order the lock gives
+/// them, the stored record counts exactly the versions its stored log holds:
+/// `a` then `b` is two versions; `b` then `a` refuses `a` as a rollback and
+/// leaves one record of one publish. Without the lock, both could build
+/// version_count=1 and `log_b` (two entries) could land counted as one.
 #[tokio::test]
 async fn concurrent_register_serialises() {
     let (state, _dir) = test_state().await;
     let owner_a = "did:example:owner-a".to_string();
     let path = "race-path";
-    let log_a = build_test_did_log("scid-race", "control.test", path).await;
-    let log_b = log_a.clone();
+    let (log_a, log_b) = build_test_did_log_and_extension("control.test", path).await;
 
     let auth_a = owner_auth(&owner_a);
     let auth_b = owner_auth(&owner_a); // same owner, different concurrent attempts
@@ -1093,13 +1165,7 @@ async fn concurrent_register_serialises() {
 
     let r_a = task_a.await.unwrap();
     let r_b = task_b.await.unwrap();
-    // Both calls succeed because they're from the same owner — the
-    // second is treated as an idempotent re-publish and bumps
-    // version_count.
-    assert!(
-        r_a.is_ok() && r_b.is_ok(),
-        "both same-owner registers should succeed; got a={r_a:?}, b={r_b:?}"
-    );
+    assert!(r_b.is_ok(), "the longer log always publishes; got {r_b:?}");
 
     let record: DidRecord = state
         .dids_ks
@@ -1108,13 +1174,21 @@ async fn concurrent_register_serialises() {
         .unwrap()
         .expect("record present after race");
     assert_eq!(record.owner, owner_a);
-    // Two sequential commits via the lock => version_count == 2.
-    // Without the lock, the race could land on 1 (both observe
-    // None and both write version_count=1).
+    let stored = state
+        .dids_ks
+        .get_raw(content_log_key(path))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        record.version_count, 2,
-        "both register calls must have committed in sequence; got version_count={}",
-        record.version_count
+        String::from_utf8(stored).unwrap().lines().count(),
+        2,
+        "the extension is what the slot ends up holding"
+    );
+    let expected = if r_a.is_ok() { 2 } else { 1 };
+    assert_eq!(
+        record.version_count, expected,
+        "every committed register must have run in sequence; a={r_a:?}"
     );
 }
 
