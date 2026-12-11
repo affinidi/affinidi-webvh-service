@@ -17,14 +17,13 @@
 //! request that would change nothing is refused rather than signed.
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use didwebvh_rs::log_entry::LogEntryMethods;
 
 use crate::did_ops::{DidRecord, content_log_key, did_key};
 use crate::scid::{ScidAliasError, ScidAliasInfo, scid_alias_info, with_scid_alias};
 use crate::server::auth::session::now_epoch;
 use crate::server::error::AppError;
 use crate::server::identity::mnemonic_from_did;
-use crate::server::identity_rotate::load_validated_state;
+use crate::server::own_did_entry::{append_own_document_entry, own_log_head};
 use crate::server::secret_store::SecretStore;
 use crate::server::store::{KS_DIDS, Store};
 
@@ -47,78 +46,14 @@ pub async fn append_scid_alias_entry(
     signer: &Secret,
     list: bool,
 ) -> Result<(String, ScidAliasInfo, usize), AppError> {
-    let mut state = load_validated_state(content)?;
-    let last = state
-        .log_entries()
-        .last()
-        .ok_or_else(|| AppError::Config("the DID log is empty".into()))?;
-    let params = last.validated_parameters.clone();
-    if params.deactivated == Some(true) {
-        return Err(AppError::Config(
-            "the DID is deactivated — its log takes no further entries".into(),
-        ));
-    }
-    if params.pre_rotation_active
-        || params
-            .next_key_hashes
-            .as_ref()
-            .is_some_and(|h| !h.is_empty())
-    {
-        return Err(AppError::Config(
-            "the DID log commits to pre-rotation, so its next entry must reveal a \
-             pre-committed update key — this command signs with the current key only"
-                .into(),
-        ));
-    }
-
-    let current_doc = last.log_entry.get_state().clone();
-    // versionTime must strictly increase at one-second resolution and may not
-    // be in the future, so an entry appended within the second of the last one
-    // waits out the rest of that second.
-    let not_before = last.log_entry.get_version_time() + chrono::Duration::seconds(1);
-    if let Ok(wait) = (not_before - chrono::Utc::now().fixed_offset()).to_std() {
-        tokio::time::sleep(wait).await;
-    }
-    let new_doc = with_scid_alias(&current_doc, list).map_err(|e| match e {
+    let head = own_log_head(content, signer)?;
+    let new_doc = with_scid_alias(&head.document, list).map_err(|e| match e {
         ScidAliasError::NoChange(why) => AppError::Config(format!("nothing to change: {why}")),
         ScidAliasError::NotWebvh => AppError::Config(e.to_string()),
     })?;
     let alias = scid_alias_info(&new_doc)
         .ok_or_else(|| AppError::Config("the DID document's id is not a did:webvh DID".into()))?;
-
-    // didwebvh-rs requires the signer's verification method to embed its own
-    // multibase key. Mirrors `did::create_log_entry`.
-    let multibase = signer
-        .get_public_keymultibase()
-        .map_err(|e| AppError::Config(format!("failed to derive the signing public key: {e}")))?;
-    let mut signer = signer.clone();
-    if !signer.id.contains('#') {
-        signer.id = format!("did:key:{multibase}#{multibase}");
-    }
-
-    state
-        .create_log_entry(None, &new_doc, &params, &signer)
-        .await
-        .map_err(|e| AppError::Config(format!("failed to sign the new log entry: {e}")))?;
-
-    let new_line = serde_json::to_string(
-        &state
-            .log_entries()
-            .last()
-            .expect("just appended an entry")
-            .log_entry,
-    )?;
-    let version_count = state.log_entries().len();
-
-    let mut new_log = content.trim_end().to_string();
-    new_log.push('\n');
-    new_log.push_str(&new_line);
-    new_log.push('\n');
-
-    // Verify what we are about to publish, before we publish it.
-    crate::did_ops::verify_did_log_proofs(&new_log)
-        .map_err(|e| AppError::Config(format!("the new DID log does not verify: {e}")))?;
-
+    let (new_log, version_count) = append_own_document_entry(content, signer, &new_doc).await?;
     Ok((new_log, alias, version_count))
 }
 

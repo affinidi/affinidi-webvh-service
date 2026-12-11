@@ -633,6 +633,16 @@ fn identity_config_missing_mode_defaults_to_vta() {
 }
 
 #[test]
+fn identity_auto_publish_sign_in_services_is_on_unless_turned_off() {
+    assert!(IdentityConfig::default().auto_publish_sign_in_services);
+    let cfg: IdentityConfig = toml::from_str(r#"mode = "self-managed""#).unwrap();
+    assert!(cfg.auto_publish_sign_in_services, "absent means on");
+    let cfg: IdentityConfig =
+        toml::from_str("mode = \"self-managed\"\nauto_publish_sign_in_services = false").unwrap();
+    assert!(!cfg.auto_publish_sign_in_services);
+}
+
+#[test]
 fn identity_config_unknown_mode_rejected() {
     let result: Result<IdentityConfig, _> = toml::from_str(r#"mode = "bogus""#);
     assert!(

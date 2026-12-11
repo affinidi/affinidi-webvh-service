@@ -43,6 +43,7 @@ pub mod metrics;
 pub mod migrations;
 pub mod mnemonic;
 pub mod operator_messages;
+pub mod own_did_entry;
 #[cfg(feature = "passkey")]
 pub mod passkey;
 pub mod path_locks;

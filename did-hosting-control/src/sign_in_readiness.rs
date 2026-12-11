@@ -28,6 +28,13 @@
 //! re-checks every [`RECHECK_INTERVAL`], so a fix is picked up without a
 //! restart.
 //!
+//! A **self-managed** daemon holds its own DID's update key, so it does not
+//! leave that to the operator: when a required service is plainly missing it
+//! publishes a new log version adding exactly those entries
+//! ([`crate::sign_in_autopublish`], `[identity] auto_publish_sign_in_services`,
+//! on by default). A wrong entry is still only reported. A VTA-provisioned
+//! DID is the VTA's to publish, so for it the check stays read-only.
+//!
 //! The result is also served, read-only and unauthenticated, at
 //! `GET /api/sign-in/readiness` ([`readiness_endpoint`]): the login page
 //! reads it to decide whether to offer wallet sign-in. It names only the
@@ -49,8 +56,9 @@ use axum::http::header;
 use axum::response::IntoResponse;
 use did_hosting_common::did::{
     SERVICE_TYPE_SIGN_IN_PORTAL, add_sign_in_portal_service, add_trust_task_https_service,
-    add_webvh_hosting_service, is_https_or_loopback,
+    add_webvh_hosting_service, is_https_or_loopback, is_sign_in_portal_url,
 };
+use did_hosting_common::server::config::IdentityMode;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
@@ -308,6 +316,64 @@ pub fn fix_entry(server_did: &str, public_url: &str, service: SignInService) -> 
     doc["service"].as_array()?.first().cloned()
 }
 
+/// `doc` (the server's own DID document, `id` = `server_did`) with each
+/// **required** sign-in service that is *missing* appended, built by
+/// [`fix_entry`] — the helpers setup uses — and the services added. `None`
+/// when there is nothing to add.
+///
+/// Additive only, and only for what is plainly absent: a service of the type
+/// at another endpoint, or another type under the expected `id`, is a
+/// [`Defect`] an operator has to look at, never something to overwrite or
+/// shadow. Nothing else in the document is touched. The portal is added only
+/// for an `https` origin ([`is_sign_in_portal_url`]), the Trust Task base only
+/// for `https` or loopback ([`is_https_or_loopback`]), as at mint time.
+pub fn with_missing_required(
+    doc: &Value,
+    server_did: &str,
+    public_url: &str,
+) -> Option<(Value, Vec<SignInService>)> {
+    if doc.get("id").and_then(Value::as_str) != Some(server_did) {
+        return None;
+    }
+    let Readiness::Checked(problems) = check_document(doc, public_url) else {
+        return None;
+    };
+    let expected = Expected::new(public_url)?;
+    let mut new_doc = doc.clone();
+    let mut added = Vec::new();
+    for p in problems
+        .iter()
+        .filter(|p| p.service.is_required() && p.defect == Defect::Missing)
+    {
+        let endpoint = expected.endpoint(p.service);
+        let allowed = match p.service {
+            SignInService::SignInPortal => is_sign_in_portal_url(&endpoint),
+            SignInService::TrustTaskHttps => is_https_or_loopback(&endpoint),
+            SignInService::WebVhHosting => false,
+        };
+        if !allowed {
+            continue;
+        }
+        let entry = fix_entry(server_did, public_url, p.service)?;
+        let services = match new_doc.get_mut("service") {
+            None => {
+                new_doc["service"] = Value::Array(Vec::new());
+                new_doc["service"].as_array_mut()?
+            }
+            // A `service` that is not an array is not ours to reshape.
+            Some(v) => v.as_array_mut()?,
+        };
+        // `Missing` already means no `id` ends in the fragment; an exact
+        // match is checked too, so the document can never carry a duplicate.
+        if services.iter().any(|s| s.get("id") == entry.get("id")) {
+            continue;
+        }
+        services.push(entry);
+        added.push(p.service);
+    }
+    (!added.is_empty()).then_some((new_doc, added))
+}
+
 /// One problem, in words.
 fn describe(p: &Problem) -> String {
     let name = p.service.type_name();
@@ -326,7 +392,12 @@ fn describe(p: &Problem) -> String {
 /// The one warning logged when the DID lacks something: what is missing or
 /// wrong and what that costs, the JSON to add, and the command that
 /// publishes it. Empty `problems` → `None`.
-pub fn warning_text(server_did: &str, public_url: &str, problems: &[Problem]) -> Option<String> {
+pub fn warning_text(
+    server_did: &str,
+    public_url: &str,
+    problems: &[Problem],
+    mode: IdentityMode,
+) -> Option<String> {
     if problems.is_empty() {
         return None;
     }
@@ -359,11 +430,23 @@ pub fn warning_text(server_did: &str, public_url: &str, problems: &[Problem]) ->
         .filter_map(|p| fix_entry(server_did, public_url, p.service))
         .collect();
     let json = serde_json::to_string_pretty(&entries).unwrap_or_default();
+    let how = match mode {
+        IdentityMode::Vta => format!(
+            "then publish the new log entry with:\n  pnm did-mgmt dids edit --did {server_did}\n(the \
+             VTA publishes it to this host)."
+        ),
+        // A self-managed daemon holds its own update key: a missing required
+        // entry is added for it (`sign_in_autopublish`) unless that is turned
+        // off; what is left here is a wrong entry, or the switch.
+        IdentityMode::SelfManaged => "This daemon holds its DID's update key: with `[identity] \
+             auto_publish_sign_in_services` on (the default) it adds a missing SignInPortal or \
+             TrustTaskHTTPS entry itself, but it never replaces an entry that is present and \
+             wrong."
+            .to_string(),
+    };
     Some(format!(
         "{} Add (or replace, by id) these entries in the DID document's \"service\" array of \
-         {server_did}:\n{json}\nthen publish the new log entry with:\n  \
-         pnm did-mgmt dids edit --did {server_did}\n(the VTA publishes it to this host). This is \
-         re-checked every {} minutes; no restart is needed.",
+         {server_did}:\n{json}\n{how} This is re-checked every {} minutes; no restart is needed.",
         what.join(" "),
         RECHECK_INTERVAL.as_secs() / 60,
     ))
@@ -457,19 +540,27 @@ pub fn latest(server_did: Option<&str>) -> Readiness {
 }
 
 /// Log a result, once per change: a repeat of the same result says nothing.
-fn log_transition(server_did: &str, public_url: &str, previous: &Readiness, now: &Readiness) {
+fn log_transition(
+    server_did: &str,
+    public_url: &str,
+    mode: IdentityMode,
+    previous: &Readiness,
+    now: &Readiness,
+) {
     if previous == now {
         return;
     }
     match now {
-        Readiness::Checked(problems) => match warning_text(server_did, public_url, problems) {
-            Some(text) => warn!("{text}"),
-            None => {
-                if matches!(previous, Readiness::Checked(p) if !p.is_empty()) {
-                    info!("wallet sign-in: the server DID now lists the services it needs");
+        Readiness::Checked(problems) => {
+            match warning_text(server_did, public_url, problems, mode) {
+                Some(text) => warn!("{text}"),
+                None => {
+                    if matches!(previous, Readiness::Checked(p) if !p.is_empty()) {
+                        info!("wallet sign-in: the server DID now lists the services it needs");
+                    }
                 }
             }
-        },
+        }
         Readiness::Unknown(reason) => {
             if !matches!(previous, Readiness::Unknown(_)) {
                 info!(
@@ -479,6 +570,15 @@ fn log_transition(server_did: &str, public_url: &str, previous: &Readiness, now:
             }
         }
     }
+}
+
+/// Whether a required service is plainly missing (not merely wrong): the
+/// one case a self-managed daemon may fix by itself.
+fn has_missing_required(readiness: &Readiness) -> bool {
+    readiness
+        .missing_required()
+        .iter()
+        .any(|p| p.defect == Defect::Missing)
 }
 
 /// Start the self-check in the background. Never blocks startup and never
@@ -492,12 +592,36 @@ pub fn spawn(state: &AppState) {
     ) else {
         return;
     };
+    let state = state.clone();
+    let mode = state.config.identity.mode;
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_CHECK_DELAY).await;
         let mut previous = Readiness::Unknown(String::new());
+        let mut last_refusal: Option<String> = None;
         loop {
-            let now = check(&resolver, &server_did, &public_url).await;
-            log_transition(&server_did, &public_url, &previous, &now);
+            let mut now = check(&resolver, &server_did, &public_url).await;
+            if has_missing_required(&now) {
+                match crate::sign_in_autopublish::run_once(&state).await {
+                    // Logged where it was published; look again so the
+                    // login page and the log see the new version at once.
+                    Ok(crate::sign_in_autopublish::Outcome::Published { .. }) => {
+                        last_refusal = None;
+                        now = check(&resolver, &server_did, &public_url).await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let reason = e.to_string();
+                        if last_refusal.as_deref() != Some(reason.as_str()) {
+                            warn!(
+                                "wallet sign-in: did not add the missing services to the server \
+                                 DID itself: {reason}"
+                            );
+                            last_refusal = Some(reason);
+                        }
+                    }
+                }
+            }
+            log_transition(&server_did, &public_url, mode, &previous, &now);
             let wait = if matches!(now, Readiness::Unknown(_)) {
                 RETRY_INTERVAL
             } else {
@@ -771,7 +895,7 @@ mod tests {
     #[test]
     fn the_warning_has_the_json_and_the_command() {
         let problems = problems(check_document(&json!({ "id": DID }), URL));
-        let text = warning_text(DID, URL, &problems).unwrap();
+        let text = warning_text(DID, URL, &problems, IdentityMode::Vta).unwrap();
         assert!(text.contains("Wallet sign-in is not set up"));
         assert!(text.contains("SignInPortal missing"));
         assert!(text.contains("TrustTaskHTTPS missing"));
@@ -794,14 +918,14 @@ mod tests {
                 expected: "https://webvh.storm.ws/api".into(),
             },
         }];
-        let text = warning_text(DID, URL, &problems).unwrap();
+        let text = warning_text(DID, URL, &problems, IdentityMode::Vta).unwrap();
         assert!(text.contains("TrustTaskHTTPS points at \"https://webvh.storm.ws\""));
         assert!(text.contains("#trust-tasks"));
         assert!(!text.contains("#sign-in-portal"));
         assert!(!text.contains("#webvh-hosting"));
         assert!(!text.contains("won't offer to add it"));
         // Nothing wrong, nothing to warn about.
-        assert_eq!(warning_text(DID, URL, &[]), None);
+        assert_eq!(warning_text(DID, URL, &[], IdentityMode::Vta), None);
     }
 
     #[test]
@@ -812,7 +936,7 @@ mod tests {
             .collect();
         let r = check_document(&doc_with(services), URL);
         assert!(r.offers_sign_in());
-        let text = warning_text(DID, URL, &problems(r)).unwrap();
+        let text = warning_text(DID, URL, &problems(r), IdentityMode::Vta).unwrap();
         assert!(text.starts_with(
             "Wallets that don't already know this server won't offer to add it \
              (WebVHHosting missing)."
@@ -822,6 +946,124 @@ mod tests {
             &serde_json::to_string_pretty(&[entry(SignInService::WebVhHosting)]).unwrap()
         ));
         assert!(text.contains(&format!("pnm did-mgmt dids edit --did {DID}")));
+    }
+
+    /// The services the user's VTA-provisioned server DID carried: the
+    /// `did-host-didcomm` template's two transports, nothing for sign-in.
+    fn transports_only() -> Vec<Value> {
+        vec![
+            json!({"id": format!("{DID}#tsp"), "type": "TSPTransport",
+                   "serviceEndpoint": "did:webvh:QmMED:med.example"}),
+            json!({"id": format!("{DID}#vta-didcomm"), "type": "DIDCommMessaging",
+                   "serviceEndpoint": [{"accept": ["didcomm/v2"], "uri": "did:webvh:QmMED:med.example"}]}),
+        ]
+    }
+
+    #[test]
+    fn the_additive_fix_appends_only_the_missing_required_entries() {
+        let mut doc = doc_with(transports_only());
+        doc["alsoKnownAs"] = json!(["did:scid:vh:1:QmX?src=webvh.storm.ws"]);
+        doc["verificationMethod"] = json!([{"id": format!("{DID}#key-0"), "type": "Multikey"}]);
+        let (new_doc, added) = with_missing_required(&doc, DID, URL).expect("something to add");
+        assert_eq!(
+            added,
+            [SignInService::SignInPortal, SignInService::TrustTaskHttps]
+        );
+        // Everything that was there is there, unchanged and in order; the two
+        // entries come after it; WebVHHosting (recommended) is not added.
+        let mut expected = doc.clone();
+        let services = expected["service"].as_array_mut().unwrap();
+        services.push(entry(SignInService::SignInPortal));
+        services.push(entry(SignInService::TrustTaskHttps));
+        assert_eq!(new_doc, expected);
+        assert!(check_document(&new_doc, URL).offers_sign_in());
+    }
+
+    #[test]
+    fn the_additive_fix_adds_a_service_array_when_there_is_none() {
+        let (new_doc, added) =
+            with_missing_required(&json!({ "id": DID }), DID, URL).expect("something to add");
+        assert_eq!(added.len(), 2);
+        assert_eq!(
+            new_doc["service"],
+            json!([
+                entry(SignInService::SignInPortal),
+                entry(SignInService::TrustTaskHttps)
+            ])
+        );
+    }
+
+    #[test]
+    fn the_additive_fix_does_nothing_when_nothing_required_is_missing() {
+        assert_eq!(with_missing_required(&doc_with(complete()), DID, URL), None);
+        // WebVHHosting alone missing: recommended, never added.
+        let services = complete()
+            .into_iter()
+            .filter(|s| s["type"] != "WebVHHosting")
+            .collect();
+        assert_eq!(with_missing_required(&doc_with(services), DID, URL), None);
+    }
+
+    #[test]
+    fn the_additive_fix_never_replaces_a_wrong_entry() {
+        // A portal on another origin: reported, not replaced, and no second
+        // portal is added beside it.
+        let mut services = transports_only();
+        services.push(
+            json!({"id": format!("{DID}#sign-in-portal"), "type": "SignInPortal",
+                             "serviceEndpoint": "https://elsewhere.example/login"}),
+        );
+        let doc = doc_with(services);
+        let (new_doc, added) = with_missing_required(&doc, DID, URL).expect("trust tasks");
+        assert_eq!(added, [SignInService::TrustTaskHttps]);
+        assert_eq!(
+            new_doc["service"][2]["serviceEndpoint"],
+            "https://elsewhere.example/login"
+        );
+        assert_eq!(new_doc["service"].as_array().unwrap().len(), 4);
+        // The expected id under another type: not shadowed either.
+        let mut services = transports_only();
+        services.push(
+            json!({"id": format!("{DID}#trust-tasks"), "type": "LinkedDomains",
+                             "serviceEndpoint": "https://webvh.storm.ws"}),
+        );
+        let (_, added) = with_missing_required(&doc_with(services), DID, URL).expect("portal");
+        assert_eq!(added, [SignInService::SignInPortal]);
+    }
+
+    #[test]
+    fn a_non_https_public_url_gets_no_portal() {
+        // Loopback http: the Trust Task base is allowed, a portal never is.
+        let local = "http://localhost:8534";
+        let (new_doc, added) =
+            with_missing_required(&json!({ "id": DID }), DID, local).expect("trust tasks");
+        assert_eq!(added, [SignInService::TrustTaskHttps]);
+        assert_eq!(
+            new_doc["service"],
+            json!([fix_entry(DID, local, SignInService::TrustTaskHttps).unwrap()])
+        );
+        // Plain http on a real host: neither.
+        assert_eq!(
+            with_missing_required(&json!({ "id": DID }), DID, "http://webvh.storm.ws"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_additive_fix_only_touches_the_servers_own_document() {
+        let other = json!({ "id": "did:webvh:QmOther:webvh.storm.ws" });
+        assert_eq!(with_missing_required(&other, DID, URL), None);
+        // A `service` that is not an array is left alone.
+        let odd = json!({ "id": DID, "service": {"id": "x"} });
+        assert_eq!(with_missing_required(&odd, DID, URL), None);
+    }
+
+    #[test]
+    fn a_self_managed_warning_does_not_send_the_operator_to_a_vta() {
+        let problems = problems(check_document(&json!({ "id": DID }), URL));
+        let text = warning_text(DID, URL, &problems, IdentityMode::SelfManaged).unwrap();
+        assert!(text.contains("auto_publish_sign_in_services"), "{text}");
+        assert!(!text.contains("pnm did-mgmt"), "{text}");
     }
 
     #[test]
