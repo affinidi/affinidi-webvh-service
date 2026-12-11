@@ -23,7 +23,7 @@
 //!   every other service are carried over as they are. A wrong entry is left
 //!   for the operator, and the warning about it stays.
 //! - **One writer.** The publish is the control plane's own register path
-//!   ([`crate::did_ops::register_did_atomic_on_base`]): under the slot's path
+//!   (`did_ops::register_did_atomic_on_base`): under the slot's path
 //!   lock it refuses unless the stored log is still exactly the one the entry
 //!   was appended to, so a second instance that built on the same version
 //!   loses with `Conflict` and its next check finds nothing missing. The
