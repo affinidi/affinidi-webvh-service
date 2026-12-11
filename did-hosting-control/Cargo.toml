@@ -185,6 +185,9 @@ tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
+# `did_ops::register_tests` publishes ML-DSA-44/65/87 keys in a registered
+# document.
+affinidi-secrets-resolver = { workspace = true, features = ["ml-dsa"] }
 # The self-registration tests incept real did:webs identifiers, and sign as
 # their keys. Tests only: the service itself never holds KERI keys, and this
 # brings the KERI store (LMDB) into the test graph alone. The version is the

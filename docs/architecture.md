@@ -118,6 +118,29 @@ Signers outside the ACL (anyone can mint a `did:key`) are kept away from
 what ACL members depend on: they never fill the shared replay cache, and
 their proofs are checked under strict resolution and rate bounds.
 
+## Key types: what is hosted, what signs
+
+- **Hosted documents may publish ML-DSA.** A `did:webvh` document may list
+  ML-DSA-44, -65 and -87 verification methods (`Multikey`, multicodec
+  `0x1210` / `0x1211` / `0x1212`) beside its other keys; the service stores
+  and serves them as written. An ML-DSA-87 key is about 3.5 KB as a
+  Multikey, and every version's document is in the log, so a long-lived DID
+  with several such keys grows quickly: `did/register` accepts a document of
+  up to 1 MiB, every other task 64 KiB.
+- **A log's own keys are Ed25519.** did:webvh 1.0 signs log entries and
+  witness proofs with `eddsa-jcs-2022` only. A log entry proof in any other
+  suite is refused, and so is a log that names a non-Ed25519 update key or
+  witness, at the version that names it, because nothing could ever sign
+  with it. (`didwebvh-rs` is built without `experimental-pqc`.)
+- **Signing in with ML-DSA.** A SIOPv2 `id_token` (the `siopIdToken`
+  delegation evidence) may be an ML-DSA-44/65/87 JWS (RFC 9964) by an
+  ML-DSA key its issuer lists under `authentication`. The key fixes the
+  algorithm: the header's `alg` must name exactly the key's algorithm and
+  parameter set, and an unknown one is refused. Data Integrity proofs on
+  Trust Tasks, session keys and wallet sign-in keys stay Ed25519 for now:
+  the key resolution they go through decodes no ML-DSA key yet, so an
+  ML-DSA proof there is refused.
+
 ## How nodes reach each other: the DID document is authoritative
 
 Every node (control plane, edge, witness, watcher, daemon) has its own

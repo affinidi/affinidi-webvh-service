@@ -993,3 +993,109 @@ async fn wallet_signed_step_up_tampered_decision_rejected() {
         "expected a signature failure, got {err:?}"
     );
 }
+
+/// ML-DSA in a Data Integrity proof fails closed, for every parameter set.
+///
+/// The key a proof is checked with is decoded by `trust-tasks-proof`'s
+/// `CachedDidResolver`, which maps no ML-DSA multicodec (`0x1210` – `0x1212`)
+/// to a key type yet, so an ML-DSA key a signer's document lists under
+/// `authentication` resolves to no key at all, and an `mldsa44-jcs-2024`
+/// proof made with it is refused. (The library links no `mldsa65-*` suite and
+/// W3C defines no ML-DSA-87 one.) When that resolver learns the codecs, this
+/// is the test that has to change, deliberately.
+#[tokio::test]
+async fn an_ml_dsa_data_integrity_signer_is_refused() {
+    use affinidi_data_integrity::crypto_suites::CryptoSuite;
+    use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+
+    let keys = [
+        (
+            "did:web:mldsa44.example",
+            Secret::generate_ml_dsa_44(None, Some(&[1u8; 32])),
+        ),
+        (
+            "did:web:mldsa65.example",
+            Secret::generate_ml_dsa_65(None, Some(&[2u8; 32])),
+        ),
+        (
+            "did:web:mldsa87.example",
+            Secret::generate_ml_dsa_87(None, Some(&[3u8; 32])),
+        ),
+    ];
+    let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    for (did, secret) in &keys {
+        let doc: affinidi_tdk::did_common::Document = serde_json::from_value(json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#key-1"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": secret.get_public_keymultibase().unwrap(),
+            }],
+            "authentication": [format!("{did}#key-1")],
+        }))
+        .unwrap();
+        client.add_did_document(did, doc).await;
+    }
+
+    let signers = SignerKeyResolver {
+        client: client.clone(),
+        decode: CachedDidResolver::new(Arc::new(client.clone())),
+        deactivation: None,
+    };
+    let recording = Recording::new(&signers);
+    let resolver = PurposeBound::new(&recording, ProofPurpose::Authentication);
+    for (did, _) in &keys {
+        let err = resolver
+            .resolve_vm(&format!("{did}#key-1"))
+            .await
+            .expect_err("an ML-DSA key resolves to no key");
+        assert!(
+            err.to_string().contains("unsupported multicodec"),
+            "{did}: {err}"
+        );
+    }
+
+    // A whole ML-DSA-44 document, signed under the one ML-DSA suite the
+    // library has, is refused on the operational path. No forced refresh: the
+    // signer's document is the one placed in the cache.
+    let (did, secret) = &keys[0];
+    let mut signer = secret.clone();
+    signer.id = format!("{did}#key-1");
+    let mut body = base_body();
+    body["issuer"] = json!(did);
+    let doc_noproof: TrustTask<Value> = serde_json::from_value(body).unwrap();
+    let signing_value = serde_json::to_value(&doc_noproof).unwrap();
+    let proof = DataIntegrityProof::sign(
+        &signing_value,
+        &signer,
+        SignOptions::new().with_cryptosuite(CryptoSuite::MlDsa44Jcs2024),
+    )
+    .await
+    .expect("ML-DSA-44 signs");
+    let mut full = signing_value;
+    full["proof"] = serde_json::to_value(&proof).unwrap();
+    let doc: TrustTask<Value> = serde_json::from_value(full).unwrap();
+    let verifier = TransportBoundVerifier::with_did_cache(client).without_forced_refresh();
+    assert!(verifier.check_operational(&doc).await.is_err());
+}
+
+/// A proof whose `proofValue` is longer than any signature its cryptosuite
+/// makes is refused before it is decoded.
+#[tokio::test]
+async fn an_oversized_proof_value_is_refused_before_it_is_decoded() {
+    let mut body = base_body();
+    let (doc, did) = sign(body.clone()).await;
+    body["issuer"] = json!(did);
+    let mut proof = serde_json::to_value(doc.proof.unwrap()).unwrap();
+    proof["proofValue"] = json!(format!("z{}", "2".repeat(8 * 1024)));
+    body["proof"] = proof;
+    let doc: TrustTask<Value> = serde_json::from_value(body).unwrap();
+    let err = verifier().verify(&doc).await.unwrap_err();
+    assert!(
+        matches!(&err, VerificationError::MalformedProof(m) if m.contains("proofValue")),
+        "{err:?}"
+    );
+}

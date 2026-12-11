@@ -886,6 +886,13 @@ impl TransportBoundVerifier {
         let proof_value = serde_json::to_value(proof)
             .map_err(|e| VerificationError::MalformedProof(format!("serialise proof: {e}")))?;
         let parsed_proof = trust_tasks_proof::affinidi::parse_data_integrity_proof(&proof_value)?;
+        // `proofValue` and a `did:key` verificationMethod are base58, which
+        // costs the square of its length to decode, and both arrive before
+        // any signature is checked. Each is held to the largest its
+        // cryptosuite reads (an Ed25519 signature, or an ML-DSA-87 one and
+        // key: the post-quantum suites are compiled into the library this
+        // service links) before the library decodes it.
+        trust_tasks_proof::affinidi::check_proof_bounds(&parsed_proof)?;
 
         // ─── 3. Serialise the document minus the proof member (W3C Data
         //        Integrity canonicalises over the doc + proof config, not

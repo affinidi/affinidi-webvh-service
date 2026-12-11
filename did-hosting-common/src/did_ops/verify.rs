@@ -274,12 +274,77 @@ pub fn verify_witness_proof_for_version(
     Ok(())
 }
 
+/// Refuse a log that names, as an update key or a witness, a key that cannot
+/// sign a did:webvh log entry.
+///
+/// did:webvh 1.0 signs log entries and witness proofs with `eddsa-jcs-2022`
+/// only, so the keys that make them are Ed25519. `didwebvh-rs` enforces the
+/// suite on the proofs it verifies (this service builds it without
+/// `experimental-pqc`, which would widen that), but not on the keys a log
+/// *declares*: an entry signed by a valid Ed25519 key may still set
+/// `updateKeys` to an ML-DSA key, which no later entry could ever be signed
+/// by, or name an ML-DSA `did:key` witness whose threshold no proof could
+/// meet. A DID document may publish ML-DSA verification methods; its log's
+/// own keys may not be ML-DSA, or anything else but Ed25519.
+///
+/// Every entry's declared `updateKeys` and witnesses are checked, not only the
+/// active ones, so a key is refused at the version that introduces it.
+/// Applied on the write path only: a log already stored is served as it is.
+fn require_ed25519_log_keys(state: &DIDWebVHState) -> Result<(), String> {
+    for entry in state.log_entries() {
+        let parameters = entry.log_entry.get_parameters();
+        let version = entry.log_entry.get_version_id();
+        for key in parameters.update_keys.iter().flat_map(|keys| keys.iter()) {
+            if !is_ed25519_multikey(key.as_str()) {
+                return Err(format!(
+                    "entry {version} names an update key that is not an Ed25519 multikey; \
+                     did:webvh 1.0 log entries are signed with eddsa-jcs-2022 only"
+                ));
+            }
+        }
+        let witnesses = parameters
+            .witness
+            .as_ref()
+            .and_then(|w| w.witnesses().map(<[_]>::to_vec))
+            .unwrap_or_default();
+        for witness in witnesses {
+            let did = witness.as_did();
+            if !did
+                .strip_prefix("did:key:")
+                .is_some_and(is_ed25519_multikey)
+            {
+                return Err(format!(
+                    "entry {version} names a witness that is not an Ed25519 did:key; \
+                     did:webvh 1.0 witness proofs are signed with eddsa-jcs-2022 only"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `multikey` is a Multikey encoding an Ed25519 public key: the
+/// `0xed` multicodec and exactly 32 key bytes. Decoded, not prefix-matched.
+///
+/// A value longer than any Ed25519 multikey (48 characters) is refused before
+/// it is decoded: base58 decoding costs the square of the input's length, and
+/// a log is caller-supplied.
+fn is_ed25519_multikey(multikey: &str) -> bool {
+    const MAX_ED25519_MULTIKEY_CHARS: usize = 64;
+    multikey.len() <= MAX_ED25519_MULTIKEY_CHARS
+        && matches!(
+            affinidi_encoding::decode_multikey_with_codec(multikey),
+            Ok((codec, bytes)) if codec == affinidi_encoding::ED25519_PUB && bytes.len() == 32
+        )
+}
+
 /// Verify a submitted did:webvh log for `did/register` or a publish.
 ///
 /// Every entry's own proof and the hash/parameter chain is checked in full,
-/// for the whole log — but the witness threshold is enforced only on
-/// entries that were already part of the DID's published log before this
-/// call.
+/// for the whole log, and every update key and witness an entry declares
+/// must be Ed25519 (`require_ed25519_log_keys`) — but the witness threshold
+/// is enforced only on entries that were already part of the DID's published
+/// log before this call.
 ///
 /// `didwebvh_rs::DIDWebVHState::validate` enforces the witness threshold
 /// unconditionally, on every entry including the log's last one. That is
@@ -307,6 +372,7 @@ pub fn verify_did_log_for_publish(
     previously_published: usize,
 ) -> Result<(), String> {
     let mut state = parse_and_verify_chain(content)?;
+    require_ed25519_log_keys(&state)?;
 
     let previously_published = previously_published.min(state.log_entries().len());
 
@@ -757,3 +823,9 @@ mod log_extension_tests;
 #[cfg(test)]
 #[path = "verify_for_publish_tests.rs"]
 mod verify_for_publish_tests;
+
+/// ML-DSA verification methods are hosted and served; ML-DSA log proofs,
+/// update keys and witnesses are refused.
+#[cfg(test)]
+#[path = "ml_dsa_tests.rs"]
+mod ml_dsa_tests;

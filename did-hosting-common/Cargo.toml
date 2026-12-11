@@ -46,7 +46,7 @@ server-core = [
     "dep:affinidi-messaging-didcomm-service", "dep:affinidi-messaging-didcomm",
     "dep:affinidi-tsp", "dep:affinidi-messaging-sdk",
     "dep:trust-tasks-build", "dep:affinidi-rate-limit", "dep:affinidi-net-guard",
-    "dep:zeroize", "dep:clap",
+    "dep:zeroize", "dep:clap", "dep:affinidi-crypto",
 ]
 store-fjall = ["server-core", "dep:fjall"]
 store-redis = ["server-core", "dep:redis"]
@@ -99,6 +99,10 @@ affinidi-did-resolver-cache-sdk = { workspace = true }
 agent-names = { workspace = true }
 didwebvh-rs = { workspace = true }
 affinidi-did-common = { workspace = true }
+# Multicodec of a published key: `did_ops::verify` refuses a `did:webvh` log
+# whose update or witness keys are not Ed25519 (did:webvh 1.0 signs only with
+# `eddsa-jcs-2022`), and `server::didcomm_unpack` reads an `id_token` key's type.
+affinidi-encoding = { workspace = true }
 # `method-webs` only. Resolution-side only (no `create` feature) — see the
 # workspace manifest for why the hosting service never holds KERI keys.
 affinidi-did-webs = { workspace = true, optional = true }
@@ -179,6 +183,9 @@ trust-tasks-proof = { workspace = true, optional = true }
 # (DataIntegrityProof / VerifyOptions / resolver trait). Same major.minor as
 # `trust-tasks-proof`'s `affinidi` feature → single copy in the lock.
 affinidi-data-integrity = { workspace = true, optional = true }
+# ML-DSA-44/65/87 verification of a SIOPv2 `id_token` signed by an ML-DSA key
+# its issuer's DID document publishes (`server::didcomm_unpack`).
+affinidi-crypto = { workspace = true, optional = true }
 
 # Needed by `server::trust_tasks::send` — the outbound counterpart to the
 # inbound dispatcher. It owns the "which transport does this peer speak"
@@ -276,9 +283,10 @@ async-trait = { workspace = true }
 # `verifier::tests` sign real `eddsa-jcs-2022` Data Integrity proofs with a
 # generated ed25519 `did:key` to exercise the bind-when-present /
 # signature-only-when-absent paths end-to-end.
-affinidi-secrets-resolver = "0.7"
+affinidi-secrets-resolver = { version = "0.7", features = ["ml-dsa"] }
 # `did_ops::tests` signs real witness proofs (the same way didwebvh-rs's own
 # witness-threshold tests do) to exercise
 # `verify_did_log_for_publish`'s register/publish witness-threshold split
-# end-to-end, without needing a running witness service.
-affinidi-data-integrity = { workspace = true }
+# end-to-end, without needing a running witness service. `ml-dsa`: the tests
+# that sign an ML-DSA log proof or Trust Task and check it is refused.
+affinidi-data-integrity = { workspace = true, features = ["ml-dsa"] }

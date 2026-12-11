@@ -212,6 +212,85 @@ async fn public_did_resolution_round_trip() {
     assert_eq!(cc, "no-store", "404 must not be cached");
 }
 
+/// A did:webvh log whose document publishes ML-DSA-44, -65 and -87
+/// verification methods — signed, as did:webvh 1.0 requires, by an Ed25519
+/// update key — passes the resolve-side verification and is served byte for
+/// byte, every key intact.
+#[tokio::test]
+async fn a_log_publishing_ml_dsa_keys_is_served() {
+    use affinidi_secrets_resolver::secrets::Secret;
+    use didwebvh_rs::{DIDWebVHState, Multibase, parameters::Parameters};
+
+    let (state, _dir) = make_state().await;
+
+    let mut signer = Secret::generate_ed25519(None, None);
+    let signer_pk = signer.get_public_keymultibase().unwrap();
+    signer.id = format!("did:key:{signer_pk}#{signer_pk}");
+    let did = "did:webvh:{SCID}:server.example.com:pq";
+    let ml_dsa = [
+        ("mldsa44", Secret::generate_ml_dsa_44(None, Some(&[1; 32]))),
+        ("mldsa65", Secret::generate_ml_dsa_65(None, Some(&[2; 32]))),
+        ("mldsa87", Secret::generate_ml_dsa_87(None, Some(&[3; 32]))),
+    ];
+    let mut methods = vec![serde_json::json!({
+        "id": format!("{did}#key-0"), "type": "Multikey", "controller": did,
+        "publicKeyMultibase": signer_pk,
+    })];
+    let mut refs = vec![format!("{did}#key-0")];
+    for (fragment, key) in &ml_dsa {
+        methods.push(serde_json::json!({
+            "id": format!("{did}#{fragment}"), "type": "Multikey", "controller": did,
+            "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+        }));
+        refs.push(format!("{did}#{fragment}"));
+    }
+    let document = serde_json::json!({
+        "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+        "id": did,
+        "verificationMethod": methods,
+        "authentication": refs,
+        "assertionMethod": refs,
+    });
+    let params = Parameters {
+        update_keys: Some(Arc::new(vec![Multibase::new(signer_pk)])),
+        ..Default::default()
+    };
+    let mut log = DIDWebVHState::default();
+    log.create_log_entry(None, &document, &params, &signer)
+        .await
+        .expect("genesis entry");
+    let entry = &log.log_entries().last().unwrap().log_entry;
+    let body = serde_json::to_string(entry).unwrap();
+    let did_id = serde_json::to_value(entry).unwrap()["state"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    seed_did(&state, "pq", &did_id, &body).await;
+
+    let response = did_hosting_server::routes::router(1024 * 1024)
+        .with_state(state)
+        .oneshot(
+            Request::builder()
+                .uri("/pq/did.jsonl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let served = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&served[..], body.as_bytes());
+    for (fragment, key) in &ml_dsa {
+        let multikey = key.get_public_keymultibase().unwrap();
+        assert!(
+            body.contains(&multikey),
+            "{fragment} is served with its key"
+        );
+    }
+}
+
 /// Regression: a deleted DID must stop resolving immediately, not up to the
 /// content cache's TTL later. `did/delete` (the control plane) removes the
 /// `DidRecord` outright rather than soft-deleting it — a hard delete, not a
