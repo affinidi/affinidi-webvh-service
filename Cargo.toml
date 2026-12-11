@@ -37,13 +37,16 @@ affinidi-tdk = "0.53"
 # (the crate compiles TSP support out).
 affinidi-messaging-didcomm-service = { version = "0.42.0", features = ["tsp"] }
 affinidi-tdk-common = "0.9"
-affinidi-messaging-didcomm = "0.17.0"
-affinidi-secrets-resolver = "0.7.0"
+# 0.17.2 / 0.7.2: the TDK release that reads ML-DSA keys from an RFC 9964 AKP
+# JWK (and DIDComm JWS ML-DSA).
+affinidi-messaging-didcomm = "0.17.2"
+affinidi-secrets-resolver = "0.7.2"
 # ML-DSA (FIPS 204) verification for the ML-DSA-44/65/87 JWS a SIOPv2
 # `id_token` may carry (`server::didcomm_unpack`). The same 0.5 line
 # affinidi-tdk 0.53 and vta-sdk 0.102 are built on; the `ml-dsa` feature is
 # named here rather than left to whichever dependency happens to turn it on.
-affinidi-crypto = { version = "0.5", default-features = false, features = ["ed25519", "ml-dsa"] }
+# 0.5.2 decodes an AKP `publicKeyJwk` (RFC 9964) to its ML-DSA key.
+affinidi-crypto = { version = "0.5.2", default-features = false, features = ["ed25519", "ml-dsa"] }
 # Multikey multicodec constants and decoding: telling an Ed25519 update key
 # from an ML-DSA one (`did_ops::verify`) and an `id_token` key's type.
 affinidi-encoding = "0.2"
@@ -218,8 +221,10 @@ agent-names = "0.3.0"
 # it again past what the workspace is on, `cargo tree -d` shows a second
 # `affinidi-data-integrity` / `affinidi-secrets-resolver`; that is the sign.
 didwebvh-rs = "0.8.5"
-# DID URL helpers, including the `src` locator of a did:scid (`scid`).
-affinidi-did-common = "0.6.0"
+# DID URL helpers, including the `src` locator of a did:scid (`scid`). 0.6.2
+# with `ml-dsa` (named where it is used): ML-DSA `did:key`s and AKP
+# `publicKeyJwk` verification methods.
+affinidi-did-common = "0.6.2"
 
 # DID webs — `did:web` discovery with KERI-verified key state.
 #
@@ -713,12 +718,13 @@ affinidi-tsp = { version = "0.6", features = ["messaging-core"] }
 # already resolves (transitively via vta-sdk / -didcomm-service), pinned here so
 # a crate can name it. Moves with that family; `tsp` feature exposes the store
 # surface.
-affinidi-messaging-sdk = { version = "0.54.0", features = ["tsp"] }
+affinidi-messaging-sdk = { version = "0.54.5", features = ["tsp"] }
 # Pinned to the same major.minor `trust-tasks-proof`'s `affinidi` feature
 # resolves, so the lock keeps a single copy (avoids the crypto-stack diamond).
 # Used directly by `did-hosting-common`'s `TransportBoundVerifier` for the
 # signature-only-when-issuer-absent path.
-affinidi-data-integrity = "0.10.0"
+# 0.10.1: `mldsa65-jcs-2024`, `mldsa65-rdfc-2024` and `mldsa87-jcs-2024`.
+affinidi-data-integrity = "0.10.1"
 
 # Global allocator of the service binaries (did-hosting-server, -control,
 # -daemon, webvh-witness, webvh-watcher); see any of their Cargo.toml.

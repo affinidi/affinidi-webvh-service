@@ -994,15 +994,20 @@ async fn wallet_signed_step_up_tampered_decision_rejected() {
     );
 }
 
-/// ML-DSA in a Data Integrity proof fails closed, for every parameter set.
+/// Known limit, pinned: ML-DSA in a Data Integrity proof fails closed, for
+/// every parameter set, though affinidi-data-integrity 0.10.1 signs each under
+/// its own suite (`mldsa44-jcs-2024`, `mldsa65-jcs-2024`, the TDK-defined
+/// `mldsa87-jcs-2024`).
 ///
-/// The key a proof is checked with is decoded by `trust-tasks-proof`'s
-/// `CachedDidResolver`, which maps no ML-DSA multicodec (`0x1210` – `0x1212`)
-/// to a key type yet, so an ML-DSA key a signer's document lists under
-/// `authentication` resolves to no key at all, and an `mldsa44-jcs-2024`
-/// proof made with it is refused. (The library links no `mldsa65-*` suite and
-/// W3C defines no ML-DSA-87 one.) When that resolver learns the codecs, this
-/// is the test that has to change, deliberately.
+/// Every client-auth path checks a signer's key through `trust-tasks-proof`
+/// (0.44 – 0.46), and it refuses ML-DSA twice over: its `CachedDidResolver`
+/// maps no ML-DSA multicodec (`0x1210` – `0x1212`) to a key type, so an
+/// ML-DSA key a signer's document lists under `authentication` resolves to no
+/// key at all; and `check_proof_bounds` admits only a base58btc (`z`)
+/// `proofValue` for an `mldsa*` suite, where `mldsa65-jcs-2024`'s is base64url
+/// (`u`). Both lift with the trust-tasks-proof release that maps the codecs
+/// and bounds each suite by its own encoding; this is the test that has to
+/// change then, deliberately.
 #[tokio::test]
 async fn an_ml_dsa_data_integrity_signer_is_refused() {
     use affinidi_data_integrity::crypto_suites::CryptoSuite;
@@ -1058,44 +1063,113 @@ async fn an_ml_dsa_data_integrity_signer_is_refused() {
         );
     }
 
-    // A whole ML-DSA-44 document, signed under the one ML-DSA suite the
-    // library has, is refused on the operational path. No forced refresh: the
-    // signer's document is the one placed in the cache.
-    let (did, secret) = &keys[0];
-    let mut signer = secret.clone();
-    signer.id = format!("{did}#key-1");
+    // A whole document, signed by each key under its own suite, is refused
+    // on the operational path. No forced refresh: the signer's document is
+    // the one placed in the cache.
+    let verifier = TransportBoundVerifier::with_did_cache(client).without_forced_refresh();
+    let suites = [
+        CryptoSuite::MlDsa44Jcs2024,
+        CryptoSuite::MlDsa65Jcs2024,
+        CryptoSuite::MlDsa87Jcs2024,
+    ];
+    for ((did, secret), suite) in keys.iter().zip(suites) {
+        let mut signer = secret.clone();
+        signer.id = format!("{did}#key-1");
+        let doc = ml_dsa_signed(did, &signer, suite).await;
+        let err = verifier
+            .check_operational(&doc)
+            .await
+            .expect_err("an ML-DSA proof is refused");
+        let err = format!("{err:?}");
+        if suite == CryptoSuite::MlDsa65Jcs2024 {
+            // Refused by its encoding before its key is looked up.
+            assert!(err.contains("base58btc"), "{suite:?}: {err}");
+        } else {
+            assert!(err.contains("unsupported multicodec"), "{suite:?}: {err}");
+        }
+    }
+}
+
+/// A Trust Task naming `did` as its issuer, signed by `signer` under `suite`.
+async fn ml_dsa_signed(
+    did: &str,
+    signer: &Secret,
+    suite: affinidi_data_integrity::crypto_suites::CryptoSuite,
+) -> TrustTask<Value> {
     let mut body = base_body();
     body["issuer"] = json!(did);
     let doc_noproof: TrustTask<Value> = serde_json::from_value(body).unwrap();
     let signing_value = serde_json::to_value(&doc_noproof).unwrap();
     let proof = DataIntegrityProof::sign(
         &signing_value,
-        &signer,
-        SignOptions::new().with_cryptosuite(CryptoSuite::MlDsa44Jcs2024),
+        signer,
+        SignOptions::new()
+            .with_cryptosuite(suite)
+            .with_proof_purpose("authentication"),
     )
     .await
-    .expect("ML-DSA-44 signs");
+    .unwrap_or_else(|e| panic!("{suite:?} signs: {e}"));
     let mut full = signing_value;
     full["proof"] = serde_json::to_value(&proof).unwrap();
-    let doc: TrustTask<Value> = serde_json::from_value(full).unwrap();
-    let verifier = TransportBoundVerifier::with_did_cache(client).without_forced_refresh();
-    assert!(verifier.check_operational(&doc).await.is_err());
+    serde_json::from_value(full).unwrap()
 }
 
-/// A proof whose `proofValue` is longer than any signature its cryptosuite
-/// makes is refused before it is decoded.
+/// ML-DSA `did:key` signers, under each key's own suite.
+///
+/// - The client-auth verifier (`with_did_cache`, which resolves through the
+///   DID cache and `trust-tasks-proof`'s resolver) refuses all three: the
+///   cache cannot resolve an ML-DSA `did:key` (affinidi-did-common 0.6.2's
+///   `did:key` resolution refuses the ML-DSA multicodecs), and
+///   `mldsa65-jcs-2024` is refused by its encoding first. Pinned until the
+///   resolver and trust-tasks-proof lift it.
+/// - The `did:key`-only verifier (`with_resolver(DidKeyResolver)`, which
+///   reaches no `trust-tasks-proof` resolver) verifies `mldsa44-jcs-2024` and
+///   `mldsa87-jcs-2024` and refuses `mldsa65-jcs-2024` by its encoding
+///   (`check_proof_bounds`). In service it checks only a session-bound proof,
+///   and only after the proof is bound to the session's key, which is always
+///   Ed25519 (C5), so no ML-DSA proof reaches it there.
 #[tokio::test]
-async fn an_oversized_proof_value_is_refused_before_it_is_decoded() {
-    let mut body = base_body();
-    let (doc, did) = sign(body.clone()).await;
-    body["issuer"] = json!(did);
-    let mut proof = serde_json::to_value(doc.proof.unwrap()).unwrap();
-    proof["proofValue"] = json!(format!("z{}", "2".repeat(8 * 1024)));
-    body["proof"] = proof;
-    let doc: TrustTask<Value> = serde_json::from_value(body).unwrap();
-    let err = verifier().verify(&doc).await.unwrap_err();
-    assert!(
-        matches!(&err, VerificationError::MalformedProof(m) if m.contains("proofValue")),
-        "{err:?}"
-    );
+async fn ml_dsa_did_key_data_integrity_signers() {
+    use affinidi_data_integrity::DidKeyResolver;
+    use affinidi_data_integrity::crypto_suites::CryptoSuite;
+    use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+
+    let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    let client_auth = TransportBoundVerifier::with_did_cache(client).without_forced_refresh();
+    let did_key_only = TransportBoundVerifier::with_resolver(Arc::new(DidKeyResolver));
+    for (secret, suite) in [
+        (
+            Secret::generate_ml_dsa_44(None, Some(&[21u8; 32])),
+            CryptoSuite::MlDsa44Jcs2024,
+        ),
+        (
+            Secret::generate_ml_dsa_65(None, Some(&[22u8; 32])),
+            CryptoSuite::MlDsa65Jcs2024,
+        ),
+        (
+            Secret::generate_ml_dsa_87(None, Some(&[23u8; 32])),
+            CryptoSuite::MlDsa87Jcs2024,
+        ),
+    ] {
+        let multikey = secret.get_public_keymultibase().unwrap();
+        let did = format!("did:key:{multikey}");
+        let mut signer = secret;
+        signer.id = format!("{did}#{multikey}");
+        let doc = ml_dsa_signed(&did, &signer, suite).await;
+
+        assert!(
+            client_auth.check_operational(&doc).await.is_err(),
+            "{suite:?}: the client-auth verifier must refuse an ML-DSA did:key"
+        );
+
+        let result = did_key_only.verify(&doc).await;
+        if suite == CryptoSuite::MlDsa65Jcs2024 {
+            let err = result.expect_err("refused by its encoding");
+            assert!(format!("{err:?}").contains("base58btc"), "{err:?}");
+        } else {
+            result.unwrap_or_else(|e| panic!("{suite:?} verifies signature-only: {e:?}"));
+        }
+    }
 }

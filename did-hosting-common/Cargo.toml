@@ -98,7 +98,9 @@ affinidi-secrets-resolver = { workspace = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 agent-names = { workspace = true }
 didwebvh-rs = { workspace = true }
-affinidi-did-common = { workspace = true }
+# `ml-dsa`: an `id_token` key published as an RFC 9964 AKP `publicKeyJwk`
+# decodes to its ML-DSA key (`server::didcomm_unpack`).
+affinidi-did-common = { workspace = true, features = ["ml-dsa"] }
 # Multicodec of a published key: `did_ops::verify` refuses a `did:webvh` log
 # whose update or witness keys are not Ed25519 (did:webvh 1.0 signs only with
 # `eddsa-jcs-2022`), and `server::didcomm_unpack` reads an `id_token` key's type.
