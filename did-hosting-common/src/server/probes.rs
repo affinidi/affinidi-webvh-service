@@ -22,18 +22,21 @@
 //! transport into an outage.
 //!
 //! Both routes are unauthenticated, so neither body says more than
-//! `/api/health` already does: a status word, and for readiness which check
-//! failed. Never the cause, which can name paths and hosts. That goes to the
-//! log, at `warn`.
+//! `/api/health` already does: a status word. Not which check failed (that
+//! would tell anyone who can reach the port whether the store is lost or the
+//! edge is stale), and never the cause, which can name paths and hosts. Both
+//! go to the log, at `warn`.
 //!
 //! Probes come every few seconds and from anyone who can reach the port, so
 //! [`ReadinessProbe`] runs its checks at most once per [`PROBE_CACHE`] and
-//! answers every caller in between from that result. The checks never write:
-//! see [`KeyspaceHandle::probe`].
+//! answers every caller in between from that result. A caller never waits on
+//! another's round: while one is running, the others get the last answer
+//! (see [`ReadinessProbe::check`]), so a flood of probes during a slow store
+//! parks no tasks. The checks never write: see [`KeyspaceHandle::probe`].
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use axum::Json;
@@ -63,6 +66,14 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 pub type ServingCheck =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
+/// What a caller gets while the first round is still running: not ready,
+/// with nothing checked yet.
+const NOT_READY_YET: ReadyResponse = ReadyResponse {
+    status: "notReady",
+    storage: CheckState::Unavailable,
+    serving: None,
+};
+
 /// `/livez` body.
 #[derive(Debug, Serialize)]
 pub struct LiveResponse {
@@ -82,17 +93,19 @@ pub enum CheckState {
     Unavailable,
 }
 
-/// `/readyz` body.
+/// One round's result. Only `status` is the `/readyz` body: which check
+/// failed is for the log and for tests, not for an unauthenticated caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadyResponse {
     /// `ready` or `notReady`.
     pub status: &'static str,
     /// Every store the binary needs.
+    #[serde(skip)]
     pub storage: CheckState,
     /// The binary's own condition, when it has one
-    /// ([`ReadinessProbe::with_serving_check`]); absent otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// ([`ReadinessProbe::with_serving_check`]); `None` otherwise.
+    #[serde(skip)]
     pub serving: Option<CheckState>,
 }
 
@@ -128,7 +141,12 @@ impl IntoResponse for ReadyResponse {
 pub struct ReadinessProbe {
     stores: Arc<[KeyspaceHandle]>,
     serving: Option<ServingCheck>,
-    last: Arc<Mutex<Option<(Instant, ReadyResponse)>>>,
+    /// The last round's answer and when it finished. Held only to read or
+    /// replace it, never across an `.await`.
+    last: Arc<StdMutex<Option<(Instant, ReadyResponse)>>>,
+    /// Held by the one caller running a round. Taken with `try_lock` only,
+    /// so no caller ever queues on it.
+    round: Arc<Mutex<()>>,
 }
 
 impl ReadinessProbe {
@@ -145,7 +163,8 @@ impl ReadinessProbe {
         Self {
             stores: stores.into(),
             serving: None,
-            last: Arc::new(Mutex::new(None)),
+            last: Arc::new(StdMutex::new(None)),
+            round: Arc::new(Mutex::new(())),
         }
     }
 
@@ -157,15 +176,43 @@ impl ReadinessProbe {
         self
     }
 
-    /// The current readiness. Concurrent callers wait on one round of
-    /// checks rather than each running their own.
+    /// The current readiness. One caller at a time runs a round of checks;
+    /// a caller that finds a round already running does not wait for it but
+    /// answers from the last round, however old, or not ready when there has
+    /// been none yet. The answer is at most one round behind, and a probe
+    /// flood during a slow store parks no tasks.
     pub async fn check(&self) -> ReadyResponse {
-        let mut last = self.last.lock().await;
-        if let Some((at, answer)) = *last
-            && at.elapsed() < PROBE_CACHE
-        {
+        if let Some(answer) = self.cached(true) {
             return answer;
         }
+        let Ok(_round) = self.round.try_lock() else {
+            return self.cached(false).unwrap_or(NOT_READY_YET);
+        };
+        // Another caller may have finished a round between the two looks.
+        if let Some(answer) = self.cached(true) {
+            return answer;
+        }
+        let answer = self.run_round().await;
+        if !answer.is_ready() {
+            warn!(
+                storage = ?answer.storage,
+                serving = ?answer.serving,
+                "readiness: not ready"
+            );
+        }
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), answer));
+        answer
+    }
+
+    /// The last round's answer: only while it is inside [`PROBE_CACHE`]
+    /// when `fresh`, whatever its age otherwise.
+    fn cached(&self, fresh: bool) -> Option<ReadyResponse> {
+        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.filter(|(at, _)| !fresh || at.elapsed() < PROBE_CACHE)
+            .map(|(_, answer)| answer)
+    }
+
+    async fn run_round(&self) -> ReadyResponse {
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let storage = self.check_stores(deadline).await;
         let serving = match &self.serving {
@@ -188,9 +235,7 @@ impl ReadinessProbe {
                 }
             }),
         };
-        let answer = ReadyResponse::new(storage, serving);
-        *last = Some((Instant::now(), answer));
-        answer
+        ReadyResponse::new(storage, serving)
     }
 
     async fn check_stores(&self, deadline: Instant) -> CheckState {
@@ -235,22 +280,25 @@ mod body_tests {
     use super::*;
 
     #[test]
-    fn ready_body_is_camel_case_and_omits_an_absent_serving_check() {
-        let body = serde_json::to_value(ReadyResponse::new(CheckState::Unavailable, None)).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({"status": "notReady", "storage": "unavailable"})
-        );
-        let body = serde_json::to_value(ReadyResponse::new(
-            CheckState::Ok,
-            Some(CheckState::Unavailable),
-        ))
-        .unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({"status": "notReady", "storage": "ok", "serving": "unavailable"})
-        );
+    /// The body is the status word alone: which check failed is not for an
+    /// unauthenticated caller.
+    fn ready_body_is_the_status_alone() {
+        for (storage, serving, status) in [
+            (CheckState::Unavailable, None, "notReady"),
+            (CheckState::Ok, Some(CheckState::Unavailable), "notReady"),
+            (
+                CheckState::Unavailable,
+                Some(CheckState::Unavailable),
+                "notReady",
+            ),
+            (CheckState::Ok, None, "ready"),
+            (CheckState::Ok, Some(CheckState::Ok), "ready"),
+        ] {
+            let body = serde_json::to_value(ReadyResponse::new(storage, serving)).unwrap();
+            assert_eq!(body, serde_json::json!({ "status": status }));
+        }
         assert!(ReadyResponse::new(CheckState::Ok, Some(CheckState::Ok)).is_ready());
+        assert!(!NOT_READY_YET.is_ready());
     }
 }
 
@@ -327,8 +375,8 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             body,
-            serde_json::json!({"status": "notReady", "storage": "unavailable"}),
-            "the body names the failed check and nothing about its cause"
+            serde_json::json!({"status": "notReady"}),
+            "the body names neither the failed check nor its cause"
         );
         assert_eq!(
             get(app, "/livez").await,
@@ -385,6 +433,59 @@ mod tests {
         assert!(started.elapsed() < PROBE_TIMEOUT + Duration::from_millis(500));
         assert_eq!(answer.serving, Some(CheckState::Unavailable));
         assert!(!answer.is_ready());
+    }
+
+    /// While one round is slow, other callers answer at once from the last
+    /// round rather than queueing behind it.
+    #[tokio::test]
+    async fn callers_do_not_wait_on_a_running_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow2 = slow.clone();
+        let probe = ReadinessProbe::new(store_in(dir.path()).await).with_serving_check(Arc::new(
+            move || {
+                let slow = slow2.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if slow {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                })
+            },
+        ));
+        // Nothing checked yet and a round already running: not ready, at once.
+        let first = {
+            let probe = probe.clone();
+            let _held = probe.round.try_lock().unwrap();
+            probe.check().await
+        };
+        assert!(!first.is_ready());
+
+        assert!(probe.check().await.is_ready());
+        slow.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(PROBE_CACHE).await;
+        let running = tokio::spawn({
+            let probe = probe.clone();
+            async move { probe.check().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        let mut answers = Vec::new();
+        for _ in 0..100 {
+            answers.push(probe.check().await);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "callers waited on the running round"
+        );
+        assert!(
+            answers.iter().all(ReadyResponse::is_ready),
+            "the last round's answer"
+        );
+        assert!(
+            !running.await.unwrap().is_ready(),
+            "the slow round timed out"
+        );
     }
 
     #[tokio::test]
