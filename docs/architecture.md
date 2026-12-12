@@ -134,12 +134,16 @@ their proofs are checked under strict resolution and rate bounds.
   with it. (`didwebvh-rs` is built without `experimental-pqc`.)
 - **Signing in with ML-DSA.** A SIOPv2 `id_token` (the `siopIdToken`
   delegation evidence) may be an ML-DSA-44/65/87 JWS (RFC 9964) by an
-  ML-DSA key its issuer lists under `authentication`. The key fixes the
+  ML-DSA key its issuer lists under `authentication`, published as a
+  `Multikey` or as an AKP `publicKeyJwk` (RFC 9964), or by an ML-DSA
+  `did:key`, whose key is read from the identifier. The key fixes the
   algorithm: the header's `alg` must name exactly the key's algorithm and
-  parameter set, and an unknown one is refused. Data Integrity proofs on
-  Trust Tasks, session keys and wallet sign-in keys stay Ed25519 for now:
-  the key resolution they go through decodes no ML-DSA key yet, so an
-  ML-DSA proof there is refused.
+  parameter set, and an unknown one is refused. Session keys and the
+  wallet sign-in (`auth/oob`) bound key stay Ed25519. Data Integrity proofs
+  on Trust Tasks stay Ed25519 for now: the key resolution they go through
+  (trust-tasks-proof's) decodes no ML-DSA key yet, and it admits no
+  base64url `proofValue`, which `mldsa65-jcs-2024` uses, so an ML-DSA proof
+  there is refused until a trust-tasks-proof release lifts both.
 
 ## How nodes reach each other: the DID document is authoritative
 

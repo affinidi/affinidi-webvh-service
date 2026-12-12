@@ -19,7 +19,8 @@ pub const FRESHNESS_WINDOW_SECS: u64 = 300;
 pub const FUTURE_SKEW_SECS: u64 = 60;
 
 /// A public key a SIOPv2 `id_token` may be signed with, decoded from the
-/// Multikey its issuer's DID document publishes.
+/// Multikey or AKP `publicKeyJwk` its issuer's DID document publishes, or
+/// from an ML-DSA `did:key` itself.
 ///
 /// The key decides the algorithm: the JWS `alg` header must name the one
 /// algorithm its key verifies under ([`TokenKey::verifies_alg`]), never pick
@@ -48,7 +49,6 @@ impl TokenKey {
     /// Decode a `publicKeyMultibase`, enforcing the key length its multicodec
     /// fixes. Ed25519 and ML-DSA-44/65/87 only; any other codec is refused.
     fn from_multikey(multikey: &str) -> Result<Self, AppError> {
-        use affinidi_encoding::Codec;
         if multikey.len() > MAX_TOKEN_MULTIKEY_CHARS {
             return Err(AppError::Authentication(
                 "verification method key is longer than any supported key".into(),
@@ -57,6 +57,13 @@ impl TokenKey {
         let (codec, bytes) = affinidi_encoding::decode_multikey_checked(multikey).map_err(|e| {
             AppError::Authentication(format!("verification method key is not a Multikey: {e}"))
         })?;
+        Self::from_codec(codec, bytes)
+    }
+
+    /// The key `bytes` are under the multicodec `codec`. Ed25519 and
+    /// ML-DSA-44/65/87 only; any other codec is refused.
+    fn from_codec(codec: affinidi_encoding::Codec, bytes: Vec<u8>) -> Result<Self, AppError> {
+        use affinidi_encoding::Codec;
         match codec {
             Codec::Ed25519Pub => bytes.try_into().map(Self::Ed25519).map_err(|_| {
                 AppError::Authentication("Ed25519 public key must be 32 bytes".into())
@@ -118,11 +125,14 @@ impl TokenKey {
 /// Resolve the key a SIOPv2 `id_token` is verified with from its issuer's DID
 /// document, given its `kid` (a DID URL).
 ///
-/// The method must be listed under `authentication` and be a `Multikey`
-/// whose `publicKeyMultibase` is an Ed25519 or ML-DSA-44/65/87 key
-/// ([`TokenKey::from_multikey`]). A `publicKeyJwk` method is not read: an
-/// ML-DSA JWK (`kty: "AKP"`) needs a release of the Affinidi TDK this
-/// service does not yet depend on.
+/// The method must be listed under `authentication` and be either a
+/// `Multikey` whose `publicKeyMultibase` is an Ed25519 or ML-DSA-44/65/87 key
+/// ([`TokenKey::from_multikey`]), or a `JsonWebKey` / `JsonWebKey2020` whose
+/// `publicKeyJwk` is an RFC 9964 AKP (ML-DSA) key ([`akp_token_key`]). Any
+/// other JWK is refused, as before.
+///
+/// An ML-DSA `did:key` is read from the identifier ([`ml_dsa_did_key`]): the
+/// DID resolver cannot resolve one yet.
 ///
 /// Verification methods whose `type` declares them X25519 key-agreement keys
 /// are refused by name first, so a `kid` pointing at the wrong key class gets
@@ -132,6 +142,10 @@ async fn resolve_verifying_key(
     kid: &str,
 ) -> Result<TokenKey, AppError> {
     let base_did = kid.split('#').next().unwrap_or(kid);
+
+    if let Some(key) = ml_dsa_did_key(base_did, kid)? {
+        return Ok(key);
+    }
 
     let resolved = did_resolver
         .resolve(base_did)
@@ -177,9 +191,13 @@ async fn resolve_verifying_key(
             "verification method {kid} is an X25519 key-agreement key; expected a signing key"
         )));
     }
+    if matches!(vm_type, "JsonWebKey" | "JsonWebKey2020") {
+        return akp_token_key(kid, vm);
+    }
     if vm_type != "Multikey" {
         return Err(AppError::Authentication(format!(
-            "verification method {kid} is a {vm_type}; an id_token key must be a Multikey"
+            "verification method {kid} is a {vm_type}; an id_token key must be a Multikey \
+             or an AKP JsonWebKey"
         )));
     }
     let multikey = vm
@@ -192,6 +210,78 @@ async fn resolve_verifying_key(
             ))
         })?;
     TokenKey::from_multikey(multikey)
+}
+
+/// The longest `publicKeyJwk` `pub` [`akp_token_key`] decodes: an ML-DSA-87
+/// key (2592 bytes) is 3456 base64url characters. Decoding is linear; the
+/// bound only keeps an issuer-chosen value from being decoded at any size.
+const MAX_AKP_PUB_CHARS: usize = 3500;
+
+/// The ML-DSA key of an RFC 9964 AKP `publicKeyJwk` method. `alg` names the
+/// parameter set and `pub` must have its length (affinidi-did-common decodes
+/// it); a JWK carrying `priv` is refused, as is any JWK that is not AKP.
+fn akp_token_key(
+    kid: &str,
+    vm: &affinidi_tdk::did_common::verification_method::VerificationMethod,
+) -> Result<TokenKey, AppError> {
+    let jwk = vm.property_set.get("publicKeyJwk").ok_or_else(|| {
+        AppError::Authentication(format!(
+            "verification method {kid} is a JsonWebKey without publicKeyJwk"
+        ))
+    })?;
+    if jwk.get("kty").and_then(|v| v.as_str()) != Some("AKP") {
+        return Err(AppError::Authentication(format!(
+            "verification method {kid} is a JsonWebKey that is not AKP (ML-DSA); an \
+             Ed25519 id_token key must be a Multikey"
+        )));
+    }
+    // `decode_public_key` prefers a `publicKeyMultibase`: a method carrying
+    // both is ambiguous, so it is refused rather than read by either.
+    if vm.property_set.contains_key("publicKeyMultibase") {
+        return Err(AppError::Authentication(format!(
+            "verification method {kid} carries both publicKeyJwk and publicKeyMultibase"
+        )));
+    }
+    if jwk
+        .get("pub")
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| p.len() > MAX_AKP_PUB_CHARS)
+    {
+        return Err(AppError::Authentication(
+            "verification method key is longer than any supported key".into(),
+        ));
+    }
+    let (codec, bytes) = vm
+        .decode_public_key()
+        .map_err(|e| AppError::Authentication(format!("verification method {kid}: {e}")))?;
+    TokenKey::from_codec(affinidi_encoding::Codec::from_u64(codec), bytes)
+}
+
+/// The key of an ML-DSA `did:key` (`did`), when `kid` names it.
+///
+/// A `did:key` is self-certifying: its one verification method is
+/// `did:key:<multikey>#<multikey>`, listed under `authentication`, and its
+/// key is the identifier's. The DID resolver cannot resolve an ML-DSA one
+/// (affinidi-did-common 0.6.2 mints and parses it, but its `did:key`
+/// resolution still refuses the ML-DSA multicodecs), so it is read here, by
+/// the same rules. `None` for any other DID or key type, which the resolver
+/// handles as before.
+///
+/// TODO(TDK): drop this once the resolver cache resolves an ML-DSA `did:key`.
+fn ml_dsa_did_key(did: &str, kid: &str) -> Result<Option<TokenKey>, AppError> {
+    let Some(multikey) = did.strip_prefix("did:key:") else {
+        return Ok(None);
+    };
+    let key = match TokenKey::from_multikey(multikey) {
+        Ok(key @ (TokenKey::MlDsa44(_) | TokenKey::MlDsa65(_) | TokenKey::MlDsa87(_))) => key,
+        _ => return Ok(None),
+    };
+    if kid != format!("{did}#{multikey}") {
+        return Err(AppError::Authentication(format!(
+            "verification method {kid} is not an authentication key of {did}"
+        )));
+    }
+    Ok(Some(key))
 }
 
 // ---------------------------------------------------------------------------
@@ -746,6 +836,185 @@ mod tests {
             let err = verify_siop_id_token(&token, &resolver).await.unwrap_err();
             assert!(
                 err.to_string().contains("signature verification failed"),
+                "{}: {err}",
+                set.alg
+            );
+        }
+    }
+
+    /// A resolver holding `did`'s document, which lists `jwk` as a
+    /// `JsonWebKey` `#key-1` under `authentication`.
+    async fn resolver_with_jwk(did: &str, jwk: serde_json::Value) -> DIDCacheClient {
+        let mut resolver = DIDCacheClient::new(
+            affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+        )
+        .await
+        .unwrap();
+        let doc: affinidi_tdk::did_common::Document = serde_json::from_value(serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#key-1"),
+                "type": "JsonWebKey",
+                "controller": did,
+                "publicKeyJwk": jwk,
+            }],
+            "authentication": [format!("{did}#key-1")],
+        }))
+        .unwrap();
+        resolver.add_did_document(did, doc).await;
+        resolver
+    }
+
+    /// The public AKP JWK (RFC 9964) of an ML-DSA key pair.
+    fn akp_public_jwk(alg: &str, public_bytes: &[u8]) -> serde_json::Value {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        serde_json::json!({ "kty": "AKP", "alg": alg, "pub": URL_SAFE_NO_PAD.encode(public_bytes) })
+    }
+
+    /// Each ML-DSA parameter set's key may be published as an AKP
+    /// `publicKeyJwk`: its `id_token` verifies under its own `alg`, and under
+    /// no other.
+    #[tokio::test]
+    async fn an_ml_dsa_id_token_verifies_against_an_akp_public_key_jwk() {
+        for set in ml_dsa_sets() {
+            let did = format!("did:web:{}-akp.example", set.alg.to_lowercase());
+            let pair = (set.generate)(Some(&[10u8; 32]));
+            let resolver =
+                resolver_with_jwk(&did, akp_public_jwk(set.alg, &pair.public_bytes)).await;
+            let token = id_token(&did, set.alg, |input| {
+                (set.sign)(&pair.private_bytes, input).unwrap()
+            });
+            let verified = verify_siop_id_token(&token, &resolver)
+                .await
+                .unwrap_or_else(|e| panic!("{} AKP id_token must verify: {e}", set.alg));
+            assert_eq!(verified.issuer, did);
+
+            for other in ml_dsa_sets()
+                .map(|o| o.alg)
+                .into_iter()
+                .filter(|a| *a != set.alg)
+            {
+                let token = id_token(&did, other, |input| {
+                    (set.sign)(&pair.private_bytes, input).unwrap()
+                });
+                let err = verify_siop_id_token(&token, &resolver).await.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("is not the algorithm its key verifies"),
+                    "{} key, alg {other}: {err}",
+                    set.alg
+                );
+            }
+        }
+    }
+
+    /// An AKP JWK whose `alg` names another parameter set than its `pub`'s
+    /// length, one carrying `priv`, and a non-AKP JWK are all refused.
+    #[tokio::test]
+    async fn a_malformed_or_non_akp_public_key_jwk_is_refused() {
+        let sets = ml_dsa_sets();
+        let pair = (sets[1].generate)(Some(&[11u8; 32]));
+        let mismatched = akp_public_jwk("ML-DSA-44", &pair.public_bytes);
+        let mut with_priv = akp_public_jwk("ML-DSA-65", &pair.public_bytes);
+        with_priv["priv"] = serde_json::json!("AAAA");
+        let okp = serde_json::json!({ "kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" });
+        for (n, jwk) in [mismatched, with_priv, okp].into_iter().enumerate() {
+            let did = format!("did:web:bad-jwk-{n}.example");
+            let resolver = resolver_with_jwk(&did, jwk).await;
+            let token = id_token(&did, "ML-DSA-65", |input| {
+                (sets[1].sign)(&pair.private_bytes, input).unwrap()
+            });
+            assert!(
+                verify_siop_id_token(&token, &resolver).await.is_err(),
+                "JWK {n} must be refused"
+            );
+        }
+    }
+
+    /// A compact `id_token` whose `iss`/`sub` is `did` and whose `kid` is
+    /// `kid`, signed by `sign`.
+    fn id_token_with_kid(
+        did: &str,
+        kid: &str,
+        alg: &str,
+        sign: impl Fn(&[u8]) -> Vec<u8>,
+    ) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = serde_json::json!({ "alg": alg, "typ": "JWT", "kid": kid });
+        let payload = serde_json::json!({
+            "iss": did, "sub": did, "aud": "did:web:rp.example", "nonce": "n-1",
+            "iat": 1_700_000_000u64, "exp": 1_700_003_600u64,
+        });
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
+        );
+        format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(sign(signing_input.as_bytes()))
+        )
+    }
+
+    /// An ML-DSA `did:key`, minted by affinidi-did-common, signs in for each
+    /// parameter set under its own `alg`; another `alg`, another key's
+    /// signature, and a `kid` that is not the did:key's one method are all
+    /// refused. The resolver holds nothing: the key is the identifier's.
+    #[tokio::test]
+    async fn an_ml_dsa_did_key_id_token_verifies_for_each_parameter_set() {
+        use affinidi_crypto::KeyType;
+        use affinidi_did_common::DID;
+
+        let resolver = DIDCacheClient::new(
+            affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+        )
+        .await
+        .unwrap();
+        for (set, key_type) in
+            ml_dsa_sets()
+                .into_iter()
+                .zip([KeyType::MlDsa44, KeyType::MlDsa65, KeyType::MlDsa87])
+        {
+            let (did, key) = DID::generate_key(key_type).expect("did-common mints it");
+            let did = did.to_string();
+            let seed = key.private_bytes().to_vec();
+            let sign = |input: &[u8]| (set.sign)(&seed, input).unwrap();
+
+            let token = id_token_with_kid(&did, &key.id, set.alg, sign);
+            let verified = verify_siop_id_token(&token, &resolver)
+                .await
+                .unwrap_or_else(|e| panic!("{} did:key id_token must verify: {e}", set.alg));
+            assert_eq!(verified.issuer, did);
+
+            let other = if set.alg == "ML-DSA-44" {
+                "ML-DSA-65"
+            } else {
+                "ML-DSA-44"
+            };
+            let token = id_token_with_kid(&did, &key.id, other, sign);
+            let err = verify_siop_id_token(&token, &resolver).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("is not the algorithm its key verifies"),
+                "{}: {err}",
+                set.alg
+            );
+
+            let impostor = (set.generate)(Some(&[12u8; 32]));
+            let token = id_token_with_kid(&did, &key.id, set.alg, |input| {
+                (set.sign)(&impostor.private_bytes, input).unwrap()
+            });
+            let err = verify_siop_id_token(&token, &resolver).await.unwrap_err();
+            assert!(
+                err.to_string().contains("signature verification failed"),
+                "{}: {err}",
+                set.alg
+            );
+
+            let token = id_token_with_kid(&did, &format!("{did}#key-1"), set.alg, sign);
+            let err = verify_siop_id_token(&token, &resolver).await.unwrap_err();
+            assert!(
+                err.to_string().contains("is not an authentication key"),
                 "{}: {err}",
                 set.alg
             );
