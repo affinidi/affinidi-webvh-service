@@ -47,6 +47,11 @@ server-core = [
     "dep:affinidi-tsp", "dep:affinidi-messaging-sdk",
     "dep:trust-tasks-build", "dep:affinidi-rate-limit", "dep:affinidi-net-guard",
     "dep:zeroize", "dep:clap", "dep:affinidi-crypto",
+    # `tasks::payload_schema` falls back to `trust_tasks_rs::schema_index`,
+    # which trust-tasks-rs 0.45 gates behind `validate`. The shipped
+    # binaries already get it through did-hosting-control; this makes a
+    # standalone build (the fuzz crate) compile too.
+    "trust-tasks-rs/validate",
 ]
 store-fjall = ["server-core", "dep:fjall"]
 store-redis = ["server-core", "dep:redis"]
