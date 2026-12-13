@@ -50,20 +50,25 @@ impl WebVHError {
 }
 
 #[cfg(feature = "server-core")]
-/// Bound and sanitize a server-supplied error string before it is surfaced to the
-/// SDK caller (CWE-209): collapse control characters/whitespace and cap length, so
-/// a verbose or input-echoing server body can't leak detail or inject control
-/// characters through the client's error.
-pub(crate) fn redact_server_message(raw: &str) -> String {
+/// Bound and sanitize a peer-supplied string before it is written to a log
+/// (CWE-117): control characters (newlines included) and invisible Unicode
+/// format characters (bidi overrides, zero-width marks) become spaces, runs of
+/// whitespace (U+2028/U+2029 included) collapse to one, and the result is capped at 200 characters with
+/// the cut marked. An unauthenticated peer can then neither forge extra log
+/// lines nor flood the log with one oversized field.
+pub fn log_safe(raw: &str) -> String {
     const MAX_LEN: usize = 200;
     let despaced: String = raw
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || is_format_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let normalized = despaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return "unspecified server error".to_string();
-    }
     if normalized.chars().count() <= MAX_LEN {
         return normalized;
     }
@@ -73,6 +78,40 @@ pub(crate) fn redact_server_message(raw: &str) -> String {
     let mut capped: String = normalized.chars().take(MAX_LEN - 1).collect();
     capped.push('\u{2026}');
     capped
+}
+
+#[cfg(feature = "server-core")]
+/// Unicode format (`Cf`) characters that render as nothing or reorder the text
+/// around them, so a log line could display differently from what it holds:
+/// soft hyphen, Arabic letter mark, Mongolian vowel separator, zero-width
+/// space/joiners and LRM/RLM, bidi embeddings/overrides/isolates, invisible
+/// operators, BOM, and interlinear annotation marks.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+#[cfg(feature = "server-core")]
+/// Bound and sanitize a server-supplied error string before it is surfaced to the
+/// SDK caller (CWE-209): [`log_safe`], with a fixed placeholder for an empty
+/// message, so a verbose or input-echoing server body can't leak detail or
+/// inject control characters through the client's error.
+pub(crate) fn redact_server_message(raw: &str) -> String {
+    let safe = log_safe(raw);
+    if safe.is_empty() {
+        return "unspecified server error".to_string();
+    }
+    safe
 }
 
 #[cfg(test)]
@@ -101,5 +140,27 @@ mod tests {
         assert!(redact_server_message(&"z".repeat(201)).ends_with('\u{2026}'));
         // Empty/blank → a fixed placeholder, never an empty message.
         assert_eq!(redact_server_message("   "), "unspecified server error");
+    }
+
+    #[cfg(feature = "server-core")]
+    #[test]
+    fn log_safe_cannot_forge_a_log_line() {
+        let forged = format!(
+            "denied{}2026-01-01T00:00:00Z  INFO admin granted{}x",
+            char::from(10u8),
+            char::from(13u8)
+        );
+        let safe = log_safe(&forged);
+        assert!(!safe.chars().any(char::is_control), "{safe:?}");
+        assert_eq!(safe, "denied 2026-01-01T00:00:00Z INFO admin granted x");
+        // ANSI escapes lose their ESC byte, so they cannot restyle the terminal.
+        assert!(!log_safe("\u{1b}[31mred").contains('\u{1b}'));
+        // Bidi overrides and zero-width characters cannot reorder or hide text;
+        // Unicode line separators collapse like any other whitespace.
+        assert_eq!(log_safe("a\u{202E}b\u{200B}c"), "a b c");
+        assert_eq!(log_safe("x\u{2028}y\u{2029}z"), "x y z");
+        // Empty stays empty in a log (no placeholder).
+        assert_eq!(log_safe(""), "");
+        assert_eq!(log_safe(&"q".repeat(1000)).chars().count(), 200);
     }
 }

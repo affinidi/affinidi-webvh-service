@@ -247,10 +247,13 @@ async fn settle_peer_error(
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("");
+    // `sender`, `code` and `message` are logged before any proof is checked
+    // (on HTTPS without a session the sender is the document's own `issuer`),
+    // so all three are sanitized: no forged log lines, no oversized fields.
     warn!(
-        sender,
-        %code,
-        %message,
+        sender = %did_hosting_common::log_safe(sender),
+        code = %did_hosting_common::log_safe(code),
+        message = %did_hosting_common::log_safe(message),
         "inbound trust-task error from a peer — terminal, not answered"
     );
     let retryable = doc
