@@ -210,8 +210,8 @@ fn refused(reply: &Value, to: &str) -> String {
 /// `logs_are_verified_before_they_are_mirrored` failed (intermittently) as
 /// `invalidLog` on a log that was valid. In the past, so a later entry (the
 /// deactivation, stamped now) is always later.
-fn genesis_time() -> chrono::DateTime<chrono::FixedOffset> {
-    chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").expect("a fixed instant")
+fn genesis_time() -> std::time::SystemTime {
+    affinidi_time::parse_rfc3339("2026-01-01T00:00:00Z").expect("a fixed instant")
 }
 
 async fn did_log(mnemonic: &str, entries: usize) -> (String, String) {

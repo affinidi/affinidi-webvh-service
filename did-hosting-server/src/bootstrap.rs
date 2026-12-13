@@ -753,8 +753,8 @@ pub(crate) mod test_logs {
     use did_hosting_common::did::{DidDocumentOptions, build_did_document};
     use std::sync::Arc;
 
-    fn at(hours_ago: i64) -> chrono::DateTime<chrono::FixedOffset> {
-        (chrono::Utc::now() - chrono::Duration::hours(hours_ago)).fixed_offset()
+    fn at(hours_ago: u64) -> std::time::SystemTime {
+        affinidi_time::now() - std::time::Duration::from_secs(hours_ago * 3600)
     }
 
     /// `versions` successive logs of one DID at `mnemonic` on `host`: the
@@ -773,7 +773,7 @@ pub(crate) mod test_logs {
         let mut logs = Vec::new();
         for i in 0..versions {
             state
-                .create_log_entry(Some(at(10 - i as i64)), &doc, &params, &signing)
+                .create_log_entry(Some(at(10 - i as u64)), &doc, &params, &signing)
                 .await
                 .expect("webvh log entry");
             let log = state

@@ -366,7 +366,7 @@ fn request_doc(type_uri: &str, issuer: Option<&str>, payload: Value) -> Value {
         "recipient": CONTROL,
         // Whole seconds, `Z`: the form the typed document re-serialises
         // to, so the signature over this JSON still covers it.
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": payload,
     });
     if let Some(issuer) = issuer {
@@ -1013,7 +1013,7 @@ fn unsigned_grant_doc(admin_did: &str, subject: &str) -> Value {
     );
     doc.issuer = Some(admin_did.into());
     doc.recipient = Some("did:webvh:test:control.example.com".into());
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     serde_json::to_value(&doc).expect("grant document serialises")
 }
 
@@ -1927,7 +1927,7 @@ async fn a_conformant_pong_marks_only_a_healthy_instance_active() {
     };
     let before = held().await;
     let id = infra::instance_id_for(edge);
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
 
     let mut unhealthy = infra::health_pong_body(&id, now, "1.0.0", 1).unwrap();
     unhealthy["ok"] = json!(false);

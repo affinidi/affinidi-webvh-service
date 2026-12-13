@@ -138,7 +138,7 @@ pub(crate) async fn do_health_ping(state: &AppState, ping: &Value) -> Option<Val
 
     match infra::health_pong_body(
         &own,
-        chrono::Utc::now(),
+        affinidi_time::now(),
         env!("CARGO_PKG_VERSION"),
         did_count,
     ) {

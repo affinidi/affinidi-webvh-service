@@ -94,7 +94,7 @@ did-hosting-common = { version = "0.13", path = "../did-hosting-common", feature
 # declarations (did-hosting-common/-server, webvh-witness) and to
 # the workspace `vta-sdk = "0.38"` — see the lockstep note in
 # did-hosting-common/Cargo.toml.
-vti-common = { version = "0.84", default-features = false }
+vti-common = { version = "0.85", default-features = false }
 async-trait = { workspace = true }
 # Local `.mmdb` GeoIP reader (`crate::geoip`) — never a third-party call.
 maxminddb = { workspace = true }
@@ -117,7 +117,7 @@ trust-tasks-rs = { workspace = true, features = ["validate"] }
 trust-tasks-https = { workspace = true }
 trust-tasks-didcomm = { workspace = true }
 trust-tasks-proof = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 # The document a self-registration is checked against: the one a did:webs's
 # key event log, or a did:webvh's log, implies (`crate::self_certify`).
 affinidi-did-common = { workspace = true }
@@ -192,8 +192,8 @@ affinidi-secrets-resolver = { workspace = true, features = ["ml-dsa"] }
 # their keys. Tests only: the service itself never holds KERI keys, and this
 # brings the KERI store (LMDB) into the test graph alone. The version is the
 # one `affinidi-did-webs` incepts with, so a test's AID is the created one's.
-affinidi-keri = "0.9"
-affinidi-keri-core = "0.9"
+affinidi-keri = "0.11"
+affinidi-keri-core = "0.11"
 # Creates those identifiers whole — inception and the designations naming
 # their DID, which 0.13 requires — as a real controller does (`create`).
 affinidi-did-webs = { workspace = true, features = ["create"] }
@@ -219,7 +219,7 @@ openssl = "0.10"
 #
 # 0.48.0 is the line built on affinidi-tdk 0.36 / trust-tasks-rs 0.36, the same
 # the root manifest now pins.
-affinidi-messaging-test-mediator = "0.61.0"
+affinidi-messaging-test-mediator = "0.62.0"
 # Self-dependency with `test-support` on, so this crate's own integration
 # tests compile the `test_support` module (and get `tempfile`) exactly as a
 # downstream consumer would via `features = ["test-support"]`.

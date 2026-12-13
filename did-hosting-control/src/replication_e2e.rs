@@ -311,7 +311,7 @@ async fn publish(control: &AppState, mnemonic: &str) -> DidRecord {
     let mut webvh = didwebvh_rs::DIDWebVHState::default();
     webvh
         .create_log_entry(
-            Some((chrono::Utc::now() - chrono::Duration::hours(1)).fixed_offset()),
+            Some(affinidi_time::now() - std::time::Duration::from_secs(3600)),
             &doc,
             &params,
             &signing,
@@ -535,7 +535,12 @@ async fn a_stale_purge_is_refused_and_settled() {
             entry.body.clone(),
         )
         .unwrap();
-        doc.issued_at = Some(chrono::Utc::now() - chrono::Duration::seconds(60));
+        doc.issued_at = Some(
+            affinidi_time::Rfc3339Timestamp::from_system_time_secs(
+                affinidi_time::now() - std::time::Duration::from_secs(60),
+            )
+            .unwrap(),
+        );
         let doc = did_hosting_common::server::trust_tasks::sign_document(&doc, &signer)
             .await
             .unwrap();

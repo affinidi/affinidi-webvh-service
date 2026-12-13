@@ -146,9 +146,9 @@ pub async fn trust_tasks_endpoint(
             // Refused as the task would be — a routed `unavailable` document
             // with its retry time — not as a bare REST 429.
             let reject = RejectReason::Unavailable {
-                retry_after: Some(
-                    chrono::Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-                ),
+                retry_after: Some(did_hosting_common::server::error::retry_at(
+                    retry_after_secs,
+                )),
             };
             return Ok(into_response(DispatchOutcome::Rejected(refusal(
                 &body, reject,
@@ -438,8 +438,7 @@ pub async fn dispatch_trust_task(
             let retry_after = (!status.is_success())
                 .then(|| value["payload"]["retryAfter"].as_str())
                 .flatten()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .map(|t| t.with_timezone(&chrono::Utc));
+                .and_then(|t| affinidi_time::parse_rfc3339(t).ok());
             let mut response = (
                 status,
                 [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -516,7 +515,7 @@ fn unrouted_error(reject: RejectReason) -> trust_tasks_rs::ErrorResponse {
         type_uri: error_type_uri(),
         issuer: None,
         recipient: None,
-        issued_at: Some(chrono::Utc::now()),
+        issued_at: Some(trust_tasks_rs::issued_at_now()),
         expires_at: None,
         payload,
         context: None,
@@ -559,7 +558,14 @@ fn into_response(outcome: DispatchOutcome) -> Response {
                 body,
             )
                 .into_response();
-            set_retry_after(&mut response, err_doc.payload.retry_after);
+            set_retry_after(
+                &mut response,
+                err_doc
+                    .payload
+                    .retry_after
+                    .as_ref()
+                    .map(|t| t.system_time()),
+            );
             response
         }
         DispatchOutcome::Suppressed => {
@@ -579,11 +585,13 @@ fn into_response(outcome: DispatchOutcome) -> Response {
 /// A refusal carrying `retryAfter` says what an HTTP client reads from
 /// `Retry-After`: give it both. Rounded up, since a hint rounded down invites
 /// a retry too soon.
-fn set_retry_after(response: &mut Response, at: Option<chrono::DateTime<chrono::Utc>>) {
+fn set_retry_after(response: &mut Response, at: Option<std::time::SystemTime>) {
     let Some(at) = at else {
         return;
     };
-    let millis = (at - chrono::Utc::now()).num_milliseconds().max(0) as u64;
+    let millis = at.duration_since(affinidi_time::now()).map_or(0, |wait| {
+        u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+    });
     response.headers_mut().insert(
         axum::http::header::RETRY_AFTER,
         axum::http::HeaderValue::from(millis.div_ceil(1000).max(1)),

@@ -83,7 +83,7 @@ fn doc(type_uri: &str, issuer: &str, payload: Value) -> Value {
         "type": format!("{TT}{type_uri}"),
         "issuer": issuer,
         "recipient": CONTROL,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": payload,
     })
 }
@@ -198,20 +198,17 @@ async fn mandate_credential_valid_for(
         json!({ "delegate": delegate }),
     );
     if let Some(secs) = valid_for {
-        let issued_at = chrono::DateTime::parse_from_rfc3339(mandate["issuedAt"].as_str().unwrap())
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let issued_at =
+            affinidi_time::parse_rfc3339(mandate["issuedAt"].as_str().unwrap()).unwrap();
+        let span = std::time::Duration::from_secs(secs.unsigned_abs());
         let (issued_at, expires_at) = if secs < 0 {
             // Issued in the past and already over.
-            (
-                issued_at + chrono::Duration::seconds(2 * secs),
-                issued_at + chrono::Duration::seconds(secs),
-            )
+            (issued_at - span - span, issued_at - span)
         } else {
-            (issued_at, issued_at + chrono::Duration::seconds(secs))
+            (issued_at, issued_at + span)
         };
-        mandate["issuedAt"] = json!(issued_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-        mandate["expiresAt"] = json!(expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        mandate["issuedAt"] = json!(affinidi_time::format_rfc3339_secs(issued_at).unwrap());
+        mandate["expiresAt"] = json!(affinidi_time::format_rfc3339_secs(expires_at).unwrap());
     }
     sign(mandate, signer, "assertionMethod").await
 }
@@ -291,8 +288,7 @@ async fn a_mandate_session_ends_with_its_mandate() {
     let mandate =
         mandate_credential_valid_for(&principal.did, &delegate.did, &principal, Some(3600)).await;
     let mandate_expires_at =
-        chrono::DateTime::parse_from_rfc3339(mandate["expiresAt"].as_str().expect("expiresAt"))
-            .unwrap();
+        affinidi_time::parse_rfc3339(mandate["expiresAt"].as_str().expect("expiresAt")).unwrap();
     let d = proxied_authenticate(
         &delegate,
         &principal.did,
@@ -305,7 +301,7 @@ async fn a_mandate_session_ends_with_its_mandate() {
 
     let (status, body) = post(&h, &d).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let absolute = chrono::DateTime::parse_from_rfc3339(
+    let absolute = affinidi_time::parse_rfc3339(
         body["payload"]["session"]["absoluteExpiresAt"]
             .as_str()
             .expect("absoluteExpiresAt"),
@@ -313,7 +309,7 @@ async fn a_mandate_session_ends_with_its_mandate() {
     .unwrap();
     assert!(
         absolute <= mandate_expires_at,
-        "the session outlives its mandate: {absolute} > {mandate_expires_at}"
+        "the session outlives its mandate: {absolute:?} > {mandate_expires_at:?}"
     );
     let refresh_expires_in = body["payload"]["tokens"]["refreshExpiresIn"]
         .as_u64()
@@ -336,8 +332,7 @@ async fn a_mandate_session_access_token_ends_with_its_mandate() {
     let mandate =
         mandate_credential_valid_for(&principal.did, &delegate.did, &principal, Some(60)).await;
     let mandate_expires_at =
-        chrono::DateTime::parse_from_rfc3339(mandate["expiresAt"].as_str().expect("expiresAt"))
-            .unwrap();
+        affinidi_time::parse_rfc3339(mandate["expiresAt"].as_str().expect("expiresAt")).unwrap();
     let d = proxied_authenticate(
         &delegate,
         &principal.did,
@@ -357,7 +352,7 @@ async fn a_mandate_session_access_token_ends_with_its_mandate() {
         expires_in <= 60,
         "the access token outlives the mandate: {expires_in}s"
     );
-    let session_expires = chrono::DateTime::parse_from_rfc3339(
+    let session_expires = affinidi_time::parse_rfc3339(
         body["payload"]["session"]["expiresAt"]
             .as_str()
             .expect("expiresAt"),
@@ -373,7 +368,7 @@ async fn a_mandate_session_access_token_ends_with_its_mandate() {
     .expect("session row");
     assert_eq!(
         row.not_after,
-        Some(u64::try_from(mandate_expires_at.timestamp()).unwrap())
+        Some(affinidi_time::unix_seconds(mandate_expires_at) as u64)
     );
 }
 
@@ -428,8 +423,10 @@ async fn a_mandate_signed_for_authentication_is_refused() {
         json!({ "delegate": delegate.did }),
     );
     mandate["expiresAt"] = json!(
-        (chrono::Utc::now() + chrono::Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        affinidi_time::format_rfc3339_secs(
+            affinidi_time::now() + std::time::Duration::from_secs(3600)
+        )
+        .unwrap()
     );
     let mandate = sign(mandate, &principal, "authentication").await;
     let d = proxied_authenticate(
@@ -811,7 +808,7 @@ async fn refresh_past_the_absolute_lifetime_is_refused() {
     // Move the ceiling into the past — the clock has reached it — without
     // waiting out the real 30-day default. The row's shape is
     // `AuthProxyMeta`'s (no `actor`: this test does not read it back).
-    let past = chrono::Utc::now().timestamp() as u64 - 1;
+    let past = affinidi_time::unix_seconds(affinidi_time::now()) as u64 - 1;
     h.state
         .sessions_ks
         .insert(
@@ -850,17 +847,19 @@ async fn refresh_with_its_deadline_at_the_ceiling_succeeds_capped() {
 
     let (refresh_token, body, session_id) =
         proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
-    let absolute_expires_at = chrono::DateTime::parse_from_rfc3339(
+    let absolute_expires_at = affinidi_time::parse_rfc3339(
         body["payload"]["session"]["absoluteExpiresAt"]
             .as_str()
             .expect("absoluteExpiresAt"),
     )
     .expect("valid rfc3339")
-    .timestamp() as u64;
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_secs();
 
     // A ceiling closer than an access-token lifetime, with the refresh
     // deadline exactly on it.
-    let ceiling = chrono::Utc::now().timestamp() as u64 + 60;
+    let ceiling = affinidi_time::unix_seconds(affinidi_time::now()) as u64 + 60;
     assert!(ceiling < absolute_expires_at);
     h.state
         .sessions_ks
@@ -1137,13 +1136,15 @@ async fn legacy_siop_proxied_login_is_unchanged() {
     assert_eq!(session["sessionKey"], session_key.did);
     assert_eq!(session["amr"], json!(["did"]));
     assert_eq!(session["acr"], "aal1");
-    let absolute = chrono::DateTime::parse_from_rfc3339(
+    let absolute = affinidi_time::parse_rfc3339(
         session["absoluteExpiresAt"]
             .as_str()
             .expect("absoluteExpiresAt"),
     )
     .unwrap()
-    .timestamp() as u64;
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_secs();
     let lifetime = absolute.saturating_sub(before);
     assert!(
         lifetime.abs_diff(auth.absolute_session_lifetime) <= 5,

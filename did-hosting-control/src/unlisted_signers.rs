@@ -226,7 +226,8 @@ impl UnlistedSigners {
     where
         P: Serialize + Send + Sync,
     {
-        precheck_sender_bound(doc, None, Some(sender), my_vid, chrono::Utc::now()).map_err(Err)?;
+        precheck_sender_bound(doc, None, Some(sender), my_vid, affinidi_time::now())
+            .map_err(Err)?;
         let resolves = doc
             .proof
             .as_ref()
@@ -294,6 +295,8 @@ impl UnlistedSigners {
 
 fn unavailable_for(secs: i64) -> RejectReason {
     RejectReason::Unavailable {
-        retry_after: Some(chrono::Utc::now() + chrono::Duration::seconds(secs)),
+        retry_after: Some(did_hosting_common::server::error::retry_at(
+            u64::try_from(secs).unwrap_or(0),
+        )),
     }
 }

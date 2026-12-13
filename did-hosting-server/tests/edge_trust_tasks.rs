@@ -149,11 +149,13 @@ async fn document(
     type_uri: &str,
     from: &(String, Secret),
     payload: Value,
-    age: chrono::Duration,
+    age: std::time::Duration,
     sign: bool,
 ) -> Value {
     let mut doc = build_request(type_uri, &from.0, &edge().0, payload).unwrap();
-    doc.issued_at = Some(chrono::Utc::now() - age);
+    doc.issued_at = Some(
+        affinidi_time::Rfc3339Timestamp::from_system_time_secs(affinidi_time::now() - age).unwrap(),
+    );
     let doc = if sign {
         did_hosting_common::server::trust_tasks::sign_document(&doc, &from.1)
             .await
@@ -165,7 +167,7 @@ async fn document(
 }
 
 async fn signed(type_uri: &str, from: &(String, Secret), payload: Value) -> Value {
-    document(type_uri, from, payload, chrono::Duration::zero(), true).await
+    document(type_uri, from, payload, std::time::Duration::ZERO, true).await
 }
 
 /// Deliver `doc` to the edge over `via`, reported as coming from `sender`,
@@ -303,7 +305,7 @@ async fn valid_did_log(mnemonic: &str) -> (String, String) {
     let mut state = didwebvh_rs::DIDWebVHState::default();
     state
         .create_log_entry(
-            Some((chrono::Utc::now() - chrono::Duration::hours(1)).fixed_offset()),
+            Some(affinidi_time::now() - std::time::Duration::from_secs(3600)),
             &doc,
             &params,
             &signing,
@@ -474,12 +476,10 @@ async fn every_directive_is_served_on_every_transport() {
             .await
             .unwrap()
             .expect("a purge is scheduled");
-        let purge_at: chrono::DateTime<chrono::Utc> =
-            body["purgeAt"].as_str().unwrap().parse().unwrap();
-        assert_eq!(
-            purge_at.timestamp() as u64,
-            scheduled.scheduled_at + scheduled.grace_seconds
-        );
+        let purge_at =
+            did_hosting_common::server::time::parse_epoch_secs(body["purgeAt"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(purge_at, scheduled.scheduled_at + scheduled.grace_seconds);
 
         // replica/domain/purge: nothing is assigned any more, so it runs.
         let reply = deliver(
@@ -638,11 +638,9 @@ async fn an_upserted_disable_schedules_the_purge_and_an_enable_cancels_it() {
             .unwrap();
         assert_eq!(purge.is_some(), scheduled, "{status}");
         if let Some(purge) = purge {
-            let purge_at: chrono::DateTime<chrono::Utc> = "2026-10-04T09:00:00Z".parse().unwrap();
-            assert_eq!(
-                purge.scheduled_at + purge.grace_seconds,
-                purge_at.timestamp() as u64
-            );
+            let purge_at =
+                did_hosting_common::server::time::parse_epoch_secs("2026-10-04T09:00:00Z").unwrap();
+            assert_eq!(purge.scheduled_at + purge.grace_seconds, purge_at);
         }
     }
 }
@@ -697,7 +695,7 @@ async fn a_purge_issued_before_the_current_assignment_is_refused() {
             MSG_REPLICA_DOMAIN_PURGE,
             &cp,
             json!({ "domain": "server.example.com" }),
-            chrono::Duration::seconds(60),
+            std::time::Duration::from_secs(60),
             true,
         )
         .await;
@@ -813,7 +811,7 @@ async fn unsigned_and_foreign_signed_directives_are_refused() {
                 type_uri,
                 &cp,
                 payload.clone(),
-                chrono::Duration::zero(),
+                std::time::Duration::ZERO,
                 false,
             )
             .await;
@@ -1052,7 +1050,7 @@ async fn misaddressed_stale_and_replayed_directives_are_not_answered() {
             payload.clone(),
         )
         .unwrap();
-        misaddressed.issued_at = Some(chrono::Utc::now());
+        misaddressed.issued_at = Some(trust_tasks_rs::issued_at_now());
         let misaddressed =
             did_hosting_common::server::trust_tasks::sign_document(&misaddressed, &cp.1)
                 .await
@@ -1073,7 +1071,7 @@ async fn misaddressed_stale_and_replayed_directives_are_not_answered() {
             MSG_REPLICA_DOMAIN_ASSIGN,
             &cp,
             payload.clone(),
-            chrono::Duration::days(1),
+            std::time::Duration::from_secs(86_400),
             true,
         )
         .await;
@@ -1485,7 +1483,7 @@ async fn named_did_logs(seed: u8, mnemonic: &str, versions: &[&[&str]]) -> (Stri
     let mut state = didwebvh_rs::DIDWebVHState::default();
     state
         .create_log_entry(
-            Some((chrono::Utc::now() - chrono::Duration::hours(1)).fixed_offset()),
+            Some(affinidi_time::now() - std::time::Duration::from_secs(3600)),
             &with_names(&base, versions[0]),
             &params,
             &signing,

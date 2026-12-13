@@ -180,7 +180,7 @@ pub(super) async fn build_test_did_log_and_extension(
     };
     // Explicit, one-second-apart `versionTime`s: the chain requires them to
     // increase, and two entries stamped "now" can land in the same second.
-    let base_time = (chrono::Utc::now() - chrono::Duration::seconds(10)).fixed_offset();
+    let base_time = affinidi_time::now() - std::time::Duration::from_secs(10);
     let to_jsonl = |state: &didwebvh_rs::DIDWebVHState| {
         state
             .log_entries()
@@ -199,7 +199,7 @@ pub(super) async fn build_test_did_log_and_extension(
     let v1_doc = state.log_entries().last().unwrap().get_state().clone();
     state
         .create_log_entry(
-            Some(base_time + chrono::Duration::seconds(1)),
+            Some(base_time + std::time::Duration::from_secs(1)),
             &v1_doc,
             &Parameters::default(),
             &signing,

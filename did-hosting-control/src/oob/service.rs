@@ -593,7 +593,8 @@ impl OobService {
         let approve = p.decision == GrantDecision::Approve;
         // `sessionEndsAt` is an RFC 3339 instant; the state machine keeps
         // epoch seconds. One before the epoch can never be in the future.
-        let not_after = u64::try_from(p.session_ends_at.timestamp()).unwrap_or(0);
+        let not_after =
+            did_hosting_common::server::time::epoch_secs(p.session_ends_at.system_time());
         // 3. and 4. The bindings.
         let mismatch = || OobError::new(OobErrorCode::ContextMismatch, "context mismatch");
         if p.request_id.as_str() != rec.request_id
@@ -844,7 +845,11 @@ impl OobService {
             return Err(OobError::not_authorized());
         }
         let now = env.now() as i64;
-        let Some(issued_at) = doc.issued_at.map(|t| t.timestamp()) else {
+        let Some(issued_at) = doc
+            .issued_at
+            .as_ref()
+            .map(|t| affinidi_time::unix_seconds(t.system_time()))
+        else {
             return Err(OobError::malformed("missing issuedAt"));
         };
         if issued_at > now + CLOCK_SKEW_SECS as i64
@@ -852,8 +857,8 @@ impl OobService {
         {
             return Err(OobError::not_authorized());
         }
-        if let Some(exp) = doc.expires_at
-            && exp.timestamp() <= now
+        if let Some(exp) = &doc.expires_at
+            && affinidi_time::unix_seconds(exp.system_time()) <= now
         {
             return Err(OobError::not_authorized());
         }
@@ -1082,9 +1087,7 @@ fn two_digits() -> String {
 
 /// RFC 3339 UTC at whole seconds.
 pub fn rfc3339(epoch: u64) -> String {
-    chrono::DateTime::from_timestamp(epoch as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    did_hosting_common::server::time::rfc3339_at(epoch)
 }
 
 /// The redeem response's `displayName` (required, 1 to 128 characters): the

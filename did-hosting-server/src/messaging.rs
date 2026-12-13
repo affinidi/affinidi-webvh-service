@@ -175,7 +175,12 @@ impl Refusal {
             trust_tasks_rs::RejectReason::Unavailable {
                 retry_after: Some(at),
             } => {
-                let millis = (*at - chrono::Utc::now()).num_milliseconds().max(0) as u64;
+                let millis = at
+                    .system_time()
+                    .duration_since(affinidi_time::now())
+                    .map_or(0, |wait| {
+                        u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+                    });
                 millis.div_ceil(1000).max(1)
             }
             _ => DEFERRED_RETRY_AFTER_SECS,
@@ -270,7 +275,11 @@ where
         );
         return Err(Refusal::NotAuthorized { issuer: did });
     }
-    if let Err(e) = state.replay_cache.check(&did, &doc.id, doc.issued_at) {
+    if let Err(e) = state.replay_cache.check(
+        &did,
+        &doc.id,
+        doc.issued_at.as_ref().map(|t| t.system_time()),
+    ) {
         use did_hosting_common::server::replay::ReplayError;
         match e {
             ReplayError::Duplicate => {
@@ -288,7 +297,8 @@ where
     }
     let issued_at = doc
         .issued_at
-        .map(|t| t.timestamp().max(0) as u64)
+        .as_ref()
+        .map(|t| did_hosting_common::server::time::epoch_secs(t.system_time()))
         .unwrap_or_default();
     Ok(VerifiedControlPlane { did, issued_at })
 }
@@ -1008,8 +1018,8 @@ fn canonical_domain(name: &str, what: &str) -> Result<String, OpError> {
     Ok(canonical)
 }
 
-fn rfc3339(secs: u64) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0).unwrap_or_default()
+fn rfc3339(secs: u64) -> affinidi_time::Rfc3339Timestamp {
+    did_hosting_common::server::time::timestamp_at(secs)
 }
 
 /// `replica/domain/assign/0.1`: record the assignment on this server's own
@@ -1310,7 +1320,7 @@ async fn do_server_metrics(state: &AppState, body: &Value) -> Result<(String, Va
         reply::<metrics::Response>(
             json!({
                 "snapshot": {
-                    "takenAt": chrono::Utc::now(),
+                    "takenAt": did_hosting_common::server::time::now_timestamp(),
                     "counters": counters,
                     "gauges": gauges,
                     "histograms": [],

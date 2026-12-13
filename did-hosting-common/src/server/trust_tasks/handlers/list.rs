@@ -428,7 +428,7 @@ mod tests {
         let mut doc = TrustTask::for_payload(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
         doc.issuer = Some(issuer_did.into());
         doc.recipient = Some(SERVICE_DID.into());
-        doc.issued_at = Some(chrono::Utc::now());
+        doc.issued_at = Some(trust_tasks_rs::issued_at_now());
         doc
     }
 

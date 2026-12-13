@@ -17,9 +17,7 @@ use serde_json::{Value, json};
 use super::{DomainEntry, DomainStatus, DomainUrlScheme};
 use crate::server::trust_tasks::ext::WEBVH_EXT_KEY;
 
-fn at(secs: u64) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0).unwrap_or_default()
-}
+use crate::server::time::timestamp_at as at;
 
 fn secs(value: &Value, member: &str) -> Result<Option<u64>, String> {
     match value.get(member) {
@@ -28,9 +26,9 @@ fn secs(value: &Value, member: &str) -> Result<Option<u64>, String> {
             let text = v
                 .as_str()
                 .ok_or_else(|| format!("`{member}` is not a date-time"))?;
-            let t = chrono::DateTime::parse_from_rfc3339(text)
-                .map_err(|e| format!("`{member}` is not a date-time: {e}"))?;
-            Ok(Some(t.timestamp().max(0) as u64))
+            crate::server::time::parse_epoch_secs(text)
+                .map(Some)
+                .map_err(|e| format!("`{member}` is not a date-time: {e}"))
         }
     }
 }

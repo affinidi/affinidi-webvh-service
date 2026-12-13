@@ -131,7 +131,7 @@ async fn a_strangers_sign_in_is_recorded_apart_from_members() {
 #[tokio::test]
 async fn a_full_sign_in_cache_does_not_refuse_members() {
     let (state, _dir) = state().await;
-    let now = Some(chrono::Utc::now());
+    let now = Some(affinidi_time::now());
     let max = crate::unlisted_signers::SIGN_IN_MAX_ENTRIES;
     for i in 0..2 * max {
         let _ = state.unlisted_signers.sign_in.check(
@@ -167,7 +167,7 @@ async fn a_record_in_another_cache_is_a_replay() {
     state
         .unlisted_signers
         .sign_in
-        .check(&admin.did, id, Some(chrono::Utc::now()))
+        .check(&admin.did, id, Some(affinidi_time::now()))
         .unwrap();
     assert_eq!(
         code(&send(&state, Via::Tsp, &admin, doc).await),
@@ -356,8 +356,10 @@ async fn proxied(
         json!({ "delegate": named_delegate }),
     );
     mandate["expiresAt"] = json!(
-        (chrono::Utc::now() + chrono::Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        affinidi_time::format_rfc3339_secs(
+            affinidi_time::now() + std::time::Duration::from_secs(3600)
+        )
+        .unwrap()
     );
     let mandate = signed_as_assertion(mandate, mandate_signer).await;
     signed(

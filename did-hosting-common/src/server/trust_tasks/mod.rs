@@ -73,7 +73,7 @@ pub use transport::{TSP_BINDING_URI, TspTransportHandler};
 pub use verifier::{TransportBoundVerifier, VerifyFailure, VerifyFailureKind, build_verifier};
 
 use crate::tasks::acl::{change_role, grant, list, revoke, show};
-use chrono::Utc;
+
 use serde::Serialize;
 use trust_tasks_rs::{
     ConsumeChecks, ConsumeOutcome, Dispatcher, ErrorResponse, NoValidator, Payload, PayloadPolicy,
@@ -311,7 +311,7 @@ where
     F: FnOnce(TrustTask<P>, ResolvedParties) -> Fut,
     Fut: std::future::Future<Output = Result<TrustTask<R>, ErrorResponse>>,
 {
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let new_id = || format!("urn:uuid:{}", Uuid::new_v4());
 
     // SPEC.md §7.2 item 2, decided here rather than at each of the ~28 call
@@ -670,7 +670,7 @@ mod tests {
             "type": grant::v0_2::Payload::TYPE_URI,
             "issuer": ADMIN_DID,
             "recipient": SERVICE_DID,
-            "issuedAt": chrono::Utc::now().to_rfc3339(),
+            "issuedAt": affinidi_time::format_rfc3339(affinidi_time::now()).unwrap(),
             "payload": {
                 "entry": {
                     "subject": "did:web:carol.example",
@@ -684,7 +684,7 @@ mod tests {
                 "type": "DataIntegrityProof",
                 "cryptosuite": "eddsa-jcs-2022",
                 "verificationMethod": format!("{ADMIN_DID}#key-1"),
-                "created": chrono::Utc::now().to_rfc3339(),
+                "created": affinidi_time::format_rfc3339(affinidi_time::now()).unwrap(),
                 "proofPurpose": "assertionMethod",
                 "proofValue": "z-stub"
             }
@@ -780,7 +780,7 @@ mod tests {
                     "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
                     "type": grant::v0_2::Payload::TYPE_URI,
                     "recipient": SERVICE_DID,
-                    "issuedAt": chrono::Utc::now().to_rfc3339(),
+                    "issuedAt": affinidi_time::format_rfc3339(affinidi_time::now()).unwrap(),
                     "payload": {
                         "entry": {
                             "subject": subject,

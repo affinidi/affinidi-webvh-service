@@ -832,7 +832,7 @@ fn create_like(path: &Path, like: &std::fs::Metadata) -> std::io::Result<std::fs
 
 /// Today, UTC, `YYYY-MM-DD`.
 pub fn today() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    crate::server::time::today()
 }
 
 /// What [`migrate_file`] did, for the caller to print or log.

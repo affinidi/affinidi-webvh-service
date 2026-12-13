@@ -22,9 +22,13 @@ ignore = [
   { id = "RUSTSEC-2025-0012", reason = "`backoff` unmaintained — transitive only (no direct dependency)." },
   { id = "RUSTSEC-2026-0441", reason = "`pin-utils` unmaintained — transitive only, via aws-smithy-{http,runtime,types}; no safe upgrade exists. Revisit when the AWS SDK moves to `pin-project-lite` / `std::pin::pin!`." },
   # Status-only "unmaintained" advisory (2026-11-17), no fixed release and no
-  # reported vulnerability. chrono is used directly here and through the
-  # affinidi-tdk stack, so it cannot leave the graph from this repo alone.
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Used directly and through the affinidi-tdk stack. Remove when this workspace and affinidi-tdk-rs have migrated to `jiff` or `time`." },
+  # reported vulnerability. This workspace no longer depends on chrono, and no
+  # chrono type crosses its API; the affinidi-tdk 0.55 generation is
+  # chrono-free too. It is ONLY still in the graph transitively, through
+  # vta-sdk 0.109 / vti-common 0.85 (and affinidi-vc 0.3, which vta-sdk pulls):
+  # `cargo tree -i chrono -e normal` names nothing else. Remove this ignore
+  # when the VTI crates drop it (affinidi-tdk-rs#1176).
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Not a dependency of this workspace; only transitive, via vta-sdk / vti-common (and the affinidi-vc they pull). Remove when those drop chrono." },
 ]
 # Removed with the affinidi-tdk 0.49 / jsonwebtoken 12 move (#486), whose
 # crates are no longer in the lock: RUSTSEC-2023-0071 (rsa) and

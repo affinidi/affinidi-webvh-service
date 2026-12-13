@@ -184,8 +184,13 @@ pub(super) async fn route_trust_task_doc(
         Ok(replay_cache) => replay_cache,
         Err(refused) => return Ok(refused),
     };
-    let recorded =
-        replay_cache.map(|_| (verified.principal.clone(), doc.id.clone(), doc.issued_at));
+    let recorded = replay_cache.map(|_| {
+        (
+            verified.principal.clone(),
+            doc.id.clone(),
+            doc.issued_at.as_ref().map(|t| t.system_time()),
+        )
+    });
 
     let (reply, wrote) = did_hosting_common::server::store::track_writes(Box::pin(
         gate.route(bearer, transport, signed, &verified, doc),
@@ -707,7 +712,13 @@ impl Gate<'_, '_> {
             .all(&state.replay_cache)
             .into_iter()
             .filter(|other| !std::ptr::eq(*other, cache))
-            .any(|other| other.contains(principal, &doc.id, doc.issued_at));
+            .any(|other| {
+                other.contains(
+                    principal,
+                    &doc.id,
+                    doc.issued_at.as_ref().map(|t| t.system_time()),
+                )
+            });
         let refusal = if replayed {
             Some(did_hosting_common::server::replay::ReplayError::Duplicate.reject_reason())
         } else if std::ptr::eq(cache, &state.unlisted_signers.sign_in)
@@ -722,7 +733,11 @@ impl Gate<'_, '_> {
             Some(reason)
         } else {
             cache
-                .check(principal, &doc.id, doc.issued_at)
+                .check(
+                    principal,
+                    &doc.id,
+                    doc.issued_at.as_ref().map(|t| t.system_time()),
+                )
                 .err()
                 .map(|e| e.reject_reason())
         };

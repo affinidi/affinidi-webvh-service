@@ -137,7 +137,7 @@ pub(crate) fn request(type_uri: &str, issuer: &str, payload: Value) -> Value {
         "recipient": CONTROL,
         // Whole seconds, `Z`: the form the typed document re-serialises to, so
         // the signature over this JSON still covers it.
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": payload,
     })
 }

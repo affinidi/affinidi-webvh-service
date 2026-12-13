@@ -294,7 +294,7 @@ async fn proxied_authenticate_body(
         "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
         "issuer": delegate.did,
         "recipient": RP_DID,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": payload,
     });
     sign_envelope(doc, delegate).await

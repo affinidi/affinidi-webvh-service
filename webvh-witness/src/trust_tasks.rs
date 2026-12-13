@@ -217,8 +217,15 @@ pub async fn dispatch_inbound_document(
         return seal(state, my_did, &principal, error_value(refusal)).await;
     }
 
-    let (doc_id, issued_at) = (doc.id.clone(), doc.issued_at);
-    match state.replay_cache.check(&principal, &doc.id, doc.issued_at) {
+    let (doc_id, issued_at) = (
+        doc.id.clone(),
+        doc.issued_at.as_ref().map(|t| t.system_time()),
+    );
+    match state.replay_cache.check(
+        &principal,
+        &doc.id,
+        doc.issued_at.as_ref().map(|t| t.system_time()),
+    ) {
         Ok(()) => {}
         Err(ReplayError::Duplicate) => {
             warn!(issuer = %principal, doc_id = %doc.id, "trust task not answered: replay");
@@ -322,7 +329,7 @@ async fn seal(
     };
     reply.issuer = Some(my_did.to_string());
     reply.recipient = Some(requester.to_string());
-    reply.issued_at = Some(chrono::Utc::now());
+    reply.issued_at = Some(trust_tasks_rs::issued_at_now());
     reply.proof = None;
     match sign_document(&reply, &secret).await {
         Ok(signed) => serde_json::to_value(&signed).ok(),
@@ -380,9 +387,7 @@ fn store_failure(e: AppError) -> ErrorPayload {
 }
 
 fn rfc3339(secs: u64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    did_hosting_common::server::time::rfc3339_at(secs)
 }
 
 /// A witness identity as `webvh/_shared/0.1/witness-key` describes it: no key

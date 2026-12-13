@@ -152,14 +152,12 @@ pub struct AuthenticateResponse {
 }
 
 /// Convert a Unix-epoch second timestamp to the RFC 3339 / ISO-8601
-/// string the canonical wire format uses. Feature-gated on
-/// `server-core` because chrono is server-only in this crate.
+/// string the canonical wire format uses: whole seconds, UTC `Z`
+/// (`2026-01-01T00:00:00Z`). Feature-gated on `server-core` because
+/// `affinidi-time` is server-only in this crate.
 #[cfg(feature = "server-core")]
 pub fn epoch_to_rfc3339(epoch_secs: u64) -> String {
-    let secs = i64::try_from(epoch_secs).unwrap_or(0);
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+    crate::server::time::rfc3339_at(epoch_secs)
 }
 
 // ---------------------------------------------------------------------------

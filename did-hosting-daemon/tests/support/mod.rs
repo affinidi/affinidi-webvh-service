@@ -175,7 +175,7 @@ pub async fn build_did_log(
     let mut state = didwebvh_rs::DIDWebVHState::default();
     state
         .create_log_entry(
-            Some((chrono::Utc::now() - chrono::Duration::hours(1)).fixed_offset()),
+            Some(affinidi_time::now() - std::time::Duration::from_secs(3600)),
             &doc,
             &params,
             &signing_key,

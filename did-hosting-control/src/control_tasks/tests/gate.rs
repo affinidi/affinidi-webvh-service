@@ -503,7 +503,7 @@ async fn bound_key_rows_do_not_touch_the_shared_replay_cache() {
     assert!(
         state
             .replay_cache
-            .check(&starter.did, &id, Some(chrono::Utc::now()))
+            .check(&starter.did, &id, Some(affinidi_time::now()))
             .is_ok()
     );
 }

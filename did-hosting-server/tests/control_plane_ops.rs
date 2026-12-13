@@ -137,8 +137,8 @@ async fn new_log(mnemonic: &str) -> (didwebvh_rs::DIDWebVHState, Secret) {
 /// Each version's `versionTime` must be strictly later than the last, at
 /// second resolution — so tests date their entries explicitly rather than
 /// racing the clock.
-fn hours_ago(hours: i64) -> chrono::DateTime<chrono::FixedOffset> {
-    (chrono::Utc::now() - chrono::Duration::hours(hours)).fixed_offset()
+fn hours_ago(hours: u64) -> std::time::SystemTime {
+    affinidi_time::now() - std::time::Duration::from_secs(hours * 3600)
 }
 
 fn params(signing: &Secret) -> didwebvh_rs::parameters::Parameters {
@@ -151,7 +151,7 @@ fn params(signing: &Secret) -> didwebvh_rs::parameters::Parameters {
 }
 
 /// Append a new version of the current document, dated `hours` ago.
-async fn append(state: &mut didwebvh_rs::DIDWebVHState, signing: &Secret, hours: i64) {
+async fn append(state: &mut didwebvh_rs::DIDWebVHState, signing: &Secret, hours: u64) {
     // The resolved document (SCID filled in), not the genesis template.
     let last = jsonl(state).lines().last().unwrap().to_string();
     let current: Value = serde_json::from_str::<Value>(&last).unwrap()["state"].clone();

@@ -933,7 +933,7 @@ pub(crate) async fn redeem_finish(
         "credentialId": cred_id,
         "subject": ceremony.subject,
         "purpose": ceremony.purpose.as_str(),
-        "registeredAt": chrono::Utc::now(),
+        "registeredAt": did_hosting_common::server::time::now_timestamp(),
     });
     if let Some(label) = label {
         body["deviceLabel"] = json!(label);
@@ -1139,7 +1139,7 @@ pub(crate) async fn finish(
     let mut body = json!({
         "credentialId": cred_id,
         "subject": ceremony.subject,
-        "registeredAt": chrono::Utc::now(),
+        "registeredAt": did_hosting_common::server::time::now_timestamp(),
     });
     if let Some(label) = label {
         body["deviceLabel"] = json!(label);
@@ -1252,7 +1252,7 @@ pub(crate) async fn invite_update(
         }
         match (p.expires_at, p.extend_by) {
             (Some(t), _) => {
-                let t = t.timestamp().max(0) as u64;
+                let t = did_hosting_common::server::time::epoch_secs(t.system_time());
                 if t <= now || t > max {
                     return Err(TaskError::Standard(
                         StandardCode::MalformedRequest,
@@ -1296,7 +1296,7 @@ pub(crate) async fn invite_revoke(
         ));
     }
     typed(
-        json!({ "inviteId": p.invite_id.as_str(), "revokedAt": chrono::Utc::now() }),
+        json!({ "inviteId": p.invite_id.as_str(), "revokedAt": did_hosting_common::server::time::now_timestamp() }),
         "invite revoke response",
     )
 }

@@ -307,8 +307,10 @@ async fn invites_are_managed_by_invite_id_and_never_disclose_a_token() {
         "admin"
     );
 
-    let later = (chrono::Utc::now() + chrono::Duration::hours(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let later = affinidi_time::format_rfc3339_secs(
+        affinidi_time::now() + std::time::Duration::from_secs(2 * 3600),
+    )
+    .unwrap();
     // A role change may ride alongside an expiry change — the spec's `oneOf`
     // only pits `expiresAt` against `extendBy`, not either against `role`.
     let reply = call(

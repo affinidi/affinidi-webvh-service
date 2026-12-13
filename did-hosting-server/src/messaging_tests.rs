@@ -15,9 +15,10 @@ fn a_deferral_says_how_long_to_wait() {
             .expect("a deferral")
             .retry_after_secs
     };
-    let in_45 = chrono::Utc::now() + chrono::Duration::milliseconds(44_500);
+    let stamp = |t| affinidi_time::Rfc3339Timestamp::from_system_time(t).unwrap();
+    let in_45 = stamp(affinidi_time::now() + std::time::Duration::from_millis(44_500));
     assert_eq!(deferred(Some(in_45)), 45, "rounded up");
-    let past = chrono::Utc::now() - chrono::Duration::seconds(10);
+    let past = stamp(affinidi_time::now() - std::time::Duration::from_secs(10));
     assert_eq!(deferred(Some(past)), 1, "never under a second");
     assert_eq!(deferred(None), DEFERRED_RETRY_AFTER_SECS);
 

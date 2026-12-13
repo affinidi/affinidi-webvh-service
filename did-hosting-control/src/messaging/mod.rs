@@ -55,11 +55,7 @@ pub(crate) fn spec_did_record_json(
     record: &did_hosting_common::did_ops::DidRecord,
     did_url: &str,
 ) -> Value {
-    let rfc3339 = |secs: u64| {
-        chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
-            .unwrap_or_default()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    };
+    let rfc3339 = did_hosting_common::server::time::rfc3339_at;
     let mut rec = serde_json::Map::new();
     rec.insert("mnemonic".into(), json!(record.mnemonic));
     rec.insert("owner".into(), json!(record.owner));

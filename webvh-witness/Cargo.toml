@@ -61,7 +61,7 @@ trust-tasks-didcomm = { workspace = true }
 trust-tasks-https = { workspace = true }
 didwebvh-rs = { workspace = true }
 axum = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 clap = { workspace = true }
 dialoguer = { workspace = true }
 multibase = { workspace = true }

@@ -253,7 +253,7 @@ async fn did_management_check_name_bridges_over_tsp() {
         "type": "https://trusttasks.org/spec/did-management/did/check-name/0.1",
         "issuer": sender,
         "recipient": SERVICE_DID,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         // A read-only availability probe: params ride in `payload`.
         "payload": { "path": "alice", "reserve": false }
     });
@@ -309,7 +309,7 @@ async fn unsigned_did_management_over_tsp_is_refused() {
         "type": "https://trusttasks.org/spec/did-management/did/check-name/0.1",
         "issuer": SENDER_DID,
         "recipient": SERVICE_DID,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": { "path": "alice", "reserve": true }
     });
     let out = run_tsp_trust_task(&state, SENDER_DID, &serde_json::to_vec(&body).unwrap())
@@ -353,7 +353,7 @@ async fn challenge_over_tsp_is_capped_and_frees_on_expiry() {
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": "https://trusttasks.org/spec/auth/challenge/0.1",
             "recipient": SERVICE_DID,
-            "issuedAt": chrono::Utc::now().to_rfc3339(),
+            "issuedAt": affinidi_time::format_rfc3339(affinidi_time::now()).unwrap(),
             "payload": { "purpose": format!("login-{i}") }
         }))
         .unwrap()
@@ -445,7 +445,7 @@ async fn authenticate_over_tsp_releases_only_on_success() {
             "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
             "issuer": caller,
             "recipient": SERVICE_DID,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
             "payload": { "sessionId": first.session_id, "challenge": challenge }
         });
         let signed = crate::signing::test_util::sign_operational(unsigned, &signer).await;
@@ -519,7 +519,7 @@ async fn challenge_and_authenticate_replies_are_signed_by_the_control_plane() {
     .unwrap();
     let client_verifier =
         TransportBoundVerifier::with_resolver(Arc::new(affinidi_data_integrity::DidKeyResolver));
-    let now = || chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = || affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap();
 
     // Challenge — proofless request, signed reply.
     let request = json!({

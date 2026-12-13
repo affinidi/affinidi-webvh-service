@@ -255,7 +255,7 @@ async fn publish(control: &AppState, mnemonic: &str, watchers: &[&str]) -> DidRe
     let mut webvh = didwebvh_rs::DIDWebVHState::default();
     webvh
         .create_log_entry(
-            Some((chrono::Utc::now() - chrono::Duration::hours(1)).fixed_offset()),
+            Some(affinidi_time::now() - std::time::Duration::from_secs(3600)),
             &doc,
             &params,
             &signing,

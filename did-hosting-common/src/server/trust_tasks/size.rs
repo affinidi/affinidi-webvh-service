@@ -637,7 +637,7 @@ fn unrouted_error(payload: ErrorPayload) -> ErrorResponse {
         type_uri: super::framework_error_type_uri(),
         issuer: None,
         recipient: None,
-        issued_at: Some(chrono::Utc::now()),
+        issued_at: Some(trust_tasks_rs::issued_at_now()),
         expires_at: None,
         payload,
         context: None,

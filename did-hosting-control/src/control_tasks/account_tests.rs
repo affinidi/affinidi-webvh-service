@@ -540,8 +540,7 @@ async fn voucher(vtc: &str, vtc_key: &Secret, subject: &str, audience: &str) -> 
         "type": ["VerifiableCredential", "DidHostingVoucher"],
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "issuer": vtc,
-        "validUntil": (chrono::Utc::now() + chrono::Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "validUntil": affinidi_time::format_rfc3339_secs(affinidi_time::now() + std::time::Duration::from_secs(3600)).unwrap(),
         "credentialSubject": { "id": subject, "hostingService": audience },
     });
     sign_trust_task(
@@ -614,8 +613,10 @@ async fn a_trusted_communitys_voucher_admits_once() {
     // A tampered voucher fails its proof.
     let mut tampered = voucher(&vtc, &vtc_key, &other.did, CONTROL).await;
     tampered["validUntil"] = json!(
-        (chrono::Utc::now() + chrono::Duration::hours(2))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        affinidi_time::format_rfc3339_secs(
+            affinidi_time::now() + std::time::Duration::from_secs(2 * 3600)
+        )
+        .unwrap()
     );
     let reply = call(
         &state,

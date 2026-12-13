@@ -233,15 +233,10 @@ pub(crate) async fn info(
         if let Some(time) = meta
             .latest_version_time
             .as_deref()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
+            .and_then(|t| affinidi_time::format_rfc3339_secs(t).ok())
         {
-            summary.insert(
-                "latestVersionTime".into(),
-                json!(
-                    time.with_timezone(&chrono::Utc)
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                ),
-            );
+            summary.insert("latestVersionTime".into(), json!(time));
         }
         body.insert("logSummary".into(), serde_json::Value::Object(summary));
     }

@@ -254,10 +254,14 @@ pub async fn write_offline_bootstrap_request(
         "ProvisionAsk has no integration template — offline bootstrap requires a minted DID",
     )?;
     // 7-day window: the offline ferry round-trip needs more headroom than
-    // the online default the ask carries.
+    // the online default the ask carries. vta-sdk 0.109's builder still takes
+    // its validity as a `chrono` span; this crate names no chrono type, so the
+    // window is built from the SDK's own 15-minute default (7 days = 672 of
+    // them) rather than from a `chrono` dependency of ours.
+    const OFFLINE_VALIDITY_DEFAULTS: i32 = 7 * 24 * 4;
     let mut builder = ProvisionRequestBuilder::new(template)
         .context_hint(&ask.context)
-        .validity(chrono::Duration::days(7));
+        .validity(vta_sdk::provision_client::ask::DEFAULT_VALIDITY * OFFLINE_VALIDITY_DEFAULTS);
     for (k, v) in &ask.integration_template_vars {
         builder = builder.var(k.clone(), v.clone());
     }
