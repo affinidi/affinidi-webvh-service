@@ -92,6 +92,19 @@ pub async fn rollback_did_to(
         let metadata = Some(extract_log_metadata(&content));
         return Ok((record, metadata, 0));
     }
+    // A rollback may undo a document change, but not an entry that changed
+    // who controls the DID or ended it. Serving the log without such an entry
+    // would bring back update keys the controller replaced, drop a
+    // pre-rotation commitment or witness rule, or revive a deactivated DID
+    // (the same history `verify_log_extends` protects on a publish).
+    if let Some(offset) = lines[keep..].iter().position(|line| changes_control(line)) {
+        return Err(AppError::invalid(format!(
+            "cannot roll back past version {}: it deactivates the DID or changes its \
+             updateKeys, nextKeyHashes or witness parameters. Publish a new version \
+             signed with the current update key instead",
+            keep + offset + 1
+        )));
+    }
 
     let truncated_lines = &lines[..keep];
     let truncated = truncated_lines.join("\n");
@@ -171,4 +184,23 @@ pub async fn rollback_did_to(
     );
 
     Ok((record, log_metadata, removed))
+}
+
+/// Whether a did:webvh log entry deactivates the DID or changes the
+/// parameters that control it: `updateKeys`, `nextKeyHashes` or `witness`.
+/// An entry that cannot be read counts as one, so the guard fails closed.
+fn changes_control(line: &str) -> bool {
+    let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+        return true;
+    };
+    let Some(parameters) = entry.get("parameters").and_then(|p| p.as_object()) else {
+        return false;
+    };
+    parameters
+        .get("deactivated")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || ["updateKeys", "nextKeyHashes", "witness"]
+            .iter()
+            .any(|key| parameters.contains_key(*key))
 }
