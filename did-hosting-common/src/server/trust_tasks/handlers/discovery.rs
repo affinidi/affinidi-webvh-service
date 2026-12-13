@@ -20,6 +20,11 @@
 //! handlers above. `frameworkVersion` is the registry's default: the
 //! framework release the runtime targets, in its three-part form.
 
+// This handler serves trust-task-discovery/0.4, which trust-tasks-rs 0.45
+// deprecates in favour of 0.5. Moving to 0.5 changes what peers see on the
+// wire, so it is its own change; until then the 0.4 types stay on purpose.
+#![allow(deprecated)]
+
 use trust_tasks_rs::{
     ErrorResponse, ProofPolicy, ProofVerifier, TransportHandler, TrustTask,
     discovery::DiscoveryRegistry, specs::trust_task_discovery::v0_4 as discovery,

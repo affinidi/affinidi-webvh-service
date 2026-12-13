@@ -335,7 +335,7 @@ affinidi-did-webs = "0.16.0"
 # (`session::TspPingSession`, `atm.tsp().send/unpack`) that the TSP
 # transport binding rides on. Pulls `affinidi-tdk/tsp` +
 # `affinidi-messaging-sdk/tsp`.
-vta-sdk = { version = "0.102.1", features = [
+vta-sdk = { version = "0.108", features = [
   "session",
   "provision-integration",
   "provision-client",
@@ -702,10 +702,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # `AcceptUnvalidated` (see `run_pipeline` in did-hosting-common): re-enable
 # more broadly only if a future spec's constraints are similarly
 # unrepresentable and need the same treatment.
-trust-tasks-rs = { version = "0.44.7", default-features = false }
-trust-tasks-https = { version = "0.45", default-features = false, features = ["server", "client", "jwt"] }
-trust-tasks-didcomm = { version = "0.46", default-features = false }
-trust-tasks-proof = { version = "0.44.5", default-features = false, features = ["affinidi"] }
+trust-tasks-rs = { version = "0.45.4", default-features = false }
+trust-tasks-https = { version = "0.46.1", default-features = false, features = ["server", "client", "jwt"] }
+trust-tasks-didcomm = { version = "0.47", default-features = false }
+trust-tasks-proof = { version = "0.46.1", default-features = false, features = ["affinidi"] }
 trust-tasks-build = "0.3.1"
 # Trust Spanning Protocol implementation for the Affinidi TDK. Consumed
 # directly for the outbound TSP send path and VID/envelope helpers. `messaging-core` pulls the
@@ -718,7 +718,7 @@ affinidi-tsp = { version = "0.6", features = ["messaging-core"] }
 # already resolves (transitively via vta-sdk / -didcomm-service), pinned here so
 # a crate can name it. Moves with that family; `tsp` feature exposes the store
 # surface.
-affinidi-messaging-sdk = { version = "0.54.5", features = ["tsp"] }
+affinidi-messaging-sdk = { version = "0.54.8", features = ["tsp"] }
 # Pinned to the same major.minor `trust-tasks-proof`'s `affinidi` feature
 # resolves, so the lock keeps a single copy (avoids the crypto-stack diamond).
 # Used directly by `did-hosting-common`'s `TransportBoundVerifier` for the
