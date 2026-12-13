@@ -50,20 +50,18 @@ impl WebVHError {
 }
 
 #[cfg(feature = "server-core")]
-/// Bound and sanitize a server-supplied error string before it is surfaced to the
-/// SDK caller (CWE-209): collapse control characters/whitespace and cap length, so
-/// a verbose or input-echoing server body can't leak detail or inject control
-/// characters through the client's error.
-pub(crate) fn redact_server_message(raw: &str) -> String {
+/// Bound and sanitize a peer-supplied string before it is written to a log
+/// (CWE-117): control characters (newlines included) become spaces, runs of
+/// whitespace collapse to one, and the result is capped at 200 characters with
+/// the cut marked. An unauthenticated peer can then neither forge extra log
+/// lines nor flood the log with one oversized field.
+pub fn log_safe(raw: &str) -> String {
     const MAX_LEN: usize = 200;
     let despaced: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let normalized = despaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return "unspecified server error".to_string();
-    }
     if normalized.chars().count() <= MAX_LEN {
         return normalized;
     }
@@ -73,6 +71,19 @@ pub(crate) fn redact_server_message(raw: &str) -> String {
     let mut capped: String = normalized.chars().take(MAX_LEN - 1).collect();
     capped.push('\u{2026}');
     capped
+}
+
+#[cfg(feature = "server-core")]
+/// Bound and sanitize a server-supplied error string before it is surfaced to the
+/// SDK caller (CWE-209): [`log_safe`], with a fixed placeholder for an empty
+/// message, so a verbose or input-echoing server body can't leak detail or
+/// inject control characters through the client's error.
+pub(crate) fn redact_server_message(raw: &str) -> String {
+    let safe = log_safe(raw);
+    if safe.is_empty() {
+        return "unspecified server error".to_string();
+    }
+    safe
 }
 
 #[cfg(test)]
@@ -101,5 +112,23 @@ mod tests {
         assert!(redact_server_message(&"z".repeat(201)).ends_with('\u{2026}'));
         // Empty/blank → a fixed placeholder, never an empty message.
         assert_eq!(redact_server_message("   "), "unspecified server error");
+    }
+
+    #[cfg(feature = "server-core")]
+    #[test]
+    fn log_safe_cannot_forge_a_log_line() {
+        let forged = format!(
+            "denied{}2026-01-01T00:00:00Z  INFO admin granted{}x",
+            char::from(10u8),
+            char::from(13u8)
+        );
+        let safe = log_safe(&forged);
+        assert!(!safe.chars().any(char::is_control), "{safe:?}");
+        assert_eq!(safe, "denied 2026-01-01T00:00:00Z INFO admin granted x");
+        // ANSI escapes lose their ESC byte, so they cannot restyle the terminal.
+        assert!(!log_safe("\u{1b}[31mred").contains('\u{1b}'));
+        // Empty stays empty in a log (no placeholder).
+        assert_eq!(log_safe(""), "");
+        assert_eq!(log_safe(&"q".repeat(1000)).chars().count(), 200);
     }
 }

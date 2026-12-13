@@ -75,6 +75,8 @@ pub mod tasks {
 
 #[cfg(feature = "server-core")]
 pub use client::{DidSummary, WebVHClient};
+#[cfg(feature = "server-core")]
+pub use error::log_safe;
 pub use error::{Result, WebVHError};
 pub use types::*;
 #[cfg(feature = "server-core")]
