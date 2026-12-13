@@ -92,6 +92,10 @@ use crate::server::store::KeyspaceHandle;
 /// to narrow an inbound [`TrustTask<serde_json::Value>`] to one of
 /// these typed variants before invoking the async handler matched on
 /// the variant.
+// trust-task-discovery/0.4 is deprecated in trust-tasks-rs 0.45 in favour of
+// 0.5. Moving to 0.5 changes what peers see on the wire, so it is its own
+// change; until then the 0.4 types stay in use on purpose.
+#[allow(deprecated)]
 #[derive(Debug)]
 pub enum TypedInbound {
     // Boxed: `AclEntry` carries the widest payload in this enum (scopes,
@@ -111,6 +115,10 @@ pub enum TypedInbound {
 /// dispatches — the "served" list `size::check` and
 /// `size::largest_max_document_bytes` need to decide whether a raised
 /// per-type limit is actually in force.
+// trust-task-discovery/0.4 is deprecated in trust-tasks-rs 0.45 in favour of
+// 0.5. Moving to 0.5 changes what peers see on the wire, so it is its own
+// change; until then the 0.4 types stay in use on purpose.
+#[allow(deprecated)]
 pub const ACL_TASK_URIS: &[&str] = &[
     <grant::v0_2::Payload as Payload>::TYPE_URI,
     <revoke::v0_2::Payload as Payload>::TYPE_URI,
@@ -127,6 +135,10 @@ pub const ACL_TASK_URIS: &[&str] = &[
 /// 4–8 are deferred to [`trust_tasks_rs::consume_inbound`] inside
 /// `dispatch_inbound` so they can run async alongside the business
 /// handler.
+// trust-task-discovery/0.4 is deprecated in trust-tasks-rs 0.45 in favour of
+// 0.5. Moving to 0.5 changes what peers see on the wire, so it is its own
+// change; until then the 0.4 types stay in use on purpose.
+#[allow(deprecated)]
 pub fn build_dispatcher() -> Dispatcher<TypedInbound> {
     Dispatcher::new()
         .on::<grant::v0_2::Payload, _>(|d| TypedInbound::Grant(Box::new(d)))
@@ -562,6 +574,10 @@ mod tests {
     }
 
     #[test]
+    // trust-task-discovery/0.4 is deprecated in trust-tasks-rs 0.45 in favour of
+    // 0.5. Moving to 0.5 changes what peers see on the wire, so it is its own
+    // change; until then the 0.4 types stay in use on purpose.
+    #[allow(deprecated)]
     fn dispatcher_routes_every_registered_type() {
         let d = build_dispatcher();
         let registered: std::collections::HashSet<&str> = d.registered_uris().into_iter().collect();

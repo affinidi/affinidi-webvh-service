@@ -33,6 +33,10 @@ const LOCK: &str = include_str!("../../trust-tasks.lock");
 
 /// Every Type URI pinned in `trust-tasks.lock`, plus the framework's own
 /// discovery task.
+// trust-task-discovery/0.4 is deprecated in trust-tasks-rs 0.45 in favour of
+// 0.5. Moving to 0.5 changes what peers see on the wire, so it is its own
+// change; until then the 0.4 types stay in use on purpose.
+#[allow(deprecated)]
 pub fn known_type_uris() -> Vec<String> {
     let mut uris: Vec<String> = LOCK
         .lines()

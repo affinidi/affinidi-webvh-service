@@ -1057,6 +1057,10 @@ pub(crate) async fn withdraw_removed_member(state: &AppState, subject: &str) {
 /// `permissionDenied` from the pre-filter would end the sign-in instead). So
 /// it is `Optional`, and reaches the framework's `unsupportedType`. That says
 /// only which versions of an already-public family are served.
+// trust-task-discovery/0.4 is deprecated in trust-tasks-rs 0.45 in favour of
+// 0.5. Moving to 0.5 changes what peers see on the wire, so it is its own
+// change; until then the 0.4 types stay in use on purpose.
+#[allow(deprecated)]
 pub(crate) fn proof_rule(type_uri: &str) -> ProofRule {
     use trust_tasks_rs::Payload;
     if let Some(rule) = crate::control_tasks::proof_rule(type_uri) {
@@ -1081,6 +1085,10 @@ pub(crate) fn proof_rule(type_uri: &str) -> ProofRule {
 /// the ACL lists (or the gate admitted as a configured watcher); otherwise,
 /// for a signer the ACL does not list, the sign-in cache, or the cache for
 /// everything else (a `did:webs` self-registration).
+// trust-task-discovery/0.4 is deprecated in trust-tasks-rs 0.45 in favour of
+// 0.5. Moving to 0.5 changes what peers see on the wire, so it is its own
+// change; until then the 0.4 types stay in use on purpose.
+#[allow(deprecated)]
 pub(crate) fn replay_partition(
     type_uri: &str,
     rule: ProofRule,

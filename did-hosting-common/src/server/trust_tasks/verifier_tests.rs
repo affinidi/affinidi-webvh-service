@@ -1080,13 +1080,10 @@ async fn an_ml_dsa_data_integrity_signer_is_refused() {
             .check_operational(&doc)
             .await
             .expect_err("an ML-DSA proof is refused");
+        // trust-tasks-proof 0.46 accepts `mldsa65-jcs-2024` proofs in
+        // base58btc, so all three now reach key lookup and are refused there.
         let err = format!("{err:?}");
-        if suite == CryptoSuite::MlDsa65Jcs2024 {
-            // Refused by its encoding before its key is looked up.
-            assert!(err.contains("base58btc"), "{suite:?}: {err}");
-        } else {
-            assert!(err.contains("unsupported multicodec"), "{suite:?}: {err}");
-        }
+        assert!(err.contains("unsupported multicodec"), "{suite:?}: {err}");
     }
 }
 
@@ -1119,13 +1116,12 @@ async fn ml_dsa_signed(
 /// - The client-auth verifier (`with_did_cache`, which resolves through the
 ///   DID cache and `trust-tasks-proof`'s resolver) refuses all three: the
 ///   cache cannot resolve an ML-DSA `did:key` (affinidi-did-common 0.6.2's
-///   `did:key` resolution refuses the ML-DSA multicodecs), and
-///   `mldsa65-jcs-2024` is refused by its encoding first. Pinned until the
-///   resolver and trust-tasks-proof lift it.
+///   `did:key` resolution refuses the ML-DSA multicodecs). Pinned until the
+///   resolver lifts it. (`mldsa65-jcs-2024` was also refused by its encoding
+///   until trust-tasks-proof 0.46 accepted base58btc for it.)
 /// - The `did:key`-only verifier (`with_resolver(DidKeyResolver)`, which
-///   reaches no `trust-tasks-proof` resolver) verifies `mldsa44-jcs-2024` and
-///   `mldsa87-jcs-2024` and refuses `mldsa65-jcs-2024` by its encoding
-///   (`check_proof_bounds`). In service it checks only a session-bound proof,
+///   reaches no `trust-tasks-proof` resolver) verifies all three
+///   signature-only. In service it checks only a session-bound proof,
 ///   and only after the proof is bound to the session's key, which is always
 ///   Ed25519 (C5), so no ML-DSA proof reaches it there.
 #[tokio::test]
@@ -1164,12 +1160,9 @@ async fn ml_dsa_did_key_data_integrity_signers() {
             "{suite:?}: the client-auth verifier must refuse an ML-DSA did:key"
         );
 
-        let result = did_key_only.verify(&doc).await;
-        if suite == CryptoSuite::MlDsa65Jcs2024 {
-            let err = result.expect_err("refused by its encoding");
-            assert!(format!("{err:?}").contains("base58btc"), "{err:?}");
-        } else {
-            result.unwrap_or_else(|e| panic!("{suite:?} verifies signature-only: {e:?}"));
-        }
+        did_key_only
+            .verify(&doc)
+            .await
+            .unwrap_or_else(|e| panic!("{suite:?} verifies signature-only: {e:?}"));
     }
 }
