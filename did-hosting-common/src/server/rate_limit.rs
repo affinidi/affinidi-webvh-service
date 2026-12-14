@@ -41,6 +41,7 @@
 //! eviction kicks in.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::Mutex;
 
@@ -148,6 +149,80 @@ impl IpRateLimiter {
     }
 }
 
+/// Per-key fixed-window rate limiter: [`IpRateLimiter`]'s algorithm and
+/// eviction, keyed on any value rather than an address (a client address
+/// string, or one shared key for a budget across all callers). The control
+/// plane's `unlisted_signers` uses it for its per-source sign-in quota and
+/// its shared DID-resolution budget.
+#[derive(Debug)]
+pub struct KeyedRateLimiter<K: Hash + Eq + Clone> {
+    buckets: Mutex<HashMap<K, Bucket>>,
+    limiter: &'static str,
+    max_per_window: u64,
+    window_secs: u64,
+}
+
+impl<K: Hash + Eq + Clone> KeyedRateLimiter<K> {
+    /// `max_per_window` requests per `window_secs` for each key, refusals
+    /// naming `limiter`.
+    pub fn new(limiter: &'static str, max_per_window: u64, window_secs: u64) -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            limiter,
+            max_per_window,
+            window_secs,
+        }
+    }
+
+    /// The name this limiter's refusals carry.
+    pub fn name(&self) -> &'static str {
+        self.limiter
+    }
+
+    /// Charge one request to `key`, or refuse it with
+    /// [`AppError::RateLimited`] once the key has made `max_per_window`
+    /// attempts within the current window.
+    pub fn try_consume(&self, key: K) -> Result<(), AppError> {
+        self.try_consume_at(key, super::auth::session::now_epoch())
+    }
+
+    fn try_consume_at(&self, key: K, now: u64) -> Result<(), AppError> {
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // The same drastic eviction as `IpRateLimiter` (see the module docs).
+        if buckets.len() >= MAX_TRACKED_ADDRESSES {
+            buckets.clear();
+        }
+
+        let entry = buckets.entry(key).or_insert(Bucket {
+            count: 0,
+            window_start: now,
+        });
+
+        if now.saturating_sub(entry.window_start) >= self.window_secs {
+            entry.count = 0;
+            entry.window_start = now;
+        }
+
+        if entry.count >= self.max_per_window {
+            let retry_after_secs = (entry.window_start + self.window_secs).saturating_sub(now);
+            return Err(AppError::RateLimited {
+                limiter: self.limiter,
+                message: format!(
+                    "rate limit exceeded ({} requests per {}s); try again later",
+                    self.max_per_window, self.window_secs
+                ),
+                retry_after_secs,
+            });
+        }
+        entry.count += 1;
+        Ok(())
+    }
+}
+
 /// Resolve the client IP from a TCP peer + `X-Forwarded-For` header.
 ///
 /// Behaviour:
@@ -206,6 +281,28 @@ pub fn resolve_client_ip(peer: IpAddr, xff: Option<&str>, trusted_proxies: &[Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyed_limiter_refuses_past_its_window_budget_per_key() {
+        let limiter = KeyedRateLimiter::new("test-keyed", 2, 60);
+        limiter.try_consume_at("a".to_string(), 1_000).unwrap();
+        limiter.try_consume_at("a".to_string(), 1_000).unwrap();
+        match limiter.try_consume_at("a".to_string(), 1_030) {
+            Err(AppError::RateLimited {
+                limiter,
+                retry_after_secs,
+                ..
+            }) => {
+                assert_eq!(limiter, "test-keyed");
+                assert_eq!(retry_after_secs, 30);
+            }
+            other => panic!("expected a rate-limit refusal, got {other:?}"),
+        }
+        // Another key has its own budget.
+        limiter.try_consume_at("b".to_string(), 1_030).unwrap();
+        // The window resets lazily.
+        limiter.try_consume_at("a".to_string(), 1_060).unwrap();
+    }
     use std::net::Ipv4Addr;
 
     const LIMITER: &str = "test-limiter";
