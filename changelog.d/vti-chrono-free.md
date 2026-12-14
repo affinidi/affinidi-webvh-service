@@ -2,10 +2,12 @@
 
 `vta-sdk` 0.110, `vti-common` 0.86 and `vti-secrets` 0.59 (with `vti-specs`
 0.30, `affinidi-vc` 0.4) no longer depend on `chrono`
-(RUSTSEC-2026-0543, affinidi-tdk-rs#1176), and they stay on the affinidi-tdk
-0.55 generation, so this workspace does too. `chrono` is now out of every
-shipped graph: `cargo tree -i chrono -e normal,build --workspace
---all-features` is empty.
+(RUSTSEC-2026-0543, affinidi-tdk-rs#1176). They stay on the affinidi-tdk 0.55
+generation, so this workspace does too. The test mediator fixture moves with
+them to 0.63 (dev), which is also chrono-free. `chrono` is now out of the
+dependency graph entirely: `cargo tree -i chrono -e all --workspace
+--all-features` is empty, and the `RUSTSEC-2026-0543` ignore is removed from
+`deny.toml`.
 
 BREAKING for Rust consumers of `did-hosting-common`: vta-sdk types cross its
 API (`vta_setup::write_offline_bootstrap_request` and the setup flows take a
@@ -21,11 +23,7 @@ now a plain `std::time::Duration` rather than a multiple of the SDK's
 0.6.2, so the lock keeps a single `trust-tasks-rs` without holding those two
 up by hand.
 
-`chrono` remains only in the dev graph, through the test mediator fixture
-(`affinidi-messaging-test-mediator` 0.62, whose mediator still uses chrono),
-so the `RUSTSEC-2026-0543` ignore in `deny.toml` stays, re-commented for that
-path. That mediator serialises chrono types without enabling chrono's `serde`
-feature, which vta-sdk / vti-common used to turn on for it; `did-hosting-control`
-and `did-hosting-daemon` name `chrono` with `serde` as a dev-dependency to
-keep the fixture compiling. Both go when the fixture moves to the chrono-free
-mediator.
+`Cargo.lock` still lists a `chrono` package: `serde_with` names it in weak
+optional features, which cargo records in the lock without building it
+(rust-lang/cargo#10801). `cargo deny` does not report it; a lockfile-only
+scanner such as `cargo audit` still does.

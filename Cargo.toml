@@ -33,7 +33,7 @@ rust-version = "1.95.0"
 # a second affinidi-tdk copy gets added; see the vta-sdk note.
 # 0.55, not 0.56: the VTI crates are on the 0.55 generation (data-integrity
 # 0.11, did-resolver-cache-sdk 0.11, messaging-sdk 0.55), and so is the test
-# mediator 0.62; 0.56 would put a second affinidi-tdk copy in the graph. A
+# mediator 0.63; 0.56 would put a second affinidi-tdk copy in the graph. A
 # requirement whose types reach our public API stays inside one breaking
 # generation.
 affinidi-tdk = "0.55"
@@ -267,7 +267,7 @@ affinidi-did-webs = "0.17.0"
 # hand to keep a single trust-tasks-rs. vta-sdk 0.110 is on
 # affinidi-messaging-sdk 0.55 / affinidi-tdk 0.55 / trust-tasks 0.46 /
 # affinidi-crypto 0.5, the same line
-# `-didcomm-service` 0.43 and the test mediator 0.62 are built on, so the
+# `-didcomm-service` 0.43 and the test mediator 0.63 are built on, so the
 # graph holds one copy of each of those, trust-tasks included (`cargo tree
 # -d` lists no affinidi-*, trust-tasks-*, vta-* or vti-* duplicate).
 #
