@@ -222,6 +222,13 @@ pub fn build_webvh_provision_ask(
     ask
 }
 
+/// Validity of an offline bootstrap request: 7 days. The offline ferry
+/// round-trip (hand the request to the VTA operator, wait for the sealed
+/// bundle to come back) needs more headroom than the online default the ask
+/// carries.
+pub(crate) const OFFLINE_REQUEST_VALIDITY: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
 /// Write an offline bootstrap request and return the in-memory ephemeral seed.
 ///
 /// The target DID is described entirely by `ask` — the *same*
@@ -253,15 +260,9 @@ pub async fn write_offline_bootstrap_request(
     let template = ask.integration_template.as_deref().ok_or(
         "ProvisionAsk has no integration template — offline bootstrap requires a minted DID",
     )?;
-    // 7-day window: the offline ferry round-trip needs more headroom than
-    // the online default the ask carries. vta-sdk 0.109's builder still takes
-    // its validity as a `chrono` span; this crate names no chrono type, so the
-    // window is built from the SDK's own 15-minute default (7 days = 672 of
-    // them) rather than from a `chrono` dependency of ours.
-    const OFFLINE_VALIDITY_DEFAULTS: i32 = 7 * 24 * 4;
     let mut builder = ProvisionRequestBuilder::new(template)
         .context_hint(&ask.context)
-        .validity(vta_sdk::provision_client::ask::DEFAULT_VALIDITY * OFFLINE_VALIDITY_DEFAULTS);
+        .validity(OFFLINE_REQUEST_VALIDITY);
     for (k, v) in &ask.integration_template_vars {
         builder = builder.var(k.clone(), v.clone());
     }

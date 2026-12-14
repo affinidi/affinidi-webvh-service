@@ -63,6 +63,50 @@ async fn offline_request_produces_valid_bootstrap_request_and_in_memory_seed() {
     assert_ne!(info.seed, [0u8; 32], "seed must not be all zeros");
 }
 
+/// The offline request's `validUntil` is 7 days out, not the ask's online
+/// 15-minute default: the operator needs headroom for the manual
+/// seal-and-return round-trip.
+#[tokio::test]
+async fn offline_request_is_valid_for_seven_days() {
+    use std::time::Duration;
+
+    const SEVEN_DAYS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    assert_eq!(super::offline::OFFLINE_REQUEST_VALIDITY, SEVEN_DAYS);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let request_path = tmp.path().join("bootstrap-request.json");
+    let ask = build_webvh_provision_ask(
+        "webvh-validity-ctx",
+        &WebvhDidShape::DidcommOnly {
+            mediator_did: "did:key:z6MkMockMediator",
+        },
+        None,
+    );
+    assert!(
+        ask.validity < SEVEN_DAYS,
+        "the online default must stay shorter than the offline window"
+    );
+
+    let before = affinidi_time::now();
+    write_offline_bootstrap_request(&request_path, &ask)
+        .await
+        .expect("write request");
+    let after = affinidi_time::now();
+
+    let raw = std::fs::read_to_string(&request_path).expect("read request");
+    let parsed: vta_sdk::provision_integration::BootstrapRequest =
+        serde_json::from_str(&raw).expect("parse VP request");
+    let valid_until = affinidi_time::parse_rfc3339(&parsed.valid_until).expect("validUntil");
+    // `validUntil` may be written at whole seconds; allow for the truncation.
+    let earliest = before + SEVEN_DAYS - Duration::from_secs(1);
+    let latest = after + SEVEN_DAYS + Duration::from_secs(1);
+    assert!(
+        valid_until >= earliest && valid_until <= latest,
+        "validUntil {} is not 7 days after the request was written",
+        parsed.valid_until
+    );
+}
+
 /// Full webvh ↔ VTA sealed-bootstrap roundtrip in-process.
 ///
 /// Phase 1 (webvh): `write_offline_bootstrap_request` produces the
