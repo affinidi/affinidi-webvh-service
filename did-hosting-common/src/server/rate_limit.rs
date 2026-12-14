@@ -149,17 +149,35 @@ impl IpRateLimiter {
     }
 }
 
-/// Per-key fixed-window rate limiter: [`IpRateLimiter`]'s algorithm and
-/// eviction, keyed on any value rather than an address (a client address
-/// string, or one shared key for a budget across all callers). The control
-/// plane's `unlisted_signers` uses it for its per-source sign-in quota and
-/// its shared DID-resolution budget.
+/// The most keys a [`KeyedRateLimiter`] tracks at once: the
+/// `affinidi-rate-limit` default, which main's limiter uses. Above the
+/// 100,000 records of the control plane's sign-in cache, so filling this map
+/// is never a cheaper way to refuse sign-ins than filling that cache.
+pub const MAX_TRACKED_KEYS: usize = 250_000;
+
+/// Per-key fixed-window rate limiter: [`IpRateLimiter`]'s algorithm, keyed on
+/// any value rather than an address (a client address string, or one shared
+/// key for a budget across all callers). The control plane's
+/// `unlisted_signers` uses it for its per-source sign-in quota and its shared
+/// DID-resolution budget.
+///
+/// Unlike [`IpRateLimiter`], it never clears its map: at
+/// [`MAX_TRACKED_KEYS`] it drops buckets whose window has ended, at most once
+/// a second, and refuses a new key that still finds no room. A key already
+/// tracked keeps its bucket, so new keys cannot reset a spent budget.
 #[derive(Debug)]
 pub struct KeyedRateLimiter<K: Hash + Eq + Clone> {
-    buckets: Mutex<HashMap<K, Bucket>>,
+    state: Mutex<KeyedBuckets<K>>,
     limiter: &'static str,
     max_per_window: u64,
     window_secs: u64,
+}
+
+#[derive(Debug)]
+struct KeyedBuckets<K> {
+    buckets: HashMap<K, Bucket>,
+    /// The epoch second of the last sweep of ended windows.
+    last_sweep: u64,
 }
 
 impl<K: Hash + Eq + Clone> KeyedRateLimiter<K> {
@@ -167,7 +185,10 @@ impl<K: Hash + Eq + Clone> KeyedRateLimiter<K> {
     /// naming `limiter`.
     pub fn new(limiter: &'static str, max_per_window: u64, window_secs: u64) -> Self {
         Self {
-            buckets: Mutex::new(HashMap::new()),
+            state: Mutex::new(KeyedBuckets {
+                buckets: HashMap::new(),
+                last_sweep: 0,
+            }),
             limiter,
             max_per_window,
             window_secs,
@@ -187,14 +208,27 @@ impl<K: Hash + Eq + Clone> KeyedRateLimiter<K> {
     }
 
     fn try_consume_at(&self, key: K, now: u64) -> Result<(), AppError> {
-        let mut buckets = self
-            .buckets
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let KeyedBuckets {
+            buckets,
+            last_sweep,
+        } = &mut *state;
 
-        // The same drastic eviction as `IpRateLimiter` (see the module docs).
-        if buckets.len() >= MAX_TRACKED_ADDRESSES {
-            buckets.clear();
+        // Full: make room from ended windows (a scan, so at most once a
+        // second), else refuse the new key. Never clear: that would reset
+        // every spent budget.
+        if buckets.len() >= MAX_TRACKED_KEYS && !buckets.contains_key(&key) {
+            if *last_sweep != now {
+                *last_sweep = now;
+                let window_secs = self.window_secs;
+                buckets.retain(|_, bucket| now.saturating_sub(bucket.window_start) < window_secs);
+            }
+            if buckets.len() >= MAX_TRACKED_KEYS {
+                return Err(self.refusal(self.window_secs));
+            }
         }
 
         let entry = buckets.entry(key).or_insert(Bucket {
@@ -209,17 +243,21 @@ impl<K: Hash + Eq + Clone> KeyedRateLimiter<K> {
 
         if entry.count >= self.max_per_window {
             let retry_after_secs = (entry.window_start + self.window_secs).saturating_sub(now);
-            return Err(AppError::RateLimited {
-                limiter: self.limiter,
-                message: format!(
-                    "rate limit exceeded ({} requests per {}s); try again later",
-                    self.max_per_window, self.window_secs
-                ),
-                retry_after_secs,
-            });
+            return Err(self.refusal(retry_after_secs));
         }
         entry.count += 1;
         Ok(())
+    }
+
+    fn refusal(&self, retry_after_secs: u64) -> AppError {
+        AppError::RateLimited {
+            limiter: self.limiter,
+            message: format!(
+                "rate limit exceeded ({} requests per {}s); try again later",
+                self.max_per_window, self.window_secs
+            ),
+            retry_after_secs,
+        }
     }
 }
 
@@ -302,6 +340,28 @@ mod tests {
         limiter.try_consume_at("b".to_string(), 1_030).unwrap();
         // The window resets lazily.
         limiter.try_consume_at("a".to_string(), 1_060).unwrap();
+    }
+
+    #[test]
+    fn keyed_limiter_keeps_a_spent_budget_through_a_flood_of_new_keys() {
+        let limiter = KeyedRateLimiter::new("test-keyed", 1, 60);
+        limiter.try_consume_at("spent".to_string(), 1_000).unwrap();
+        assert!(limiter.try_consume_at("spent".to_string(), 1_000).is_err());
+        // More distinct keys than the limiter tracks, inside the window.
+        for i in 0..300_000 {
+            let _ = limiter.try_consume_at(format!("new-{i}"), 1_001);
+        }
+        // The spent key is still refused until its window ends, and a new
+        // key finds no room rather than wiping the others.
+        for key in ["spent", "late"] {
+            match limiter.try_consume_at(key.to_string(), 1_002) {
+                Err(AppError::RateLimited { limiter, .. }) => assert_eq!(limiter, "test-keyed"),
+                other => panic!("{key}: expected a rate-limit refusal, got {other:?}"),
+            }
+        }
+        // Once those windows have ended, their buckets make room again.
+        limiter.try_consume_at("late".to_string(), 1_061).unwrap();
+        limiter.try_consume_at("spent".to_string(), 1_061).unwrap();
     }
     use std::net::Ipv4Addr;
 

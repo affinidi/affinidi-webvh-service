@@ -19,7 +19,9 @@ evidence, could also resolve any DID the document named, twice.
   signer go to a separate cache (100,000 records, 1,000 per signer), and each
   source (client address on HTTPS, sender on DIDComm and TSP) may add at most
   120 records a minute. A document recorded in any cache is refused as a
-  replay in all of them.
+  replay in all of them. The quota tracks up to 250,000 sources, as on main:
+  past that it refuses a new source until windows end, and never resets the
+  count of a source it tracks.
 - A replay record is now a fixed-size keyed hash of the signer and document
   id, as on main, so a record costs the same whatever the lengths of the DID
   and id.
