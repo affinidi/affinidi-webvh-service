@@ -22,13 +22,18 @@ ignore = [
   { id = "RUSTSEC-2025-0012", reason = "`backoff` unmaintained — transitive only (no direct dependency)." },
   { id = "RUSTSEC-2026-0441", reason = "`pin-utils` unmaintained — transitive only, via aws-smithy-{http,runtime,types}; no safe upgrade exists. Revisit when the AWS SDK moves to `pin-project-lite` / `std::pin::pin!`." },
   # Status-only "unmaintained" advisory (2026-11-17), no fixed release and no
-  # reported vulnerability. This workspace no longer depends on chrono, and no
-  # chrono type crosses its API; the affinidi-tdk 0.55 generation is
-  # chrono-free too. It is ONLY still in the graph transitively, through
-  # vta-sdk 0.109 / vti-common 0.85 (and affinidi-vc 0.3, which vta-sdk pulls):
-  # `cargo tree -i chrono -e normal` names nothing else. Remove this ignore
-  # when the VTI crates drop it (affinidi-tdk-rs#1176).
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Not a dependency of this workspace; only transitive, via vta-sdk / vti-common (and the affinidi-vc they pull). Remove when those drop chrono." },
+  # reported vulnerability. No crate in this workspace depends on chrono, and
+  # since vta-sdk 0.110 / vti-common 0.86 / vti-secrets 0.59 nothing in the
+  # shipped graph does either: `cargo tree -i chrono -e normal,build
+  # --workspace --all-features --target all` is empty. It is ONLY in the dev
+  # graph, through the test fixture: did-hosting-control / did-hosting-daemon
+  # [dev-dependencies] -> affinidi-messaging-test-mediator 0.62 ->
+  # affinidi-messaging-mediator 0.62 -> chrono (plus the dev-only `chrono`
+  # serde shim those two crates carry for it). cargo-deny counts dev
+  # dependencies, so the ignore stays until the chrono-free mediator (0.63)
+  # is published and the fixture moves to it; then delete this entry and the
+  # shims together (affinidi-tdk-rs#1176).
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Not in the shipped graph; dev-only, via the affinidi-messaging-test-mediator 0.62 fixture (affinidi-messaging-mediator 0.62). Remove when the fixture moves to the chrono-free mediator 0.63." },
 ]
 # Removed with the affinidi-tdk 0.49 / jsonwebtoken 12 move (#486), whose
 # crates are no longer in the lock: RUSTSEC-2023-0071 (rsa) and

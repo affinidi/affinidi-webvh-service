@@ -94,7 +94,7 @@ did-hosting-common = { version = "0.13", path = "../did-hosting-common", feature
 # declarations (did-hosting-common/-server, webvh-witness) and to
 # the workspace `vta-sdk = "0.38"` — see the lockstep note in
 # did-hosting-common/Cargo.toml.
-vti-common = { version = "0.85", default-features = false }
+vti-common = { version = "0.86", default-features = false }
 async-trait = { workspace = true }
 # Local `.mmdb` GeoIP reader (`crate::geoip`) — never a third-party call.
 maxminddb = { workspace = true }
@@ -220,6 +220,14 @@ openssl = "0.10"
 # 0.48.0 is the line built on affinidi-tdk 0.36 / trust-tasks-rs 0.36, the same
 # the root manifest now pins.
 affinidi-messaging-test-mediator = "0.62.0"
+# Test-only shim, NOT a chrono dependency of this crate: the published
+# `affinidi-messaging-mediator` 0.62.0 (behind the fixture above) serialises
+# `chrono::DateTime` but declares chrono without its `serde` feature. Until
+# vta-sdk 0.110 / vti-common 0.86 dropped chrono, they turned that feature on
+# by feature unification; now nothing does and the mediator fails to compile.
+# Naming chrono here with `serde` restores the unification for test builds
+# only. Remove with the move to the chrono-free test mediator (0.63).
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
 # Self-dependency with `test-support` on, so this crate's own integration
 # tests compile the `test_support` module (and get `tempfile`) exactly as a
 # downstream consumer would via `features = ["test-support"]`.
