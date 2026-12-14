@@ -259,9 +259,11 @@ fn akp_token_key(
 
 /// The key of an ML-DSA `did:key` (`did`), when `kid` names it.
 ///
-/// A `did:key` is self-certifying: its one verification method is
-/// `did:key:<multikey>#<multikey>`, listed under `authentication`, and its
-/// key is the identifier's. The DID resolver cannot resolve an ML-DSA one
+/// A `did:key` is self-certifying: its one verification method, listed under
+/// `authentication`, is `did:key:<multikey>#vm` for an ML-DSA key
+/// (w3c-ccg/did-key-spec#78; the pre-#78 `#<multikey>` is still accepted), and
+/// its key is the identifier's. The multikey must be base64url (`u`), the
+/// header did:key requires for ML-DSA. The DID resolver cannot resolve an ML-DSA one
 /// (affinidi-did-common 0.6.2 mints and parses it, but its `did:key`
 /// resolution still refuses the ML-DSA multicodecs), so it is read here, by
 /// the same rules. `None` for any other DID or key type, which the resolver
@@ -276,7 +278,12 @@ fn ml_dsa_did_key(did: &str, kid: &str) -> Result<Option<TokenKey>, AppError> {
         Ok(key @ (TokenKey::MlDsa44(_) | TokenKey::MlDsa65(_) | TokenKey::MlDsa87(_))) => key,
         _ => return Ok(None),
     };
-    if kid != format!("{did}#{multikey}") {
+    // The kid must be this DID's own method, with the fragment and header
+    // did:key fixes for the key type.
+    let names_this_did = kid
+        .split_once('#')
+        .is_some_and(|(kid_did, _)| kid_did == did);
+    if !names_this_did || affinidi_encoding::did_key::decode_vm(kid, true).is_err() {
         return Err(AppError::Authentication(format!(
             "verification method {kid} is not an authentication key of {did}"
         )));
@@ -1018,6 +1025,37 @@ mod tests {
                 "{}: {err}",
                 set.alg
             );
+
+            // did-common mints the spec form, `did:key:u…#vm`
+            // (w3c-ccg/did-key-spec#78); the pre-#78 `#u…` still verifies.
+            assert!(did.starts_with("did:key:u"), "{}: {did}", set.alg);
+            assert_eq!(key.id, format!("{did}#vm"), "{}", set.alg);
+            let multikey = did.strip_prefix("did:key:").unwrap();
+            let token = id_token_with_kid(&did, &format!("{did}#{multikey}"), set.alg, sign);
+            verify_siop_id_token(&token, &resolver)
+                .await
+                .unwrap_or_else(|e| panic!("{} legacy kid must verify: {e}", set.alg));
+
+            // The same key base58btc-encoded is not a did:key for ML-DSA.
+            let z = format!(
+                "did:key:{}",
+                affinidi_encoding::encode_multikey(set_codec(set.alg), key.public_bytes())
+            );
+            let token = id_token_with_kid(&z, &format!("{z}#vm"), set.alg, sign);
+            assert!(
+                verify_siop_id_token(&token, &resolver).await.is_err(),
+                "{}",
+                set.alg
+            );
+        }
+    }
+
+    /// The multicodec of the ML-DSA parameter set `alg` names.
+    fn set_codec(alg: &str) -> u64 {
+        match alg {
+            "ML-DSA-44" => affinidi_encoding::ML_DSA_44_PUB,
+            "ML-DSA-65" => affinidi_encoding::ML_DSA_65_PUB,
+            _ => affinidi_encoding::ML_DSA_87_PUB,
         }
     }
 

@@ -52,7 +52,7 @@ affinidi-secrets-resolver = "0.7.2"
 affinidi-crypto = { version = "0.5.2", default-features = false, features = ["ed25519", "ml-dsa"] }
 # Multikey multicodec constants and decoding: telling an Ed25519 update key
 # from an ML-DSA one (`did_ops::verify`) and an `id_token` key's type.
-affinidi-encoding = "0.2"
+affinidi-encoding = "0.2.4"
 
 
 # Cancellation token for DIDComm service
@@ -228,11 +228,11 @@ agent-names = "0.3.0"
 # wide range resolves to the same copies ours do. If a future release widens
 # it again past what the workspace is on, `cargo tree -d` shows a second
 # `affinidi-data-integrity` / `affinidi-secrets-resolver`; that is the sign.
-didwebvh-rs = "0.10.1"
+didwebvh-rs = "0.10.2"
 # DID URL helpers, including the `src` locator of a did:scid (`scid`). 0.6.2
 # with `ml-dsa` (named where it is used): ML-DSA `did:key`s and AKP
 # `publicKeyJwk` verification methods.
-affinidi-did-common = "0.6.3"
+affinidi-did-common = "0.6.5"
 
 # DID webs — `did:web` discovery with KERI-verified key state.
 #
@@ -739,7 +739,7 @@ affinidi-messaging-sdk = { version = "0.55.1", features = ["tsp"] }
 # Used directly by `did-hosting-common`'s `TransportBoundVerifier` for the
 # signature-only-when-issuer-absent path.
 # 0.10.1: `mldsa65-jcs-2024`, `mldsa65-rdfc-2024` and `mldsa87-jcs-2024`.
-affinidi-data-integrity = "0.11.0"
+affinidi-data-integrity = "0.11.1"
 
 # Global allocator of the service binaries (did-hosting-server, -control,
 # -daemon, webvh-witness, webvh-watcher); see any of their Cargo.toml.

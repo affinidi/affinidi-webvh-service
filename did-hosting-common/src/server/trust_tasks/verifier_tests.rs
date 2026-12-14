@@ -1149,10 +1149,12 @@ async fn ml_dsa_did_key_data_integrity_signers() {
             CryptoSuite::MlDsa87Jcs2024,
         ),
     ] {
-        let multikey = secret.get_public_keymultibase().unwrap();
+        // did:key requires the base64url (`u`) header and the `#vm`
+        // verification method for ML-DSA (w3c-ccg/did-key-spec#78).
+        let multikey = secret.get_public_multikey().unwrap();
         let did = format!("did:key:{multikey}");
         let mut signer = secret;
-        signer.id = format!("{did}#{multikey}");
+        signer.id = format!("{did}#vm");
         let doc = ml_dsa_signed(&did, &signer, suite).await;
 
         assert!(
