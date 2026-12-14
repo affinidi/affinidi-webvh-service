@@ -148,7 +148,7 @@ pub async fn build_backup(
     Ok(MultiStoreBackup {
         format: FORMAT.to_string(),
         version: VERSION,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: did_hosting_common::server::time::now_rfc3339_numeric_utc(),
         binary_version: env!("CARGO_PKG_VERSION").to_string(),
         config: config_text,
         stores,

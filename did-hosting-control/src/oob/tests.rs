@@ -1799,9 +1799,10 @@ mod https {
         let p = &body["payload"];
         assert_eq!(p["subject"], member.did);
         assert_eq!(p["amr"], json!(["did", "oob", "uv"]));
-        let ends = chrono::DateTime::parse_from_rfc3339(p["sessionEndsAt"].as_str().unwrap())
-            .expect("an RFC 3339 instant")
-            .timestamp() as u64;
+        let ends = did_hosting_common::server::time::parse_epoch_secs(
+            p["sessionEndsAt"].as_str().unwrap(),
+        )
+        .expect("an RFC 3339 instant");
         assert!(ends <= now_epoch() + 1800, "bounded by the grant");
 
         // The service's own session, with K_b as its session key.

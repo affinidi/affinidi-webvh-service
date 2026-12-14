@@ -152,7 +152,11 @@ pub async fn dispatch_inbound_document(
         .await;
     }
 
-    match state.replay_cache.check(&principal, &doc.id, doc.issued_at) {
+    match state.replay_cache.check(
+        &principal,
+        &doc.id,
+        doc.issued_at.as_ref().map(|t| t.system_time()),
+    ) {
         Ok(()) => {}
         Err(ReplayError::Duplicate) => {
             warn!(issuer = %principal, doc_id = %doc.id, "sync not answered: replay");
@@ -204,7 +208,7 @@ async fn seal(
     };
     reply.issuer = Some(my_did.to_string());
     reply.recipient = Some(requester.to_string());
-    reply.issued_at = Some(chrono::Utc::now());
+    reply.issued_at = Some(trust_tasks_rs::issued_at_now());
     reply.proof = None;
     match sign_document(&reply, &secret).await {
         Ok(signed) => serde_json::to_value(&signed).ok(),

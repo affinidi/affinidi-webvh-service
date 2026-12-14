@@ -845,7 +845,8 @@ pub(crate) fn typed<T: DeserializeOwned>(value: Value, what: &str) -> Result<T, 
     })
 }
 
-/// RFC 3339 from the store's epoch seconds.
-pub(crate) fn at(secs: u64) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0).unwrap_or_default()
+/// RFC 3339 from the store's epoch seconds: whole seconds, UTC
+/// (`2026-01-01T00:00:00Z`).
+pub(crate) fn at(secs: u64) -> affinidi_time::Rfc3339Timestamp {
+    did_hosting_common::server::time::timestamp_at(secs)
 }

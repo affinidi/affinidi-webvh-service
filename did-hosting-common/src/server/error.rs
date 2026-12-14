@@ -49,9 +49,15 @@ pub const STORE_THROTTLED_RETRY_AFTER_SECS: u64 = 2;
 /// layer's are byte-identical.
 pub const INVALID_FORWARDED_FOR_MESSAGE: &str = "Invalid X-Forwarded-For header; request rejected.";
 
-/// The instant `secs` from now: a Trust Task `retryAfter`.
-pub fn retry_at(secs: u64) -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc::now() + chrono::Duration::seconds(secs as i64)
+/// The instant `secs` from now, as a Trust Task `retryAfter`: RFC 3339 in
+/// UTC with the fraction of a second kept (`2026-01-01T00:00:02.250Z`), as
+/// it was written before, so a client that rounds the wait up is told
+/// exactly `secs`, not a second more.
+pub fn retry_at(secs: u64) -> affinidi_time::Rfc3339Timestamp {
+    let at = affinidi_time::now() + std::time::Duration::from_secs(secs);
+    // Only a clock outside years 0000-9999 fails to format; fall back to now.
+    affinidi_time::Rfc3339Timestamp::from_system_time(at)
+        .unwrap_or_else(|_| trust_tasks_rs::issued_at_now())
 }
 
 #[derive(Debug, thiserror::Error)]

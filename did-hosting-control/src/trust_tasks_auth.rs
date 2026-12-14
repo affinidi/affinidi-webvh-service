@@ -362,33 +362,37 @@ const MANDATE_EVIDENCE_TYPE_URI: &str =
 /// The longest a `mandateCredential` may be valid for, `issuedAt` to
 /// `expiresAt`: the default absolute session lifetime. A mandate is a
 /// standing grant to log in as its principal, so it must name its own end.
-pub(crate) const MAX_MANDATE_LIFETIME_SECS: i64 = 30 * 24 * 60 * 60;
+pub(crate) const MAX_MANDATE_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// How far ahead of this service's clock a mandate's `issuedAt` may be.
-const MANDATE_CLOCK_SKEW_SECS: i64 = 60;
+const MANDATE_CLOCK_SKEW_SECS: u64 = 60;
 
 /// Check a mandate's validity window at `now` and return its `expiresAt` in
 /// epoch seconds. Both `issuedAt` and `expiresAt` are required; `issuedAt`
 /// may not be in the future (beyond a small skew), `expiresAt` must follow
 /// it and be in the future, and the window may not exceed
 /// [`MAX_MANDATE_LIFETIME_SECS`].
-fn mandate_validity(
-    mandate: &TrustTask<Value>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<u64, String> {
+fn mandate_validity(mandate: &TrustTask<Value>, now: std::time::SystemTime) -> Result<u64, String> {
     let issued_at = mandate
         .issued_at
-        .ok_or_else(|| "credential has no issuedAt".to_string())?;
+        .as_ref()
+        .ok_or_else(|| "credential has no issuedAt".to_string())?
+        .system_time();
     let expires_at = mandate
         .expires_at
-        .ok_or_else(|| "credential has no expiresAt".to_string())?;
-    if issued_at > now + chrono::Duration::seconds(MANDATE_CLOCK_SKEW_SECS) {
+        .as_ref()
+        .ok_or_else(|| "credential has no expiresAt".to_string())?
+        .system_time();
+    if issued_at > now + std::time::Duration::from_secs(MANDATE_CLOCK_SKEW_SECS) {
         return Err("credential issuedAt is in the future".into());
     }
-    if expires_at <= issued_at {
+    let Ok(lifetime) = expires_at.duration_since(issued_at) else {
+        return Err("credential expiresAt is not after its issuedAt".into());
+    };
+    if lifetime.is_zero() {
         return Err("credential expiresAt is not after its issuedAt".into());
     }
-    if (expires_at - issued_at).num_seconds() > MAX_MANDATE_LIFETIME_SECS {
+    if lifetime.as_secs() > MAX_MANDATE_LIFETIME_SECS {
         return Err(format!(
             "credential is valid for longer than {MAX_MANDATE_LIFETIME_SECS} seconds"
         ));
@@ -396,7 +400,8 @@ fn mandate_validity(
     if expires_at <= now {
         return Err("credential has expired".into());
     }
-    u64::try_from(expires_at.timestamp()).map_err(|_| "credential expiresAt is out of range".into())
+    u64::try_from(affinidi_time::unix_seconds(expires_at))
+        .map_err(|_| "credential expiresAt is out of range".into())
 }
 
 /// `payload.delegate` on a `mandateCredential`: the delegate the principal is
@@ -503,7 +508,7 @@ async fn verify_delegation_evidence(
             if mandate.recipient.as_deref() != state.config.server_did.as_deref() {
                 return Err("credential.recipient does not name this service".into());
             }
-            let expires_at = mandate_validity(&mandate, chrono::Utc::now())?;
+            let expires_at = mandate_validity(&mandate, affinidi_time::now())?;
             let mandate_payload: MandatePayload =
                 serde_json::from_value(mandate.payload.clone())
                     .map_err(|e| format!("credential.payload does not name a delegate: {e}"))?;

@@ -156,7 +156,7 @@ pub(crate) async fn sign_reply_doc(
     if doc.recipient.is_none() && !requester.is_empty() {
         doc.recipient = Some(requester.to_string());
     }
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     doc.proof = None;
     match did_hosting_common::server::trust_tasks::sign_document(&doc, secret).await {
         Ok(signed) => signed,

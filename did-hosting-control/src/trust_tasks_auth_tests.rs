@@ -36,30 +36,28 @@ fn owns_nothing_outside_the_family() {
 /// The validity window a mandate must carry, checked at a fixed instant.
 #[test]
 fn a_mandate_must_name_a_bounded_validity_window() {
-    let now = chrono::DateTime::parse_from_rfc3339("2026-11-12T12:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
-    let hour = chrono::Duration::hours(1);
-    let mandate = |issued: Option<chrono::DateTime<chrono::Utc>>,
-                   expires: Option<chrono::DateTime<chrono::Utc>>| {
+    let now = affinidi_time::parse_rfc3339("2026-11-12T12:00:00Z").unwrap();
+    let hour = std::time::Duration::from_secs(3600);
+    let mandate = |issued: Option<std::time::SystemTime>,
+                   expires: Option<std::time::SystemTime>| {
         let mut doc = serde_json::json!({
             "id": "urn:uuid:00000000-0000-4000-8000-000000000000",
             "type": MANDATE_EVIDENCE_TYPE_URI,
             "payload": { "delegate": "did:example:delegate" },
         });
         if let Some(t) = issued {
-            doc["issuedAt"] = serde_json::json!(t.to_rfc3339());
+            doc["issuedAt"] = serde_json::json!(affinidi_time::format_rfc3339(t).unwrap());
         }
         if let Some(t) = expires {
-            doc["expiresAt"] = serde_json::json!(t.to_rfc3339());
+            doc["expiresAt"] = serde_json::json!(affinidi_time::format_rfc3339(t).unwrap());
         }
         serde_json::from_value::<TrustTask<Value>>(doc).unwrap()
     };
-    let max = chrono::Duration::seconds(MAX_MANDATE_LIFETIME_SECS);
+    let max = std::time::Duration::from_secs(MAX_MANDATE_LIFETIME_SECS);
 
     assert_eq!(
         mandate_validity(&mandate(Some(now - hour), Some(now + hour)), now),
-        Ok(u64::try_from((now + hour).timestamp()).unwrap())
+        Ok(u64::try_from(affinidi_time::unix_seconds(now + hour)).unwrap())
     );
     assert!(mandate_validity(&mandate(Some(now), Some(now + max)), now).is_ok());
 
@@ -76,7 +74,7 @@ fn a_mandate_must_name_a_bounded_validity_window() {
         (
             "valid too long",
             Some(now),
-            Some(now + max + chrono::Duration::seconds(1)),
+            Some(now + max + std::time::Duration::from_secs(1)),
         ),
     ] {
         assert!(
@@ -144,15 +142,15 @@ async fn a_mandate_is_checked_as_the_principals_decision() {
     state.trust_tasks_verifier = Some(verifier);
 
     let evidence = |principal: String, signer: Secret| async move {
-        let now = chrono::Utc::now();
+        let now = affinidi_time::now();
         let mandate = serde_json::json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": MANDATE_EVIDENCE_TYPE_URI,
             "issuer": principal,
             "recipient": crate::control_tasks::harness::CONTROL,
-            "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "expiresAt": (now + chrono::Duration::hours(1))
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": affinidi_time::format_rfc3339_secs(now).unwrap(),
+            "expiresAt": affinidi_time::format_rfc3339_secs(now + std::time::Duration::from_secs(3600))
+                .unwrap(),
             "payload": { "delegate": delegate },
         });
         let signed = sign_trust_task(

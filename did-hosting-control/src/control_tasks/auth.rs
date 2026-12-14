@@ -263,8 +263,8 @@ pub(crate) async fn step_up_start(
         "type": <did_hosting_common::tasks::auth::step_up::approve_request::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI,
         "issuer": my_vid,
         "recipient": session.did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "expiresAt": at(expires_at).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": trust_tasks_rs::issued_at_now(),
+        "expiresAt": at(expires_at).into_string(),
         "payload": payload,
     }))?;
     // The approve-request is the approver's to verify on its own terms before

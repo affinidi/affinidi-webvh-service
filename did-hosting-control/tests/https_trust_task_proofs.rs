@@ -68,7 +68,7 @@ fn list_doc(issuer: Option<&str>) -> Value {
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": LIST,
         "recipient": CONTROL,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": {},
     });
     if let Some(issuer) = issuer {
@@ -261,7 +261,7 @@ async fn https_stats_sync_requires_a_signed_document_from_a_service() {
             "type": "https://trusttasks.org/spec/did-management/server/stats-sync/0.1",
             "issuer": issuer,
             "recipient": CONTROL,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
             "payload": {
                 "instanceId": issuer.replace(':', "_"),
                 "perMnemonic": [],

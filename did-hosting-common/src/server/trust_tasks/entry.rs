@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, TimeZone, Utc};
+use affinidi_time::Rfc3339Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::server::acl::{AclEntry as LocalAclEntry, Role};
@@ -91,15 +91,15 @@ pub struct SpecAclEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Rfc3339Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Rfc3339Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Rfc3339Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_up: Option<serde_json::Value>,
     /// The full `ext` object as a flat map of reverse-DNS-namespaced
@@ -280,7 +280,7 @@ impl SpecAclEntry {
             approve_capabilities: None,
             delegated_by: None,
             label: entry.label.clone(),
-            created_at: epoch_to_datetime(entry.created_at),
+            created_at: epoch_to_timestamp(entry.created_at),
             created_by: None,
             updated_at: None,
             updated_by: None,
@@ -468,11 +468,14 @@ impl SpecAclEntry {
     }
 }
 
-fn epoch_to_datetime(epoch_secs: u64) -> Option<DateTime<Utc>> {
+/// The local entry's creation time (Unix seconds, `0` for unknown) as the
+/// wire's `createdAt`: whole seconds in UTC, `2023-11-14T22:13:20Z`.
+fn epoch_to_timestamp(epoch_secs: u64) -> Option<Rfc3339Timestamp> {
     if epoch_secs == 0 {
         return None;
     }
-    Utc.timestamp_opt(epoch_secs as i64, 0).single()
+    let at = affinidi_time::from_unix_seconds(i64::try_from(epoch_secs).ok()?)?;
+    Rfc3339Timestamp::from_system_time_secs(at).ok()
 }
 
 #[cfg(test)]
@@ -724,5 +727,29 @@ mod tests {
         local.created_at = 0;
         let value = serde_json::to_value(SpecAclEntry::from_local(&local, false)).unwrap();
         assert!(value.get("createdAt").is_none());
+    }
+
+    /// The `createdAt` written for a local entry is the form chrono wrote
+    /// before the move to `affinidi-time` (whole seconds, `Z`), and the
+    /// provenance timestamps an entry arrives with are kept as their text, so
+    /// an entry read and written again is byte-identical.
+    #[test]
+    fn timestamps_keep_their_wire_form() {
+        let value = serde_json::to_value(SpecAclEntry::from_local(&owner_entry(), false)).unwrap();
+        assert_eq!(value["createdAt"], "2023-11-14T22:13:20Z");
+
+        let mut v = value.clone();
+        v["createdAt"] = json!("2023-11-14T22:13:20.123456Z");
+        v["updatedAt"] = json!("2023-11-15T03:43:20+05:30");
+        let entry = parse(v.clone());
+        assert_eq!(serde_json::to_value(&entry).unwrap(), v);
+        assert_eq!(
+            entry.created_at.unwrap().system_time(),
+            affinidi_time::from_unix_seconds(1_700_000_000).unwrap()
+                + std::time::Duration::from_micros(123_456)
+        );
+
+        v["createdAt"] = json!("not a time");
+        assert!(serde_json::from_value::<SpecAclEntry>(v).is_err());
     }
 }

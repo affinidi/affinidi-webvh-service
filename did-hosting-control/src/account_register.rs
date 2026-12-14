@@ -500,9 +500,8 @@ async fn check_voucher(
             "the voucher admits an account on another domain",
         ));
     }
-    let now = chrono::Utc::now();
-    let instant =
-        |name: &str| field(&[name]).and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok());
+    let now = affinidi_time::now();
+    let instant = |name: &str| field(&[name]).and_then(|t| affinidi_time::parse_rfc3339(&t).ok());
     let Some(valid_until) = instant("validUntil") else {
         return Err(refused("voucherInvalid", "the voucher has no validUntil"));
     };
@@ -523,7 +522,7 @@ async fn check_voucher(
     Ok(Admitted::Voucher {
         issuer: did_hosting_common::scid::identity(&issuer),
         id,
-        valid_until: valid_until.timestamp().max(0) as u64,
+        valid_until: did_hosting_common::server::time::epoch_secs(valid_until),
     })
 }
 

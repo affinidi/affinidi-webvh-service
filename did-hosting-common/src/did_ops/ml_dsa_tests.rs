@@ -4,9 +4,9 @@
 //! with `eddsa-jcs-2022` only).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{Duration, Utc};
 use didwebvh_rs::witness::{Witness, Witnesses};
 use didwebvh_rs::{DIDWebVHState, Multibase, parameters::Parameters};
 use serde_json::{Value, json};
@@ -175,7 +175,7 @@ async fn an_ml_dsa_log_entry_proof_is_refused() {
 /// it.
 #[tokio::test]
 async fn an_ml_dsa_update_key_is_refused() {
-    let base = (Utc::now() - Duration::seconds(10)).fixed_offset();
+    let base = affinidi_time::now() - Duration::from_secs(10);
     for (name, ml_dsa, ..) in ml_dsa_keys(13) {
         let ml_dsa = as_did_key(ml_dsa);
         let signer = ed25519_key();
@@ -219,7 +219,7 @@ async fn an_ml_dsa_update_key_is_refused() {
         let current = state.log_entries().last().unwrap().get_state().clone();
         state
             .create_log_entry(
-                Some(base + Duration::seconds(1)),
+                Some(base + Duration::from_secs(1)),
                 &current,
                 &Parameters {
                     update_keys: update_keys(&[&ml_dsa]),
@@ -295,7 +295,7 @@ async fn a_log_of_ml_dsa_87_documents_over_64_kib_is_admitted() {
         update_keys: update_keys(&[&signer]),
         ..Default::default()
     };
-    let base = (Utc::now() - Duration::seconds(60)).fixed_offset();
+    let base = affinidi_time::now() - Duration::from_secs(60);
     let mut state = DIDWebVHState::default();
     state
         .create_log_entry(Some(base), &doc, &params, &signer)
@@ -305,7 +305,7 @@ async fn a_log_of_ml_dsa_87_documents_over_64_kib_is_admitted() {
         let current = state.log_entries().last().unwrap().get_state().clone();
         state
             .create_log_entry(
-                Some(base + Duration::seconds(version)),
+                Some(base + Duration::from_secs(version)),
                 &current,
                 &Parameters::default(),
                 &signer,

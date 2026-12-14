@@ -285,7 +285,7 @@ async fn witnessed_log(witness: &str, deactivate: bool) -> String {
     let mut state = didwebvh_rs::DIDWebVHState::default();
     state
         .create_log_entry(
-            Some((chrono::Utc::now() - chrono::Duration::hours(1)).fixed_offset()),
+            Some(affinidi_time::now() - std::time::Duration::from_secs(3600)),
             &doc,
             &params,
             &signing,
@@ -317,8 +317,7 @@ async fn witnessed_log_after_deactivation(witness: &str) -> String {
     let deactivated = witnessed_log(witness, true).await;
     let mut after: Value = serde_json::from_str(deactivated.lines().last().unwrap()).unwrap();
     after["versionId"] = json!("3-QmAfterDeactivation");
-    after["versionTime"] =
-        json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    after["versionTime"] = json!(affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap());
     format!("{deactivated}\n{}", serde_json::to_string(&after).unwrap())
 }
 
@@ -817,17 +816,18 @@ async fn the_signed_proof_satisfies_the_log() {
 /// A three-entry did:webvh log that names `witness` throughout, as each of
 /// its prefixes: `[1 entry, 2 entries, 3 entries]`.
 async fn witnessed_chain(witness: &str) -> Vec<String> {
-    witnessed_branch(witness, chrono::Utc::now() - chrono::Duration::hours(1), 0).await
+    witnessed_branch(
+        witness,
+        affinidi_time::now() - std::time::Duration::from_secs(3600),
+        0,
+    )
+    .await
 }
 
 /// [`witnessed_chain`] from a fixed `base` time, its entries after the first
 /// written `branch` minutes later: two branches of one `base` share their
 /// first entry (one DID) and diverge from the second (a fork).
-async fn witnessed_branch(
-    witness: &str,
-    base: chrono::DateTime<chrono::Utc>,
-    branch: i64,
-) -> Vec<String> {
+async fn witnessed_branch(witness: &str, base: std::time::SystemTime, branch: u64) -> Vec<String> {
     use didwebvh_rs::witness::{Witness, Witnesses};
     let secret = Secret::generate_ed25519(None, Some(&[9u8; 32]));
     let pk_mb = secret.get_public_keymultibase().unwrap();
@@ -851,7 +851,7 @@ async fn witnessed_branch(
     };
     let mut state = didwebvh_rs::DIDWebVHState::default();
     let mut prefixes = Vec::new();
-    for i in 0..3i64 {
+    for i in 0..3u64 {
         let current = match state.log_entries().last() {
             Some(e) => e.get_state().clone(),
             None => doc.clone(),
@@ -864,8 +864,7 @@ async fn witnessed_branch(
         state
             .create_log_entry(
                 Some(
-                    (base + chrono::Duration::minutes(if i == 0 { 0 } else { i + branch }))
-                        .fixed_offset(),
+                    base + std::time::Duration::from_secs(60 * if i == 0 { 0 } else { i + branch }),
                 ),
                 &current,
                 &p,
@@ -971,7 +970,7 @@ async fn try_sign(state: &AppState, witness_id: &str, log: &str) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_processes_sharing_a_store_never_both_witness_a_fork() {
     let (first, _dir) = witness_state().await;
-    let base = chrono::Utc::now() - chrono::Duration::hours(1);
+    let base = affinidi_time::now() - std::time::Duration::from_secs(3600);
 
     for round in 0..8 {
         // Each round on its own identity, so each starts from one witnessed

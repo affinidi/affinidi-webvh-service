@@ -23,11 +23,11 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
 use didwebvh_rs::parameters::Parameters;
 use didwebvh_rs::witness::{Witness, Witnesses};
 use didwebvh_rs::{DIDWebVHState, Multibase};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use did_hosting_common::Secret;
 use did_hosting_common::did::generate_ed25519_identity;
@@ -149,8 +149,11 @@ fn signer(secret: &Secret) -> AnyResult<Secret> {
     Ok(s)
 }
 
-fn ts(day: i64) -> DateTime<FixedOffset> {
-    (Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap() + Duration::days(day)).fixed_offset()
+/// Midnight UTC `day` days after 2024-01-01: fixed, so the corpus is
+/// reproducible.
+fn ts(day: u64) -> SystemTime {
+    const JAN_1_2024: u64 = 1_704_067_200;
+    std::time::UNIX_EPOCH + Duration::from_secs(JAN_1_2024 + day * 86_400)
 }
 
 fn to_jsonl(state: &DIDWebVHState) -> AnyResult<String> {
@@ -188,7 +191,7 @@ async fn build_simple_chain(count: usize) -> AnyResult<String> {
         let mut params = old.validated_parameters.clone();
         params.update_keys = Some(Arc::new(vec![mb(&key)?]));
         state
-            .create_log_entry(Some(ts(i as i64)), &doc, &params, &signer(&key)?)
+            .create_log_entry(Some(ts(i as u64)), &doc, &params, &signer(&key)?)
             .await?;
     }
     to_jsonl(&state)

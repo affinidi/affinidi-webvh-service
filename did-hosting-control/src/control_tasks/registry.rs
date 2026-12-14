@@ -254,7 +254,7 @@ pub(crate) async fn deregister(
     registry::deregister_instance(&state.registry_ks, &p.instance_id).await?;
     info!(caller = %auth.did, instance_id = %p.instance_id.as_str(), "instance deregistered");
     typed(
-        json!({ "instanceId": p.instance_id.as_str(), "removedAt": chrono::Utc::now() }),
+        json!({ "instanceId": p.instance_id.as_str(), "removedAt": did_hosting_common::server::time::now_timestamp() }),
         "registry deregister response",
     )
 }

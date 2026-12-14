@@ -544,7 +544,7 @@ pub fn build_request(
     let mut doc = trust_tasks_rs::TrustTask::new(uuid::Uuid::new_v4().to_string(), uri, payload);
     doc.issuer = Some(from.to_string());
     doc.recipient = Some(to.to_string());
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     Ok(doc)
 }
 

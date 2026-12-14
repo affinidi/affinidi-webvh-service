@@ -495,7 +495,7 @@ pub(crate) async fn revoke_finish(
             "credentialId": ceremony.target_credential_id_wire,
             "purpose": ceremony.target_purpose.as_str(),
             "remaining": remaining,
-            "revokedAt": chrono::Utc::now(),
+            "revokedAt": did_hosting_common::server::time::now_timestamp(),
             "subject": ceremony.target_subject,
         }),
         "revoke finish response",

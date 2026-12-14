@@ -244,7 +244,7 @@ pub(crate) async fn do_server_register(
         did_hosting_common::tasks::did_management::server::register::v0_2::Response::builder()
             .accepted(true)
             .instance_id(instance_id)
-            .last_seen_at(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0))
+            .last_seen_at(trust_tasks_rs::issued_at_now())
             .try_into()
             .expect("a register ack is well formed"),
     )

@@ -339,7 +339,7 @@ pub(crate) fn body_parse_error(reason: &str) -> trust_tasks_rs::ErrorResponse {
         type_uri: did_hosting_common::server::trust_tasks::framework_error_type_uri(),
         issuer: None,
         recipient: None,
-        issued_at: Some(chrono::Utc::now()),
+        issued_at: Some(trust_tasks_rs::issued_at_now()),
         expires_at: None,
         payload,
         context: None,

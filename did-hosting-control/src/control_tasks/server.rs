@@ -212,7 +212,7 @@ pub(crate) async fn metrics(
     typed(
         json!({
             "snapshot": {
-                "takenAt": chrono::Utc::now(),
+                "takenAt": did_hosting_common::server::time::now_timestamp(),
                 "counters": counters,
                 "gauges": gauges,
                 "histograms": [],
@@ -669,7 +669,7 @@ pub(crate) async fn identity_retire(
     crate::identity_rotation::retire_generation_now(state, p.generation_id).await?;
     warn!(caller = %auth.did, generation_id = p.generation_id, "identity generation retired by an administrator");
     typed(
-        json!({ "generationId": p.generation_id, "droppedAt": chrono::Utc::now() }),
+        json!({ "generationId": p.generation_id, "droppedAt": did_hosting_common::server::time::now_timestamp() }),
         "identity/retire response",
     )
 }

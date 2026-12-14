@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{DateTime, Duration, FixedOffset, Utc};
 use didwebvh_rs::Multibase;
 use didwebvh_rs::witness::{Witness, Witnesses};
 use serde_json::json;
+use std::time::{Duration, SystemTime};
 
 use super::{LogEntryValidationStatus, parse_log, validate_did_jsonl, verify_did_log_for_publish};
 use didwebvh_rs::{DIDWebVHState, parameters::Parameters};
@@ -17,8 +17,8 @@ use didwebvh_rs::{DIDWebVHState, parameters::Parameters};
 /// `base_time() + 1s` is never mistaken for the same instant as the
 /// first — `create_log_entry(None, ...)` stamps "now", and two calls in
 /// the same test can land in the same wall-clock second.
-fn base_time() -> DateTime<FixedOffset> {
-    (Utc::now() - Duration::seconds(10)).fixed_offset()
+fn base_time() -> SystemTime {
+    affinidi_time::now() - Duration::from_secs(10)
 }
 
 /// A fresh Ed25519 key with the `did:key:{pk}#{pk}` verification-method
@@ -158,7 +158,7 @@ async fn a_republish_still_requires_the_stored_proof_for_already_published_entri
     // A second entry — new tail, no witness proof possible for it yet.
     state
         .create_log_entry(
-            Some(base_time() + Duration::seconds(1)),
+            Some(base_time() + Duration::from_secs(1)),
             &genesis_doc,
             &Parameters::default(),
             &key,
@@ -208,7 +208,7 @@ async fn an_unwitnessed_log_registers_and_republishes_normally() {
     let genesis_doc = state.log_entries().last().unwrap().get_state().clone();
     state
         .create_log_entry(
-            Some(base_time() + Duration::seconds(1)),
+            Some(base_time() + Duration::from_secs(1)),
             &genesis_doc,
             &Parameters::default(),
             &key,
@@ -239,7 +239,7 @@ async fn parse_log_returns_unverified_entries_and_requires_webvh() {
     let genesis_doc = state.log_entries().last().unwrap().get_state().clone();
     state
         .create_log_entry(
-            Some(base_time() + Duration::seconds(1)),
+            Some(base_time() + Duration::from_secs(1)),
             &genesis_doc,
             &Parameters::default(),
             &key,
@@ -366,7 +366,7 @@ async fn servable_truncates_an_unwitnessed_tail_but_keeps_the_witnessed_prefix()
 
     state
         .create_log_entry(
-            Some(base_time() + Duration::seconds(1)),
+            Some(base_time() + Duration::from_secs(1)),
             &genesis_doc,
             &Parameters::default(),
             &key,

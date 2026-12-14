@@ -431,9 +431,9 @@ pub(crate) async fn admit(
         {
             warn!(%issuer, %source, "did:webs self-registration refused: rate limited");
             return Err(RejectReason::Unavailable {
-                retry_after: Some(
-                    chrono::Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-                ),
+                retry_after: Some(did_hosting_common::server::error::retry_at(
+                    retry_after_secs,
+                )),
             });
         }
     }

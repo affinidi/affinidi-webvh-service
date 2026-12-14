@@ -56,7 +56,7 @@ fn doc(type_uri: &str, issuer: &str, payload: Value) -> Value {
         "type": format!("{TT}{type_uri}"),
         "issuer": issuer,
         "recipient": CONTROL,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": payload,
     })
 }
@@ -388,7 +388,7 @@ async fn the_session_key_ends_when_the_session_expires() {
     // The same session's token, expired well past the validation leeway.
     let jwt = h.state.jwt_keys.as_ref().expect("jwt keys");
     let mut claims = jwt.decode(&token).expect("decode");
-    claims.exp = chrono::Utc::now().timestamp() as u64 - 3600;
+    claims.exp = affinidi_time::unix_seconds(affinidi_time::now()) as u64 - 3600;
     let expired = jwt.encode(&claims).expect("encode");
 
     let (status, body) = list_as(&h, &expired, &alice, &browser).await;

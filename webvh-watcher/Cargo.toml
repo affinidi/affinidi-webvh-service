@@ -52,7 +52,7 @@ affinidi-messaging-didcomm-service = { workspace = true }
 affinidi-tdk = { workspace = true }
 affinidi-tsp = { workspace = true }
 async-trait = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 tokio-util = { workspace = true }
 trust-tasks-rs = { workspace = true }
 trust-tasks-didcomm = { workspace = true }

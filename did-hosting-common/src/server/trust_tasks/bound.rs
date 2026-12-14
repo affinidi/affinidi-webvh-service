@@ -35,7 +35,9 @@
 //! cycle. A signature over the document does not depend on any of it: it is
 //! checked here, against keys resolved from the issuer's own DID document.
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::{Duration, SystemTime};
+
+use affinidi_time::Rfc3339Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask, VerificationError};
@@ -64,7 +66,7 @@ pub enum BoundError {
     #[error("document issuedAt is outside the freshness window")]
     Stale,
     #[error("document expired at {0}")]
-    Expired(DateTime<Utc>),
+    Expired(Rfc3339Timestamp),
     #[error("proof verification failed: {0}")]
     Proof(#[from] VerificationError),
     /// The signer's DID could not be resolved, or its status read, so the
@@ -122,7 +124,9 @@ impl BoundError {
                 in_band: recipient.clone(),
                 expected: expected.clone(),
             },
-            BoundError::Expired(at) => RejectReason::Expired { expires_at: *at },
+            BoundError::Expired(at) => RejectReason::Expired {
+                expires_at: at.clone(),
+            },
             BoundError::Stale => RejectReason::MalformedRequest {
                 reason: self.to_string(),
             },
@@ -162,7 +166,7 @@ where
         transport_sender,
         my_vid,
         verifier,
-        Utc::now(),
+        affinidi_time::now(),
     )
     .await
 }
@@ -190,7 +194,7 @@ where
         transport_sender,
         my_vid,
         verifier,
-        Utc::now(),
+        affinidi_time::now(),
         Relationship::AssertionMethod,
     )
     .await
@@ -210,7 +214,7 @@ pub async fn verify_sender_bound_at<P>(
     transport_sender: Option<&str>,
     my_vid: &str,
     verifier: &TransportBoundVerifier,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, BoundError>
 where
     P: Serialize + Send + Sync,
@@ -233,7 +237,7 @@ async fn verify_bound<P>(
     transport_sender: Option<&str>,
     my_vid: &str,
     verifier: &TransportBoundVerifier,
-    now: DateTime<Utc>,
+    now: SystemTime,
     relationship: Relationship,
 ) -> Result<String, BoundError>
 where
@@ -264,7 +268,7 @@ pub fn precheck_sender_bound<P>(
     expected_issuer: Option<&str>,
     transport_sender: Option<&str>,
     my_vid: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), BoundError> {
     if doc.proof.is_none() {
         return Err(BoundError::MissingProof);
@@ -296,16 +300,24 @@ pub fn precheck_sender_bound<P>(
             expected: my_vid.to_string(),
         });
     }
-    let issued_at = doc.issued_at.ok_or(BoundError::MissingIssuedAt)?;
-    if issued_at < now - Duration::seconds(FRESHNESS_WINDOW_SECS as i64)
-        || issued_at > now + Duration::seconds(FUTURE_SKEW_SECS as i64)
+    let issued_at = doc
+        .issued_at
+        .as_ref()
+        .ok_or(BoundError::MissingIssuedAt)?
+        .system_time();
+    // `checked_sub` is `None` only for a `now` too close to the platform's
+    // earliest time for the window to fit: nothing is older than that.
+    let oldest = now.checked_sub(Duration::from_secs(FRESHNESS_WINDOW_SECS));
+    let newest = now.checked_add(Duration::from_secs(FUTURE_SKEW_SECS));
+    if oldest.is_some_and(|oldest| issued_at < oldest)
+        || newest.is_some_and(|newest| issued_at > newest)
     {
         return Err(BoundError::Stale);
     }
-    if let Some(expires_at) = doc.expires_at
-        && expires_at <= now
+    if let Some(expires_at) = &doc.expires_at
+        && expires_at.system_time() <= now
     {
-        return Err(BoundError::Expired(expires_at));
+        return Err(BoundError::Expired(expires_at.clone()));
     }
     Ok(())
 }
@@ -689,10 +701,10 @@ mod tests {
     #[tokio::test]
     async fn a_stale_or_future_document_is_refused() {
         let (did, doc) = signed_by(1, ME).await;
-        let issued = doc.issued_at.unwrap();
+        let issued = doc.issued_at.as_ref().unwrap().system_time();
         for now in [
-            issued + Duration::seconds(FRESHNESS_WINDOW_SECS as i64 + 1),
-            issued - Duration::seconds(FUTURE_SKEW_SECS as i64 + 1),
+            issued + Duration::from_secs(FRESHNESS_WINDOW_SECS + 1),
+            issued - Duration::from_secs(FUTURE_SKEW_SECS + 1),
         ] {
             let err = verify_sender_bound_at(&doc, Some(&did), None, ME, &verifier(), now)
                 .await

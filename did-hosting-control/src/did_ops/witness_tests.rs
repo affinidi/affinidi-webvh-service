@@ -93,7 +93,7 @@ async fn race_witnessed_log_and_extension(witness_did: &str) -> (String, String,
     // Explicit, one-second-apart `versionTime`s: two `create_log_entry`
     // calls landing in the same wall-clock second (`None` stamps "now")
     // would otherwise fail the chain's own monotonic-versionTime check.
-    let base_time = (chrono::Utc::now() - chrono::Duration::seconds(10)).fixed_offset();
+    let base_time = affinidi_time::now() - std::time::Duration::from_secs(10);
 
     let mut state = didwebvh_rs::DIDWebVHState::default();
     state
@@ -119,7 +119,7 @@ async fn race_witnessed_log_and_extension(witness_did: &str) -> (String, String,
 
     state
         .create_log_entry(
-            Some(base_time + chrono::Duration::seconds(1)),
+            Some(base_time + std::time::Duration::from_secs(1)),
             &genesis_doc,
             &Parameters::default(),
             &key,
@@ -207,7 +207,7 @@ async fn a_republish_of_the_same_did_must_extend_the_stored_log() {
         ..Default::default()
     };
     let doc = race_doc_with_key("did:webvh:{SCID}:control.test:extends", &key);
-    let base_time = (chrono::Utc::now() - chrono::Duration::seconds(10)).fixed_offset();
+    let base_time = affinidi_time::now() - std::time::Duration::from_secs(10);
     let to_jsonl = |state: &didwebvh_rs::DIDWebVHState| {
         state
             .log_entries()
@@ -223,7 +223,7 @@ async fn a_republish_of_the_same_did_must_extend_the_stored_log() {
     let genesis = to_jsonl(&log);
     let genesis_doc = log.log_entries().last().unwrap().get_state().clone();
     log.create_log_entry(
-        Some(base_time + chrono::Duration::seconds(1)),
+        Some(base_time + std::time::Duration::from_secs(1)),
         &genesis_doc,
         &Parameters::default(),
         &key,
@@ -233,7 +233,7 @@ async fn a_republish_of_the_same_did_must_extend_the_stored_log() {
     let two = to_jsonl(&log);
     let second_doc = log.log_entries().last().unwrap().get_state().clone();
     log.create_log_entry(
-        Some(base_time + chrono::Duration::seconds(2)),
+        Some(base_time + std::time::Duration::from_secs(2)),
         &second_doc,
         &Parameters::default(),
         &key,

@@ -48,8 +48,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::Mutex;
-
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use super::auth::session::now_epoch;
 use super::config::ReplayConfig;
@@ -231,8 +230,8 @@ impl ReplayCache {
     /// task attempted no store write ([`crate::server::store::track_writes`]):
     /// one that did may have committed part of its work, and a resend would
     /// apply it twice. A record already gone is left alone.
-    pub fn release(&self, signer: &str, id: &str, issued_at: Option<DateTime<Utc>>) {
-        let Some(issued_at) = issued_at.map(|t| t.timestamp()) else {
+    pub fn release(&self, signer: &str, id: &str, issued_at: Option<SystemTime>) {
+        let Some(issued_at) = issued_at.map(affinidi_time::unix_seconds) else {
             return;
         };
         let Ok(issued_at) = u64::try_from(issued_at) else {
@@ -271,9 +270,9 @@ impl ReplayCache {
         &self,
         signer: &str,
         id: &str,
-        issued_at: Option<DateTime<Utc>>,
+        issued_at: Option<SystemTime>,
     ) -> Result<(), ReplayError> {
-        let issued_at = issued_at.ok_or(ReplayError::Stale)?.timestamp();
+        let issued_at = affinidi_time::unix_seconds(issued_at.ok_or(ReplayError::Stale)?);
         let issued_at = u64::try_from(issued_at).map_err(|_| ReplayError::Stale)?;
         self.check_at(signer, id, issued_at, now_epoch())
     }
@@ -326,7 +325,7 @@ impl ReplayCache {
         &self,
         signer: &str,
         id: &str,
-        issued_at: Option<DateTime<Utc>>,
+        issued_at: Option<SystemTime>,
     ) -> Result<(), AppError> {
         self.check(signer, id, issued_at).map_err(AppError::from)
     }
@@ -335,8 +334,10 @@ impl ReplayCache {
     /// `issued_at`, without recording anything. For a service that keeps
     /// more than one cache, to refuse a document already accepted through
     /// another one.
-    pub fn contains(&self, signer: &str, id: &str, issued_at: Option<DateTime<Utc>>) -> bool {
-        let Some(issued_at) = issued_at.and_then(|t| u64::try_from(t.timestamp()).ok()) else {
+    pub fn contains(&self, signer: &str, id: &str, issued_at: Option<SystemTime>) -> bool {
+        let Some(issued_at) =
+            issued_at.and_then(|t| u64::try_from(affinidi_time::unix_seconds(t)).ok())
+        else {
             return false;
         };
         let record = (u128::from(self.keys.0.hash_one((signer, id))) << 64)
@@ -366,7 +367,7 @@ mod tests {
     #[test]
     fn contains_reads_without_recording() {
         let cache = ReplayCache::new();
-        let now = Some(Utc::now());
+        let now = Some(affinidi_time::now());
         assert!(!cache.contains("did:example:a", "urn:1", now));
         assert!(cache.is_empty());
         cache.check("did:example:a", "urn:1", now).unwrap();
@@ -382,7 +383,7 @@ mod tests {
     #[test]
     fn first_insert_succeeds_and_duplicate_is_refused() {
         let cache = ReplayCache::new();
-        let now = Some(Utc::now());
+        let now = Some(affinidi_time::now());
         cache.check("did:example:a", "msg-1", now).unwrap();
         assert_eq!(
             cache.check("did:example:a", "msg-1", now),
@@ -593,12 +594,13 @@ mod tests {
         else {
             panic!("a full cache must be unavailable with a retry time");
         };
-        let wait = at - Utc::now();
-        assert!(wait > chrono::Duration::seconds(FULL_RETRY_AFTER_SECS as i64 - 1));
+        let wait = at
+            .system_time()
+            .duration_since(affinidi_time::now())
+            .expect("a retry time in the future");
+        assert!(wait > std::time::Duration::from_secs(FULL_RETRY_AFTER_SECS - 1));
         assert!(
-            wait <= chrono::Duration::seconds(
-                (FULL_RETRY_AFTER_SECS + FULL_RETRY_JITTER_SECS) as i64
-            )
+            wait <= std::time::Duration::from_secs(FULL_RETRY_AFTER_SECS + FULL_RETRY_JITTER_SECS)
         );
         let secs = AppError::from(ReplayError::Full)
             .retry_after_secs()
@@ -621,7 +623,7 @@ mod tests {
     #[test]
     fn a_released_record_can_be_sent_again_and_only_once() {
         let cache = ReplayCache::new();
-        let at = Some(Utc::now());
+        let at = Some(affinidi_time::now());
         assert_eq!(cache.check("did:example:a", "urn:1", at), Ok(()));
         assert_eq!(
             cache.check("did:example:a", "urn:1", at),

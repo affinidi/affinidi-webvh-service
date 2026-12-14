@@ -123,8 +123,8 @@ pub async fn append_own_document_entry(
     // versionTime must strictly increase at one-second resolution and may not
     // be in the future, so an entry appended within the second of the last one
     // waits out the rest of that second.
-    let not_before = last.log_entry.get_version_time() + chrono::Duration::seconds(1);
-    if let Ok(wait) = (not_before - chrono::Utc::now().fixed_offset()).to_std() {
+    let not_before = last.log_entry.get_version_time() + std::time::Duration::from_secs(1);
+    if let Ok(wait) = not_before.duration_since(affinidi_time::now()) {
         tokio::time::sleep(wait).await;
     }
 

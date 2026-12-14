@@ -24,7 +24,7 @@ serde_json = "1"
 
 # The structure-aware targets need `Arbitrary` for the log-entry graph, which
 # lives behind didwebvh-rs's off-by-default `arbitrary` feature (v0.5.5+).
-didwebvh-rs = { version = "0.8", features = ["arbitrary"] }
+didwebvh-rs = { version = "0.10.1", features = ["arbitrary"] }
 
 # The crate under test. Default features (method-webvh + method-web) are enough
 # for `did_ops`; server-core and the store/secret backends are not pulled in
@@ -33,7 +33,7 @@ did-hosting-common = { path = "../did-hosting-common" }
 
 # Only for the `server-core` targets: names the `TrustTask<Value>` document
 # type the listeners parse. Same requirement as the workspace's.
-trust-tasks-rs = { version = "0.44.7", default-features = false, optional = true }
+trust-tasks-rs = { version = "0.46.0", default-features = false, optional = true }
 
 [features]
 # The targets for code that exists only in server builds (the Trust Task

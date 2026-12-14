@@ -324,14 +324,14 @@ pub fn read_health_ping(body: &Value) -> Result<Option<String>, String> {
 /// `observed_at`, with its version and DID count in [`HealthExt`].
 pub fn health_pong_body(
     instance_id: &str,
-    observed_at: chrono::DateTime<chrono::Utc>,
+    observed_at: std::time::SystemTime,
     version: &str,
     did_count: u64,
 ) -> Result<Value, String> {
     let mut body = json!({
         "instanceId": instance_id,
         "ok": true,
-        "observedAt": chrono::SubsecRound::trunc_subsecs(observed_at, 0),
+        "observedAt": crate::server::time::rfc3339_at(crate::server::time::epoch_secs(observed_at)),
     });
     if let Some(ext) = ext_member(&HealthExt {
         version: Some(version.to_string()),
@@ -500,7 +500,8 @@ mod tests {
         assert_eq!(read_health_ping(&json!({})).unwrap(), None);
         assert!(read_health_ping(&json!({ "instanceId": "x", "extra": 1 })).is_err());
 
-        let observed = chrono::DateTime::from_timestamp(1_767_225_600, 0).unwrap();
+        let observed =
+            std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1_767_225_600_500_000_000);
         let pong = health_pong_body(&id, observed, "1.2.3", 5).unwrap();
         assert_eq!(
             pong,

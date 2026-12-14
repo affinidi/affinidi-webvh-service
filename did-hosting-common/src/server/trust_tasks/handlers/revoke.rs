@@ -317,7 +317,7 @@ mod tests {
             proof_type: "DataIntegrityProof".into(),
             cryptosuite: "eddsa-jcs-2022".into(),
             verification_method: "did:web:admin.example#key-1".into(),
-            created: chrono::Utc::now(),
+            created: trust_tasks_rs::issued_at_now(),
             proof_purpose: "authentication".into(),
             proof_value: "z-stub".into(),
             extra: Default::default(),
@@ -387,7 +387,7 @@ mod tests {
         let mut doc = TrustTask::for_payload(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
         doc.issuer = Some(issuer_did.into());
         doc.recipient = Some(SERVICE_DID.into());
-        doc.issued_at = Some(chrono::Utc::now());
+        doc.issued_at = Some(trust_tasks_rs::issued_at_now());
         add_stub_proof(&mut doc);
         doc
     }

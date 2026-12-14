@@ -264,7 +264,7 @@ async fn health_pong_trust_task_marks_active_and_is_terminal() {
         CONTROL_DID,
         did_hosting_common::server::trust_tasks::infra::health_pong_body(
             &instance_id_for(SERVER_DID),
-            chrono::Utc::now(),
+            affinidi_time::now(),
             "0.7.0",
             3,
         )

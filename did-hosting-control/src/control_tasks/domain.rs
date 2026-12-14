@@ -283,7 +283,7 @@ pub(crate) async fn purge(
     let _ = pending_purge::cancel(&state.store, &name).await;
     info!(caller = %auth.did, acr = %auth.acr, domain = %name, servers = fanout.len(), "domain purged (admin override of grace window)");
     typed(
-        json!({ "name": name, "purgedAt": chrono::Utc::now(), "fanout": fanout }),
+        json!({ "name": name, "purgedAt": did_hosting_common::server::time::now_timestamp(), "fanout": fanout }),
         "domain purge response",
     )
 }
