@@ -290,9 +290,11 @@ fn second_entry(genesis: &str, parameters: serde_json::Value) -> String {
 }
 
 /// A rollback can undo a document change, but never a deactivation or a
-/// change to the log's update keys, pre-rotation commitment or witness rule:
-/// serving the log without that entry would undo the controller's own act.
-/// Owner and admin alike are refused, and the log is left as it was.
+/// change to the log's parameters (update keys, pre-rotation commitment,
+/// witness rule, watchers, portability, or one not known here): serving the
+/// log without that entry would undo the controller's own act. A `ttl`
+/// change is a cache hint and rolls back. Owner and admin alike are refused,
+/// and the log is left as it was.
 #[tokio::test]
 async fn rollback_keeps_deactivation_and_control_changes() {
     let (state, _dir) = test_state().await;
@@ -308,6 +310,20 @@ async fn rollback_keeps_deactivation_and_control_changes() {
     let (_, _, removed) = rollback_did_to(&owner_auth(owner), &state, "doc-only", None)
         .await
         .expect("a document-only entry rolls back");
+    assert_eq!(removed, 1);
+
+    let genesis = build_test_did_log("unused", "control.test", "ttl-only").await;
+    create_did(&owner_auth(owner), &state, Some("ttl-only"), false, None)
+        .await
+        .unwrap();
+    let lines = vec![
+        genesis.clone(),
+        second_entry(&genesis, serde_json::json!({ "ttl": 300 })),
+    ];
+    store_log(&state, "ttl-only", &lines).await;
+    let (_, _, removed) = rollback_did_to(&owner_auth(owner), &state, "ttl-only", Some(1))
+        .await
+        .expect("an entry that changes only the ttl rolls back");
     assert_eq!(removed, 1);
 
     for (path, parameters) in [
@@ -327,6 +343,12 @@ async fn rollback_keeps_deactivation_and_control_changes() {
             "witnessed",
             serde_json::json!({ "witness": { "threshold": 1, "witnesses": [{ "id": "did:key:z6MkWitness" }] } }),
         ),
+        (
+            "watched",
+            serde_json::json!({ "watchers": ["https://watcher.example"] }),
+        ),
+        ("pinned", serde_json::json!({ "portable": false })),
+        ("newrule", serde_json::json!({ "laterRule": true })),
     ] {
         let genesis = build_test_did_log("unused", "control.test", path).await;
         create_did(&owner_auth(owner), &state, Some(path), false, None)
