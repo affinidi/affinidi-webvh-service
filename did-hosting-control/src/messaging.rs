@@ -1388,6 +1388,23 @@ async fn route_trust_task_doc(
             ),
         ))));
     }
+    // Whether the signer is one this service has a standing relationship
+    // with: past the pre-filter above, or — for a rule without one — listed
+    // in the ACL. The proof below binds the proven signer to `sender`, so by
+    // the time the replay cache is chosen this describes the proven signer.
+    // An unlisted signer's proof is verified under the bounds of
+    // `crate::unlisted_signers`, and its record goes into that module's own
+    // replay cache, never the shared one. A failed lookup counts as
+    // unlisted: the stricter of the two.
+    let listed_signer = needs_acl
+        || (signed
+            && matches!(
+                did_hosting_common::server::acl::get_acl_entry(&state.acl_ks, sender).await,
+                Ok(Some(_))
+            ));
+    // This branch has no did:webs self-registration, so no signer is
+    // self-registering (see `replay_partition`).
+    let self_registering = false;
     let principal = if signed {
         let bound = match rule {
             ProofRule::AssertionMethod => {
@@ -1409,7 +1426,34 @@ async fn route_trust_task_doc(
                     )));
                 }
             },
-            _ => verify_sender_bound(&doc, None, Some(sender), my_vid, verifier).await,
+            _ if listed_signer => {
+                verify_sender_bound(&doc, None, Some(sender), my_vid, verifier).await
+            }
+            // The delegate of a proxied login whose principal, an ACL
+            // member, signed the evidence naming it: verified as the
+            // member's own requests are.
+            _ if crate::trust_tasks_auth::vouched_delegate(state, &doc).await => {
+                verify_sender_bound(&doc, None, Some(sender), my_vid, verifier).await
+            }
+            _ => match state
+                .unlisted_signers
+                .verify(&doc, sender, my_vid, verifier)
+                .await
+            {
+                Ok(principal) => Ok(principal),
+                Err(Err(e)) => Err(e),
+                Err(Ok(reason)) => {
+                    did_hosting_common::server::trust_tasks::size::settle_large_document_charge(
+                        &state.large_document_budget,
+                        large_doc_charge.as_ref(),
+                        None,
+                    );
+                    warn!(sender, %type_uri, "trust task deferred: unlisted signer over its verification bounds");
+                    return Ok(RoutedReply::Framework(Box::new(DispatchOutcome::Rejected(
+                        doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), reason),
+                    ))));
+                }
+            },
         };
         // Settle any large-document charge against this verification's own
         // outcome — before the early return below, so a claimed issuer that
@@ -1438,22 +1482,53 @@ async fn route_trust_task_doc(
     // document id. A captured document re-submitted inside the freshness window
     // — on any transport, in any framing — is refused as an id conflict.
     // At its bounds the cache refuses (retryable) rather than forgetting.
-    if signed
-        && rule.uses_shared_replay_cache()
-        && let Err(e) = state.replay_cache.check(&principal, &doc.id)
-    {
-        warn!(did = %principal, doc_id = %doc.id, %type_uri, ?e, "trust task refused: replay cache");
-        let reason = match e {
-            did_hosting_common::server::replay::ReplayError::Duplicate => {
-                trust_tasks_rs::RejectReason::IdConflict
-            }
-            did_hosting_common::server::replay::ReplayError::Full => {
-                trust_tasks_rs::RejectReason::Unavailable { retry_after: None }
-            }
+    // Which cache, if any, is `replay_partition`'s choice: ACL members' go to
+    // the shared one, and nothing a signer the ACL does not list sends can
+    // fill it (see `crate::unlisted_signers`). A record already in another
+    // cache — the signer's ACL entry changed inside the window — is a replay
+    // too.
+    let replay_cache = if signed {
+        state.unlisted_signers.cache(
+            replay_partition(&type_uri, rule, listed_signer, self_registering),
+            &state.replay_cache,
+        )
+    } else {
+        None
+    };
+    if let Some(cache) = replay_cache {
+        let replayed = state
+            .unlisted_signers
+            .all(&state.replay_cache)
+            .into_iter()
+            .filter(|other| !std::ptr::eq(*other, cache))
+            .any(|other| other.contains(&principal, &doc.id));
+        let refusal = if replayed {
+            Some(trust_tasks_rs::RejectReason::IdConflict)
+        } else if std::ptr::eq(cache, &state.unlisted_signers.sign_in)
+            && let Err(reason) = state.unlisted_signers.charge_sign_in(match https {
+                Some(h) => {
+                    h.ip.map_or_else(|| "ip:unknown".to_string(), |ip| format!("ip:{ip}"))
+                }
+                None => format!("vid:{sender}"),
+            })
+        {
+            Some(reason)
+        } else {
+            cache.check(&principal, &doc.id).err().map(|e| match e {
+                did_hosting_common::server::replay::ReplayError::Duplicate => {
+                    trust_tasks_rs::RejectReason::IdConflict
+                }
+                did_hosting_common::server::replay::ReplayError::Full => {
+                    trust_tasks_rs::RejectReason::Unavailable { retry_after: None }
+                }
+            })
         };
-        return Ok(RoutedReply::Framework(Box::new(DispatchOutcome::Rejected(
-            doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), reason),
-        ))));
+        if let Some(reason) = refusal {
+            warn!(did = %principal, doc_id = %doc.id, %type_uri, ?reason, "trust task refused: replay cache");
+            return Ok(RoutedReply::Framework(Box::new(DispatchOutcome::Rejected(
+                doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), reason),
+            ))));
+        }
     }
 
     // Proofs are verified on every path — there is no configuration under
@@ -1563,6 +1638,35 @@ pub(crate) fn proof_rule(type_uri: &str) -> ProofRule {
         return ProofRule::Optional;
     }
     ProofRule::Authentication
+}
+
+/// Where a signed `type_uri` document's `(signer, id)` record goes (see
+/// [`crate::unlisted_signers`]): nowhere for an open read — `server/info`,
+/// capability discovery — or a bound-key row, which keeps its own; the shared
+/// cache for a signer the ACL lists (or the gate admitted as a configured
+/// watcher); otherwise, for a signer the ACL does not list, the sign-in
+/// cache, or the cache for everything else (a `did:webs` self-registration,
+/// which this branch does not have).
+pub(crate) fn replay_partition(
+    type_uri: &str,
+    rule: ProofRule,
+    listed_signer: bool,
+    self_registering: bool,
+) -> crate::unlisted_signers::ReplayPartition {
+    use crate::unlisted_signers::ReplayPartition;
+    use trust_tasks_rs::Payload;
+    let open_read = type_uri
+        == trust_tasks_rs::specs::did_management::server::info::v0_1::Payload::TYPE_URI
+        || type_uri == trust_tasks_rs::specs::trust_task_discovery::v0_1::Payload::TYPE_URI;
+    if !rule.uses_shared_replay_cache() || open_read {
+        ReplayPartition::None
+    } else if listed_signer {
+        ReplayPartition::Shared
+    } else if self_registering {
+        ReplayPartition::Other
+    } else {
+        ReplayPartition::SignIn
+    }
 }
 
 /// Whether a session key bound at login (`auth/authenticate/0.2`, or a passkey
@@ -1680,6 +1784,7 @@ mod tests {
             stats_ks: stats_ks.clone(),
             timeseries_ks: store.keyspace(KS_TIMESERIES).expect("timeseries ks"),
             signing_key_bytes: None,
+            unlisted_signers: Default::default(),
             replay_cache: Arc::new(crate::replay::ReplayCache::new()),
             path_locks: crate::path_locks::PathLocks::new(),
             acl_locks: did_hosting_common::server::path_locks::PathLocks::new(),
