@@ -403,6 +403,13 @@ jobs:
         with:
           key: ${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Swap and disk on the Linux leg: this builds did-hosting-common with
+      # vta-sdk and the trust-tasks specs, which is more than a standard
+      # hosted runner's memory (it was killed mid-compile, exit 143, without
+      # it). The action is Linux-only (sudo, fallocate, mkswap); the macOS
+      # runner has more memory and passes as it is.
+      - uses: ./.github/actions/prepare-runner
+        if: matrix.os == 'ubuntu-latest'
       - name: Install Linux Secret Service
         if: matrix.os == 'ubuntu-latest'
         run: |
