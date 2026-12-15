@@ -89,6 +89,11 @@ branch, and have a maintainer add the `release-direct` label, with the
 description naming the source PR. Only the release bot's backport branches
 count as backports, so a hand-made one goes in as `release-direct`.
 
+`backport.yml` runs on main when the PR merges, and backports it if the label
+is already there. A label added after the merge starts the same run on main
+for you. On a PR from a fork it cannot (that run's token is read-only), so run
+it by hand: `gh workflow run backport.yml --ref main -f pr=<number>`.
+
 Only fix on the release branch directly when the code there no longer exists on
 `main`: a maintainer adds the `release-direct` label to that PR, and its
 description says why.
@@ -253,7 +258,7 @@ Settings, not files:
   prep PRs: the enterprise does not allow `GITHUB_TOKEN` to open pull
   requests, and a PR it opened would trigger no CI anyway. Its deployment
   branches must allow both `main` (`nightly.yml`, `cut-release.yml`, and `backport.yml`, which
-  runs on `pull_request_target` from `main`) and `release/**`
+  runs on `main`) and `release/**`
   (`release-tag.yml`, `release-prep.yml`). Restricted to `release/**` alone,
   `nightly` stops advancing and backports stop. Give it no required reviewers:
   every labelled backport would then wait on an approval.
