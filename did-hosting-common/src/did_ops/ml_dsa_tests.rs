@@ -140,6 +140,21 @@ async fn a_document_publishing_an_ml_dsa_key_is_registered_and_served() {
     }
 }
 
+/// The ML-DSA refusal below holds only while the linked `didwebvh-rs` is
+/// built without `experimental-pqc`: with it, a `did:webvh:1.1` log may carry
+/// ML-DSA proofs. Cargo unifies features across the graph, so any dependency
+/// turning the feature on would silently widen what this service accepts.
+/// This fails instead: the `did:webvh:1.1` method parses only with the feature.
+#[test]
+fn didwebvh_is_built_without_experimental_pqc() {
+    assert!(
+        didwebvh_rs::Version::try_from("did:webvh:1.1").is_err(),
+        "didwebvh-rs was built with `experimental-pqc` (feature unification?): \
+         did:webvh 1.1 logs, and their ML-DSA proofs, would be accepted"
+    );
+    assert!(didwebvh_rs::Version::try_from("did:webvh:1.0").is_ok());
+}
+
 /// A log entry proof made with an ML-DSA key (`mldsa44-jcs-2024`) is
 /// refused, even when that key is one of the entry's own update keys:
 /// did:webvh 1.0 log proofs are `eddsa-jcs-2022`, and this service builds
