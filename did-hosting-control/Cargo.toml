@@ -94,7 +94,7 @@ did-hosting-common = { version = "0.13", path = "../did-hosting-common", feature
 # declarations (did-hosting-common/-server, webvh-witness) and to
 # the workspace `vta-sdk = "0.38"` — see the lockstep note in
 # did-hosting-common/Cargo.toml.
-vti-common = { version = "0.86", default-features = false }
+vti-common = { version = "0.87", default-features = false }
 async-trait = { workspace = true }
 # Local `.mmdb` GeoIP reader (`crate::geoip`) — never a third-party call.
 maxminddb = { workspace = true }
