@@ -68,6 +68,20 @@ jobs:
           - target: witness_proof_for_version
             features: server-core
     steps:
+      # Checkout runs before harden-runner. With `egress-policy: block`,
+      # harden-runner admits github.com only at the addresses it sees resolved
+      # once it is running, but git can connect to a github.com address the
+      # runner resolved (and cached) earlier, while setting up the job. That
+      # connection is dropped, and checkout fails three times within
+      # milliseconds (exit 128): one random fuzz target per run or so, on PRs
+      # and on the nightly schedule alike. Checkout is first-party, talks only
+      # to github.com and runs no repository code, so nothing that could
+      # exfiltrate runs before the egress block below starts; every
+      # third-party build step still runs after it.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
       # Restrict runner egress (SEC-3897). A fuzz build compiles and runs
       # third-party crate build scripts; block any network destination except
       # the ones this job legitimately needs, so a compromised dependency cannot
@@ -99,10 +113,6 @@ jobs:
             motd.ubuntu.com:443
             results-receiver.actions.githubusercontent.com:443
             *.blob.core.windows.net:443
-
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
 
       # Swap and disk, as every Rust job in ci.yml has. Without it the
       # sanitizer-instrumented release build of did-hosting-common outgrows the
