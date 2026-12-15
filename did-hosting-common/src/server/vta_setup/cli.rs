@@ -35,7 +35,8 @@ pub enum OfflineOpenNextStep<'a> {
 /// CLI-facing wrapper around [`write_offline_bootstrap_request`]. Writes
 /// the VP-framed bootstrap request for `ask`, persists the ephemeral seed
 /// and the suite its request asked for to `seed_path` (chmod 0600 on Unix;
-/// format in [`encode_seed_file`]), and prints step-by-step operator
+/// 33 bytes: the 32-byte seed, then the sealed-transfer version, 1 or 2),
+/// and prints step-by-step operator
 /// instructions. Build `ask` with [`build_webvh_provision_ask`] so the CLI
 /// packages the DID identically to the wizard. `binary` names the calling
 /// executable for the printed `vta-open` follow-up.
