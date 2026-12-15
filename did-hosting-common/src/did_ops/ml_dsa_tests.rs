@@ -38,10 +38,12 @@ fn ml_dsa_keys(seed: u8) -> [(&'static str, Secret, u64, usize); 3] {
     ]
 }
 
-/// A key whose `id` is the `did:key:{pk}#{pk}` a log entry's proof names.
+/// A key whose `id` is the did:key verification method a log entry's proof
+/// names: `did:key:z…#z…` for Ed25519, `did:key:u…#vm` for ML-DSA
+/// (w3c-ccg/did-key-spec#78).
 fn as_did_key(mut key: Secret) -> Secret {
-    let pk = key.get_public_keymultibase().unwrap();
-    key.id = format!("did:key:{pk}#{pk}");
+    let did = format!("did:key:{}", key.get_public_multikey().unwrap());
+    key.id = affinidi_encoding::did_key::vm_id(&did).unwrap();
     key
 }
 
