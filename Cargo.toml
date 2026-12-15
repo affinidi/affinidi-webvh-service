@@ -720,7 +720,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 trust-tasks-rs = { version = "0.46.0", default-features = false }
 trust-tasks-https = { version = "0.47.0", default-features = false, features = ["server", "client", "jwt"] }
 trust-tasks-didcomm = { version = "0.48.0", default-features = false }
-trust-tasks-proof = { version = "0.48.0", default-features = false, features = ["affinidi"] }
+trust-tasks-proof = { version = "0.48.1", default-features = false, features = ["affinidi"] }
 trust-tasks-build = "0.4.0"
 # Trust Spanning Protocol implementation for the Affinidi TDK. Consumed
 # directly for the outbound TSP send path and VID/envelope helpers. `messaging-core` pulls the
