@@ -112,9 +112,10 @@ async fn offline_request_is_valid_for_seven_days() {
 /// Phase 1 (webvh): `write_offline_bootstrap_request` produces the
 /// VP-framed BootstrapRequest the operator hands to the VTA admin.
 /// Phase 2 (simulated VTA): we verify that VP, build a synthetic
-/// `TemplateBootstrapPayload`, and seal it with `seal_payload` —
-/// the same primitive `vta bootstrap provision-integration` uses on
-/// the VTA side. Phase 3 (webvh): `open_offline_bootstrap_response`
+/// `TemplateBootstrapPayload`, and seal it to whom the request names
+/// (`recipient()` + `seal_payload_to`) — what `vta bootstrap
+/// provision-integration` does on the VTA side, so a request carrying
+/// `kemKey` comes back as a v2 (X-Wing) bundle. Phase 3 (webvh): `open_offline_bootstrap_response`
 /// opens the armored bundle, verifies the OOB digest, and surfaces
 /// the integration DID + signing keys + key-agreement keys + admin
 /// material + VTA trust bundle.
@@ -123,7 +124,8 @@ async fn offline_request_is_valid_for_seven_days() {
 /// shape did-hosting-server, did-hosting-control, and webvh-witness setup
 /// wizards depend on. A regression in any of:
 /// - the VP-framed request sign/verify path (provision_integration);
-/// - HPKE seal / open (sealed_transfer);
+/// - HPKE seal / open (sealed_transfer), under the suite the request
+///   asked for;
 /// - `TemplateBootstrapPayload` field shape;
 /// - SHA-256 digest binding;
 /// - Ed25519→X25519 derivation symmetry between consumer and
@@ -132,16 +134,6 @@ async fn offline_request_is_valid_for_seven_days() {
 /// the wizard against a real VTA.
 #[tokio::test]
 async fn offline_bootstrap_full_webvh_to_vta_roundtrip() {
-    use std::collections::BTreeMap;
-    use vta_sdk::provision_integration::payload::{
-        DidKeyMaterial, KeyPair, TemplateBootstrapConfig, TemplateBootstrapPayload, TemplateOutput,
-        VtaTrustBundle,
-    };
-    use vta_sdk::sealed_transfer::bundle::AssertionProof;
-    use vta_sdk::sealed_transfer::{
-        InMemoryNonceStore, ProducerAssertion, SealedPayloadV1, armor, bundle_digest, seal_payload,
-    };
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let request_path = tmp.path().join("bootstrap-request.json");
 
@@ -156,27 +148,272 @@ async fn offline_bootstrap_full_webvh_to_vta_roundtrip() {
     let info = write_offline_bootstrap_request(&request_path, &ask)
         .await
         .expect("write request");
+    // `sign_ephemeral` (since vta-sdk 0.108) asks for the post-quantum suite, and
+    // phase 1 records what the written request asked for.
+    assert_eq!(info.suite, SealedSuite::V2XWing);
+    let seed = info.bootstrap_seed();
+    assert_eq!(seed.suite, Some(SealedSuite::V2XWing));
 
-    // -------- Phase 2: simulated VTA opens, builds, seals ------------
-    // Verify the VP exactly as a real VTA would, surfacing the holder
-    // and the recipient X25519 pubkey for HPKE.
+    // -------- Phase 2: simulated VTA verifies, builds, seals ---------
     let raw_vp = std::fs::read_to_string(&request_path).expect("read request");
-    let request: vta_sdk::provision_integration::BootstrapRequest =
-        serde_json::from_str(&raw_vp).expect("parse VP");
-    let verified = request.verify().expect("VP verifies");
-    let recipient_x25519_pub = verified
-        .decode_client_x25519_pub()
-        .expect("derive X25519 pub");
-    let bundle_id = verified.decode_nonce().expect("decode nonce");
-    // Sanity: the consumer-side info matches what the VTA would see.
-    assert_eq!(verified.holder(), info.client_did);
+    let sealed = seal_as_vta(&raw_vp).await;
+    // Sanity: the consumer-side info matches what the VTA would see, and
+    // the VTA sealed under the suite the request named.
+    assert_eq!(sealed.holder, info.client_did);
+    assert_eq!(sealed.version, SealedSuite::V2XWing.version());
 
-    // Synthetic VTA-issued material. Keys are placeholders — the
-    // sealing flow doesn't crypto-verify the inner secrets, only the
-    // envelope. The webvh-side consumer is responsible for using the
-    // returned multibase strings to reconstruct working `Secret`s.
-    let integration_did = "did:webvh:roundtrip:integration.example.com";
-    let admin_did = "did:key:z6MkAdminRotated";
+    // -------- Phase 3: webvh opens the bundle ------------------------
+    let result = open_offline_bootstrap_response(&sealed.armored, &sealed.digest, &seed)
+        .expect("open sealed response");
+
+    // Round-trip assertions: every operator-facing field must survive
+    // the seal/open trip intact.
+    assert_eq!(result.did, ROUNDTRIP_INTEGRATION_DID);
+    assert_eq!(result.signing_key_multibase, "zSigningPriv");
+    assert_eq!(result.key_agreement_multibase, "zKaPriv");
+    assert_eq!(result.vta_did, "did:webvh:vta.example.com");
+    assert_eq!(result.vta_url.as_deref(), Some("https://vta.example.com"));
+    // `WebvhLog` output → log entry surfaces under `log_entry` for
+    // the webvh wizard to write to disk.
+    assert_eq!(
+        result.log_entry.as_deref(),
+        Some("{\"versionId\":\"1-roundtrip\"}\n")
+    );
+    // Admin rollover material — the original bug silently dropped
+    // these on the floor. The wizard needs them to seed the ACL
+    // with the operator's long-term identity.
+    assert_eq!(result.admin_did.as_deref(), Some(ROUNDTRIP_ADMIN_DID));
+    assert_eq!(
+        result.admin_signing_key_multibase.as_deref(),
+        Some("zAdminPriv")
+    );
+
+    // Bad digest must reject in constant time. Flip the first hex
+    // character; constant-time-eq still rejects, and the failure
+    // path is what the operator sees if the OOB digest was tampered.
+    let mut bad = sealed.digest.clone();
+    bad.replace_range(0..1, if bad.starts_with('0') { "1" } else { "0" });
+    let err = open_offline_bootstrap_response(&sealed.armored, &bad, &seed)
+        .expect_err("bad digest must reject");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("digest") || msg.contains("Digest"),
+        "expected digest-mismatch error, got: {msg}"
+    );
+}
+
+/// A request that asked for v2 refuses a v1 bundle, even one sealed to its
+/// own X25519 key with the right digest: accepting it would let whoever
+/// relays the request have the bundle sealed under the classical suite
+/// alone.
+#[tokio::test]
+async fn offline_bootstrap_v2_request_refuses_a_v1_bundle() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let request_path = tmp.path().join("bootstrap-request.json");
+    let ask = build_webvh_provision_ask(
+        "webvh-roundtrip-ctx",
+        &WebvhDidShape::DidcommOnly {
+            mediator_did: "did:key:z6MkMockMediator",
+        },
+        None,
+    );
+    let info = write_offline_bootstrap_request(&request_path, &ask)
+        .await
+        .expect("write request");
+    assert_eq!(info.suite, SealedSuite::V2XWing);
+
+    let raw_vp = std::fs::read_to_string(&request_path).expect("read request");
+    let verified = parse_and_verify(&raw_vp);
+    let x25519 = verified.decode_client_x25519_pub().expect("X25519 pub");
+    let sealed = seal_to(
+        &vta_sdk::sealed_transfer::Recipient::X25519(x25519),
+        verified.decode_nonce().expect("nonce"),
+    )
+    .await;
+
+    let err =
+        open_offline_bootstrap_response(&sealed.armored, &sealed.digest, &info.bootstrap_seed())
+            .expect_err("a v2 request must refuse a v1 bundle");
+    let downgrade = err
+        .downcast_ref::<vta_sdk::sealed_transfer::SealedTransferError>()
+        .is_some_and(|e| {
+            matches!(
+                e,
+                vta_sdk::sealed_transfer::SealedTransferError::Downgrade { asked: 2, got: 1 }
+            )
+        });
+    assert!(downgrade, "expected a downgrade refusal, got: {err}");
+}
+
+/// A request that asked for v1 (an older build, or a VTA serving only
+/// `provision/integration/0.3`) still opens its v1 bundle, and refuses a v2
+/// one it never asked for.
+#[tokio::test]
+async fn offline_bootstrap_v1_request_opens_its_v1_bundle() {
+    use vta_sdk::provision_integration::ProvisionRequestBuilder;
+
+    let signed = ProvisionRequestBuilder::new("did-hosting-server")
+        .context_hint("webvh-roundtrip-ctx")
+        .var("MEDIATOR_DID", "did:key:z6MkMockMediator")
+        .sealed_transfer_v1()
+        .sign_ephemeral()
+        .await
+        .expect("sign v1 request");
+    assert_eq!(
+        SealedSuite::of_request(&signed.request),
+        SealedSuite::V1X25519
+    );
+    let seed = BootstrapSeed::new(*signed.seed, Some(SealedSuite::V1X25519));
+
+    let raw_vp = serde_json::to_string(&signed.request).expect("serialize request");
+    let sealed = seal_as_vta(&raw_vp).await;
+    assert_eq!(sealed.version, SealedSuite::V1X25519.version());
+    let result = open_offline_bootstrap_response(&sealed.armored, &sealed.digest, &seed)
+        .expect("a v1 request opens its v1 bundle");
+    assert_eq!(result.did, ROUNDTRIP_INTEGRATION_DID);
+
+    // A v2 bundle to the same seed's X-Wing key was never asked for.
+    let (_, kem) = vta_sdk::sealed_transfer::derive_xwing_keypair(&seed.seed);
+    let v2 = seal_to(&vta_sdk::sealed_transfer::Recipient::XWing(kem), [7u8; 16]).await;
+    open_offline_bootstrap_response(&v2.armored, &v2.digest, &seed)
+        .expect_err("a v1 request must not open a v2 bundle");
+}
+
+/// A seed an older build persisted carries no suite: the in-flight setup it
+/// belongs to still completes, whichever suite its request asked for.
+#[tokio::test]
+async fn offline_bootstrap_seed_without_a_recorded_suite_still_opens() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let request_path = tmp.path().join("bootstrap-request.json");
+    let ask = build_webvh_provision_ask(
+        "webvh-roundtrip-ctx",
+        &WebvhDidShape::DidcommOnly {
+            mediator_did: "did:key:z6MkMockMediator",
+        },
+        None,
+    );
+    let info = write_offline_bootstrap_request(&request_path, &ask)
+        .await
+        .expect("write request");
+    let legacy = BootstrapSeed::new(info.seed, None);
+
+    let raw_vp = std::fs::read_to_string(&request_path).expect("read request");
+    let v2 = seal_as_vta(&raw_vp).await;
+    assert_eq!(v2.version, SealedSuite::V2XWing.version());
+    open_offline_bootstrap_response(&v2.armored, &v2.digest, &legacy)
+        .expect("an unrecorded seed opens a v2 bundle");
+
+    let verified = parse_and_verify(&raw_vp);
+    let v1 = seal_to(
+        &vta_sdk::sealed_transfer::Recipient::X25519(
+            verified.decode_client_x25519_pub().expect("X25519 pub"),
+        ),
+        [8u8; 16],
+    )
+    .await;
+    open_offline_bootstrap_response(&v1.armored, &v1.digest, &legacy)
+        .expect("an unrecorded seed opens a v1 bundle");
+}
+
+/// The `vta-request` seed file keeps the suite beside the seed, and a bare
+/// 32-byte file from an older build reads as unrecorded.
+#[test]
+fn offline_seed_file_round_trips_the_suite() {
+    for suite in [SealedSuite::V1X25519, SealedSuite::V2XWing] {
+        let bytes = encode_seed_file(&BootstrapSeed::new([3u8; 32], Some(suite)));
+        assert_eq!(bytes.len(), 33);
+        let back = decode_seed_file(&bytes).expect("decode");
+        assert_eq!(back.seed, [3u8; 32]);
+        assert_eq!(back.suite, Some(suite));
+    }
+    let legacy = decode_seed_file(&[3u8; 32]).expect("legacy decode");
+    assert_eq!(legacy.suite, None);
+
+    let mut unknown = [3u8; 33];
+    unknown[32] = 9;
+    assert!(decode_seed_file(&unknown).is_err());
+    assert!(decode_seed_file(&[3u8; 31]).is_err());
+}
+
+const ROUNDTRIP_INTEGRATION_DID: &str = "did:webvh:roundtrip:integration.example.com";
+const ROUNDTRIP_ADMIN_DID: &str = "did:key:z6MkAdminRotated";
+
+/// What the simulated VTA hands back: the armored bundle, its OOB digest,
+/// the wire version it was sealed under, and the request's holder.
+struct SealedResponse {
+    armored: String,
+    digest: String,
+    version: u8,
+    holder: String,
+}
+
+fn parse_and_verify(raw_vp: &str) -> vta_sdk::provision_integration::VerifiedBootstrapRequest {
+    let request: vta_sdk::provision_integration::BootstrapRequest =
+        serde_json::from_str(raw_vp).expect("parse VP");
+    request.verify().expect("VP verifies")
+}
+
+/// Seal the synthetic payload as a real VTA does (`vta-service`'s
+/// `provision_integration` and `bootstrap seal`): verify the VP, then seal to
+/// whom it names (`VerifiedBootstrapRequest::recipient`) with
+/// `seal_payload_to` — the `kemKey` under v2 when the request carries one,
+/// the holder's X25519 key under v1 otherwise.
+async fn seal_as_vta(raw_vp: &str) -> SealedResponse {
+    let verified = parse_and_verify(raw_vp);
+    let recipient = verified.recipient().expect("recipient");
+    let bundle_id = verified.decode_nonce().expect("decode nonce");
+    let mut sealed = seal_to(&recipient, bundle_id).await;
+    sealed.holder = verified.holder().to_string();
+    sealed
+}
+
+/// Seal the synthetic payload to `recipient`, under the suite its key names.
+async fn seal_to(
+    recipient: &vta_sdk::sealed_transfer::Recipient,
+    bundle_id: [u8; 16],
+) -> SealedResponse {
+    use vta_sdk::sealed_transfer::bundle::AssertionProof;
+    use vta_sdk::sealed_transfer::{
+        InMemoryNonceStore, ProducerAssertion, armor, bundle_digest, seal_payload_to,
+    };
+
+    // PinnedOnly producer assertion: the consumer trusts the
+    // out-of-band digest as the integrity anchor. Mirrors the
+    // simplest VTA configuration.
+    let producer = ProducerAssertion {
+        producer_did: "did:key:z6MkProducerSyntheticForTest".into(),
+        proof: AssertionProof::PinnedOnly,
+    };
+    let bundle = seal_payload_to(
+        recipient,
+        bundle_id,
+        producer,
+        &synthetic_bootstrap_payload(),
+        &InMemoryNonceStore::default(),
+    )
+    .await
+    .expect("seal");
+    SealedResponse {
+        digest: bundle_digest(&bundle),
+        armored: armor::encode(&bundle),
+        version: bundle.version,
+        holder: String::new(),
+    }
+}
+
+/// Synthetic VTA-issued material. Keys are placeholders — the sealing flow
+/// doesn't crypto-verify the inner secrets, only the envelope. The
+/// webvh-side consumer is responsible for using the returned multibase
+/// strings to reconstruct working `Secret`s.
+fn synthetic_bootstrap_payload() -> vta_sdk::sealed_transfer::SealedPayloadV1 {
+    use std::collections::BTreeMap;
+    use vta_sdk::provision_integration::payload::{
+        DidKeyMaterial, KeyPair, TemplateBootstrapConfig, TemplateBootstrapPayload, TemplateOutput,
+        VtaTrustBundle,
+    };
+
+    let integration_did = ROUNDTRIP_INTEGRATION_DID;
+    let admin_did = ROUNDTRIP_ADMIN_DID;
     let mut secrets = BTreeMap::new();
     secrets.insert(
         integration_did.to_string(),
@@ -232,66 +469,7 @@ async fn offline_bootstrap_full_webvh_to_vta_roundtrip() {
             },
         },
     };
-    let sealed_payload = SealedPayloadV1::TemplateBootstrap(Box::new(payload));
-
-    // PinnedOnly producer assertion: the consumer trusts the
-    // out-of-band digest as the integrity anchor. Mirrors the
-    // simplest VTA configuration.
-    let producer = ProducerAssertion {
-        producer_did: "did:key:z6MkProducerSyntheticForTest".into(),
-        proof: AssertionProof::PinnedOnly,
-    };
-    let nonce_store = InMemoryNonceStore::default();
-    let bundle = seal_payload(
-        &recipient_x25519_pub,
-        bundle_id,
-        producer,
-        &sealed_payload,
-        &nonce_store,
-    )
-    .await
-    .expect("seal");
-    let digest = bundle_digest(&bundle);
-    let armored = armor::encode(&bundle);
-
-    // -------- Phase 3: webvh opens the bundle ------------------------
-    let result = open_offline_bootstrap_response(&armored, &digest, &info.seed)
-        .expect("open sealed response");
-
-    // Round-trip assertions: every operator-facing field must survive
-    // the seal/open trip intact.
-    assert_eq!(result.did, integration_did);
-    assert_eq!(result.signing_key_multibase, "zSigningPriv");
-    assert_eq!(result.key_agreement_multibase, "zKaPriv");
-    assert_eq!(result.vta_did, "did:webvh:vta.example.com");
-    assert_eq!(result.vta_url.as_deref(), Some("https://vta.example.com"));
-    // `WebvhLog` output → log entry surfaces under `log_entry` for
-    // the webvh wizard to write to disk.
-    assert_eq!(
-        result.log_entry.as_deref(),
-        Some("{\"versionId\":\"1-roundtrip\"}\n")
-    );
-    // Admin rollover material — the original bug silently dropped
-    // these on the floor. The wizard needs them to seed the ACL
-    // with the operator's long-term identity.
-    assert_eq!(result.admin_did.as_deref(), Some(admin_did));
-    assert_eq!(
-        result.admin_signing_key_multibase.as_deref(),
-        Some("zAdminPriv")
-    );
-
-    // Bad digest must reject in constant time. Flip the first hex
-    // character; constant-time-eq still rejects, and the failure
-    // path is what the operator sees if the OOB digest was tampered.
-    let mut bad = digest.clone();
-    bad.replace_range(0..1, if bad.starts_with('0') { "1" } else { "0" });
-    let err = open_offline_bootstrap_response(&armored, &bad, &info.seed)
-        .expect_err("bad digest must reject");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("digest") || msg.contains("Digest"),
-        "expected digest-mismatch error, got: {msg}"
-    );
+    vta_sdk::sealed_transfer::SealedPayloadV1::TemplateBootstrap(Box::new(payload))
 }
 
 #[tokio::test]

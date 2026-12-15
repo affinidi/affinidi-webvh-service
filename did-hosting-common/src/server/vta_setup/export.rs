@@ -235,25 +235,18 @@ pub fn open_sealed_did_secrets(
         SealedPayloadV1, armor, ed25519_seed_to_x25519_secret, open_bundle,
     };
 
-    let seed_bytes = std::fs::read(seed_path).map_err(|e| {
+    let seed_bytes = zeroize::Zeroizing::new(std::fs::read(seed_path).map_err(|e| {
         format!(
             "failed to read ephemeral seed at {}: {e}",
             seed_path.display()
         )
-    })?;
-    if seed_bytes.len() != 32 {
-        return Err(format!(
-            "ephemeral seed at {} has {} bytes (expected 32)",
-            seed_path.display(),
-            seed_bytes.len()
-        )
-        .into());
-    }
-    let seed: [u8; 32] = seed_bytes
-        .as_slice()
-        .try_into()
-        .expect("checked length above");
-    let recipient_secret = ed25519_seed_to_x25519_secret(&seed);
+    })?);
+    // A `vta-request` seed file (seed plus the suite its request asked for)
+    // or a bare 32-byte one. The exporter seals v1 to the request's X25519
+    // key, which `open_bundle` below insists on, so only the seed is used.
+    let seed = decode_seed_file(&seed_bytes)
+        .map_err(|e| format!("ephemeral seed at {}: {e}", seed_path.display()))?;
+    let recipient_secret = ed25519_seed_to_x25519_secret(&seed.seed);
 
     let bundles = armor::decode(bundle_armor)?;
     let bundle = match bundles.as_slice() {
@@ -280,7 +273,9 @@ pub fn open_sealed_did_secrets(
                 // producer signed over). Ed25519 pub → X25519 pub is the
                 // Montgomery-form conversion of the verifying key.
                 use ed25519_dalek::SigningKey;
-                let client_ed_pub = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+                let client_ed_pub = SigningKey::from_bytes(&seed.seed)
+                    .verifying_key()
+                    .to_bytes();
                 let client_x_pub = ed25519_pub_to_x25519_pub(&client_ed_pub)
                     .map_err(|e| format!("derive client X25519 pubkey: {e}"))?;
                 verify_did_signed_assertion_with_pubkey(

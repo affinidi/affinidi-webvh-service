@@ -27,7 +27,9 @@ use did_hosting_common::server::setup_recipe::{
     ReprovisionSection, SecretsSection, ServerSection, ServiceKind, SetupRecipe, VtaMode,
     VtaSection, VtaSetupOutcome, WatcherSection, run_vta_for_recipe,
 };
-use did_hosting_common::server::vta_setup::{WebvhDidShape, build_webvh_provision_ask};
+use did_hosting_common::server::vta_setup::{
+    SealedSuite, WebvhDidShape, build_webvh_provision_ask,
+};
 use vta_sdk::provision_client::OperatorMessages;
 
 fn temp_dir() -> tempfile::TempDir {
@@ -137,7 +139,7 @@ async fn phase1_writes_request_and_seed_round_trips_via_plaintext_store() {
     let secrets_cfg = secrets_for_test("phase1");
     let store = create_secret_store(&secrets_cfg, &config_path).expect("plaintext store");
     store
-        .set_bootstrap_seed(&info.seed)
+        .set_bootstrap_seed(&info.seed, info.suite)
         .await
         .expect("set_bootstrap_seed must succeed");
 
@@ -150,7 +152,13 @@ async fn phase1_writes_request_and_seed_round_trips_via_plaintext_store() {
         .await
         .expect("get_bootstrap_seed must succeed")
         .expect("seed should be present after phase 1 set");
-    assert_eq!(recovered, info.seed, "seed round-trip failed");
+    assert_eq!(recovered.seed, info.seed, "seed round-trip failed");
+    assert_eq!(
+        recovered.suite,
+        Some(info.suite),
+        "phase 2 must read back the suite phase 1 asked for"
+    );
+    assert_eq!(info.suite, SealedSuite::V2XWing);
 
     // Leave the keyring tidy. Per-invocation UUID scope means a leaked
     // entry would never collide with another test, but cleanup keeps

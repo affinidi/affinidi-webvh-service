@@ -283,7 +283,7 @@ pub async fn apply_recipe(
                 &secrets_config,
                 &recipe.output.config_path,
             )?
-            .set_bootstrap_seed(&info.seed)
+            .set_bootstrap_seed(&info.seed, info.suite)
             .await?;
             eprintln!();
             eprintln!(

@@ -1333,7 +1333,9 @@ pub async fn run_setup_offline_prepare(
     // Persist the ephemeral seed via the chosen secret store so it
     // survives until phase 2 — no on-disk seed file.
     let secret_store = create_secret_store(&secrets, &config_output)?;
-    secret_store.set_bootstrap_seed(&info.seed).await?;
+    secret_store
+        .set_bootstrap_seed(&info.seed, info.suite)
+        .await?;
 
     let state = PendingDaemonSetupState {
         config_output: config_output.clone(),

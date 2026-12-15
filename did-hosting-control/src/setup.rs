@@ -880,7 +880,9 @@ pub async fn run_setup_offline_prepare(
         .map_err(|e| AppError::Config(format!("failed to write bootstrap request: {e}")))?;
     let secret_store =
         did_hosting_common::server::secret_store::create_secret_store(&secrets, &config_output)?;
-    secret_store.set_bootstrap_seed(&info.seed).await?;
+    secret_store
+        .set_bootstrap_seed(&info.seed, info.suite)
+        .await?;
 
     // Persist state for `setup-offline-complete` to pick up.
     let state = PendingSetupState {

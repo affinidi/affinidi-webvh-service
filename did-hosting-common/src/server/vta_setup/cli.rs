@@ -34,7 +34,8 @@ pub enum OfflineOpenNextStep<'a> {
 
 /// CLI-facing wrapper around [`write_offline_bootstrap_request`]. Writes
 /// the VP-framed bootstrap request for `ask`, persists the ephemeral seed
-/// to `seed_path` (chmod 0600 on Unix), and prints step-by-step operator
+/// and the suite its request asked for to `seed_path` (chmod 0600 on Unix;
+/// format in [`encode_seed_file`]), and prints step-by-step operator
 /// instructions. Build `ask` with [`build_webvh_provision_ask`] so the CLI
 /// packages the DID identically to the wizard. `binary` names the calling
 /// executable for the printed `vta-open` follow-up.
@@ -51,7 +52,8 @@ pub async fn run_offline_request_cli(
     let context_id = ask.context.as_str();
     let info = write_offline_bootstrap_request(out, ask).await?;
 
-    write_secret_file_0600(seed_path, &info.seed)?;
+    let seed_file = encode_seed_file(&info.bootstrap_seed());
+    write_secret_file_0600(seed_path, seed_file.as_slice())?;
 
     eprintln!();
     eprintln!("  Offline bootstrap request ready.");
@@ -92,6 +94,42 @@ pub async fn run_offline_request_cli(
     Ok(())
 }
 
+/// The `vta-request` seed file: the 32-byte seed followed by one byte, the
+/// sealed-transfer version (1 or 2) its request asked for. `vta-open` opens
+/// under that version only.
+pub(crate) fn encode_seed_file(seed: &BootstrapSeed) -> zeroize::Zeroizing<Vec<u8>> {
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(33));
+    bytes.extend_from_slice(&seed.seed);
+    if let Some(suite) = seed.suite {
+        bytes.push(suite.version());
+    }
+    bytes
+}
+
+/// Read a seed file [`encode_seed_file`] wrote. A bare 32-byte file is one
+/// an older build wrote, which recorded no suite.
+pub(crate) fn decode_seed_file(bytes: &[u8]) -> Result<BootstrapSeed, String> {
+    let (seed, suite) = match bytes.len() {
+        32 => (bytes, None),
+        33 => {
+            let version = bytes[32];
+            let suite = SealedSuite::from_version(version).ok_or_else(|| {
+                format!("records sealed-transfer version {version}, which this build cannot open")
+            })?;
+            (&bytes[..32], Some(suite))
+        }
+        n => {
+            return Err(format!(
+                "has {n} bytes (expected 33, or 32 from an older build)"
+            ));
+        }
+    };
+    let seed: [u8; 32] = seed
+        .try_into()
+        .map_err(|_| "seed is not 32 bytes".to_string())?;
+    Ok(BootstrapSeed::new(seed, suite))
+}
+
 /// CLI-facing wrapper around [`open_offline_bootstrap_response`]. Opens
 /// the armored bundle and writes three artifacts:
 ///
@@ -115,19 +153,14 @@ pub fn run_offline_open_cli(
     let armor =
         std::fs::read_to_string(bundle).map_err(|e| format!("read {}: {e}", bundle.display()))?;
 
-    let seed_bytes = std::fs::read(seed_path).map_err(|e| {
+    let seed_bytes = zeroize::Zeroizing::new(std::fs::read(seed_path).map_err(|e| {
         format!(
             "failed to read ephemeral seed at {}: {e}",
             seed_path.display()
         )
-    })?;
-    let seed: [u8; 32] = seed_bytes.as_slice().try_into().map_err(|_| {
-        format!(
-            "ephemeral seed at {} has {} bytes (expected 32)",
-            seed_path.display(),
-            seed_bytes.len()
-        )
-    })?;
+    })?);
+    let seed = decode_seed_file(&seed_bytes)
+        .map_err(|e| format!("ephemeral seed at {}: {e}", seed_path.display()))?;
 
     let result = open_offline_bootstrap_response(&armor, expect_digest, &seed)?;
 

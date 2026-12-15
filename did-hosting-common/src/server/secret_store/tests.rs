@@ -336,7 +336,10 @@ async fn plaintext_round_trips_the_envelope() {
     assert!(store.get_bootstrap_seed().await.unwrap().is_none());
 
     // Phase 1 writes only the seed; the keys arrive later in the same entry.
-    store.set_bootstrap_seed(&[7u8; 32]).await.unwrap();
+    store
+        .set_bootstrap_seed(&[7u8; 32], SealedSuite::V2XWing)
+        .await
+        .unwrap();
     store.set(&sample()).await.unwrap();
 
     // A fresh store (a new process) sees both.
@@ -344,7 +347,10 @@ async fn plaintext_round_trips_the_envelope() {
     let got = again.get().await.unwrap().expect("secrets present");
     assert_eq!(got.signing_key, "z6Mksigning_test");
     assert_eq!(got.vta_credential.as_deref(), Some("test-vta-blob"));
-    assert_eq!(again.get_bootstrap_seed().await.unwrap(), Some([7u8; 32]));
+    assert_eq!(
+        again.get_bootstrap_seed().await.unwrap().map(|s| s.seed),
+        Some([7u8; 32])
+    );
 
     // Clearing the seed keeps the keys.
     again.clear_bootstrap_seed().await.unwrap();
@@ -362,11 +368,77 @@ async fn plaintext_round_trips_the_envelope() {
     }
 }
 
+/// The suite a request asked for is stored with its seed and cleared with
+/// it, so phase 2 opens under what phase 1 asked for.
+#[tokio::test]
+async fn the_bootstrap_seed_keeps_the_suite_its_request_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("server.toml");
+    let store = create_secret_store(&plaintext_config(), &config_path).unwrap();
+
+    for suite in [SealedSuite::V2XWing, SealedSuite::V1X25519] {
+        store.set_bootstrap_seed(&[5u8; 32], suite).await.unwrap();
+        let again = create_secret_store(&plaintext_config(), &config_path).unwrap();
+        let got = again.get_bootstrap_seed().await.unwrap().expect("seed");
+        assert_eq!(got.seed, [5u8; 32]);
+        assert_eq!(got.suite, Some(suite));
+    }
+
+    store.clear_bootstrap_seed().await.unwrap();
+    assert!(store.get_bootstrap_seed().await.unwrap().is_none());
+    let env = store_envelope(&config_path);
+    assert!(!env.contains("bootstrap_seed"), "{env}");
+}
+
+/// A seed an older build stored has no suite beside it: it reads back with
+/// none, for phase 2 to treat as unrecorded. A version this build does not
+/// know is refused, never guessed.
+#[tokio::test]
+async fn a_seed_without_a_recorded_suite_reads_as_unrecorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("n.toml");
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let seed = StoredSecrets::encode_seed(&[4u8; 32]);
+
+    std::fs::write(
+        plaintext_path(&config),
+        hex(format!(r#"{{"bootstrap_seed":"{seed}"}}"#).as_bytes()),
+    )
+    .unwrap();
+    let store = create_secret_store(&plaintext_config(), &config).unwrap();
+    let got = store.get_bootstrap_seed().await.unwrap().expect("seed");
+    assert_eq!(got.seed, [4u8; 32]);
+    assert_eq!(got.suite, None);
+
+    std::fs::write(
+        plaintext_path(&config),
+        hex(format!(r#"{{"bootstrap_seed":"{seed}","bootstrap_seed_version":9}}"#).as_bytes()),
+    )
+    .unwrap();
+    let store = create_secret_store(&plaintext_config(), &config).unwrap();
+    let err = store.get_bootstrap_seed().await.unwrap_err();
+    assert!(err.to_string().contains("version 9"), "{err}");
+}
+
+/// The plaintext envelope at `config`, decoded from its hex.
+fn store_envelope(config: &Path) -> String {
+    let stored = std::fs::read_to_string(plaintext_path(config)).unwrap();
+    let stored = stored.trim();
+    String::from_utf8(
+        (0..stored.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&stored[i..i + 2], 16).unwrap())
+            .collect(),
+    )
+    .unwrap()
+}
+
 #[test]
 fn stored_secrets_debug_redacts_the_seed() {
     let env = StoredSecrets {
         secrets: Some(sample()),
         bootstrap_seed: Some(StoredSecrets::encode_seed(&[9u8; 32])),
+        bootstrap_seed_version: None,
         other: Default::default(),
     };
     let dbg = format!("{env:?}");
@@ -412,8 +484,14 @@ async fn keyring_round_trip_when_backend_available() {
     }
     let loaded = store.get().await.unwrap().expect("secrets present");
     assert_eq!(loaded.jwt_signing_key, "z6Mkjwt_test");
-    store.set_bootstrap_seed(&[7u8; 32]).await.unwrap();
-    assert_eq!(store.get_bootstrap_seed().await.unwrap(), Some([7u8; 32]));
+    store
+        .set_bootstrap_seed(&[7u8; 32], SealedSuite::V2XWing)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_bootstrap_seed().await.unwrap().map(|s| s.seed),
+        Some([7u8; 32])
+    );
     store.clear_bootstrap_seed().await.unwrap();
 
     // The witness key-encryption key: its own account under the same
@@ -465,7 +543,10 @@ async fn members_this_release_does_not_know_survive_its_writes() {
     let store = create_secret_store(&plaintext_config(), &config).unwrap();
     store.set(&sample()).await.unwrap();
     store.clear_bootstrap_seed().await.unwrap();
-    store.set_bootstrap_seed(&[1u8; 32]).await.unwrap();
+    store
+        .set_bootstrap_seed(&[1u8; 32], SealedSuite::V2XWing)
+        .await
+        .unwrap();
 
     let stored = std::fs::read_to_string(plaintext_path(&config)).unwrap();
     let stored = stored.trim();
@@ -534,14 +615,20 @@ async fn concurrent_envelope_writes_do_not_lose_each_other() {
     let a = EnvelopeStore::new(Box::new(backend()), location.clone());
     let b = EnvelopeStore::new(Box::new(backend()), location.clone());
     let keys = sample();
-    let (set, seed) = tokio::join!(a.set(&keys), b.set_bootstrap_seed(&[9u8; 32]));
+    let (set, seed) = tokio::join!(
+        a.set(&keys),
+        b.set_bootstrap_seed(&[9u8; 32], SealedSuite::V2XWing)
+    );
     set.unwrap();
     seed.unwrap();
     assert_eq!(
         a.get().await.unwrap().map(|s| s.signing_key.clone()),
         Some(keys.signing_key.clone())
     );
-    assert_eq!(a.get_bootstrap_seed().await.unwrap(), Some([9u8; 32]));
+    assert_eq!(
+        a.get_bootstrap_seed().await.unwrap().map(|s| s.seed),
+        Some([9u8; 32])
+    );
 
     let (cleared, set) = tokio::join!(b.clear_bootstrap_seed(), a.set(&keys));
     cleared.unwrap();
@@ -578,8 +665,13 @@ async fn a_wedged_backend_fails_the_update_and_frees_the_slot() {
         }),
         location,
     );
-    next.set_bootstrap_seed(&[3u8; 32]).await.unwrap();
-    assert_eq!(next.get_bootstrap_seed().await.unwrap(), Some([3u8; 32]));
+    next.set_bootstrap_seed(&[3u8; 32], SealedSuite::V2XWing)
+        .await
+        .unwrap();
+    assert_eq!(
+        next.get_bootstrap_seed().await.unwrap().map(|s| s.seed),
+        Some([3u8; 32])
+    );
 }
 
 /// A waiter gives up once the update wait passes rather than queueing
@@ -591,13 +683,19 @@ async fn a_waiter_gives_up_after_the_update_wait() {
     let held = slot.lock().await;
     let mut store = EnvelopeStore::new(Box::new(SlowBackend::default()), location);
     store.wait = Duration::from_millis(50);
-    let err = store.set_bootstrap_seed(&[1u8; 32]).await.unwrap_err();
+    let err = store
+        .set_bootstrap_seed(&[1u8; 32], SealedSuite::V2XWing)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, AppError::SecretStore(ref m) if m.contains("waiting")),
         "{err:?}"
     );
     drop(held);
-    store.set_bootstrap_seed(&[1u8; 32]).await.unwrap();
+    store
+        .set_bootstrap_seed(&[1u8; 32], SealedSuite::V2XWing)
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -634,6 +732,7 @@ fn zeroize_clears_every_key() {
     let mut env = StoredSecrets {
         secrets: Some(keys),
         bootstrap_seed: Some("seed".into()),
+        bootstrap_seed_version: None,
         other: Default::default(),
     };
     env.zeroize();
