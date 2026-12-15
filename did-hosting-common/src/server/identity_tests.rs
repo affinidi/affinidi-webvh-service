@@ -49,12 +49,16 @@ impl SecretStore for MockSecretStore {
     }
     fn get_bootstrap_seed(
         &self,
-    ) -> super::super::secret_store::BoxFuture<'_, Result<Option<[u8; 32]>, AppError>> {
+    ) -> super::super::secret_store::BoxFuture<
+        '_,
+        Result<Option<crate::server::vta_setup::BootstrapSeed>, AppError>,
+    > {
         Box::pin(async move { Ok(None) })
     }
     fn set_bootstrap_seed(
         &self,
         _seed: &[u8; 32],
+        _suite: crate::server::vta_setup::SealedSuite,
     ) -> super::super::secret_store::BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move { Ok(()) })
     }

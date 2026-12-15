@@ -318,7 +318,7 @@ async fn persist_offline_prepare(
         secrets_config,
         &recipe.output.config_path,
     )?;
-    store.set_bootstrap_seed(&info.seed).await?;
+    store.set_bootstrap_seed(&info.seed, info.suite).await?;
     print_offline_prepare_recap("webvh-witness", recipe, info);
     Ok(())
 }

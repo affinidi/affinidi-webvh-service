@@ -39,6 +39,8 @@ use vti_secrets::SeedStore;
 use vti_secrets::seed_store::PlaintextSeedStore;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::server::vta_setup::{BootstrapSeed, SealedSuite};
+
 use crate::server::config::SecretsConfig;
 use crate::server::error::AppError;
 
@@ -154,8 +156,12 @@ impl std::fmt::Debug for ServerSecrets {
 ///
 /// Wire format (the backend stores these bytes; most hex-encode them):
 /// ```json
-/// { "secrets": { ... } | absent, "bootstrap_seed": "base64url..." | absent }
+/// { "secrets": { ... } | absent, "bootstrap_seed": "base64url..." | absent,
+///   "bootstrap_seed_version": 1 | 2 | absent }
 /// ```
+///
+/// `bootstrap_seed_version` is the sealed-transfer version the seed's request
+/// asked for. It is absent only beside a seed an older build wrote.
 ///
 /// The keys and the seed are wiped from memory when the value is dropped.
 #[derive(Default, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -164,6 +170,11 @@ pub struct StoredSecrets {
     pub secrets: Option<ServerSecrets>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_seed: Option<String>,
+    /// The sealed-transfer version (1 or 2) the request `bootstrap_seed`
+    /// belongs to asked for. Written and cleared with the seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub bootstrap_seed_version: Option<u8>,
     /// Members this release does not know, kept as they were so that writing
     /// the envelope (a rotation, an expiry sweep) never drops what a newer
     /// release stored in it.
@@ -182,6 +193,7 @@ impl std::fmt::Debug for StoredSecrets {
                 "bootstrap_seed",
                 &self.bootstrap_seed.as_ref().map(|_| "<redacted>"),
             )
+            .field("bootstrap_seed_version", &self.bootstrap_seed_version)
             // Unknown members may be secret too: names only.
             .field("other", &self.other.keys().collect::<Vec<_>>())
             .finish()
@@ -229,19 +241,27 @@ pub trait SecretStore: Send + Sync {
     fn get(&self) -> BoxFuture<'_, Result<Option<ServerSecrets>, AppError>>;
     fn set(&self, secrets: &ServerSecrets) -> BoxFuture<'_, Result<(), AppError>>;
 
-    /// Read the persisted offline-bootstrap ephemeral seed, if any.
+    /// Read the persisted offline-bootstrap ephemeral seed, and the suite
+    /// its request asked for, if any.
     ///
     /// Returns `None` when no seed has been stored — the typical state
     /// at runtime, since the seed is short-lived (set during phase 1,
-    /// consumed and cleared at phase 2).
-    fn get_bootstrap_seed(&self) -> BoxFuture<'_, Result<Option<[u8; 32]>, AppError>>;
+    /// consumed and cleared at phase 2). The suite is `None` only beside a
+    /// seed an older build stored; a version this build does not know is
+    /// an error, never a guess.
+    fn get_bootstrap_seed(&self) -> BoxFuture<'_, Result<Option<BootstrapSeed>, AppError>>;
 
-    /// Persist the offline-bootstrap ephemeral seed.
+    /// Persist the offline-bootstrap ephemeral seed and the suite its
+    /// request asked for, in one write.
     ///
-    /// Called by phase 1 of the offline-bootstrap wizard; the seed is
-    /// the receiver-side X25519 secret needed to open the sealed
-    /// response in phase 2.
-    fn set_bootstrap_seed(&self, seed: &[u8; 32]) -> BoxFuture<'_, Result<(), AppError>>;
+    /// Called by phase 1 of the offline-bootstrap wizard; the seed is the
+    /// receiver-side secret (X25519 for v1, X-Wing for v2) needed to open
+    /// the sealed response in phase 2, which opens under `suite` only.
+    fn set_bootstrap_seed(
+        &self,
+        seed: &[u8; 32],
+        suite: SealedSuite,
+    ) -> BoxFuture<'_, Result<(), AppError>>;
 
     /// Remove the persisted offline-bootstrap ephemeral seed.
     ///
@@ -392,22 +412,38 @@ impl SecretStore for EnvelopeStore {
         })
     }
 
-    fn get_bootstrap_seed(&self) -> BoxFuture<'_, Result<Option<[u8; 32]>, AppError>> {
+    fn get_bootstrap_seed(&self) -> BoxFuture<'_, Result<Option<BootstrapSeed>, AppError>> {
         Box::pin(async move {
-            self.load()
-                .await?
-                .bootstrap_seed
-                .as_deref()
-                .map(StoredSecrets::decode_seed)
-                .transpose()
+            let env = self.load().await?;
+            let Some(encoded) = env.bootstrap_seed.as_deref() else {
+                return Ok(None);
+            };
+            let seed = StoredSecrets::decode_seed(encoded)?;
+            let suite = env
+                .bootstrap_seed_version
+                .map(|v| {
+                    SealedSuite::from_version(v).ok_or_else(|| {
+                        AppError::SecretStore(format!(
+                            "bootstrap seed was stored for sealed-transfer version {v}, \
+                             which this build cannot open"
+                        ))
+                    })
+                })
+                .transpose()?;
+            Ok(Some(BootstrapSeed::new(seed, suite)))
         })
     }
 
-    fn set_bootstrap_seed(&self, seed: &[u8; 32]) -> BoxFuture<'_, Result<(), AppError>> {
+    fn set_bootstrap_seed(
+        &self,
+        seed: &[u8; 32],
+        suite: SealedSuite,
+    ) -> BoxFuture<'_, Result<(), AppError>> {
         let encoded = StoredSecrets::encode_seed(seed);
         Box::pin(async move {
             self.update(|env| {
                 env.bootstrap_seed = Some(encoded);
+                env.bootstrap_seed_version = Some(suite.version());
                 true
             })
             .await
@@ -415,7 +451,13 @@ impl SecretStore for EnvelopeStore {
     }
 
     fn clear_bootstrap_seed(&self) -> BoxFuture<'_, Result<(), AppError>> {
-        Box::pin(async move { self.update(|env| env.bootstrap_seed.take().is_some()).await })
+        Box::pin(async move {
+            self.update(|env| {
+                let had_version = env.bootstrap_seed_version.take().is_some();
+                env.bootstrap_seed.take().is_some() || had_version
+            })
+            .await
+        })
     }
 }
 

@@ -13,8 +13,9 @@ use vta_sdk::provision_client::{EphemeralSetupKey, OperatorMessages, ProvisionAs
 
 use crate::server::error::AppError;
 use crate::server::vta_setup::{
-    OfflineBootstrapResult, OnlineProvisionInputs, OnlineProvisionOutcome, online_provision_setup,
-    open_offline_bootstrap_response, write_offline_bootstrap_request,
+    BootstrapSeed, OfflineBootstrapResult, OnlineProvisionInputs, OnlineProvisionOutcome,
+    SealedSuite, online_provision_setup, open_offline_bootstrap_response,
+    write_offline_bootstrap_request,
 };
 
 use super::schema::{AdminMode, SetupRecipe, VtaMode};
@@ -134,6 +135,9 @@ pub struct OfflinePreparedInfo {
     /// before returning, otherwise phase 2 cannot open the sealed
     /// response.
     pub seed: [u8; 32],
+    /// The sealed-transfer suite the request asked for. Persist it with
+    /// `seed` (`SecretStore::set_bootstrap_seed`): phase 2 opens under it.
+    pub suite: SealedSuite,
     /// Public ephemeral did:key embedded in the bootstrap request. The
     /// VTA admin uses this to grant the request context-create
     /// permission. Printed in operator-facing next-steps.
@@ -157,7 +161,8 @@ pub struct OfflinePreparedInfo {
 /// - `offline_prepare_seed_sink`: invoked with the 32-byte ephemeral
 ///   seed after writing the request — the caller persists it in their
 ///   configured secret store. Only consulted for `offline-prepare`.
-/// - `offline_complete_seed`: the seed the secret store handed back for
+/// - `offline_complete_seed`: the seed, and the suite its request asked
+///   for, that the secret store handed back for
 ///   `offline-complete`.
 ///
 /// Errors are surfaced via [`AppError`] so binaries can map to their
@@ -167,7 +172,7 @@ pub async fn run_vta_for_recipe(
     ask: Option<ProvisionAsk>,
     messages: Arc<dyn OperatorMessages>,
     setup_key: Option<EphemeralSetupKey>,
-    offline_complete_seed: Option<[u8; 32]>,
+    offline_complete_seed: Option<BootstrapSeed>,
 ) -> Result<VtaSetupOutcome, AppError> {
     match recipe.deployment.vta_mode {
         VtaMode::Online => {
@@ -227,6 +232,7 @@ pub async fn run_vta_for_recipe(
             Ok(VtaSetupOutcome::OfflinePreparedOnly(OfflinePreparedInfo {
                 request_path: info.request_path,
                 seed: info.seed,
+                suite: info.suite,
                 client_did: info.client_did,
                 nonce: info.nonce,
             }))
@@ -250,6 +256,12 @@ pub async fn run_vta_for_recipe(
                         .into(),
                 )
             })?;
+            // A seed an older build stored records no suite; the request
+            // phase 1 wrote, when the recipe still names it, does.
+            let seed = match recipe.vta.request_path.as_deref() {
+                Some(request_path) => seed.or_suite_from_request(request_path),
+                None => seed,
+            };
             let armor = std::fs::read_to_string(bundle_path).map_err(|e| {
                 AppError::Config(format!("failed to read sealed bundle {bundle_path:?}: {e}"))
             })?;

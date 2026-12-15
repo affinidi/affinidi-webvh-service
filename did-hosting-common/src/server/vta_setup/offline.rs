@@ -17,7 +17,9 @@ use super::*;
 //   2. Copies the armored bundle back, and runs the open step with the
 //      expected digest. Open:
 //         - verifies the canonical digest,
-//         - opens the HPKE-sealed chunks with the persisted seed,
+//         - opens the HPKE-sealed chunks with the persisted seed, under the
+//           suite the request asked for ([`SealedSuite`], persisted beside
+//           the seed),
 //         - extracts the VTA-rendered DID document, key material, and
 //           signed-DID log from the `TemplateBootstrapPayload`.
 //
@@ -30,7 +32,9 @@ use super::*;
 ///
 /// The operator uses `client_did` + `nonce` to eyeball that the request
 /// they're sealing is the one we just produced (no swapping).
-#[derive(Debug, Clone)]
+///
+/// `Debug` is written by hand so the seed is never printed.
+#[derive(Clone)]
 pub struct OfflineRequestInfo {
     /// Ephemeral `did:key:z6Mk…` identifying this request.
     pub client_did: String,
@@ -40,9 +44,155 @@ pub struct OfflineRequestInfo {
     pub request_path: std::path::PathBuf,
     /// Raw 32-byte ephemeral seed. **Treat as secret.** The caller is
     /// responsible for persisting this in their secret store
-    /// (`SecretStore::set_bootstrap_seed`); it is the X25519-derivable
-    /// private half needed to open the sealed response in phase 2.
+    /// (`SecretStore::set_bootstrap_seed`) together with [`Self::suite`]; it
+    /// is the private half (X25519 for v1, X-Wing for v2, both derived from
+    /// it) needed to open the sealed response in phase 2.
     pub seed: [u8; 32],
+    /// The sealed-transfer suite the written request asked the VTA to seal
+    /// under. Persist it with the seed: phase 2 opens with this suite only.
+    pub suite: SealedSuite,
+}
+
+impl OfflineRequestInfo {
+    /// The seed and the suite it was asked under, as phase 2 needs them.
+    pub fn bootstrap_seed(&self) -> BootstrapSeed {
+        BootstrapSeed::new(self.seed, Some(self.suite))
+    }
+}
+
+impl std::fmt::Debug for OfflineRequestInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineRequestInfo")
+            .field("client_did", &self.client_did)
+            .field("nonce", &self.nonce)
+            .field("request_path", &self.request_path)
+            .field("seed", &"<redacted>")
+            .field("suite", &self.suite)
+            .finish()
+    }
+}
+
+/// The sealed-transfer suite an offline bootstrap request asked the VTA to
+/// seal its response under.
+///
+/// The request decides it: a request carrying `kemKey`
+/// (`provision/integration/0.4`, what `sign_ephemeral` writes by default
+/// since vta-sdk 0.108) asks for a v2 (X-Wing) bundle; one without asks for
+/// v1 (X25519). Phase 2 opens with the suite the consumer asked for, never
+/// the one the bundle's armor names, so a consumer that asked for v2 refuses
+/// a v1 bundle rather than letting whoever relays the request downgrade it
+/// to the classical suite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealedSuite {
+    /// Version 1: HPKE to the X25519 key derived from the request's
+    /// Ed25519 `did:key`.
+    V1X25519,
+    /// Version 2: HPKE to the X-Wing (ML-KEM-768 + X25519) key the request
+    /// carries as `kemKey`, derived from the same seed.
+    V2XWing,
+}
+
+impl SealedSuite {
+    /// The sealed-bundle wire version this suite produces.
+    pub fn version(self) -> u8 {
+        match self {
+            Self::V1X25519 => vta_sdk::sealed_transfer::VERSION,
+            Self::V2XWing => vta_sdk::sealed_transfer::VERSION_V2,
+        }
+    }
+
+    /// The suite for a sealed-bundle wire version; `None` for a version
+    /// this build does not open.
+    pub fn from_version(version: u8) -> Option<Self> {
+        [Self::V1X25519, Self::V2XWing]
+            .into_iter()
+            .find(|s| s.version() == version)
+    }
+
+    /// The suite a VP-framed request asks for: v2 exactly when it names a
+    /// `kemKey`, as the VTA decides when it seals.
+    pub fn of_request(request: &vta_sdk::provision_integration::BootstrapRequest) -> Self {
+        if request.kem_key.is_some() {
+            Self::V2XWing
+        } else {
+            Self::V1X25519
+        }
+    }
+}
+
+/// The persisted offline-bootstrap seed and the suite its request asked for.
+///
+/// `suite` is `None` only for a seed persisted by a build that did not
+/// record it: that request asked for v1 if the build predates vta-sdk 0.108
+/// and for v2 if not, and the seed alone cannot say which. Every seed this
+/// build persists carries its suite.
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct BootstrapSeed {
+    pub seed: [u8; 32],
+    #[zeroize(skip)]
+    pub suite: Option<SealedSuite>,
+}
+
+impl BootstrapSeed {
+    pub fn new(seed: [u8; 32], suite: Option<SealedSuite>) -> Self {
+        Self { seed, suite }
+    }
+
+    /// Fill in an unrecorded suite from the request this seed signed, when
+    /// that request file is still at hand: the request decides the suite,
+    /// not the bundle. A seed that already records its suite is returned
+    /// unchanged. The file counts only if its proof verifies, its holder is
+    /// this seed's `did:key`, and any `kemKey` is this seed's X-Wing key;
+    /// otherwise the suite stays unrecorded and a warning says why.
+    pub fn or_suite_from_request(mut self, request_path: &Path) -> Self {
+        if self.suite.is_none() {
+            match suite_from_request_file(request_path, &self.seed) {
+                Ok(suite) => self.suite = Some(suite),
+                Err(e) => tracing::warn!(
+                    request = %request_path.display(),
+                    "bootstrap seed has no recorded suite and its request file \
+                     cannot supply one: {e}",
+                ),
+            }
+        }
+        self
+    }
+}
+
+/// The suite the VP-framed request at `request_path` asked for, provided
+/// that request is the one `seed` signed (see
+/// [`BootstrapSeed::or_suite_from_request`]).
+pub fn suite_from_request_file(
+    request_path: &Path,
+    seed: &[u8; 32],
+) -> Result<SealedSuite, Box<dyn std::error::Error>> {
+    let raw = std::fs::read_to_string(request_path)?;
+    let request: vta_sdk::provision_integration::BootstrapRequest = serde_json::from_str(&raw)?;
+    let verified = request.verify()?;
+    let own_pub = ed25519_dalek::SigningKey::from_bytes(seed)
+        .verifying_key()
+        .to_bytes();
+    if verified.decode_client_ed25519_pub()? != own_pub {
+        return Err("the request was not signed by this seed".into());
+    }
+    let suite = SealedSuite::of_request(verified.as_wire());
+    if let Some(kem) = &verified.as_wire().kem_key {
+        let (_, own_kem) = vta_sdk::sealed_transfer::derive_xwing_keypair(seed);
+        if *kem != own_kem.to_wire() {
+            return Err("the request's kemKey is not this seed's X-Wing key".into());
+        }
+    }
+    Ok(suite)
+}
+
+// The seed is secret: never print it.
+impl std::fmt::Debug for BootstrapSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapSeed")
+            .field("seed", &"<redacted>")
+            .field("suite", &self.suite)
+            .finish()
+    }
 }
 
 /// Rich result of opening an offline bootstrap response.
@@ -283,12 +433,16 @@ pub async fn write_offline_bootstrap_request(
     // carefully from here on.
     let seed_bytes: [u8; 32] = *signed.seed;
     let nonce_b64 = B64.encode(signed.bundle_id);
+    // Read the suite off the request actually written, not the builder's
+    // default, so phase 2 opens with whatever this request asked for.
+    let suite = SealedSuite::of_request(&signed.request);
 
     Ok(OfflineRequestInfo {
         client_did: signed.client_did,
         nonce: nonce_b64,
         request_path: request_path.to_path_buf(),
         seed: seed_bytes,
+        suite,
     })
 }
 
@@ -302,20 +456,25 @@ pub async fn write_offline_bootstrap_request(
 /// only trust anchor.
 ///
 /// `seed` is the 32-byte ephemeral seed `write_offline_bootstrap_request`
-/// returned and the caller persisted in their secret store
-/// (`SecretStore::set_bootstrap_seed`). Phase 2 reads it back via
-/// `SecretStore::get_bootstrap_seed`.
+/// returned and the suite its request asked for, both persisted by the
+/// caller in their secret store (`SecretStore::set_bootstrap_seed`). Phase 2
+/// reads them back via `SecretStore::get_bootstrap_seed`.
+///
+/// The bundle is opened under the suite the request asked for: a v2 request
+/// opens only a v2 bundle (`open_bundle_v2` refuses v1, so a relay cannot
+/// downgrade it) and a v1 request only a v1 bundle. A seed persisted by an
+/// older build carries no suite; only then does the bundle's own version
+/// choose, because nothing kept says what that request asked for.
 pub fn open_offline_bootstrap_response(
     bundle_armor: &str,
     expect_digest: &str,
-    seed: &[u8; 32],
+    seed: &BootstrapSeed,
 ) -> Result<OfflineBootstrapResult, Box<dyn std::error::Error>> {
     use vta_sdk::sealed_transfer::template_bootstrap::TemplateOutput;
     use vta_sdk::sealed_transfer::{
-        SealedPayloadV1, armor, ed25519_seed_to_x25519_secret, open_bundle,
+        PinnedOnlyPolicy, SealedPayloadV1, armor, derive_xwing_keypair,
+        ed25519_seed_to_x25519_secret, open_bundle, open_bundle_by_version, open_bundle_v2,
     };
-
-    let recipient_secret = ed25519_seed_to_x25519_secret(seed);
 
     // Decode the armor. We only expect a single bundle per response.
     let bundles = armor::decode(bundle_armor)?;
@@ -330,9 +489,49 @@ pub fn open_offline_bootstrap_response(
         }
     };
 
-    // `open_bundle` handles digest check, HPKE open, chunk reassembly,
-    // and the PinnedOnly → digest-required coupling check.
-    let opened = open_bundle(&recipient_secret, bundle, Some(expect_digest))?;
+    // Each opener handles digest check, HPKE open, chunk reassembly, and
+    // the PinnedOnly → digest-required coupling check (`RequireOobDigest`).
+    let opened = match seed.suite {
+        Some(SealedSuite::V2XWing) => {
+            let (xwing_secret, _) = derive_xwing_keypair(&seed.seed);
+            open_bundle_v2(
+                &xwing_secret,
+                bundle,
+                Some(expect_digest),
+                PinnedOnlyPolicy::RequireOobDigest,
+            )?
+        }
+        Some(SealedSuite::V1X25519) => {
+            let x25519_secret = ed25519_seed_to_x25519_secret(&seed.seed);
+            open_bundle(&x25519_secret, bundle, Some(expect_digest))?
+        }
+        None => {
+            // A seed an older build persisted without its suite: its request
+            // asked for v1 (before vta-sdk 0.108) or v2 (since), and nothing
+            // kept here says which. Accept either rather than strand a setup
+            // already in flight; every seed this build persists records its
+            // suite and takes one of the strict arms above. The bundle must
+            // still match the out-of-band digest. Callers that still hold the
+            // request file resolve the suite from it first
+            // (`BootstrapSeed::or_suite_from_request`). This arm goes in the
+            // next minor release, once no seed written before it can still
+            // be waiting for its bundle.
+            tracing::warn!(
+                bundle_version = bundle.version,
+                "bootstrap seed has no recorded suite (persisted by an older build); \
+                 opening the sealed bundle by the version it names",
+            );
+            let x25519_secret = ed25519_seed_to_x25519_secret(&seed.seed);
+            let (xwing_secret, _) = derive_xwing_keypair(&seed.seed);
+            open_bundle_by_version(
+                &x25519_secret,
+                Some(&xwing_secret),
+                bundle,
+                Some(expect_digest),
+                PinnedOnlyPolicy::RequireOobDigest,
+            )?
+        }
+    };
 
     let payload = match opened.payload {
         SealedPayloadV1::TemplateBootstrap(boxed) => *boxed,

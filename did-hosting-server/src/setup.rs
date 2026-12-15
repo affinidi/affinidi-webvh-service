@@ -683,7 +683,9 @@ pub async fn run_setup_offline_prepare(
     let info = vta_setup::write_offline_bootstrap_request(&request_out, &ask).await?;
     let secret_store =
         did_hosting_common::server::secret_store::create_secret_store(&secrets, &config_output)?;
-    secret_store.set_bootstrap_seed(&info.seed).await?;
+    secret_store
+        .set_bootstrap_seed(&info.seed, info.suite)
+        .await?;
 
     let state = PendingServerSetupState {
         config_output: config_output.clone(),
