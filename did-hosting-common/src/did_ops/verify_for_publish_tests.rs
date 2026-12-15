@@ -264,7 +264,11 @@ async fn parse_log_returns_unverified_entries_and_requires_webvh() {
     assert!(validate_did_jsonl(&jsonl).is_ok());
 
     // The same log, its last DID rewritten to another method, is refused.
-    let not_webvh = jsonl.replace("did:webvh:", "did:web:");
+    // `parameters.method` keeps its did:webvh value: an unknown method is
+    // refused before `state.id` is read (didwebvh-rs 0.11).
+    let not_webvh = jsonl
+        .replace("did:webvh:", "did:web:")
+        .replace("\"did:web:1.0\"", "\"did:webvh:1.0\"");
     let err = parse_log(&not_webvh).unwrap_err();
     assert!(err.contains("state.id"), "{err}");
 }

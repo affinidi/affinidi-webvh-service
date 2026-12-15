@@ -140,26 +140,48 @@ async fn a_document_publishing_an_ml_dsa_key_is_registered_and_served() {
     }
 }
 
-/// A log entry proof made with an ML-DSA key (`mldsa44-jcs-2024`, the one
-/// ML-DSA suite the linked library has) is refused, even when that key is
-/// the entry's own update key: did:webvh 1.0 log proofs are
-/// `eddsa-jcs-2022`, and this service builds `didwebvh-rs` without
-/// `experimental-pqc`.
+/// A log entry proof made with an ML-DSA key (`mldsa44-jcs-2024`) is
+/// refused, even when that key is one of the entry's own update keys:
+/// did:webvh 1.0 log proofs are `eddsa-jcs-2022`, and this service builds
+/// `didwebvh-rs` without `experimental-pqc`. didwebvh-rs 0.11 also refuses
+/// to create such an entry, so the test signs with Ed25519 and replaces the
+/// proof with a genuine ML-DSA one, as a hostile or foreign writer would.
 #[tokio::test]
 async fn an_ml_dsa_log_entry_proof_is_refused() {
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+
     let [(_, ml_dsa_44, ..), ..] = ml_dsa_keys(12);
-    let signer = as_did_key(ml_dsa_44);
+    let ml_dsa = as_did_key(ml_dsa_44);
+    let ed25519 = ed25519_key();
+    let doc = document(&ed25519_key(), &[]);
+
+    // The library itself refuses an ML-DSA signer for a did:webvh 1.0 entry.
     let params = Parameters {
-        update_keys: update_keys(&[&signer]),
+        update_keys: update_keys(&[&ml_dsa]),
         ..Default::default()
     };
-    let doc = document(&ed25519_key(), &[]);
+    DIDWebVHState::default()
+        .create_log_entry(None, &doc, &params, &ml_dsa)
+        .await
+        .expect_err("didwebvh-rs refuses an ML-DSA signer under did:webvh 1.0");
+
+    let params = Parameters {
+        update_keys: update_keys(&[&ed25519, &ml_dsa]),
+        ..Default::default()
+    };
     let mut state = DIDWebVHState::default();
     state
-        .create_log_entry(None, &doc, &params, &signer)
+        .create_log_entry(None, &doc, &params, &ed25519)
         .await
-        .expect("the library signs with any key it holds");
-    let jsonl = to_jsonl(&state);
+        .expect("genesis entry");
+    let mut entry: Value = serde_json::from_str(&to_jsonl(&state)).unwrap();
+    let mut unsigned = entry.clone();
+    unsigned.as_object_mut().unwrap().remove("proof");
+    let proof = DataIntegrityProof::sign(&unsigned, &ml_dsa, SignOptions::new())
+        .await
+        .expect("sign with ML-DSA");
+    entry["proof"] = json!([proof]);
+    let jsonl = entry.to_string();
     assert!(
         jsonl.contains("mldsa44-jcs-2024"),
         "the entry carries an ML-DSA proof: {jsonl}"
