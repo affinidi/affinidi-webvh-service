@@ -6,6 +6,11 @@
 //! variable points it at a server or an emulator. Every run opens its
 //! keyspaces under a fresh namespace, so runs can share one.
 //!
+//! Redis: two tests each use a database of their own, 14 and 15, and empty
+//! it (`FLUSHDB`) before and after, because the store's index marker is per
+//! database. Point `WEBVH_TEST_REDIS_URL` at a server whose databases 14
+//! and 15 hold nothing you want to keep.
+//!
 //! ```sh
 //! # Redis
 //! docker run --rm -d -p 6379:6379 redis:7
@@ -90,12 +95,21 @@ async fn backend_meets_the_store_contract() {
 async fn redis_indexes_rows_written_before_the_index() {
     use redis::AsyncCommands;
 
-    let Some(config) = configured() else {
+    let Some(mut config) = configured() else {
         eprintln!("skipping: WEBVH_TEST_REDIS_URL is not set");
         return;
     };
-    let client = redis::Client::open(config.redis_url.clone().unwrap()).unwrap();
+    // A database of its own (14). The index marker is per database, and the
+    // tests in this file run at the same time: in the shared database,
+    // `backend_meets_the_store_contract` opening its store could set the
+    // marker again between this test deleting it and opening its own store,
+    // which then skipped indexing and listed nothing.
+    let mut url = url::Url::parse(config.redis_url.as_deref().unwrap()).unwrap();
+    url.set_path("/14");
+    config.redis_url = Some(url.to_string());
+    let client = redis::Client::open(url.as_str()).unwrap();
     let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
     let ns = conformance::namespace();
     // A row as the previous release wrote it: the value, no index entry.
     let legacy = format!("dids:{ns}:legacy");
@@ -115,6 +129,7 @@ async fn redis_indexes_rows_written_before_the_index() {
 
     ks.remove(format!("{ns}:legacy")).await.unwrap();
     assert_eq!(ks.prefix_count(prefix).await.unwrap(), 0);
+    let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
 }
 
 /// A database none of whose rows belongs to a known keyspace (another app's
@@ -129,7 +144,8 @@ async fn redis_opens_a_database_with_no_rows_to_index() {
         eprintln!("skipping: WEBVH_TEST_REDIS_URL is not set");
         return;
     };
-    // A database of its own (15), so what is in it is known exactly.
+    // A database of its own (15), so what is in it is known exactly, and no
+    // other test here can set or clear its index marker.
     let mut url = url::Url::parse(config.redis_url.as_deref().unwrap()).unwrap();
     url.set_path("/15");
     config.redis_url = Some(url.to_string());
