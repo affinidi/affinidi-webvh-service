@@ -32,7 +32,9 @@ use super::*;
 ///
 /// The operator uses `client_did` + `nonce` to eyeball that the request
 /// they're sealing is the one we just produced (no swapping).
-#[derive(Debug, Clone)]
+///
+/// `Debug` is written by hand so the seed is never printed.
+#[derive(Clone)]
 pub struct OfflineRequestInfo {
     /// Ephemeral `did:key:z6Mk…` identifying this request.
     pub client_did: String,
@@ -55,6 +57,18 @@ impl OfflineRequestInfo {
     /// The seed and the suite it was asked under, as phase 2 needs them.
     pub fn bootstrap_seed(&self) -> BootstrapSeed {
         BootstrapSeed::new(self.seed, Some(self.suite))
+    }
+}
+
+impl std::fmt::Debug for OfflineRequestInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineRequestInfo")
+            .field("client_did", &self.client_did)
+            .field("nonce", &self.nonce)
+            .field("request_path", &self.request_path)
+            .field("seed", &"<redacted>")
+            .field("suite", &self.suite)
+            .finish()
     }
 }
 
@@ -123,6 +137,52 @@ impl BootstrapSeed {
     pub fn new(seed: [u8; 32], suite: Option<SealedSuite>) -> Self {
         Self { seed, suite }
     }
+
+    /// Fill in an unrecorded suite from the request this seed signed, when
+    /// that request file is still at hand: the request decides the suite,
+    /// not the bundle. A seed that already records its suite is returned
+    /// unchanged. The file counts only if its proof verifies, its holder is
+    /// this seed's `did:key`, and any `kemKey` is this seed's X-Wing key;
+    /// otherwise the suite stays unrecorded and a warning says why.
+    pub fn or_suite_from_request(mut self, request_path: &Path) -> Self {
+        if self.suite.is_none() {
+            match suite_from_request_file(request_path, &self.seed) {
+                Ok(suite) => self.suite = Some(suite),
+                Err(e) => tracing::warn!(
+                    request = %request_path.display(),
+                    "bootstrap seed has no recorded suite and its request file \
+                     cannot supply one: {e}",
+                ),
+            }
+        }
+        self
+    }
+}
+
+/// The suite the VP-framed request at `request_path` asked for, provided
+/// that request is the one `seed` signed (see
+/// [`BootstrapSeed::or_suite_from_request`]).
+pub fn suite_from_request_file(
+    request_path: &Path,
+    seed: &[u8; 32],
+) -> Result<SealedSuite, Box<dyn std::error::Error>> {
+    let raw = std::fs::read_to_string(request_path)?;
+    let request: vta_sdk::provision_integration::BootstrapRequest = serde_json::from_str(&raw)?;
+    let verified = request.verify()?;
+    let own_pub = ed25519_dalek::SigningKey::from_bytes(seed)
+        .verifying_key()
+        .to_bytes();
+    if verified.decode_client_ed25519_pub()? != own_pub {
+        return Err("the request was not signed by this seed".into());
+    }
+    let suite = SealedSuite::of_request(verified.as_wire());
+    if let Some(kem) = &verified.as_wire().kem_key {
+        let (_, own_kem) = vta_sdk::sealed_transfer::derive_xwing_keypair(seed);
+        if *kem != own_kem.to_wire() {
+            return Err("the request's kemKey is not this seed's X-Wing key".into());
+        }
+    }
+    Ok(suite)
 }
 
 // The seed is secret: never print it.
@@ -450,7 +510,12 @@ pub fn open_offline_bootstrap_response(
             // asked for v1 (before vta-sdk 0.108) or v2 (since), and nothing
             // kept here says which. Accept either rather than strand a setup
             // already in flight; every seed this build persists records its
-            // suite and takes one of the strict arms above.
+            // suite and takes one of the strict arms above. The bundle must
+            // still match the out-of-band digest. Callers that still hold the
+            // request file resolve the suite from it first
+            // (`BootstrapSeed::or_suite_from_request`). This arm goes in the
+            // next minor release, once no seed written before it can still
+            // be waiting for its bundle.
             tracing::warn!(
                 bundle_version = bundle.version,
                 "bootstrap seed has no recorded suite (persisted by an older build); \

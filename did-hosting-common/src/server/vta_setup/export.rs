@@ -243,9 +243,20 @@ pub fn open_sealed_did_secrets(
     })?);
     // A `vta-request` seed file (seed plus the suite its request asked for)
     // or a bare 32-byte one. The exporter seals v1 to the request's X25519
-    // key, which `open_bundle` below insists on, so only the seed is used.
+    // key, and `open_bundle` below opens v1 only.
     let seed = decode_seed_file(&seed_bytes)
         .map_err(|e| format!("ephemeral seed at {}: {e}", seed_path.display()))?;
+    // A request that asked for post-quantum sealing must never accept these
+    // private keys sealed under the classical suite alone.
+    if seed.suite == Some(SealedSuite::V2XWing) {
+        return Err(format!(
+            "the request behind {} asked for post-quantum (v2) sealing, and \
+             post-quantum DID-secrets export is not supported yet: this \
+             bundle is sealed under v1 only, so it is refused",
+            seed_path.display()
+        )
+        .into());
+    }
     let recipient_secret = ed25519_seed_to_x25519_secret(&seed.seed);
 
     let bundles = armor::decode(bundle_armor)?;

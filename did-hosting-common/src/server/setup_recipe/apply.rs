@@ -256,6 +256,12 @@ pub async fn run_vta_for_recipe(
                         .into(),
                 )
             })?;
+            // A seed an older build stored records no suite; the request
+            // phase 1 wrote, when the recipe still names it, does.
+            let seed = match recipe.vta.request_path.as_deref() {
+                Some(request_path) => seed.or_suite_from_request(request_path),
+                None => seed,
+            };
             let armor = std::fs::read_to_string(bundle_path).map_err(|e| {
                 AppError::Config(format!("failed to read sealed bundle {bundle_path:?}: {e}"))
             })?;

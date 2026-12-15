@@ -531,6 +531,104 @@ async fn sealed_did_secrets_export_open_roundtrip_pinned_only() {
     );
 }
 
+/// `import-sealed` opens v1 only, so a seed whose request asked for
+/// post-quantum sealing refuses the bundle rather than accept DID private
+/// keys sealed under the classical suite alone. A seed recorded as v1
+/// still opens it.
+#[tokio::test]
+async fn sealed_did_secrets_open_refuses_a_seed_that_asked_for_v2() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let request_path = tmp.path().join("bootstrap-request.json");
+    let seed_path = tmp.path().join("seed.bin");
+    let bundle_path = tmp.path().join("sealed.txt");
+    write_plain_bootstrap_request_for_test(&request_path, &seed_path, None);
+
+    let export = export_sealed_did_secrets(
+        &request_path,
+        &bundle_path,
+        "did:webvh:QmPROD:producer.example.com",
+        "did:webvh:QmEXP:example.com:services/export",
+        "z3uFakeEd25519SigningKey".to_string(),
+        "z3uFakeX25519KaKey".to_string(),
+        ExportAssertionMode::PinnedOnly,
+    )
+    .await
+    .expect("export");
+    let armor = std::fs::read_to_string(&bundle_path).expect("read bundle");
+    let seed: [u8; 32] = std::fs::read(&seed_path)
+        .expect("read seed")
+        .try_into()
+        .expect("32-byte seed");
+
+    let v2 = encode_seed_file(&BootstrapSeed::new(seed, Some(SealedSuite::V2XWing)));
+    std::fs::write(&seed_path, v2.as_slice()).expect("write v2 seed");
+    let err = open_sealed_did_secrets(&armor, &export.digest, &seed_path, None)
+        .expect_err("a v2 seed must refuse a v1 DID-secrets bundle");
+    assert!(
+        err.to_string()
+            .contains("post-quantum DID-secrets export is not supported yet"),
+        "{err}"
+    );
+
+    let v1 = encode_seed_file(&BootstrapSeed::new(seed, Some(SealedSuite::V1X25519)));
+    std::fs::write(&seed_path, v1.as_slice()).expect("write v1 seed");
+    open_sealed_did_secrets(&armor, &export.digest, &seed_path, None)
+        .expect("a v1 seed opens its v1 bundle");
+}
+
+/// An unrecorded suite is taken from the request file phase 1 wrote, when it
+/// is the request this seed signed; any other request supplies nothing.
+#[tokio::test]
+async fn an_unrecorded_suite_is_taken_from_the_seeds_own_request() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let request_path = tmp.path().join("bootstrap-request.json");
+    let ask = build_webvh_provision_ask(
+        "webvh-roundtrip-ctx",
+        &WebvhDidShape::DidcommOnly {
+            mediator_did: "did:key:z6MkMockMediator",
+        },
+        None,
+    );
+    let info = write_offline_bootstrap_request(&request_path, &ask)
+        .await
+        .expect("write request");
+
+    let resolved = BootstrapSeed::new(info.seed, None).or_suite_from_request(&request_path);
+    assert_eq!(resolved.suite, Some(SealedSuite::V2XWing));
+
+    // A recorded suite is never overridden by the file.
+    let kept = BootstrapSeed::new(info.seed, Some(SealedSuite::V1X25519))
+        .or_suite_from_request(&request_path);
+    assert_eq!(kept.suite, Some(SealedSuite::V1X25519));
+
+    // Another seed's request, or no request at all, supplies nothing.
+    let other = BootstrapSeed::new([9u8; 32], None).or_suite_from_request(&request_path);
+    assert_eq!(other.suite, None);
+    let missing =
+        BootstrapSeed::new(info.seed, None).or_suite_from_request(&tmp.path().join("absent.json"));
+    assert_eq!(missing.suite, None);
+}
+
+/// The request info's `Debug` never prints the seed.
+#[tokio::test]
+async fn offline_request_info_debug_redacts_the_seed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let request_path = tmp.path().join("bootstrap-request.json");
+    let ask = build_webvh_provision_ask(
+        "webvh-roundtrip-ctx",
+        &WebvhDidShape::DidcommOnly {
+            mediator_did: "did:key:z6MkMockMediator",
+        },
+        None,
+    );
+    let info = write_offline_bootstrap_request(&request_path, &ask)
+        .await
+        .expect("write request");
+    let dbg = format!("{info:?}");
+    assert!(dbg.contains("<redacted>"), "{dbg}");
+    assert!(!dbg.contains(&format!("{:?}", info.seed)), "{dbg}");
+}
+
 #[tokio::test]
 async fn sealed_did_secrets_export_open_roundtrip_did_signed() {
     // DidSigned path: exporter signs with a real Ed25519 key; opener
