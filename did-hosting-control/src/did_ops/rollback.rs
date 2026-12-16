@@ -92,6 +92,20 @@ pub async fn rollback_did_to(
         let metadata = Some(extract_log_metadata(&content));
         return Ok((record, metadata, 0));
     }
+    // A rollback may undo a document change, but not an entry that changed
+    // who controls the DID, ended it, or set any other log parameter but the
+    // `ttl` cache hint. Serving the log without such an entry would bring back
+    // update keys the controller replaced, drop a pre-rotation commitment,
+    // witness rule or watcher, re-enable portability, or revive a deactivated
+    // DID (the same history `verify_log_extends` protects on a publish).
+    if let Some(offset) = lines[keep..].iter().position(|line| changes_control(line)) {
+        return Err(AppError::invalid(format!(
+            "cannot roll back past version {}: it deactivates the DID or changes a log \
+             parameter other than ttl (such as updateKeys, nextKeyHashes, witness or \
+             watchers). Publish a new version signed with the current update key instead",
+            keep + offset + 1
+        )));
+    }
 
     let truncated_lines = &lines[..keep];
     let truncated = truncated_lines.join("\n");
@@ -171,4 +185,20 @@ pub async fn rollback_did_to(
     );
 
     Ok((record, log_metadata, removed))
+}
+
+/// Whether a did:webvh log entry changes more than the document: it sets any
+/// parameter other than `ttl`, a cache hint. That covers deactivation,
+/// `updateKeys`, `nextKeyHashes`, `witness`, `watchers`, `portable` and
+/// `method`, and any parameter the method adds later. An entry that cannot be
+/// read, or has no `parameters` object, counts as one, so the guard fails
+/// closed.
+fn changes_control(line: &str) -> bool {
+    let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+        return true;
+    };
+    let Some(parameters) = entry.get("parameters").and_then(|p| p.as_object()) else {
+        return true;
+    };
+    parameters.keys().any(|key| key != "ttl")
 }
