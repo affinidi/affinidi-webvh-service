@@ -219,7 +219,7 @@ openssl = "0.10"
 #
 # 0.48.0 is the line built on affinidi-tdk 0.36 / trust-tasks-rs 0.36, the same
 # the root manifest now pins.
-affinidi-messaging-test-mediator = "0.63.0"
+affinidi-messaging-test-mediator = "0.66"
 # Self-dependency with `test-support` on, so this crate's own integration
 # tests compile the `test_support` module (and get `tempfile`) exactly as a
 # downstream consumer would via `features = ["test-support"]`.
