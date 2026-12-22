@@ -295,8 +295,24 @@ pub struct ServiceIdentity {
 
     /// Bumped on every change of suspension state, either way: what tells a
     /// caller its messaging listener — whose profile copied the secrets when
-    /// it was built — must be rebuilt ([`Self::listener_rebuild_needed`]).
+    /// it was built — must be rebuilt ([`Self::claim_listener_rebuild`]).
     signing_state: std::sync::atomic::AtomicU64,
+
+    /// The [`Self::signing_state`] the messaging listener was last built at
+    /// (`didcomm_profile::rebuild_own_listener` notes it on success). Compared
+    /// against, not a mark taken before a reload, so a failed rebuild is
+    /// retried by the next reload.
+    listener_built: std::sync::atomic::AtomicU64,
+}
+
+/// A claim on the listener rebuild a change of suspension state calls for
+/// ([`ServiceIdentity::claim_listener_rebuild`]). Give it back with
+/// [`ServiceIdentity::release_listener_claim`] if the rebuild fails.
+#[derive(Debug)]
+#[must_use]
+pub struct ListenerClaim {
+    previous: u64,
+    claimed: u64,
 }
 
 /// Why, and on which document, signing was suspended.
@@ -308,23 +324,33 @@ struct Suspension {
 }
 
 impl ServiceIdentity {
-    /// A mark of the suspension state, to compare after a reload
-    /// ([`Self::listener_rebuild_needed`]).
+    /// A mark of the suspension state: a counter bumped on every suspend
+    /// and resume.
     pub fn signing_state_mark(&self) -> u64 {
         self.signing_state.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Whether a caller that took `mark` before a reload must rebuild its
-    /// messaging listener now: signing was suspended or resumed since, and
-    /// `outcome` (`None` for an error) is not one the caller already rebuilds
-    /// for. A listener's profile copied the secrets when it was built, so
-    /// without this a suspended key would go on signing TSP envelopes, and a
-    /// resumed one stay unable to.
-    pub fn listener_rebuild_needed(&self, mark: u64, outcome: Option<&ReloadOutcome>) -> bool {
-        if self.signing_state_mark() == mark {
-            return false;
-        }
-        !matches!(
+    /// Record that the messaging listener was built at `mark` (taken before
+    /// its secrets were read). Never moves backwards.
+    pub fn note_listener_built(&self, mark: u64) {
+        self.listener_built
+            .fetch_max(mark, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Claim the listener rebuild a change of suspension state calls for:
+    /// `Some` when signing was suspended or resumed since the listener was
+    /// last built, and `outcome` (`None` for an error) is not one the caller
+    /// rebuilds for anyway (that rebuild notes the mark itself). A listener's
+    /// profile copied the secrets when it was built, so without this a
+    /// suspended key would go on signing TSP envelopes, and a resumed one stay
+    /// unable to.
+    ///
+    /// Compare-and-set: of two concurrent reloads only one gets the claim, so
+    /// the listener is rebuilt once. A rebuild that fails gives the claim back
+    /// ([`Self::release_listener_claim`]), and the next reload retries it.
+    pub fn claim_listener_rebuild(&self, outcome: Option<&ReloadOutcome>) -> Option<ListenerClaim> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if matches!(
             outcome,
             Some(
                 ReloadOutcome::MetadataUpdated { .. }
@@ -332,7 +358,27 @@ impl ServiceIdentity {
                     | ReloadOutcome::Rotated { .. }
                     | ReloadOutcome::RotatedWithoutOverlap { .. }
             )
-        )
+        ) {
+            return None;
+        }
+        let claimed = self.signing_state_mark();
+        let previous = self.listener_built.load(SeqCst);
+        if previous >= claimed {
+            return None;
+        }
+        self.listener_built
+            .compare_exchange(previous, claimed, SeqCst, SeqCst)
+            .ok()
+            .map(|_| ListenerClaim { previous, claimed })
+    }
+
+    /// Give back a claim whose rebuild failed, unless a later build has
+    /// moved the mark on since.
+    pub fn release_listener_claim(&self, claim: ListenerClaim) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self
+            .listener_built
+            .compare_exchange(claim.claimed, claim.previous, SeqCst, SeqCst);
     }
 
     /// Why signing is suspended, if it is.
@@ -522,6 +568,7 @@ impl ServiceIdentity {
             rotation: tokio::sync::Mutex::new(()),
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
+            listener_built: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -590,6 +637,7 @@ impl ServiceIdentity {
             rotation: tokio::sync::Mutex::new(()),
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
+            listener_built: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -616,6 +664,7 @@ impl ServiceIdentity {
             rotation: tokio::sync::Mutex::new(()),
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
+            listener_built: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -999,20 +1048,129 @@ pub async fn own_document_versioned(
 
 /// Whether this store holds a log for `did` at all, readable or not.
 async fn hosts_own_log(store: &Store, did: &str) -> bool {
-    let (Some(mnemonic), Ok(dids_ks)) = (
-        mnemonic_from_did(did),
-        store.keyspace(super::store::KS_DIDS),
-    ) else {
-        return false;
+    !matches!(read_own_log(store, did).await, OwnLog::NotHosted)
+}
+
+/// This store's copy of the service's own DID log.
+#[derive(Debug)]
+enum OwnLog {
+    /// No log for this DID here (or not a DID this service could host).
+    NotHosted,
+    Hosted(String),
+    /// Present but unreadable — a store error, or not UTF-8. Never handed to
+    /// the network in its place.
+    Unreadable(String),
+}
+
+async fn read_own_log(store: &Store, did: &str) -> OwnLog {
+    let Some(mnemonic) = mnemonic_from_did(did) else {
+        return OwnLog::NotHosted;
     };
-    // A store error reads as hosted: it must not hand the decision to the
-    // network.
-    !matches!(
-        dids_ks
-            .get_raw(crate::did_ops::content_log_key(&mnemonic))
-            .await,
-        Ok(None)
-    )
+    let dids_ks = match store.keyspace(super::store::KS_DIDS) {
+        Ok(ks) => ks,
+        Err(e) => return OwnLog::Unreadable(format!("the DID keyspace could not be opened: {e}")),
+    };
+    match dids_ks
+        .get_raw(crate::did_ops::content_log_key(&mnemonic))
+        .await
+    {
+        Ok(None) => OwnLog::NotHosted,
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(log) => OwnLog::Hosted(log),
+            Err(_) => OwnLog::Unreadable("the DID log is not UTF-8".into()),
+        },
+        Err(e) => OwnLog::Unreadable(format!("the DID log could not be read: {e}")),
+    }
+}
+
+/// The boot rules for the service's own hosted log, beside
+/// [`reload_service_identity`]'s: a hosted log that cannot be read, or names
+/// no key this service may sign with, never falls back to the network; and a
+/// log older than the newest version recorded for this DID (a restore from
+/// an older backup, a replaced data directory, or tampering) is not adopted —
+/// it may list a key since retired. Both refuse to start.
+/// `identity-accept-older-log` resets the mark deliberately.
+fn screen_boot_log(
+    did: &str,
+    own_log: &OwnLog,
+    stored: Option<&IdentityGeneration>,
+) -> Result<Option<ResolvedIdentityDoc>, String> {
+    let log = match own_log {
+        OwnLog::NotHosted => return Ok(None),
+        OwnLog::Unreadable(why) => {
+            return Err(format!(
+                "this service hosts its own DID log but cannot read it ({why}); refusing to \
+                 start rather than trust a network copy"
+            ));
+        }
+        OwnLog::Hosted(log) => log,
+    };
+    let Some(doc) = resolve_identity_doc_from_log(did, log) else {
+        return Err(
+            "this service hosts its own DID log but it does not validate, or names no \
+                    key this service may sign with; refusing to start rather than trust a \
+                    network copy"
+                .into(),
+        );
+    };
+    let mark = stored.filter(|g| g.did == did).and_then(|g| g.doc_version);
+    if let (Some(v), Some(m)) = (doc.version, mark)
+        && v < m
+    {
+        return Err(format!(
+            "the local DID log is at version {v}, older than version {m} this service has \
+             already seen (restored from an older backup?). It may list a key since retired, \
+             so it is not adopted. If the older log is intended, run `identity-accept-older-log` \
+             with the service stopped, then start it"
+        ));
+    }
+    Ok(Some(doc))
+}
+
+/// `identity-accept-older-log`: deliberately accept a local log older than
+/// the newest version recorded for the service's own DID, resetting the mark
+/// to the log's version. Offline (the service stopped). Returns the previous
+/// mark and the new one.
+pub async fn accept_older_local_log(store: &Store, did: &str) -> Result<(u64, u64), String> {
+    let log = match read_own_log(store, did).await {
+        OwnLog::Hosted(log) => log,
+        OwnLog::NotHosted => {
+            return Err("this store does not host the service's own DID log".into());
+        }
+        OwnLog::Unreadable(why) => return Err(format!("the local DID log cannot be read: {why}")),
+    };
+    let version = resolve_identity_doc_from_log(did, &log)
+        .and_then(|doc| doc.version)
+        .ok_or("the local DID log does not validate, or names no key this service may sign with")?;
+    let identity_ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    let generations = load_generations(&identity_ks, now_epoch())
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(mut current) = generations.into_iter().next().filter(|g| g.did == did) else {
+        return Err("no identity generation is recorded for this DID; nothing to accept".into());
+    };
+    let previous = match current.doc_version {
+        Some(m) if m > version => m,
+        _ => {
+            return Err(format!(
+                "the local DID log (version {version}) is not older than the version recorded; \
+                 nothing to accept"
+            ));
+        }
+    };
+    current.doc_version = Some(version);
+    save_current_generation(store, &identity_ks, &current)
+        .await
+        .map_err(|e| e.to_string())?;
+    store.persist().await.map_err(|e| e.to_string())?;
+    error!(
+        did = did,
+        previous_version = previous,
+        accepted_version = version,
+        security_alert = true,
+        "an older local DID log was accepted by the operator: the version mark was reset"
+    );
+    Ok((previous, version))
 }
 
 /// Turn one specific, unfixable-in-place misconfiguration into an actionable
@@ -1323,17 +1481,13 @@ pub async fn load_identity(
     // public URL (behind a load balancer) may 502 before the instance is
     // healthy, and resolving over the wire is pointless when the authoritative
     // copy is right here.
-    let local_log: Option<String> = match (
-        mnemonic_from_did(did),
-        store.keyspace(super::store::KS_DIDS),
-    ) {
-        (Some(mnemonic), Ok(dids_ks)) => dids_ks
-            .get_raw(crate::did_ops::content_log_key(&mnemonic))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|bytes| String::from_utf8(bytes).ok()),
-        _ => None,
+    let own_log = read_own_log(store, did).await;
+    let from_log = match screen_boot_log(did, &own_log, stored.first()) {
+        Ok(from_log) => from_log,
+        Err(reason) => {
+            error!(did = did, security_alert = true, "{reason}");
+            return None;
+        }
     };
 
     let current = resolve_current_generation(
@@ -1341,7 +1495,7 @@ pub async fn load_identity(
         mediator_did,
         protocols,
         &did_resolver,
-        local_log.as_deref(),
+        from_log,
         stored.first(),
         now,
     )
@@ -1483,6 +1637,7 @@ pub async fn load_identity(
         rotation: tokio::sync::Mutex::new(()),
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
+        listener_built: std::sync::atomic::AtomicU64::new(0),
     }))
 }
 
@@ -1498,13 +1653,15 @@ async fn resolve_current_generation(
     mediator_did: Option<&str>,
     protocols: ProtocolSet,
     did_resolver: &DIDCacheClient,
-    local_log: Option<&str>,
+    from_log: Option<ResolvedIdentityDoc>,
     stored: Option<&IdentityGeneration>,
     now: u64,
 ) -> Option<(IdentityGeneration, bool)> {
     // Prefer the locally-hosted log (authoritative, and available before the
-    // HTTP listener / load balancer is), then fall back to the network resolve.
-    let resolved = match local_log.and_then(|log| resolve_identity_doc_from_log(did, log)) {
+    // HTTP listener / load balancer is, already screened by
+    // `screen_boot_log`); only a DID this store does not host falls back to
+    // the network resolve.
+    let resolved = match from_log {
         Some(from_log) => Some(from_log),
         None => resolve_identity_doc(did, did_resolver).await,
     };
@@ -1558,31 +1715,17 @@ async fn resolve_current_generation(
 /// the document came from it) — but only `previous`'s mark when it was seen for
 /// this same `did`, so a DID change starts the mark again.
 ///
-/// A local log older than the mark (restored from a backup, or a data
-/// directory replaced) is what this service now serves: inheriting the mark
-/// would have every reload ignore it as stale forever, so it is warned about
-/// and the log's version becomes the mark.
+/// A local log older than the mark never gets here: boot refuses it
+/// ([`screen_boot_log`]) and a reload ignores it (`screen_document`).
 pub(crate) fn carried_doc_version(
     did: &str,
     previous: Option<&IdentityGeneration>,
     version: Option<u64>,
 ) -> Option<u64> {
-    let mark = previous
+    previous
         .filter(|g| g.did == did)
-        .and_then(|g| g.doc_version);
-    match (version, mark) {
-        (Some(v), Some(m)) if v < m => {
-            warn!(
-                did = did,
-                local_version = v,
-                recorded_version = m,
-                "the local DID log is older than a version this service has already seen \
-                 (restored from a backup?) — taking the local log's version as the mark"
-            );
-            Some(v)
-        }
-        _ => mark.max(version),
-    }
+        .and_then(|g| g.doc_version)
+        .max(version)
 }
 
 // ---------------------------------------------------------------------------

@@ -18,34 +18,35 @@ DID Hosting Server
 Usage: did-hosting-server [OPTIONS] [COMMAND]
 
 Commands:
-  setup                    Run interactive setup wizard to generate config.toml
-  uninstall                Teardown a server install: clears managed secrets from the configured backend, removes the config file (and `.bak`)
-  health                   Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
-  backup                   Export server data to a backup file
-  restore                  Restore server data from a backup file
-  setup-offline-prepare    Step 1/2 of the offline (air-gapped VTA) setup wizard
-  setup-offline-complete   Step 2/2 of the offline setup wizard
-  identity-list            List the service's own identity generations (key material still honoured)
-  identity-rotate-keys     Rotate the service's own key-agreement key
-  identity-scid-alias      List or remove the did:scid alias of the service's own DID
-  identity-retire-now      Stop honouring a superseded identity generation immediately
-  tsp-relationship-list    List this service's established TSP relationships (offline; stop the service first)
-  tsp-relationship-reset   Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
-  tsp-relationship-delete  Delete TSP relationship records outright (offline)
-  bootstrap-did            Bootstrap a DID for this server (defaults to root .well-known)
-  recreate-did             Recreate a DID at a given path (deletes existing, creates new, updates config)
-  recover-did              Recover a soft-deleted DID
-  load-did                 Load a DID at an arbitrary path (e.g., "services/control")
-  dump-did                 Dump the DID log (did.jsonl) for a given path
-  list-dids                List all DIDs in the store
-  remove-did               Remove a DID and all its data from the store
-  import-secrets           Import secrets from a VTA secrets bundle or individual keys
-  export-sealed            Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle
-  import-sealed            Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
-  vta-request              Write an offline VTA bootstrap request (for air-gapped VTAs)
-  vta-open                 Open a sealed VTA bootstrap response (primitive — prefer `setup-offline-complete` for a full wizard-driven finish)
-  config-migrate           Comment retired settings out of the config file
-  help                     Print this message or the help of the given subcommand(s)
+  setup                      Run interactive setup wizard to generate config.toml
+  uninstall                  Teardown a server install: clears managed secrets from the configured backend, removes the config file (and `.bak`)
+  health                     Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
+  backup                     Export server data to a backup file
+  restore                    Restore server data from a backup file
+  setup-offline-prepare      Step 1/2 of the offline (air-gapped VTA) setup wizard
+  setup-offline-complete     Step 2/2 of the offline setup wizard
+  identity-list              List the service's own identity generations (key material still honoured)
+  identity-rotate-keys       Rotate the service's own key-agreement key
+  identity-scid-alias        List or remove the did:scid alias of the service's own DID
+  identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
+  identity-retire-now        Stop honouring a superseded identity generation immediately
+  tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
+  tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
+  tsp-relationship-delete    Delete TSP relationship records outright (offline)
+  bootstrap-did              Bootstrap a DID for this server (defaults to root .well-known)
+  recreate-did               Recreate a DID at a given path (deletes existing, creates new, updates config)
+  recover-did                Recover a soft-deleted DID
+  load-did                   Load a DID at an arbitrary path (e.g., "services/control")
+  dump-did                   Dump the DID log (did.jsonl) for a given path
+  list-dids                  List all DIDs in the store
+  remove-did                 Remove a DID and all its data from the store
+  import-secrets             Import secrets from a VTA secrets bundle or individual keys
+  export-sealed              Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle
+  import-sealed              Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
+  vta-request                Write an offline VTA bootstrap request (for air-gapped VTAs)
+  vta-open                   Open a sealed VTA bootstrap response (primitive — prefer `setup-offline-complete` for a full wizard-driven finish)
+  config-migrate             Comment retired settings out of the config file
+  help                       Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <CONFIG>
@@ -298,6 +299,25 @@ Arguments:
           "list" or "remove"
 
           [possible values: list, remove]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-server identity-accept-older-log`
+
+```text
+Accept a local copy of the service's own DID log that is older than the newest version this service has seen.
+
+The service refuses to start on such a log (restored from an older backup, a replaced data directory, or tampering): it may list a key since retired. Run this only when the older log is intended. It resets the recorded version to the log's, and logs a security alert.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-server identity-accept-older-log [OPTIONS]
 
 Options:
   -c, --config <CONFIG>
@@ -767,34 +787,35 @@ DID Hosting Control Plane — Unified Management
 Usage: did-hosting-control [OPTIONS] [COMMAND]
 
 Commands:
-  setup                    Run interactive setup wizard to generate config.toml
-  uninstall                Teardown a control plane install: clears managed secrets and removes the config file (+ `.bak`, + `control-did.jsonl`)
-  health                   Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
-  setup-offline-prepare    Step 1/2 of the offline (air-gapped VTA) setup wizard
-  setup-offline-complete   Step 2/2 of the offline setup wizard
-  add-acl                  Add an ACL entry
-  list-acl                 List all ACL entries
-  remove-acl               Remove an ACL entry and withdraw its DID's invites
-  invite                   Create a passkey enrollment invite
-  fetch-metrics            Read this service's counters over the authenticated `server/metrics/0.1` Trust Task and print them as JSON
-  send-trust-task          Send one signed Trust Task to the running service and print the response payload as JSON
-  stats-show               Show a DID's statistics resolution, recorded tier and totals (offline; stop the service first)
-  stats-set                Set a DID's statistics resolution (offline; stop the service first): `auto` (by traffic), `fine` (always 5-minute detail), `coarse` (never promoted) or `off` (totals only). Applied at the next start
-  stats-purge-legacy       Finish the move to tiered statistics and delete the legacy time-series rows now, instead of 30 days after the migration (offline; stop the service first). An older version rolled back to afterwards has no time-series history
-  identity-list            List the service's own identity generations (key material still honoured)
-  identity-rotate-keys     Rotate the service's own key-agreement key
-  identity-scid-alias      List or remove the did:scid alias of the service's own DID
-  identity-retire-now      Stop honouring a superseded identity generation immediately
-  tsp-relationship-list    List this service's established TSP relationships (offline; stop the service first)
-  tsp-relationship-reset   Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
-  tsp-relationship-delete  Delete TSP relationship records outright (offline)
-  import-secrets           Import secrets from a VTA secrets bundle or individual keys
-  export-sealed            Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle
-  import-sealed            Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
-  vta-request              Write an offline VTA bootstrap request (for air-gapped VTAs)
-  vta-open                 Open a sealed VTA bootstrap response (primitive — prefer `setup-offline-complete` for a full wizard-driven finish)
-  config-migrate           Comment retired settings out of the config file
-  help                     Print this message or the help of the given subcommand(s)
+  setup                      Run interactive setup wizard to generate config.toml
+  uninstall                  Teardown a control plane install: clears managed secrets and removes the config file (+ `.bak`, + `control-did.jsonl`)
+  health                     Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
+  setup-offline-prepare      Step 1/2 of the offline (air-gapped VTA) setup wizard
+  setup-offline-complete     Step 2/2 of the offline setup wizard
+  add-acl                    Add an ACL entry
+  list-acl                   List all ACL entries
+  remove-acl                 Remove an ACL entry and withdraw its DID's invites
+  invite                     Create a passkey enrollment invite
+  fetch-metrics              Read this service's counters over the authenticated `server/metrics/0.1` Trust Task and print them as JSON
+  send-trust-task            Send one signed Trust Task to the running service and print the response payload as JSON
+  stats-show                 Show a DID's statistics resolution, recorded tier and totals (offline; stop the service first)
+  stats-set                  Set a DID's statistics resolution (offline; stop the service first): `auto` (by traffic), `fine` (always 5-minute detail), `coarse` (never promoted) or `off` (totals only). Applied at the next start
+  stats-purge-legacy         Finish the move to tiered statistics and delete the legacy time-series rows now, instead of 30 days after the migration (offline; stop the service first). An older version rolled back to afterwards has no time-series history
+  identity-list              List the service's own identity generations (key material still honoured)
+  identity-rotate-keys       Rotate the service's own key-agreement key
+  identity-scid-alias        List or remove the did:scid alias of the service's own DID
+  identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
+  identity-retire-now        Stop honouring a superseded identity generation immediately
+  tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
+  tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
+  tsp-relationship-delete    Delete TSP relationship records outright (offline)
+  import-secrets             Import secrets from a VTA secrets bundle or individual keys
+  export-sealed              Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle
+  import-sealed              Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
+  vta-request                Write an offline VTA bootstrap request (for air-gapped VTAs)
+  vta-open                   Open a sealed VTA bootstrap response (primitive — prefer `setup-offline-complete` for a full wizard-driven finish)
+  config-migrate             Comment retired settings out of the config file
+  help                       Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <CONFIG>
@@ -1229,6 +1250,25 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+### `did-hosting-control identity-accept-older-log`
+
+```text
+Accept a local copy of the service's own DID log that is older than the newest version this service has seen.
+
+The service refuses to start on such a log (restored from an older backup, a replaced data directory, or tampering): it may list a key since retired. Run this only when the older log is intended. It resets the recorded version to the log's, and logs a security alert.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-control identity-accept-older-log [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ### `did-hosting-control identity-retire-now`
 
 ```text
@@ -1527,44 +1567,45 @@ DID Hosting Daemon — Unified Service
 Usage: did-hosting-daemon [OPTIONS] [COMMAND]
 
 Commands:
-  setup                    Run interactive setup wizard to generate config.toml
-  uninstall                Teardown a daemon install: clears managed secrets and removes the config file (+ `.bak`, + companion DID-log files)
-  setup-offline-prepare    Step 1/2 of the offline (air-gapped VTA) setup wizard
-  setup-offline-complete   Step 2/2 of the offline setup wizard
-  health                   Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
-  reset-witness-kek-claim  Clear the embedded witness's key-encryption-key creation claim left by a start that stopped while creating the key (`[witness_store]`). Refused once a key is held or recorded
-  backup                   Export the daemon's data to a backup file: both stores (`[store]`, with the ACL, passkeys, identity generations and outbound queue, and `[witness_store]`) and the configuration file, verbatim
-  restore                  Restore the daemon's data from a `did-hosting-daemon backup` file
-  add-acl                  Add an ACL entry
-  list-acl                 List all ACL entries
-  remove-acl               Remove an ACL entry and withdraw its DID's invites
-  invite                   Create a passkey enrollment invite
-  fetch-metrics            Read this service's counters over the authenticated `server/metrics/0.1` Trust Task and print them as JSON
-  send-trust-task          Send one signed Trust Task to the running service and print the response payload as JSON
-  stats-show               Show a DID's statistics resolution, recorded tier and totals (offline; stop the service first)
-  stats-set                Set a DID's statistics resolution (offline; stop the service first): `auto` (by traffic), `fine` (always 5-minute detail), `coarse` (never promoted) or `off` (totals only). Applied at the next start
-  stats-purge-legacy       Finish the move to tiered statistics and delete the legacy time-series rows now, instead of 30 days after the migration (offline; stop the service first). An older version rolled back to afterwards has no time-series history
-  identity-list            List the service's own identity generations (key material still honoured)
-  identity-rotate-keys     Rotate the service's own key-agreement key
-  identity-scid-alias      List or remove the did:scid alias of the service's own DID
-  identity-retire-now      Stop honouring a superseded identity generation immediately
-  tsp-relationship-list    List this service's established TSP relationships (offline; stop the service first)
-  tsp-relationship-reset   Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
-  tsp-relationship-delete  Delete TSP relationship records outright (offline)
-  bootstrap-did            Bootstrap a DID for this server (defaults to root .well-known)
-  recreate-did             Recreate a DID at a given path (deletes existing, creates new, updates config)
-  recover-did              Recover a soft-deleted DID
-  load-did                 Load a DID at an arbitrary path (e.g., "services/control")
-  dump-did                 Dump the DID log (did.jsonl) for a given path
-  list-dids                List all DIDs in the store
-  remove-did               Remove a DID and all its data from the store
-  import-secrets           Import secrets from a VTA secrets bundle or individual keys
-  export-sealed            Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle
-  import-sealed            Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
-  vta-request              Write an offline VTA bootstrap request (for air-gapped VTAs)
-  vta-open                 Open a sealed VTA bootstrap response (primitive — prefer `setup-offline-complete` for a full wizard-driven finish)
-  config-migrate           Comment retired settings out of the config file
-  help                     Print this message or the help of the given subcommand(s)
+  setup                      Run interactive setup wizard to generate config.toml
+  uninstall                  Teardown a daemon install: clears managed secrets and removes the config file (+ `.bak`, + companion DID-log files)
+  setup-offline-prepare      Step 1/2 of the offline (air-gapped VTA) setup wizard
+  setup-offline-complete     Step 2/2 of the offline setup wizard
+  health                     Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
+  reset-witness-kek-claim    Clear the embedded witness's key-encryption-key creation claim left by a start that stopped while creating the key (`[witness_store]`). Refused once a key is held or recorded
+  backup                     Export the daemon's data to a backup file: both stores (`[store]`, with the ACL, passkeys, identity generations and outbound queue, and `[witness_store]`) and the configuration file, verbatim
+  restore                    Restore the daemon's data from a `did-hosting-daemon backup` file
+  add-acl                    Add an ACL entry
+  list-acl                   List all ACL entries
+  remove-acl                 Remove an ACL entry and withdraw its DID's invites
+  invite                     Create a passkey enrollment invite
+  fetch-metrics              Read this service's counters over the authenticated `server/metrics/0.1` Trust Task and print them as JSON
+  send-trust-task            Send one signed Trust Task to the running service and print the response payload as JSON
+  stats-show                 Show a DID's statistics resolution, recorded tier and totals (offline; stop the service first)
+  stats-set                  Set a DID's statistics resolution (offline; stop the service first): `auto` (by traffic), `fine` (always 5-minute detail), `coarse` (never promoted) or `off` (totals only). Applied at the next start
+  stats-purge-legacy         Finish the move to tiered statistics and delete the legacy time-series rows now, instead of 30 days after the migration (offline; stop the service first). An older version rolled back to afterwards has no time-series history
+  identity-list              List the service's own identity generations (key material still honoured)
+  identity-rotate-keys       Rotate the service's own key-agreement key
+  identity-scid-alias        List or remove the did:scid alias of the service's own DID
+  identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
+  identity-retire-now        Stop honouring a superseded identity generation immediately
+  tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
+  tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
+  tsp-relationship-delete    Delete TSP relationship records outright (offline)
+  bootstrap-did              Bootstrap a DID for this server (defaults to root .well-known)
+  recreate-did               Recreate a DID at a given path (deletes existing, creates new, updates config)
+  recover-did                Recover a soft-deleted DID
+  load-did                   Load a DID at an arbitrary path (e.g., "services/control")
+  dump-did                   Dump the DID log (did.jsonl) for a given path
+  list-dids                  List all DIDs in the store
+  remove-did                 Remove a DID and all its data from the store
+  import-secrets             Import secrets from a VTA secrets bundle or individual keys
+  export-sealed              Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle
+  import-sealed              Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
+  vta-request                Write an offline VTA bootstrap request (for air-gapped VTAs)
+  vta-open                   Open a sealed VTA bootstrap response (primitive — prefer `setup-offline-complete` for a full wizard-driven finish)
+  config-migrate             Comment retired settings out of the config file
+  help                       Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <CONFIG>
@@ -2041,6 +2082,25 @@ Arguments:
           "list" or "remove"
 
           [possible values: list, remove]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-daemon identity-accept-older-log`
+
+```text
+Accept a local copy of the service's own DID log that is older than the newest version this service has seen.
+
+The service refuses to start on such a log (restored from an older backup, a replaced data directory, or tampering): it may list a key since retired. Run this only when the older log is intended. It resets the recorded version to the log's, and logs a security alert.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-daemon identity-accept-older-log [OPTIONS]
 
 Options:
   -c, --config <CONFIG>

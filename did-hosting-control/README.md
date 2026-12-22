@@ -230,7 +230,7 @@ did-hosting-control invite --did <DID>                 # Create a passkey enrolm
 did-hosting-control health [--strict]                  # Health check (non-zero exit on failure)
 did-hosting-control uninstall                          # Teardown: clear secrets + remove config
 did-hosting-control stats-show | stats-set | stats-purge-legacy  # Statistics tiers (offline)
-did-hosting-control identity-list | identity-rotate-keys | identity-scid-alias | identity-retire-now
+did-hosting-control identity-list | identity-rotate-keys | identity-scid-alias | identity-accept-older-log | identity-retire-now
 did-hosting-control tsp-relationship-list | tsp-relationship-reset | tsp-relationship-delete
 did-hosting-control fetch-metrics --key <key.json>     # Read counters over the signed server/metrics task
 ```

@@ -36,8 +36,9 @@
 //!    family's own accepted-id record, which a stranger's documents never
 //!    share with members'. An `id` is recorded only for a `request`, or for a
 //!    document about a request that exists (at most [`MAX_IDS_PER_REQUEST`]
-//!    per request, spent where it is recorded and given back when it is not,
-//!    a refused `redeem` poll included), and the record holds at most
+//!    per request, spent where it is recorded and given back when it is not;
+//!    a `redeem` refused a poll slot is refused before either), and the
+//!    record holds at most
 //!    [`MAX_ACCEPTED_IDS`] rows, refusing (retryably) past that rather than
 //!    growing. Global ceilings hold open requests ([`MAX_OPEN_REQUESTS`]) and
 //!    open `redeem` polls ([`MAX_OPEN_POLLS`]); the crate's own per-address
@@ -916,6 +917,24 @@ pub(crate) async fn exchange(
     let Some(live_request) = https.admitted.get().cloned() else {
         return SealedReply::Unavailable("this sign-in task was not admitted");
     };
+    // A `redeem` takes its poll slot before anything is spent or written:
+    // refused here, it has recorded no row and cost its request none of its
+    // ids.
+    let _poll = if is_redeem {
+        match Arc::clone(&state.oob.polls).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return refusal(
+                    &doc,
+                    "rateLimited",
+                    "too many sign-ins are waiting; try again shortly",
+                    429,
+                );
+            }
+        }
+    } else {
+        None
+    };
     // Spent where the `id` is recorded: one of that request's
     // [`MAX_IDS_PER_REQUEST`] ids, given back if the `id` is then not kept.
     if let Some(request_id) = &live_request
@@ -971,27 +990,6 @@ pub(crate) async fn exchange(
                     &doc,
                     e.reject_reason(),
                 ));
-            }
-        }
-    } else {
-        None
-    };
-    let _poll = if is_redeem {
-        match Arc::clone(&state.oob.polls).try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
-                if let Some(claim) = claim {
-                    claim.completed(None).await;
-                }
-                // Refused before it claimed anything: the poll costs the
-                // request none of its ids (L2).
-                refund(records);
-                return refusal(
-                    &doc,
-                    "rateLimited",
-                    "too many sign-ins are waiting; try again shortly",
-                    429,
-                );
             }
         }
     } else {

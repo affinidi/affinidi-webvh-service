@@ -318,12 +318,18 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   as the one that suspended (never an unversioned network one; and when
   this store hosts the own log at all, an unversioned document decides
   nothing — `hosts_own_log`). The version mark carries over only for the
-  same DID, and a local log older than it becomes the mark
-  (`carried_doc_version`). Any change of suspension state rebuilds the
-  messaging listener, whatever the outcome
-  (`ServiceIdentity::listener_rebuild_needed`): its profile copied the
-  secrets. Wallet sign-in records at most `MAX_IDS_PER_REQUEST` ids per
-  request, spent where the id is recorded and refunded when it is not. The service never signs its own DID log at level 2 or
+  same DID (`carried_doc_version`). Boot refuses to start on a hosted log
+  that cannot be read or validated (never a network copy in its place) or
+  that is older than the mark (`screen_boot_log`); only the offline
+  `identity-accept-older-log` resets the mark, with a security alert. Any
+  change of suspension state rebuilds the messaging listener, whatever the
+  outcome: its profile copied the secrets. The rebuild is claimed against
+  the mark the listener was last built at
+  (`ServiceIdentity::claim_listener_rebuild`, noted by
+  `rebuild_own_listener`), so a failed one is retried and concurrent reloads
+  rebuild once. Wallet sign-in records at most `MAX_IDS_PER_REQUEST` ids per
+  request, spent where the id is recorded and refunded when it is not; a
+  `redeem` takes its poll slot before either. The service never signs its own DID log at level 2 or
   3 (`own_did_entry::OwnEntryRefusal::KeyRoles`, `identity_rotate`): the VTA
   holds that log's update key.
 - **Wallet sign-in's bounds — do not loosen.** `auth/oob/*` documents are

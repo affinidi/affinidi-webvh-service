@@ -85,10 +85,14 @@ document at least as new as the one that suspended it — never on one
 resolved over the network, whose log cannot be seen; a restart re-checks.
 Where the service hosts its own log, a network-resolved document neither
 suspends nor resumes. The newest version seen is kept per DID (a DID change
-starts again), and a local log older than it (a restore) becomes the newest
-at boot, with a warning, rather than every later reload being ignored. Each
-suspend and resume rebuilds the messaging listener, so TSP and DIDComm stop
-signing with a suspended key and sign again once it resumes.
+starts again). The service refuses to start on its own hosted log when the
+log cannot be read or does not validate (a network copy is never used in its
+place), or when it is older than the newest version recorded (a restore from
+an older backup), since it may list a key since retired; the new offline
+`identity-accept-older-log` command accepts such a log deliberately, logged
+as a security alert. Each suspend and resume rebuilds the messaging
+listener, so TSP and DIDComm stop signing with a suspended key and sign
+again once it resumes; a rebuild that fails is retried on the next reload.
 `import-secrets` reads the service's own hosted log before resolving over the
 network, and `identity-rotate-keys` and `identity-scid-alias` hold the signing
 key to the document as boot does. A retired

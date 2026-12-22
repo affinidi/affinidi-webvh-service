@@ -575,6 +575,9 @@ pub async fn rebuild_own_listener(
     mediator_did: &str,
     store: &crate::server::store::Store,
 ) -> Result<crate::server::identity::ProtocolSet, AppError> {
+    // Taken before the secrets are read: a suspend or resume racing this
+    // build leaves the listener marked stale, and it is rebuilt again.
+    let mark = identity.signing_state_mark();
     let (listener, transports) =
         build_own_listener(listener_id, identity, mediator_did, store).await?;
 
@@ -590,6 +593,7 @@ pub async fn rebuild_own_listener(
         tsp = transports.tsp,
         "DIDComm listener rebuilt on the new identity"
     );
+    identity.note_listener_built(mark);
     Ok(transports)
 }
 

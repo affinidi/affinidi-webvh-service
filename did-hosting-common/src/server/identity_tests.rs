@@ -106,6 +106,7 @@ async fn identity_with(
         rotation: tokio::sync::Mutex::new(()),
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
+        listener_built: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -1373,39 +1374,68 @@ async fn a_stale_or_unversioned_document_never_resumes_signing() {
 
 /// L-a: a listener's profile copied the secrets when it was built, so every
 /// change of suspension state — either way, whatever the reload's outcome —
-/// asks the caller to rebuild it; an outcome the caller already rebuilds for
-/// does not ask twice, and no change asks nothing.
+/// calls for a rebuild. An outcome the caller already rebuilds for does not
+/// claim it twice; of two concurrent reloads only one gets the claim; a
+/// rebuild that fails gives it back, so the next reload retries.
 #[tokio::test]
-async fn every_suspend_or_resume_asks_for_a_listener_rebuild() {
+async fn every_suspend_or_resume_claims_one_listener_rebuild() {
     let (current, signing, ka) = keyed_generation(0, "cur");
     let identity = identity_with(vec![current], vec![signing, ka]).await;
     let refused = ReloadOutcome::Refused { reason: "x".into() };
 
-    let mark = identity.signing_state_mark();
-    assert!(!identity.listener_rebuild_needed(mark, Some(&ReloadOutcome::Unchanged)));
+    assert!(
+        identity
+            .claim_listener_rebuild(Some(&ReloadOutcome::Unchanged))
+            .is_none()
+    );
 
     identity.suspend_signing("test".into(), Some(2)).await;
     assert!(
-        identity.listener_rebuild_needed(mark, Some(&refused)),
-        "on suspend"
+        identity
+            .claim_listener_rebuild(Some(&ReloadOutcome::Established { generation: 0 }))
+            .is_none(),
+        "the caller rebuilds for this outcome anyway"
     );
-    assert!(identity.listener_rebuild_needed(mark, None), "on an error");
-    let mark = identity.signing_state_mark();
+    let claim = identity
+        .claim_listener_rebuild(None)
+        .expect("on suspend, even on an error");
+    assert!(
+        identity.claim_listener_rebuild(Some(&refused)).is_none(),
+        "a concurrent reload does not rebuild again"
+    );
+    // The rebuild failed: the next reload retries.
+    identity.release_listener_claim(claim);
+    let claim = identity
+        .claim_listener_rebuild(Some(&refused))
+        .expect("retried");
+    drop(claim);
     identity.suspend_signing("again".into(), Some(3)).await;
     assert!(
-        !identity.listener_rebuild_needed(mark, Some(&refused)),
+        identity.claim_listener_rebuild(Some(&refused)).is_none(),
         "still suspended is no change"
     );
 
     assert!(identity.resume_signing(Some(3)).await);
+    let _ = identity
+        .claim_listener_rebuild(Some(&ReloadOutcome::Unchanged))
+        .expect("on resume");
+    identity.suspend_signing("once more".into(), Some(4)).await;
+    let mark = identity.signing_state_mark();
     assert!(
-        identity.listener_rebuild_needed(mark, Some(&ReloadOutcome::Unchanged)),
-        "on resume"
+        identity
+            .claim_listener_rebuild(Some(&ReloadOutcome::Rotated {
+                new_generation: 1,
+                retired_generation: 0,
+                expires_at: 0,
+            }))
+            .is_none()
     );
+    // That outcome's own rebuild notes the mark: nothing is left to claim.
+    identity.note_listener_built(mark);
     assert!(
-        !identity
-            .listener_rebuild_needed(mark, Some(&ReloadOutcome::Established { generation: 0 })),
-        "the caller rebuilds for this outcome anyway"
+        identity
+            .claim_listener_rebuild(Some(&ReloadOutcome::Unchanged))
+            .is_none()
     );
 }
 
@@ -1457,22 +1487,16 @@ fn a_newly_known_signing_key_reads_as_a_difference() {
     assert!(!b.differs_from(&a), "forgetting is not a change");
 }
 
-/// L1: the version mark carries over only for the same DID — a DID change
-/// starts it again — and a local log older than the mark (a restore) becomes
-/// the mark, with a warning, instead of having every later reload ignored.
+/// The version mark carries over only for the same DID: a DID change starts
+/// it again.
 #[test]
-fn the_version_mark_is_kept_per_did_and_a_restored_log_resets_it() {
+fn the_version_mark_is_kept_per_did() {
     let mut previous = generation(0, &format!("{DID}#key-1"));
     previous.doc_version = Some(7);
 
     assert_eq!(carried_doc_version(DID, Some(&previous), Some(9)), Some(9));
     assert_eq!(carried_doc_version(DID, Some(&previous), None), Some(7));
     assert_eq!(carried_doc_version(DID, None, Some(3)), Some(3));
-    assert_eq!(
-        carried_doc_version(DID, Some(&previous), Some(4)),
-        Some(4),
-        "an older local log is what is served now"
-    );
 
     let other = "did:webvh:example:beta";
     assert_eq!(
@@ -1481,6 +1505,98 @@ fn the_version_mark_is_kept_per_did_and_a_restored_log_resets_it() {
         "another DID's mark is not inherited"
     );
     assert_eq!(carried_doc_version(other, Some(&previous), None), None);
+}
+
+/// A service's own did:webvh log at versions 1 and 2, and its DID.
+async fn own_log_versions() -> (String, String, String) {
+    use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
+    let secret = Secret::generate_ed25519(None, None);
+    let pk = secret.get_public_keymultibase().unwrap();
+    let doc = build_did_document("example.com", "svc", &pk, &DidDocumentOptions::default());
+    let (_scid, v1) = create_log_entry(&doc, &secret).await.unwrap();
+    let head = crate::server::own_did_entry::own_log_head(&v1, &secret).unwrap();
+    let did = head.document["id"].as_str().unwrap().to_string();
+    let mut next = head.document.clone();
+    next["alsoKnownAs"] = serde_json::json!(["https://example.com/svc"]);
+    let (v2, _) = crate::server::own_did_entry::append_own_document_entry(&v1, &secret, &next)
+        .await
+        .unwrap();
+    (did, v1, v2)
+}
+
+/// S1: at boot, a hosted log that cannot be read or does not validate never
+/// falls back to the network, and a log older than the version recorded for
+/// the same DID — which may list a key since retired — is not adopted. Both
+/// refuse to start; the refusal names the override.
+#[tokio::test]
+async fn boot_refuses_an_unreadable_or_older_hosted_log() {
+    let (did, v1, v2) = own_log_versions().await;
+    let mut stored = generation(0, &format!("{did}#key-1"));
+    stored.did = did.clone();
+    stored.doc_version = Some(2);
+
+    assert!(matches!(
+        screen_boot_log(&did, &OwnLog::NotHosted, Some(&stored)),
+        Ok(None)
+    ));
+    let err = screen_boot_log(&did, &OwnLog::Unreadable("x".into()), Some(&stored))
+        .expect_err("unreadable");
+    assert!(err.contains("cannot read"), "{err}");
+    screen_boot_log(&did, &OwnLog::Hosted("not a log".into()), Some(&stored))
+        .expect_err("does not validate");
+
+    let err = screen_boot_log(&did, &OwnLog::Hosted(v1.clone()), Some(&stored))
+        .expect_err("older than the mark");
+    assert!(err.contains("identity-accept-older-log"), "{err}");
+
+    let doc = screen_boot_log(&did, &OwnLog::Hosted(v2), Some(&stored))
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.version, Some(2));
+
+    let mut other = stored.clone();
+    other.did = "did:webvh:example:beta".into();
+    let doc = screen_boot_log(&did, &OwnLog::Hosted(v1), Some(&other))
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.version, Some(1), "another DID's mark does not apply");
+}
+
+/// S1: `identity-accept-older-log` resets the mark to an older local log,
+/// deliberately, and only when the log is older.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_older_log_is_accepted_only_deliberately() {
+    let (did, v1, _v2) = own_log_versions().await;
+    let store = fjall_store().await;
+    let ks = store.keyspace(super::super::store::KS_DIDS).unwrap();
+    ks.insert_raw(
+        crate::did_ops::content_log_key(&mnemonic_from_did(&did).unwrap()),
+        v1.clone().into_bytes(),
+    )
+    .await
+    .unwrap();
+    let identity_ks = store.keyspace(KS_IDENTITY).unwrap();
+    let mut stored = generation(0, &format!("{did}#key-1"));
+    stored.did = did.clone();
+    stored.doc_version = Some(2);
+    save_current_generation(&store, &identity_ks, &stored)
+        .await
+        .unwrap();
+
+    let own_log = read_own_log(&store, &did).await;
+    screen_boot_log(&did, &own_log, Some(&stored)).expect_err("refused before");
+
+    assert_eq!(accept_older_local_log(&store, &did).await, Ok((2, 1)));
+    let current = load_generations(&identity_ks, now_epoch()).await.unwrap();
+    assert_eq!(current[0].doc_version, Some(1));
+    assert!(
+        screen_boot_log(&did, &own_log, current.first()).is_ok(),
+        "accepted"
+    );
+    accept_older_local_log(&store, &did)
+        .await
+        .expect_err("not older now: nothing to accept");
 }
 
 /// L3: whether this store hosts the service's own log — readable or not —

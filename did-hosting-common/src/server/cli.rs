@@ -181,6 +181,16 @@ pub enum IdentityCommand {
         #[arg(value_parser = ["list", "remove"])]
         action: String,
     },
+    /// Accept a local copy of the service's own DID log that is older than
+    /// the newest version this service has seen.
+    ///
+    /// The service refuses to start on such a log (restored from an older
+    /// backup, a replaced data directory, or tampering): it may list a key
+    /// since retired. Run this only when the older log is intended. It resets
+    /// the recorded version to the log's, and logs a security alert.
+    ///
+    /// The service must be STOPPED (the store is exclusively locked).
+    IdentityAcceptOlderLog,
     /// Stop honouring a superseded identity generation immediately.
     ///
     /// The offline kill switch, for a compromised key. Messages still addressed
@@ -204,6 +214,9 @@ impl IdentityCommand {
         let config = load()?;
         match self {
             Self::IdentityList => cli_identity::run_list_generations(config.store()).await,
+            Self::IdentityAcceptOlderLog => {
+                cli_identity::run_accept_older_log(config.store(), config.server_did()).await
+            }
             Self::IdentityRetireNow { generation } => {
                 cli_identity::run_retire_generation(
                     config.store(),
