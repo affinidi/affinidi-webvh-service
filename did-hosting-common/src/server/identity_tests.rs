@@ -419,7 +419,15 @@ async fn a_retired_generation_reads_its_key_material_from_the_retired_set() {
     assert!(current.iter().any(|s| s.id == new_gen.ka_kid));
 
     let retired = secrets_for(&old_gen, &secrets);
-    assert_eq!(retired.len(), 2, "retired generation's keys must come back");
+    assert_eq!(
+        retired.len(),
+        1,
+        "only the retired key-agreement key comes back: a retired key never signs"
+    );
+    assert!(
+        !retired.iter().any(|s| s.id == old_gen.signing_kid),
+        "a retired generation's signing key is never loaded"
+    );
     let ka = retired
         .iter()
         .find(|s| s.id == old_gen.ka_kid)
@@ -905,6 +913,104 @@ fn kids_from_document_picks_the_operational_and_messaging_keys_at_level_2() {
     assert_eq!(got.signing_kid, format!("{did}#op"));
     assert_eq!(got.ka_kid, format!("{did}#msg"));
     assert_eq!(got.ka_public_multibase.as_deref(), Some("z6LSMsg"));
+    assert_eq!(got.signing_public_multibase.as_deref(), Some("z6MkOp"));
+}
+
+/// A key-role DID document, its operational / attestation / messaging keys,
+/// and the bundle a VTA hands over for it, with the attestation key first.
+fn role_separated_identity() -> (
+    &'static str,
+    serde_json::Value,
+    vta_sdk::did_secrets::DidSecretsBundle,
+    [Secret; 3],
+) {
+    use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+    use vta_sdk::keys::KeyType;
+    let did = "did:webvh:QmScid:host.example:node";
+    let attest = Secret::generate_ed25519(None, Some(&[1; 32]));
+    let op = Secret::generate_ed25519(None, Some(&[2; 32]));
+    let msg = Secret::generate_x25519(None, Some(&[3; 32])).expect("x25519");
+    let pk = |s: &Secret| s.get_public_keymultibase().unwrap();
+    let doc = serde_json::json!({
+        "id": did,
+        "verificationMethod": [
+            { "id": format!("{did}#attest"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&attest) },
+            { "id": format!("{did}#op"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&op) },
+            { "id": format!("{did}#msg"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&msg) },
+        ],
+        "authentication": [format!("{did}#op")],
+        "assertionMethod": [format!("{did}#attest")],
+        "keyAgreement": [format!("{did}#msg")],
+        "keyRoles": {
+            "operational": [format!("{did}#op")],
+            "attestation": [format!("{did}#attest")],
+            "messaging": [format!("{did}#msg")],
+        },
+        "keyAssurance": { "level": 2 },
+    });
+    let entry = |kid: &str, key_type, s: &Secret| SecretEntry {
+        key_id: format!("{did}#{kid}"),
+        key_type,
+        private_key_multibase: s.get_private_keymultibase().unwrap(),
+    };
+    let bundle = DidSecretsBundle {
+        did: did.to_string(),
+        secrets: vec![
+            entry("attest", KeyType::Ed25519, &attest),
+            entry("msg", KeyType::X25519, &msg),
+            entry("op", KeyType::Ed25519, &op),
+        ],
+    };
+    (did, doc, bundle, [attest, op, msg])
+}
+
+/// SHOULD 4: a level-2 identity's bundle is imported by role and `key_id` —
+/// the operational key, not the attestation key the bundle happens to list
+/// first.
+#[test]
+fn a_level_2_bundle_imports_the_operational_key_as_the_signing_key() {
+    let (_did, doc, bundle, [attest, op, msg]) = role_separated_identity();
+    let (signing, ka) = identity_keys_from_bundle(&bundle, Some(&doc)).expect("imports");
+    assert_eq!(signing, op.get_private_keymultibase().unwrap());
+    assert_ne!(signing, attest.get_private_keymultibase().unwrap());
+    assert_eq!(ka, msg.get_private_keymultibase().unwrap());
+}
+
+/// A bundle without the key the document lists for signing is refused, never
+/// another key taken in its place.
+#[test]
+fn a_bundle_missing_the_operational_key_is_refused() {
+    let (_did, doc, mut bundle, _) = role_separated_identity();
+    bundle.secrets.retain(|e| !e.key_id.ends_with("#op"));
+    let err = identity_keys_from_bundle(&bundle, Some(&doc)).expect_err("refused");
+    assert!(err.contains("#op"), "{err}");
+}
+
+/// SHOULD 4: the stored signing key is held to the document's key for the
+/// signing kid — the attestation key under the operational kid is refused.
+#[test]
+fn the_signing_key_must_be_the_key_the_document_lists_for_signing() {
+    let (did, doc, _bundle, [attest, op, _msg]) = role_separated_identity();
+    let resolved = kids_from_document(did, &doc).expect("kids");
+    let advertised = resolved.signing_public_multibase.as_deref();
+    assert!(
+        signing_secret_matches(
+            &op.get_private_keymultibase().unwrap(),
+            &resolved.signing_kid,
+            advertised
+        )
+        .is_ok()
+    );
+    let err = signing_secret_matches(
+        &attest.get_private_keymultibase().unwrap(),
+        &resolved.signing_kid,
+        advertised,
+    )
+    .expect_err("the attestation key never signs as the operational key");
+    assert!(err.contains("operational"), "{err}");
 }
 
 /// Key roles naming no operational key leave nothing to sign operational

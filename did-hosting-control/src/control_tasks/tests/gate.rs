@@ -544,6 +544,7 @@ async fn bound_key_admission_runs_before_the_proof_check() {
     use crate::oob::http::OTHER_MAX_PER_MINUTE;
     let (mut state, _dir) = state().await;
     state.oob = std::sync::Arc::new(crate::oob::OobRuntime::default().with_other_window(86_400));
+    state.oob.open_records(&state).await.unwrap();
     let starter = stranger(67);
     for n in 0..OTHER_MAX_PER_MINUTE {
         let mut doc = redeem_doc(&starter, NO_SUCH_REQUEST, "authentication").await;

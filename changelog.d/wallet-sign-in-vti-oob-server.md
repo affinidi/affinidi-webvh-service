@@ -15,9 +15,12 @@ every step signed for `authentication`. The browser wallet plugin uses it, and
 falls back to it from `claim/0.2`.
 
 Sign-in records now live in a small local store under the data directory
-(`<data_dir>/oob-sign-in`), emptied at every start; as before, no sign-in in
-progress survives a restart, and one sign-in's documents must reach one
-control-plane instance. `request` and `redeem` replies are signed for
+(`<data_dir>/oob-sign-in`), opened and emptied at startup under a lock file
+(`<data_dir>/oob-sign-in.lock`): a second process on the same data directory
+refuses to start, and a store that cannot be opened stops startup. As before,
+no sign-in in progress survives a restart, and wallet sign-in needs a single
+control-plane replica. Ended requests and expired ids are swept by a new
+`auth-oob-sweep` periodic task. `request` and `redeem` replies are signed for
 `authentication`, as every other reply.
 
 ### Changed — a service at key assurance level 2 keeps signing members in
@@ -35,3 +38,31 @@ document and read again after its identity changes.
 Not yet served: `respond/0.5` (`grant/0.5`), the exchange a wallet uses to sign
 in an identity that is itself at key assurance level 2. It needs a
 `vti-oob-server` release after 0.36.
+
+### Security — wallet sign-in's records and sessions are bounded
+
+`auth/oob/*` documents are accepted for at most five minutes after their
+`issuedAt`; a stated `expiresAt` can shorten that, never lengthen it, so no
+document makes the service remember its `id` for longer. An `id` is recorded
+only for a `request` or for a document about a request that exists, the
+record holds at most 50,000 ids and refuses as `unavailable` past that, and
+non-`request` documents, open requests (10,000) and open `redeem` polls
+(1,000) each have a global ceiling. Per-address caps count an IPv6 client's
+network, as every other per-address limit. An unusable document `id` is
+`malformedRequest`. A wallet session lasts at most eight hours whatever the
+grant's `sessionEndsAt`, and a `redeem` whose reply cannot be signed ends the
+session it created.
+
+### Security — at key assurance level 2 only the operational key signs
+
+`import-secrets` and the sealed VTA bundle import pick the signing and
+key-agreement keys by role and `key_id` — the document's `operational` and
+`messaging` keys — rather than the bundle's first Ed25519 and X25519 entries.
+Boot and every identity reload refuse a stored signing key that is not the
+private half of the key the DID document lists for signing. A retired
+identity generation keeps only its key-agreement key: its signing key never
+signs again. A wallet sign-in believes the service's key assurance level only
+for the signing key it was read for, so the attested exchange is never signed
+with a new operational key. `identity-rotate-keys` and the self-managed
+publish of the sign-in services refuse a DID at level 2 or 3: its log is
+signed by an update key the VTA holds.

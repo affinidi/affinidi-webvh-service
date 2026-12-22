@@ -301,6 +301,25 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   `OobRuntime::serves_attested_steps`, read from its own DID document). The
   operational exchange (`claim/0.4`, `prove/0.6`, `respond/0.4`) is served at
   every level.
+  The signing *key* must match: a VTA bundle is imported by role and
+  `key_id` (`identity::identity_keys_from_bundle`), and boot and every
+  reload refuse a stored signing key that is not the document's key for the
+  signing kid (`identity::signing_secret_matches`). A level is believed only
+  for the signing kid it was read for (`serves_attested_steps_with`), and is
+  forgotten *before* a reload. A retired generation never signs: its signing
+  key is never loaded. The service never signs its own DID log at level 2 or
+  3 (`own_did_entry::OwnEntryRefusal::KeyRoles`, `identity_rotate`): the VTA
+  holds that log's update key.
+- **Wallet sign-in's bounds — do not loosen.** `auth/oob/*` documents are
+  accepted for five minutes (`OobHost::freshness_policy`; `expiresAt` only
+  shortens). An `id` is recorded only for a `request` or a document about a
+  request that exists, under a fail-closed row cap (`MAX_ACCEPTED_IDS`).
+  Global ceilings on non-`request` documents, open requests and open polls;
+  the crate's per-address caps get `client_ips.key_of`, never the raw IP. The
+  records are opened eagerly at startup under a per-data-directory lock
+  (one control-plane process per data directory) and swept by the
+  `auth-oob-sweep` periodic task. A wallet session lasts at most eight hours;
+  a `redeem` whose reply cannot be signed ends the session it created.
 - **Two passkey stores.** Login (`purpose: session`) passkeys live in
   `KS_SESSIONS`; step-up-only passkeys in `KS_PASSKEY_STEP_UP`. The login
   ceremony reads `KS_SESSIONS` only — never make it read both. Enrolment

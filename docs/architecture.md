@@ -124,6 +124,22 @@ the service's own DID is at key assurance level 1, the attested one
 its keys by role (level 2 or 3) it signs with its `operational` key and
 answers the attested versions `unsupportedVersion` (VTI-KEY-081, -087).
 
+At level 2 or 3 the service's signing key is the key its DID document names
+as `operational`, and the secret store must hold exactly that key: a VTA
+bundle is imported by role and `key_id`, and boot and every identity reload
+refuse a signing key that is not the private half of the document's
+operational key. A retired generation keeps only its key-agreement key, to
+decrypt; it never signs. The service also never signs its own DID log at
+level 2 or 3 — that log is signed by the update key the VTA holds, so
+`identity-rotate-keys` and the self-managed sign-in-service publish refuse,
+naming the VTA as the way to change the document.
+
+Its sign-in records are bounded: documents are accepted for five minutes
+(an `expiresAt` can shorten that, never lengthen it), an `id` is recorded only
+for a `request` or a document about one that exists, and the accepted-id
+record, open requests and open `redeem` polls each have a global ceiling that
+refuses rather than grows. A wallet session lasts at most eight hours.
+
 Signers outside the ACL (anyone can mint a `did:key`) are kept away from
 what ACL members depend on: they never fill the shared replay cache, and
 their proofs are checked under strict resolution and rate bounds.

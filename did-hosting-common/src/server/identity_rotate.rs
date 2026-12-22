@@ -282,6 +282,16 @@ pub async fn rotate_keys(
     let current_doc = last.log_entry.get_state().clone();
     let params = last.validated_parameters.clone();
 
+    // A key-role identity (key assurance level 2 or 3) is not rotated here:
+    // its log is signed by an update key the VTA holds, and its keys are
+    // rotated by role through the VTA (`vta/dids/*`), never by this service
+    // rewriting `authentication[0]` / `keyAgreement[0]`.
+    if crate::server::identity::separates_keys_by_role(&current_doc) {
+        return Err(AppError::Config(
+            crate::server::own_did_entry::OwnEntryRefusal::KeyRoles.to_string(),
+        ));
+    }
+
     let did_id = current_doc
         .get("id")
         .and_then(Value::as_str)

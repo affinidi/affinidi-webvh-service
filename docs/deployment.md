@@ -17,6 +17,14 @@ pieces relate is in [architecture.md](architecture.md).
   optionally a `webvh-witness` and `webvh-watcher`s. Edges are caches: each
   can be wiped and rebuilt from the control plane.
 
+**Wallet sign-in needs a single control-plane replica.** A sign-in in
+progress (`auth/oob/*`) lives in the control plane's own process, in a local
+store under `<data_dir>/oob-sign-in` that is locked by that process and
+emptied when it starts. Run one control plane (or one daemon) per data
+directory; a second process on the same directory refuses to start. Behind a
+load balancer, send every `auth/oob/*` document to the one instance, or a
+wallet's step lands where its request does not exist.
+
 The repository ships no container images, Helm charts or unit files; the
 sketches below are starting points.
 

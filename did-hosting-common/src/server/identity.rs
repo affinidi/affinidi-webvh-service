@@ -483,6 +483,11 @@ pub struct ResolvedIdentityDoc {
     pub ka_kid: String,
     /// `publicKeyMultibase` advertised for `ka_kid`, if the document exposes it.
     pub ka_public_multibase: Option<String>,
+    /// `publicKeyMultibase` advertised for `signing_kid`, if the document
+    /// exposes it: what the stored signing key is checked against
+    /// ([`signing_secret_matches`]), so a key-role identity never signs with
+    /// a key its document does not list for that role.
+    pub signing_public_multibase: Option<String>,
 }
 
 /// Resolve the service's own DID document.
@@ -557,7 +562,7 @@ pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<Res
 /// out so the mapping is unit-tested without a validated log, mirroring
 /// [`resolve_identity_doc`]'s extraction. Returns `None` when the document has
 /// neither relationship, so the caller falls back to the network path.
-fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<ResolvedIdentityDoc> {
+pub fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<ResolvedIdentityDoc> {
     use vta_sdk::node_keys::{NodeKeyError, NodeKeyIds};
     if current.get("authentication").is_none() && current.get("keyAgreement").is_none() {
         return None;
@@ -567,6 +572,12 @@ fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<Resolved
     // (VTI-KEY-081), whichever `authentication` entry is listed first; and its
     // key agreement key is its `messaging` key. A level-1 document gives its
     // first `authentication` and `keyAgreement` entries, as before.
+    //
+    // TODO(VTI): `NodeKeyIds::from_document`'s fallbacks for a key-role
+    // document (to `authentication[0]` / `keyAgreement[0]` when a role is
+    // absent) are being tightened in vta-sdk; this follows whatever it
+    // returns rather than re-implementing the rule here. The signing key
+    // itself is held to the document regardless ([`signing_secret_matches`]).
     let (signing_kid, ka_kid) = match NodeKeyIds::from_document(did, current) {
         Ok(ids) => (ids.authentication, ids.key_agreement),
         // A document that lists only key agreement still names that key.
@@ -580,23 +591,26 @@ fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<Resolved
         }
     };
     let ka_kid = ka_kid.unwrap_or_else(|| format!("{did}#key-1"));
-    let ka_public_multibase = current
-        .get("verificationMethod")
-        .and_then(|v| v.as_array())
-        .and_then(|vms| {
-            vms.iter().find(|vm| {
-                vm.get("id")
-                    .and_then(|i| i.as_str())
-                    .is_some_and(|id| id == ka_kid || absolute_kid(did, id) == ka_kid)
+    let public_of = |kid: &str| {
+        current
+            .get("verificationMethod")
+            .and_then(|v| v.as_array())
+            .and_then(|vms| {
+                vms.iter().find(|vm| {
+                    vm.get("id")
+                        .and_then(|i| i.as_str())
+                        .is_some_and(|id| id == kid || absolute_kid(did, id) == kid)
+                })
             })
-        })
-        .and_then(|vm| vm.get("publicKeyMultibase"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+            .and_then(|vm| vm.get("publicKeyMultibase"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
     Some(ResolvedIdentityDoc {
+        ka_public_multibase: public_of(&ka_kid),
+        signing_public_multibase: public_of(&signing_kid),
         signing_kid,
         ka_kid,
-        ka_public_multibase,
     })
 }
 
@@ -608,6 +622,71 @@ fn absolute_kid(did: &str, id: &str) -> String {
     } else {
         id.to_string()
     }
+}
+
+/// The signing and key-agreement private keys (multibase) a VTA secrets
+/// bundle holds for this service's identity, picked **by role and `key_id`**,
+/// never by position.
+///
+/// With the identity's DID document: the key it lists for authentication — a
+/// key-role document's `operational` key (VTI-KEY-081,
+/// `DidSecretsBundle::trust_task_signing_key_for`) — and the key it lists for
+/// key agreement (`messaging`, else `keyAgreement[0]`), each matched to a
+/// bundle entry by `key_id`. A bundle missing either is refused rather than
+/// another key taken in its place.
+///
+/// Without the document (an offline import): the bundle's lead Ed25519 key,
+/// which a VTA-built bundle puts first for exactly this
+/// (`lead_with_trust_task_signing_key`), and its first X25519 key. Boot and
+/// every identity reload then hold the stored signing key to the document
+/// ([`signing_secret_matches`]), so a wrong pick is refused, never used.
+pub fn identity_keys_from_bundle(
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+    document: Option<&serde_json::Value>,
+) -> Result<(String, String), String> {
+    use vta_sdk::keys::KeyType;
+    let Some(document) = document else {
+        let signing = bundle
+            .trust_task_signing_key()
+            .ok_or("the secrets bundle holds no Ed25519 signing key")?;
+        let ka = bundle
+            .secrets
+            .iter()
+            .find(|e| matches!(e.key_type, KeyType::X25519))
+            .ok_or("the secrets bundle holds no X25519 key agreement key")?;
+        return Ok((
+            signing.private_key_multibase.clone(),
+            ka.private_key_multibase.clone(),
+        ));
+    };
+    let did = bundle.did.as_str();
+    let resolved = kids_from_document(did, document).ok_or(
+        "the identity's DID document names no operational (authentication) key to sign with",
+    )?;
+    let signing = bundle.trust_task_signing_key_for(document).ok_or_else(|| {
+        format!(
+            "the secrets bundle does not hold {}, the key the DID document lists for signing",
+            resolved.signing_kid
+        )
+    })?;
+    let ka = bundle
+        .secrets
+        .iter()
+        .find(|e| {
+            matches!(e.key_type, KeyType::X25519)
+                && (e.key_id == resolved.ka_kid || absolute_kid(did, &e.key_id) == resolved.ka_kid)
+        })
+        .ok_or_else(|| {
+            format!(
+                "the secrets bundle does not hold {}, the key the DID document lists for key \
+                 agreement",
+                resolved.ka_kid
+            )
+        })?;
+    Ok((
+        signing.private_key_multibase.clone(),
+        ka.private_key_multibase.clone(),
+    ))
 }
 
 /// Whether a DID document separates its keys by role: key assurance level 2
@@ -704,6 +783,35 @@ fn secret_matches_document(secret: &Secret, advertised: Option<&str>) -> bool {
     }
 }
 
+/// Whether `signing_key` (multibase) is the private half of the key the
+/// document lists under `signing_kid`. `Err` says what is wrong, for a refusal.
+///
+/// Unlike `secret_matches_document` this is a hard gate: at key assurance
+/// level 2 or 3 the signing kid is the `operational` key, and a secret store
+/// still holding another key of the identity (its attestation key, say) would
+/// otherwise sign Trust Tasks under the operational kid with the wrong key —
+/// every proof failing at the peer, or worse, signing with a key whose role
+/// forbids it (VTI-KEY-081). A document that does not expose the key cannot
+/// be checked, and passes.
+pub fn signing_secret_matches(
+    signing_key: &str,
+    signing_kid: &str,
+    advertised: Option<&str>,
+) -> Result<(), String> {
+    let secret = Secret::from_multibase(signing_key, Some(signing_kid))
+        .map_err(|e| format!("the stored signing key cannot be decoded: {e}"))?;
+    if secret_matches_document(&secret, advertised) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the DID document lists {signing_kid} as this service's signing key, but the secret \
+             store holds a different private key. At key assurance level 2 or 3 that is the \
+             `operational` key: import the identity's operational key as the signing key \
+             (`import-secrets`, which picks it by role), then restart"
+        ))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -790,9 +898,15 @@ fn secrets_for(generation: &IdentityGeneration, secrets: &ServerSecrets) -> Vec<
     };
 
     let mut out = Vec::new();
-    match Secret::from_multibase(signing_key, Some(&generation.signing_kid)) {
-        Ok(secret) => out.push(secret),
-        Err(e) => warn!("failed to decode signing_key: {e}"),
+    // A retired generation is kept to *decrypt* what peers with a stale
+    // document still send it; it never signs. Its signing key is not loaded,
+    // so no lookup by kid can return it — not even when the new generation
+    // reuses the signing kid.
+    if generation.retired_at.is_none() {
+        match Secret::from_multibase(signing_key, Some(&generation.signing_kid)) {
+            Ok(secret) => out.push(secret),
+            Err(e) => warn!("failed to decode signing_key: {e}"),
+        }
     }
     match Secret::from_multibase(ka_key, Some(&generation.ka_kid)) {
         Ok(secret) => out.push(secret),
@@ -903,6 +1017,10 @@ pub async fn load_identity(
     // do not write them: a guess persisted as a generation would cement the
     // wrong kids into the store, and the next successful resolve would look
     // like a rotation.
+    let (current, signing_public) = match current {
+        Some((generation, public)) => (Some(generation), public),
+        None => (None, None),
+    };
     let (current, persist) = match current {
         Some(generation) => {
             let persist = stored.first() != Some(&generation);
@@ -935,6 +1053,19 @@ pub async fn load_identity(
             )
         }
     };
+
+    // The signing key must be the one the document lists under the signing
+    // kid — at key assurance level 2 or 3 the `operational` key. A mismatch is
+    // refused, not warned about: every Trust Task this service signs would
+    // carry the wrong key under that kid (VTI-KEY-081).
+    if let Err(reason) = signing_secret_matches(
+        &secrets.signing_key,
+        &current.signing_kid,
+        signing_public.as_deref(),
+    ) {
+        error!(did = did, signing_kid = %current.signing_kid, "{reason}");
+        return None;
+    }
 
     if persist && let Err(e) = save_current_generation(store, &identity_ks, &current).await {
         // Not fatal: the in-memory identity is correct and the service can
@@ -1027,7 +1158,7 @@ async fn resolve_current_generation(
     local_log: Option<&str>,
     stored: Option<&IdentityGeneration>,
     now: u64,
-) -> Option<IdentityGeneration> {
+) -> Option<(IdentityGeneration, Option<String>)> {
     // Prefer the locally-hosted log (authoritative, and available before the
     // HTTP listener / load balancer is), then fall back to the network resolve.
     let resolved = match local_log.and_then(|log| resolve_identity_doc_from_log(did, log)) {
@@ -1042,7 +1173,7 @@ async fn resolve_current_generation(
                 "DID document not resolvable — keeping the stored generation's key IDs"
             );
         }
-        return stored.cloned();
+        return stored.cloned().map(|g| (g, None));
     };
     // Carry the existing id forward. Boot reconciles the *current* generation in
     // place; assigning a fresh id and retiring the old one is a rotation, and
@@ -1053,18 +1184,21 @@ async fn resolve_current_generation(
     let id = stored.map_or(0, |g| g.id);
     let created_at = stored.map_or(now, |g| g.created_at);
 
-    Some(IdentityGeneration {
-        id,
-        did: did.to_string(),
-        signing_kid: doc.signing_kid,
-        ka_kid: doc.ka_kid,
-        ka_public_multibase: doc.ka_public_multibase,
-        mediator_did: mediator_did.map(str::to_string),
-        protocols,
-        created_at,
-        retired_at: None,
-        expires_at: None,
-    })
+    Some((
+        IdentityGeneration {
+            id,
+            did: did.to_string(),
+            signing_kid: doc.signing_kid,
+            ka_kid: doc.ka_kid,
+            ka_public_multibase: doc.ka_public_multibase,
+            mediator_did: mediator_did.map(str::to_string),
+            protocols,
+            created_at,
+            retired_at: None,
+            expires_at: None,
+        },
+        doc.signing_public_multibase,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,6 +1341,27 @@ pub async fn reload_service_identity(
         retired_at: None,
         expires_at: None,
     };
+
+    // Whatever the document now names as the signing key, the secret store
+    // must hold its private half before it is adopted (VTI-KEY-081): a move to
+    // key assurance level 2 changes the signing kid to the `operational` key.
+    if persisted.is_none()
+        || current.signing_kid != candidate.signing_kid
+        || current.differs_from(&candidate)
+    {
+        let Some(stored) = secret_store.get().await? else {
+            return Ok(ReloadOutcome::Refused {
+                reason: "secret store holds no server secrets".into(),
+            });
+        };
+        if let Err(reason) = signing_secret_matches(
+            &stored.signing_key,
+            &candidate.signing_kid,
+            doc.signing_public_multibase.as_deref(),
+        ) {
+            return Ok(ReloadOutcome::Refused { reason });
+        }
+    }
 
     if persisted.is_none() {
         // First real resolve. Replace the placeholder in place — no retirement,
@@ -1351,6 +1506,15 @@ pub async fn reload_service_identity(
     for secret in &new_secrets {
         identity.secrets_resolver.insert(secret.clone()).await;
     }
+    // The outgoing signing key stops signing now: a retired generation is kept
+    // to decrypt, never to sign. Its private half is in `secrets.retired` for
+    // the record; it leaves the resolver and the live set here.
+    if retiring.signing_kid != candidate.signing_kid {
+        identity
+            .secrets_resolver
+            .remove_secret(&retiring.signing_kid)
+            .await;
+    }
 
     {
         let mut live = identity.live.write().expect("identity lock");
@@ -1365,7 +1529,17 @@ pub async fn reload_service_identity(
             // Everything the old live set held stays: the retiring generation's
             // keys are exactly the ones peers with a stale document are still
             // encrypting to.
-            all.extend(live.secrets.iter().cloned());
+            all.extend(
+                live.secrets
+                    .iter()
+                    // Only the retired generations' key-agreement keys: a
+                    // retired signing key never signs.
+                    .filter(|s| {
+                        s.id != candidate.signing_kid
+                            && generations.iter().skip(1).any(|g| g.ka_kid == s.id)
+                    })
+                    .cloned(),
+            );
         }
         live.generations = generations;
         live.secrets = all;

@@ -123,6 +123,14 @@ Pass `--ka-key <multibase>` to install a specific key instead of generating one,
 and `--grace 0` to retire the old key immediately (a compromise; peers holding a
 stale document cannot reach you until their cache expires).
 
+**Not at key assurance level 2 or 3.** A DID whose document separates its keys
+by role (`keyRoles`, or `keyAssurance.level` 2 or 3) has its log signed by an
+update key its VTA holds, and its keys rotated by role through that VTA. This
+command refuses such a DID ("the VTA holds" its update key) rather than
+rewriting `authentication[0]` / `keyAgreement[0]` itself; rotate through the
+VTA (`pnm did-mgmt dids edit`) and the running service picks the change up on
+its next identity reload.
+
 ### Why the fresh fragment matters — read this before hand-rolling anything
 
 The new key is published at `#<its own multibase>`, **not** at `#key-1` again.
@@ -174,6 +182,7 @@ re-resolved — it should be delivered *and answered*, not dropped.
 | `REFUSED to rotate the service identity: … advertises key-agreement key … but the secret store holds a different private key` | The document and the secret store disagree. `identity-rotate-keys` writes both together, so you only see this if a document was published by other means. **The service is still running fine on the old identity** — this is the guard working. |
 | `identity rotated WITHOUT a grace period` | The rotation reused the verification-method fragment. See above — the overlap is gone. |
 | `service identity unchanged` | The document's kids/mediator/protocols did not actually change. |
+| `the DID document lists … as this service's signing key, but the secret store holds a different private key` | At level 2 or 3 the signing key must be the document's `operational` key. Import the VTA bundle again (`import-secrets` picks the key by role and `key_id`) and restart. At boot this stops the service; on a reload the service keeps its current identity. |
 | `no identity generation recorded — start the service once…` | The service has never resolved its own DID. Start it once, then rotate. |
 
 ### When a running node picks up a rotation published elsewhere

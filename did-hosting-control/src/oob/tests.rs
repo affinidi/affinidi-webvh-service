@@ -7,6 +7,7 @@
 //! envelope, the ACL as the eligibility rule, the console session `redeem`
 //! issues, and which exchange it serves at which key assurance level.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
@@ -220,7 +221,7 @@ impl World {
     }
 
     async fn match_number(&self, rid: &str) -> String {
-        let records = self.state.oob.records(&self.state).unwrap();
+        let records = self.state.oob.records().unwrap();
         vti_oob_server::load::<ConsoleAudience>(&records.requests, rid)
             .await
             .unwrap()
@@ -694,4 +695,507 @@ async fn request_has_a_global_ceiling_across_addresses() {
         u128::from(admitted_past_the_ceiling) <= refilled,
         "{admitted_past_the_ceiling} admitted past the ceiling, {refilled} refilled"
     );
+}
+
+// ---- the security review's holds -------------------------------------------
+
+/// A document about no request is refused by the state machine and its `id`
+/// is not recorded: the same `id` is still good for a request that exists.
+#[tokio::test]
+async fn a_document_about_no_request_does_not_spend_its_id() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    let records = w.state.oob.records().unwrap();
+    let before = records.accepted_rows_now().await;
+    let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let claim_for = async |request_id: &str| {
+        let unsigned = json!({
+            "id": id, "type": CLAIM_V0_4_TYPE, "issuer": w.approver.did,
+            "recipient": harness::CONTROL, "issuedAt": rfc3339(now_epoch()),
+            "parentThreadId": request_id, "payload": {"requestId": request_id},
+        });
+        sign(unsigned, &w.approver.secret, "authentication").await
+    };
+    let (status, _, _) = post(&w.state, &claim_for("BBBBBBBBBBBBBBBBBBBBBB").await, None).await;
+    assert_ne!(status, 200, "no such request");
+    assert_eq!(
+        records.accepted_rows_now().await,
+        before,
+        "nothing recorded"
+    );
+    let (status, _, body) = post(&w.state, &claim_for(&rid).await, None).await;
+    assert_eq!(status, 200, "the id is unspent: {body}");
+    assert_eq!(records.accepted_rows_now().await, before + 1);
+}
+
+/// An `id` that cannot key the record is `malformedRequest`, not a rate
+/// limit, and changes nothing.
+#[tokio::test]
+async fn an_overlong_document_id_is_malformed() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    let unsigned = json!({
+        "id": "x".repeat(257), "type": CLAIM_V0_4_TYPE, "issuer": w.approver.did,
+        "recipient": harness::CONTROL, "issuedAt": rfc3339(now_epoch()),
+        "parentThreadId": rid, "payload": {"requestId": rid},
+    });
+    let d = sign(unsigned, &w.approver.secret, "authentication").await;
+    let (status, _, body) = post(&w.state, &d, None).await;
+    assert_eq!((status, code(&body)), (400, "malformedRequest"), "{body}");
+    let (status, body) = w.claim(Exchange::Operational, &rid).await;
+    assert_eq!(status, 200, "still pending: {body}");
+}
+
+/// A document may not make this service remember its `id` for longer than
+/// five minutes: one issued six minutes ago is stale even with a later
+/// `expiresAt`.
+#[tokio::test]
+async fn expires_at_never_lengthens_the_window() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    let unsigned = json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()), "type": CLAIM_V0_4_TYPE,
+        "issuer": w.approver.did, "recipient": harness::CONTROL,
+        "issuedAt": rfc3339(now_epoch() - 360),
+        "expiresAt": rfc3339(now_epoch() + 30 * 86_400),
+        "parentThreadId": rid, "payload": {"requestId": rid},
+    });
+    let d = sign(unsigned, &w.approver.secret, "authentication").await;
+    let (_, _, body) = post(&w.state, &d, None).await;
+    assert_eq!(code(&body), "notAuthorized", "stale: {body}");
+}
+
+/// The accepted-id record has a ceiling and fails closed at it: refused as
+/// `unavailable`, never admitted unrecorded.
+#[tokio::test]
+async fn a_full_accepted_id_record_refuses_rather_than_grows() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    let records = w.state.oob.records().unwrap();
+    records.pretend_accepted_rows(super::http::MAX_ACCEPTED_IDS);
+    let (status, body) = w.claim(Exchange::Operational, &rid).await;
+    assert_eq!(code(&body), "unavailable", "{status} {body}");
+    // The sweep recounts from the record, and room comes back.
+    records.sweep().await;
+    let (status, body) = w.claim(Exchange::Operational, &rid).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Open `redeem` polls have a ceiling across every address.
+#[tokio::test]
+async fn redeem_polls_have_a_global_ceiling() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    let polls = w.state.oob.polls_for_tests();
+    let held = Arc::clone(&polls)
+        .acquire_many_owned(super::http::MAX_OPEN_POLLS as u32)
+        .await
+        .unwrap();
+    let (status, _, body) = w.redeem(&rid).await;
+    assert_eq!((status, code(&body)), (429, "rateLimited"), "{body}");
+    drop(held);
+    let (status, _, body) = w.redeem(&rid).await;
+    assert_ne!(status, 429, "{body}");
+}
+
+/// The crate's per-address cap on open requests counts an IPv6 client's
+/// network (`client_ips.key_of`), not each of its addresses.
+#[tokio::test]
+async fn open_requests_are_capped_per_ipv6_network() {
+    let w = world(true).await;
+    let send = async |ip: &str| {
+        let req = doc(
+            &w.starter,
+            REQUEST_TYPE,
+            json!({"purpose": "login", "mode": "scan"}),
+            "authentication",
+            None,
+        )
+        .await;
+        let (status, _, body) = post_from(&w.state, ip, &req, Some(PORTAL)).await;
+        (status, code(&body).to_string())
+    };
+    for n in 1..=vti_oob_server::MAX_PENDING_PER_ADDRESS {
+        let (status, code) = send(&format!("2001:db8::{n:x}")).await;
+        assert_eq!(status, 200, "{n}: {code}");
+    }
+    let (_, code) = send("2001:db8::ffff").await;
+    assert_eq!(code, "rateLimited", "the same /64");
+    let (status, code) = send("2001:db8:0:1::1").await;
+    assert_eq!(status, 200, "another /64: {code}");
+}
+
+/// Eight `redeem`s of one approval at once yield one console session.
+#[tokio::test]
+async fn concurrent_redeems_of_one_approval_yield_one_session() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    w.claim(Exchange::Operational, &rid).await;
+    let (_, step2) = w.prove_as(Exchange::Operational, &rid, &w.member).await;
+    let (status, ok) = w.respond(Exchange::Operational, &rid, &step2).await;
+    assert_eq!(status, 200, "{ok}");
+    let (a, b, c, d, e, f, g, h) = tokio::join!(
+        w.redeem(&rid),
+        w.redeem(&rid),
+        w.redeem(&rid),
+        w.redeem(&rid),
+        w.redeem(&rid),
+        w.redeem(&rid),
+        w.redeem(&rid),
+        w.redeem(&rid),
+    );
+    let replies = [a, b, c, d, e, f, g, h];
+    let issued = replies
+        .iter()
+        .filter(|(_, _, body)| body["payload"].get("ext").is_some())
+        .count();
+    assert_eq!(issued, 1, "{replies:?}");
+}
+
+async fn cancel(w: &World, signer: &Key, rid: &str, purpose: &str) -> (u16, Value) {
+    let d = doc(
+        signer,
+        CANCEL_TYPE,
+        json!({"requestId": rid}),
+        purpose,
+        Some(rid),
+    )
+    .await;
+    let (status, _, body) = post(&w.state, &d, None).await;
+    (status, body)
+}
+
+async fn state_of(w: &World, rid: &str) -> vti_oob_server::OobState {
+    let records = w.state.oob.records().unwrap();
+    vti_oob_server::load::<ConsoleAudience>(&records.requests, rid)
+        .await
+        .unwrap()
+        .unwrap()
+        .effective_state(now_epoch())
+}
+
+/// The starter cancels its own request, and `redeem` sees it.
+#[tokio::test]
+async fn cancel_by_the_starter_is_seen_by_redeem() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    w.claim(Exchange::Operational, &rid).await;
+    let (status, body) = cancel(&w, &w.starter, &rid, "authentication").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["proof"]["proofPurpose"], "authentication", "signed");
+    assert_eq!(
+        state_of(&w, &rid).await,
+        vti_oob_server::OobState::Cancelled
+    );
+    let (status, _, body) = w.redeem(&rid).await;
+    assert!(body["payload"].get("ext").is_none(), "{status} {body}");
+}
+
+/// The wallet holding the lock cancels; anyone else changes nothing.
+#[tokio::test]
+async fn cancel_by_the_lock_holder_and_not_by_others() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    w.claim(Exchange::Operational, &rid).await;
+    let (_, body) = cancel(&w, &key(8), &rid, "authentication").await;
+    assert_eq!(code(&body), "notAuthorized", "{body}");
+    assert_eq!(state_of(&w, &rid).await, vti_oob_server::OobState::Claimed);
+    let (status, body) = cancel(&w, &w.approver, &rid, "authentication").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        state_of(&w, &rid).await,
+        vti_oob_server::OobState::Cancelled
+    );
+}
+
+/// This service offers no `signingScope`: step 2 names none, and a grant
+/// claiming one is a context mismatch that declines the request.
+#[tokio::test]
+async fn a_grant_claiming_a_signing_scope_is_refused() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    w.claim(Exchange::Operational, &rid).await;
+    let (_, step2) = w.prove_as(Exchange::Operational, &rid, &w.member).await;
+    assert!(step2["payload"].get("signingScope").is_none(), "{step2}");
+    let grant = json!({
+        "requestId": rid,
+        "decision": "approve",
+        "sessionKey": w.starter.did,
+        "approverKey": w.approver.did,
+        "origin": PORTAL,
+        "contextDigest": context_digest(&step2).unwrap(),
+        "sessionEndsAt": rfc3339(now_epoch() + 1800),
+        "purpose": "login",
+        "signingScope": ["did-management"],
+    });
+    let grant = doc(&w.member, GRANT_V0_4_TYPE, grant, "assertionMethod", None).await;
+    let respond = doc(
+        &w.approver,
+        RESPOND_V0_4_TYPE,
+        json!({"grant": grant}),
+        "authentication",
+        Some(&rid),
+    )
+    .await;
+    let (status, _, body) = post(&w.state, &respond, None).await;
+    assert_ne!(status, 200, "{body}");
+    assert_ne!(state_of(&w, &rid).await, vti_oob_server::OobState::Approved);
+    let (_, _, body) = w.redeem(&rid).await;
+    assert!(body["payload"].get("ext").is_none(), "{body}");
+}
+
+/// A wallet session never lasts past eight hours, whatever `sessionEndsAt`
+/// the grant asks for.
+#[tokio::test]
+async fn a_wallet_session_lasts_at_most_eight_hours() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    w.claim(Exchange::Operational, &rid).await;
+    let (_, step2) = w.prove_as(Exchange::Operational, &rid, &w.member).await;
+    let grant = json!({
+        "requestId": rid,
+        "decision": "approve",
+        "sessionKey": w.starter.did,
+        "approverKey": w.approver.did,
+        "origin": PORTAL,
+        "contextDigest": context_digest(&step2).unwrap(),
+        "sessionEndsAt": rfc3339(now_epoch() + 29 * 86_400),
+        "purpose": "login",
+    });
+    let grant = doc(&w.member, GRANT_V0_4_TYPE, grant, "assertionMethod", None).await;
+    let respond = doc(
+        &w.approver,
+        RESPOND_V0_4_TYPE,
+        json!({"grant": grant}),
+        "authentication",
+        Some(&rid),
+    )
+    .await;
+    let (status, _, body) = post(&w.state, &respond, None).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, _, body) = w.redeem(&rid).await;
+    let refresh =
+        body["payload"]["ext"][super::http::SESSION_EXT_NAMESPACE]["tokens"]["refreshToken"]
+            .as_str()
+            .expect("tokens");
+    let sid = get_session_by_refresh(&w.state.sessions_ks, refresh)
+        .await
+        .unwrap()
+        .unwrap();
+    let session = get_session(&w.state.sessions_ks, &sid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        session.refresh_expires_at.unwrap() <= now_epoch() + super::host::WALLET_SESSION_MAX_SECS,
+        "{:?}",
+        session.refresh_expires_at
+    );
+}
+
+/// The stale-level window: a level read for the signing key before a move to
+/// level 2 is never believed for the new operational key. The attested
+/// exchange is refused once the identity's key changed, though the reading
+/// said level 1 and is inside its time to live.
+#[tokio::test]
+async fn a_level_read_for_another_key_is_never_believed() {
+    let w = world(true).await;
+    w.state.oob.unpin_level_for_tests();
+    let current = w.state.identity.as_deref().unwrap().current().signing_kid;
+    // Read for the current key: believed, and the attested claim is served.
+    w.state.oob.seed_level_for_tests(&current, true);
+    let rid = w.request().await;
+    let (status, body) = w.claim(Exchange::Attested, &rid).await;
+    assert_eq!(status, 200, "{body}");
+    // Read for the key before a rotation: not believed for this one. The
+    // document is read again (here it cannot be), and the attested step is
+    // refused rather than signed with a key the level was not read for.
+    w.state
+        .oob
+        .seed_level_for_tests(&format!("{}#retired-key", harness::CONTROL), true);
+    let rid = w.request().await;
+    let (status, body) = w.claim(Exchange::Attested, &rid).await;
+    assert_ne!(status, 200, "{body}");
+    assert!(body.get("proof").is_none() || body["proof"]["proofPurpose"] != "assertionMethod");
+    let (status, body) = w.claim(Exchange::Operational, &rid).await;
+    assert_eq!(status, 200, "the operational exchange still serves: {body}");
+}
+
+// ---- a real role-separated identity ----------------------------------------
+
+/// A key-role DID document for this control plane: its operational,
+/// attestation and messaging keys, and the VTA bundle for it (attestation
+/// key first, as position must not matter).
+fn level_2_identity() -> (
+    Value,
+    vta_sdk::did_secrets::DidSecretsBundle,
+    Secret,
+    Secret,
+) {
+    use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+    use vta_sdk::keys::KeyType;
+    let did = harness::CONTROL;
+    let attest = Secret::generate_ed25519(None, Some(&[11; 32]));
+    let op = Secret::generate_ed25519(None, Some(&[12; 32]));
+    let msg = Secret::generate_x25519(None, Some(&[13; 32])).unwrap();
+    let pk = |s: &Secret| s.get_public_keymultibase().unwrap();
+    let document = json!({
+        "id": did,
+        "verificationMethod": [
+            { "id": format!("{did}#attest"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&attest) },
+            { "id": format!("{did}#op"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&op) },
+            { "id": format!("{did}#msg"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&msg) },
+        ],
+        "authentication": [format!("{did}#op")],
+        "assertionMethod": [format!("{did}#attest")],
+        "keyAgreement": [format!("{did}#msg")],
+        "keyRoles": {
+            "operational": [format!("{did}#op")],
+            "attestation": [format!("{did}#attest")],
+            "messaging": [format!("{did}#msg")],
+        },
+        "keyAssurance": { "level": 2 },
+    });
+    let entry = |kid: &str, key_type, s: &Secret| SecretEntry {
+        key_id: format!("{did}#{kid}"),
+        key_type,
+        private_key_multibase: s.get_private_keymultibase().unwrap(),
+    };
+    let bundle = DidSecretsBundle {
+        did: did.to_string(),
+        secrets: vec![
+            entry("attest", KeyType::Ed25519, &attest),
+            entry("msg", KeyType::X25519, &msg),
+            entry("op", KeyType::Ed25519, &op),
+        ],
+    };
+    (document, bundle, attest, op)
+}
+
+/// Verifies a proof against one static DID document: the method must be
+/// listed under the relationship the proof's purpose names.
+struct StaticDocument(Value);
+
+#[async_trait::async_trait]
+impl trust_tasks_proof::affinidi::ProofPurposeResolver for StaticDocument {
+    async fn resolve_vm_for_purpose(
+        &self,
+        vm: &str,
+        purpose: trust_tasks_proof::affinidi::ProofPurpose,
+    ) -> Result<affinidi_data_integrity::ResolvedKey, affinidi_data_integrity::DataIntegrityError>
+    {
+        use affinidi_data_integrity::{DataIntegrityError, VerificationMethodResolver};
+        let listed = self.0[purpose.as_str()]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|k| k == vm));
+        if !listed {
+            return Err(DataIntegrityError::Resolver(format!(
+                "{vm} is not listed under {}",
+                purpose.as_str()
+            )));
+        }
+        let pk = self.0["verificationMethod"]
+            .as_array()
+            .and_then(|vms| vms.iter().find(|m| m["id"] == vm))
+            .and_then(|m| m["publicKeyMultibase"].as_str())
+            .ok_or_else(|| DataIntegrityError::Resolver(format!("{vm} not found")))?;
+        affinidi_data_integrity::DidKeyResolver
+            .resolve_vm(&format!("did:key:{pk}#{pk}"))
+            .await
+    }
+}
+
+/// A level-2 control plane, its signing key picked by role from a real
+/// bundle (kid from the document → secret by `key_id`), signs every reply of
+/// a wallet sign-in with its operational key: each verifies against the DID
+/// document under `authentication`, by `#op`, and none under the attestation
+/// key.
+#[tokio::test]
+async fn a_level_2_identity_signs_every_reply_with_its_operational_key() {
+    use did_hosting_common::server::identity::{
+        ServiceIdentity, identity_keys_from_bundle, kids_from_document,
+    };
+    vti_oob_server::set_redeem_hold_for_tests(Duration::from_millis(50));
+    let (document, bundle, _attest, _op) = level_2_identity();
+    let kids = kids_from_document(harness::CONTROL, &document).unwrap();
+    assert_eq!(kids.signing_kid, format!("{}#op", harness::CONTROL));
+    let (signing, _ka) = identity_keys_from_bundle(&bundle, Some(&document)).unwrap();
+    did_hosting_common::server::identity::signing_secret_matches(
+        &signing,
+        &kids.signing_kid,
+        kids.signing_public_multibase.as_deref(),
+    )
+    .expect("the operational key is the one imported");
+    let secret = Secret::from_multibase(&signing, Some(&kids.signing_kid)).unwrap();
+
+    let (mut state, dir) = harness::state().await;
+    state.identity = Some(
+        ServiceIdentity::from_signing_secret(harness::CONTROL, secret)
+            .await
+            .unwrap(),
+    );
+    state.oob.pin_level_for_tests(false);
+    let m = harness::member(&state, 40, Role::Admin).await;
+    let w = World {
+        state,
+        _dir: dir,
+        starter: key(2),
+        approver: key(3),
+        member: Key {
+            did: m.did,
+            secret: m.key,
+        },
+    };
+
+    let verifier = trust_tasks_proof::affinidi::Verifier::with_resolver(Arc::new(StaticDocument(
+        document.clone(),
+    )));
+    let verify = async |reply: &Value| {
+        assert_eq!(
+            reply["proof"]["verificationMethod"],
+            format!("{}#op", harness::CONTROL),
+            "{reply}"
+        );
+        assert_eq!(reply["proof"]["proofPurpose"], "authentication", "{reply}");
+        verifier
+            .verify_raw(reply)
+            .await
+            .unwrap_or_else(|e| panic!("{e}: {reply}"));
+        // Not as the attestation key: the same proof read for
+        // `assertionMethod` names a key not listed there.
+        let mut as_attested = reply.clone();
+        as_attested["proof"]["proofPurpose"] = json!("assertionMethod");
+        assert!(verifier.verify_raw(&as_attested).await.is_err());
+    };
+
+    let req = doc(
+        &w.starter,
+        REQUEST_TYPE,
+        json!({"purpose": "login", "mode": "scan"}),
+        "authentication",
+        None,
+    )
+    .await;
+    let (status, _, created) = post(&w.state, &req, Some(PORTAL)).await;
+    assert_eq!(status, 200, "{created}");
+    verify(&created).await;
+    let rid = created["payload"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, step1) = w.claim(Exchange::Operational, &rid).await;
+    assert_eq!(status, 200, "{step1}");
+    verify(&step1).await;
+    let (status, step2) = w.prove_as(Exchange::Operational, &rid, &w.member).await;
+    assert_eq!(status, 200, "{step2}");
+    verify(&step2).await;
+    let (status, ok) = w.respond(Exchange::Operational, &rid, &step2).await;
+    assert_eq!(status, 200, "{ok}");
+    verify(&ok).await;
+    let (status, _, redeemed) = w.redeem(&rid).await;
+    assert_eq!(status, 200, "{redeemed}");
+    verify(&redeemed).await;
 }

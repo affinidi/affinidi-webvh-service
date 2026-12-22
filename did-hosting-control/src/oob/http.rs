@@ -17,8 +17,9 @@
 //!    per-address rate limits on every `auth/oob/*` document; `request` only
 //!    from the portal's origin (base design 12 item 10: exactly one `Origin`
 //!    header naming the portal's scheme, host and port, [`origin_is_portal`]),
-//!    and then a global limit on `request`, so addresses that multiply (many
-//!    hosts, or a too-broad `trusted_proxies`) still meet a ceiling.
+//!    and then a global limit on `request`, and on every other document, so
+//!    addresses that multiply (many hosts, or a too-broad `trusted_proxies`)
+//!    still meet a ceiling.
 //! 3. The gate's proof check: an Ed25519 `did:key` issuer, a proof by exactly
 //!    that key for one of [`KEY_PURPOSES`], verified locally with no DID
 //!    resolution (`verify_bound_key`). A refusal is rendered by `refuse` in
@@ -26,16 +27,29 @@
 //!    in the ACL) and no shared replay cache (see `ProofRule::BoundKey`).
 //! 4. `exchange`: what a Trust Task spine checks of any document, which the
 //!    gate's bound-key arm does not — `recipient` is this service, the
-//!    document is fresh (`issuedAt` required), and its `id` is new, recorded
-//!    in the family's own accepted-id record, which a stranger's documents
-//!    never share with members'. Then [`vti_oob_server::precheck`] (T21) and
-//!    [`vti_oob_server::dispatch`], with the connection's facts in an
-//!    [`HttpContext`]. A successful `redeem` gets the console session's
-//!    bearer tokens under `ext` ([`SESSION_EXT_NAMESPACE`]), and a success
-//!    `vti_oob_server` left unsigned (`request`, `redeem`) is signed for
-//!    `authentication`, as every reply of this service is.
+//!    document is fresh (`issuedAt` required, at most five minutes old:
+//!    `OobHost::freshness_policy`), and its `id` is new, recorded in the
+//!    family's own accepted-id record, which a stranger's documents never
+//!    share with members'. An `id` is recorded only for a `request`, or for a
+//!    document about a request that exists, and the record holds at most
+//!    [`MAX_ACCEPTED_IDS`] rows, refusing (retryably) past that rather than
+//!    growing. Global ceilings hold open requests ([`MAX_OPEN_REQUESTS`]) and
+//!    open `redeem` polls ([`MAX_OPEN_POLLS`]); the crate's own per-address
+//!    caps count the client's network (`client_ips.key_of`, an IPv6
+//!    client's block), as every per-address limit here does. Then
+//!    [`vti_oob_server::precheck`] (T21) and [`vti_oob_server::dispatch`],
+//!    with the connection's facts in an [`HttpContext`]. A successful
+//!    `redeem` gets the console session's bearer tokens under `ext`
+//!    ([`SESSION_EXT_NAMESPACE`]), and a success `vti_oob_server` left
+//!    unsigned (`request`, `redeem`) is signed for `authentication`, as every
+//!    reply of this service is. A `redeem` whose reply cannot be signed ends
+//!    the session it created.
+//!
+//! TODO(VTI): the 2-second floor on a refused `prove` (T15) belongs in
+//! `vti-oob-server` and is being added there; this host does not add its own.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -83,6 +97,22 @@ pub const OTHER_MAX_PER_MINUTE: u64 = 120;
 /// `auth/oob/request` documents per minute from every address together.
 pub const GLOBAL_REQUEST_MAX_PER_MINUTE: u64 = 600;
 
+/// Every other `auth/oob/*` document, per minute from every address together.
+pub const GLOBAL_OTHER_MAX_PER_MINUTE: u64 = 6_000;
+
+/// The most sign-in request records held at once (open, and ended ones kept
+/// for their retention); a `request` past it is refused as rate limited.
+pub const MAX_OPEN_REQUESTS: usize = 10_000;
+
+/// The most `redeem` long polls held open at once, from every address.
+pub const MAX_OPEN_POLLS: usize = 1_000;
+
+/// The most document ids the accepted-id record holds. With the five-minute
+/// window and the global ceilings it is never reached in honest use; past it
+/// a document is refused as `unavailable` (retryable), never admitted
+/// unrecorded and never recorded beyond it.
+pub const MAX_ACCEPTED_IDS: usize = 50_000;
+
 /// How long the service's own key assurance level is believed before its DID
 /// document is read again ([`OobRuntime::serves_attested_steps`]).
 pub const LEVEL_TTL: Duration = Duration::from_secs(30);
@@ -96,8 +126,18 @@ const KS_REQUESTS: &str = "oob_requests";
 /// The keyspace of the family's accepted document ids.
 const KS_ACCEPTED: &str = "oob_accepted_ids";
 
+/// The key prefix of an accepted id's row in `StoreAcceptedIds` (its expiry
+/// index rows sit beside them under another prefix): what the record's rows
+/// are counted by.
+const ACCEPTED_ROW_PREFIX: &[u8] = b"accepted:";
+
 /// The directory under the data directory that holds the sign-in records.
 const RECORDS_DIR: &str = "oob-sign-in";
+
+/// The lock file beside it: held by the one process that owns the records, so
+/// a second process on the same data directory fails to start rather than
+/// wiping a store in use.
+const RECORDS_LOCK: &str = "oob-sign-in.lock";
 
 /// Where a direct call with no socket (tests) is counted.
 const NO_ADDRESS: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
@@ -110,18 +150,41 @@ const NO_ADDRESS: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
 /// small local fjall database beside it. They are ephemeral, as the in-memory
 /// store before them was: a sign-in lasts minutes, the directory is emptied
 /// at boot, and no request survives a restart. Like that store they are this
-/// process's own, so a deployment of several control-plane instances must
-/// send one sign-in's documents to one instance (they already had to).
+/// process's own — held under a lock file, so a second process on the same
+/// data directory refuses to start — and so wallet sign-in needs a single
+/// control-plane replica (docs/operations.md).
 pub struct OobRecords {
     /// Holds the database open for as long as the handles below are used.
     _store: vti_common::store::Store,
+    /// Holds the records' lock for this process's lifetime.
+    _lock: std::fs::File,
     pub(crate) requests: KeyspaceHandle,
     accepted_ks: KeyspaceHandle,
     pub(crate) accepted: StoreAcceptedIds,
+    /// The accepted-id record's rows: counted up as ids are recorded,
+    /// recounted from the record at every sweep.
+    accepted_rows: AtomicUsize,
 }
 
 impl OobRecords {
+    /// Take the lock, empty the directory and open the records. Blocking.
     fn open(data_dir: &std::path::Path) -> Result<Self, String> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| format!("could not create {}: {e}", data_dir.display()))?;
+        let lock_path = data_dir.join(RECORDS_LOCK);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("could not open {}: {e}", lock_path.display()))?;
+        lock.try_lock().map_err(|e| {
+            format!(
+                "another process holds {} ({e}): wallet sign-in keeps its records per process, \
+                 so one data directory serves one control-plane process",
+                lock_path.display()
+            )
+        })?;
         let dir = data_dir.join(RECORDS_DIR);
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {}
@@ -136,13 +199,70 @@ impl OobRecords {
         let accepted_ks = store.keyspace(KS_ACCEPTED).map_err(|e| e.to_string())?;
         Ok(Self {
             _store: store,
+            _lock: lock,
             requests,
             accepted: StoreAcceptedIds::new(accepted_ks.clone()),
             accepted_ks,
+            accepted_rows: AtomicUsize::new(0),
         })
     }
 
-    async fn sweep(&self) {
+    /// Tests: count `n` more rows in the accepted-id record than it holds.
+    #[cfg(test)]
+    pub(crate) fn pretend_accepted_rows(&self, n: usize) {
+        self.accepted_rows.store(n, Ordering::Relaxed);
+    }
+
+    /// Tests: the rows the accepted-id record holds.
+    #[cfg(test)]
+    pub(crate) async fn accepted_rows_now(&self) -> usize {
+        self.accepted_ks
+            .prefix_keys(ACCEPTED_ROW_PREFIX)
+            .await
+            .map(|k| k.len())
+            .unwrap_or(0)
+    }
+
+    /// The request records held now.
+    async fn request_rows(&self) -> Result<usize, String> {
+        self.requests
+            .prefix_keys(vti_oob_server::record_key(""))
+            .await
+            .map(|k| k.len())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether `doc` is about a request this service holds: by its
+    /// `parentThreadId`, its `payload.requestId`, or the `requestId` of a
+    /// document its payload carries (`prove`'s `identify`, `respond`'s
+    /// grant). Only a lookup: `vti_oob_server` checks every binding.
+    async fn names_a_request(&self, doc: &TrustTask<Value>) -> bool {
+        let payload = &doc.payload;
+        let mut ids: Vec<&str> = Vec::new();
+        ids.extend(doc.parent_thread_id.as_deref());
+        ids.extend(payload.get("requestId").and_then(Value::as_str));
+        if let Some(fields) = payload.as_object() {
+            for carried in fields.values() {
+                ids.extend(
+                    carried
+                        .get("payload")
+                        .and_then(|p| p.get("requestId"))
+                        .and_then(Value::as_str),
+                );
+            }
+        }
+        for id in ids {
+            if !vti_common::trust_task::acceptance::is_acceptable_document_id(id) {
+                continue;
+            }
+            if let Ok(Some(_)) = vti_oob_server::load::<ConsoleAudience>(&self.requests, id).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) async fn sweep(&self) {
         if let Err(e) = vti_oob_server::sweep::<ConsoleAudience>(&self.requests).await {
             tracing::warn!(error = %e, "auth/oob: could not sweep ended sign-in requests");
         }
@@ -154,27 +274,43 @@ impl OobRecords {
         {
             tracing::warn!(error = %e, "auth/oob: could not sweep expired document ids");
         }
+        match self.accepted_ks.prefix_keys(ACCEPTED_ROW_PREFIX).await {
+            Ok(keys) => self.accepted_rows.store(keys.len(), Ordering::Relaxed),
+            Err(e) => tracing::warn!(error = %e, "auth/oob: could not count document ids"),
+        }
     }
 }
 
 /// Wallet sign-in's process-wide state: its records, its rate limiters, the
 /// GeoIP database, and the service's own key assurance level.
 pub struct OobRuntime {
-    /// Opened on first use: `None` when wallet sign-in is not configured (no
-    /// `server_did`, or a public URL that is not an https origin) or its
-    /// records could not be opened.
+    /// Opened at startup ([`Self::open_records`]): unset, or `None`, when
+    /// wallet sign-in is not configured (no `server_did`, or a public URL
+    /// that is not an https origin).
     records: Arc<OnceLock<Option<OobRecords>>>,
     geoip: Arc<GeoIp>,
     request_limiter: IpRateLimiter,
     global_request_limiter: KeyedRateLimiter<()>,
     other_limiter: IpRateLimiter,
-    /// Whether the service may serve the attested exchange, and when that was
-    /// read ([`Self::serves_attested_steps`]).
-    level: Mutex<Option<(Instant, bool)>>,
+    global_other_limiter: KeyedRateLimiter<()>,
+    /// The open `redeem` polls, from every address ([`MAX_OPEN_POLLS`]).
+    polls: Arc<tokio::sync::Semaphore>,
+    /// Whether the service may serve the attested exchange, the signing key
+    /// that was read for, and when ([`Self::serves_attested_steps_with`]).
+    level: Mutex<Option<LevelReading>>,
     /// Tests: the answer [`Self::serves_attested_steps`] gives, instead of
     /// reading the service's DID document.
     #[cfg(test)]
     pinned_level: Mutex<Option<bool>>,
+}
+
+/// One reading of the service's own key assurance level.
+#[derive(Debug, Clone)]
+struct LevelReading {
+    at: Instant,
+    /// The signing kid of the identity generation it was read for.
+    signing_kid: String,
+    serves_attested: bool,
 }
 
 impl Default for OobRuntime {
@@ -200,6 +336,12 @@ impl OobRuntime {
                 60,
             ),
             other_limiter: IpRateLimiter::new("auth-oob-per-ip", OTHER_MAX_PER_MINUTE, 60),
+            global_other_limiter: KeyedRateLimiter::new(
+                "auth-oob-global",
+                GLOBAL_OTHER_MAX_PER_MINUTE,
+                60,
+            ),
+            polls: Arc::new(tokio::sync::Semaphore::new(MAX_OPEN_POLLS)),
             level: Mutex::new(None),
             #[cfg(test)]
             pinned_level: Mutex::new(None),
@@ -221,27 +363,63 @@ impl OobRuntime {
         *self.pinned_level.lock().unwrap_or_else(|p| p.into_inner()) = Some(serves);
     }
 
-    /// Sweep the limiters' maps, ended sign-in requests and expired document
-    /// ids until `shutdown`.
+    /// Sweep the limiters' maps of idle clients until `shutdown`.
     pub fn spawn_rate_limit_gc(&self, shutdown: &CancellationToken) {
         self.request_limiter.spawn_gc(shutdown.clone());
         self.global_request_limiter.spawn_gc(shutdown.clone());
         self.other_limiter.spawn_gc(shutdown.clone());
+        self.global_other_limiter.spawn_gc(shutdown.clone());
+    }
+
+    /// The control plane's `auth-oob-sweep` task: ended sign-in requests and
+    /// expired document ids, every minute, under the supervisor.
+    pub fn sweep_task(&self) -> did_hosting_common::server::supervise::PeriodicTask {
         let records = Arc::clone(&self.records);
-        let shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(SWEEP_INTERVAL);
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = tick.tick() => {
-                        if let Some(Some(r)) = records.get() {
-                            r.sweep().await;
-                        }
+        did_hosting_common::server::supervise::PeriodicTask::new(
+            crate::server::tasks::AUTH_OOB_SWEEP,
+            SWEEP_INTERVAL,
+            move |_| {
+                let records = Arc::clone(&records);
+                async move {
+                    if let Some(Some(r)) = records.get() {
+                        r.sweep().await;
                     }
                 }
-            }
-        });
+            },
+        )
+    }
+
+    /// Open the sign-in records, at startup: take their lock, empty and open
+    /// their directory, off the async runtime. Nothing is opened when wallet
+    /// sign-in is not configured here. An error fails startup — never a
+    /// sign-in service that comes up without its records.
+    pub async fn open_records(&self, state: &AppState) -> Result<(), String> {
+        if self.records.get().is_some() {
+            return Ok(());
+        }
+        if state.config.server_did.is_none() {
+            let _ = self.records.set(None);
+            return Ok(());
+        }
+        let Some(public_url) = state.config.public_url.as_deref() else {
+            let _ = self.records.set(None);
+            return Ok(());
+        };
+        if portal_origin(public_url).is_none() {
+            tracing::warn!(
+                public_url,
+                "wallet sign-in (auth/oob) is off: the public URL is not an https origin, and a \
+                 sign-in portal must be one"
+            );
+            let _ = self.records.set(None);
+            return Ok(());
+        }
+        let data_dir = state.config.store.data_dir.clone();
+        let records = tokio::task::spawn_blocking(move || OobRecords::open(&data_dir))
+            .await
+            .map_err(|e| format!("wallet sign-in records: {e}"))??;
+        let _ = self.records.set(Some(records));
+        Ok(())
     }
 
     /// The GeoIP database requests are located with.
@@ -249,30 +427,10 @@ impl OobRuntime {
         &self.geoip
     }
 
-    /// The sign-in records, opening them on first use; `None` when wallet
+    /// The sign-in records [`Self::open_records`] opened; `None` when wallet
     /// sign-in is not configured here.
-    pub(crate) fn records(&self, state: &AppState) -> Option<&OobRecords> {
-        self.records
-            .get_or_init(|| {
-                state.config.server_did.as_ref()?;
-                let public_url = state.config.public_url.as_deref()?;
-                if portal_origin(public_url).is_none() {
-                    tracing::warn!(
-                        public_url,
-                        "wallet sign-in (auth/oob) is off: the public URL is not an https \
-                         origin, and a sign-in portal must be one"
-                    );
-                    return None;
-                }
-                match OobRecords::open(&state.config.store.data_dir) {
-                    Ok(r) => Some(r),
-                    Err(e) => {
-                        tracing::error!(error = %e, "wallet sign-in (auth/oob) is off: its records could not be opened");
-                        None
-                    }
-                }
-            })
-            .as_ref()
+    pub(crate) fn records(&self) -> Option<&OobRecords> {
+        self.records.get().and_then(Option::as_ref)
     }
 
     /// Whether this service may serve the attested exchange (`claim/0.2`,
@@ -280,21 +438,41 @@ impl OobRuntime {
     /// `assertionMethod`): only while its own DID document is at key
     /// assurance level 1. At level 2 or 3 it signs Trust Tasks with its
     /// `operational` key alone (VTI-KEY-081) and serves none of them
-    /// (VTI-KEY-087).
+    /// (VTI-KEY-087). For the current identity generation's signing key.
+    pub async fn serves_attested_steps(&self, state: &AppState) -> Result<bool, String> {
+        let signing_kid = state
+            .identity
+            .as_deref()
+            .map(|i| i.current().signing_kid)
+            .ok_or("the service identity is not loaded")?;
+        self.serves_attested_steps_with(state, &signing_kid).await
+    }
+
+    /// [`Self::serves_attested_steps`], for the signing key `signing_kid`.
     ///
     /// Read from the service's current DID document (its locally hosted log,
-    /// else resolved), and believed for [`LEVEL_TTL`]. A document that cannot
-    /// be read is an error, which refuses the attested step rather than
-    /// guessing a level.
-    pub async fn serves_attested_steps(&self, state: &AppState) -> Result<bool, String> {
+    /// else resolved), and believed for [`LEVEL_TTL`] — but only for the key
+    /// it was read for. A reading for another key (the identity was reloaded
+    /// since: a move to level 2 changes the signing key to the `operational`
+    /// one) is read again, and a document that does not list `signing_kid` as
+    /// its signing key (the identity and the document disagree, mid-reload)
+    /// answers `false`. So no attested step is ever signed with a key the
+    /// level was not read for. A document that cannot be read is an error,
+    /// which refuses the attested step rather than guessing a level.
+    pub async fn serves_attested_steps_with(
+        &self,
+        state: &AppState,
+        signing_kid: &str,
+    ) -> Result<bool, String> {
         #[cfg(test)]
         if let Some(pinned) = *self.pinned_level.lock().unwrap_or_else(|p| p.into_inner()) {
             return Ok(pinned);
         }
-        if let Some((at, serves)) = *self.level.lock().unwrap_or_else(|p| p.into_inner())
-            && at.elapsed() < LEVEL_TTL
+        if let Some(reading) = self.level.lock().unwrap_or_else(|p| p.into_inner()).clone()
+            && reading.at.elapsed() < LEVEL_TTL
+            && reading.signing_kid == signing_kid
         {
-            return Ok(serves);
+            return Ok(reading.serves_attested);
         }
         let did = state
             .config
@@ -311,15 +489,48 @@ impl OobRuntime {
             did_hosting_common::server::identity::own_document(&state.store, did, resolver)
                 .await
                 .ok_or("this service's own DID document could not be read")?;
-        let serves = !did_hosting_common::server::identity::separates_keys_by_role(&document);
-        *self.level.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), serves));
-        Ok(serves)
+        let listed = did_hosting_common::server::identity::kids_from_document(did, &document)
+            .is_some_and(|k| k.signing_kid == signing_kid);
+        if !listed {
+            return Ok(false);
+        }
+        let serves_attested =
+            !did_hosting_common::server::identity::separates_keys_by_role(&document);
+        *self.level.lock().unwrap_or_else(|p| p.into_inner()) = Some(LevelReading {
+            at: Instant::now(),
+            signing_kid: signing_kid.to_string(),
+            serves_attested,
+        });
+        Ok(serves_attested)
     }
 
     /// Forget the level read last, so the next attested step reads the DID
-    /// document again: after the service's identity changed.
+    /// document again: before the service's identity is reloaded.
     pub fn forget_level(&self) {
         *self.level.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Tests: the global `redeem` poll slots.
+    #[cfg(test)]
+    pub(crate) fn polls_for_tests(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.polls)
+    }
+
+    /// Tests: stop answering from a pinned level.
+    #[cfg(test)]
+    pub(crate) fn unpin_level_for_tests(&self) {
+        *self.pinned_level.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Tests: believe `serves_attested` for `signing_kid`, as a reading made
+    /// just now would.
+    #[cfg(test)]
+    pub(crate) fn seed_level_for_tests(&self, signing_kid: &str, serves_attested: bool) {
+        *self.level.lock().unwrap_or_else(|p| p.into_inner()) = Some(LevelReading {
+            at: Instant::now(),
+            signing_kid: signing_kid.to_string(),
+            serves_attested,
+        });
     }
 }
 
@@ -416,7 +627,7 @@ pub(crate) async fn admit(
     https: &HttpsFacts<'_>,
     doc: &TrustTask<Value>,
 ) -> Result<(), SealedReply> {
-    if state.oob.records(state).is_none() {
+    if state.oob.records().is_none() {
         return Err(SealedReply::Unavailable(NOT_CONFIGURED));
     }
     let Some((portal, _)) = state.config.public_url.as_deref().and_then(portal_origin) else {
@@ -443,6 +654,14 @@ pub(crate) async fn admit(
     };
     if limiter.try_consume(key).is_err() {
         return Err(refusal(doc, "rateLimited", "too many requests", 429));
+    }
+    if !is_request && state.oob.global_other_limiter.try_consume(()).is_err() {
+        return Err(refusal(
+            doc,
+            "rateLimited",
+            "the service is busy; try again shortly",
+            429,
+        ));
     }
     if is_request {
         // `request` only from the portal itself: a browser always sends
@@ -493,7 +712,7 @@ pub(crate) fn refuse(
     doc: &TrustTask<Value>,
     error: &BoundKeyError,
 ) -> SealedReply {
-    if state.oob.records(state).is_none() {
+    if state.oob.records().is_none() {
         return SealedReply::Unavailable(NOT_CONFIGURED);
     }
     match error {
@@ -510,7 +729,7 @@ pub(crate) async fn exchange(
     https: &HttpsFacts<'_>,
     doc: TrustTask<Value>,
 ) -> SealedReply {
-    let Some(records) = state.oob.records(state) else {
+    let Some(records) = state.oob.records() else {
         return SealedReply::Unavailable(NOT_CONFIGURED);
     };
     let Some(service_did) = state.config.server_did.as_deref() else {
@@ -531,31 +750,94 @@ pub(crate) async fn exchange(
     if doc.validate_freshness(now, &policy).is_err() {
         return refusal(&doc, "notAuthorized", "the document is not fresh", 403);
     }
-    let claim = match records
-        .accepted
-        .claim(
-            &doc,
-            vti_trust_task_server::retain_until(&policy, &doc, now),
-            now,
-        )
-        .await
-    {
-        Ok(vti_trust_task_server::Acceptance::Fresh(claim)) => claim,
-        Ok(_) => {
-            return refusal(&doc, "notAuthorized", "document id already used", 403);
+    let is_request = type_uri == vti_oob_server::types::REQUEST_TYPE;
+    let is_redeem = type_uri == vti_oob_server::types::REDEEM_TYPE;
+    if is_request {
+        match records.request_rows().await {
+            Ok(n) if n < MAX_OPEN_REQUESTS => {}
+            Ok(_) => {
+                return refusal(
+                    &doc,
+                    "rateLimited",
+                    "too many sign-in requests are open; try again shortly",
+                    429,
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "auth/oob: could not count sign-in requests");
+                return sealed(vti_trust_task_server::reject::reject_with(
+                    &doc,
+                    vti_trust_task_server::AcceptedIdsError::Unavailable.reject_reason(),
+                ));
+            }
         }
-        Err(e) => {
-            tracing::warn!(error = ?e, "auth/oob: the accepted-id record refused a document");
-            return refusal(
-                &doc,
-                "rateLimited",
-                "the service is busy; try again shortly",
-                429,
+    }
+    // Record the `id` of a `request`, or of a document about a request that
+    // exists. A document about no request is refused by `dispatch` and
+    // changes nothing, so its `id` costs the record nothing.
+    let claim = if is_request || records.names_a_request(&doc).await {
+        if records.accepted_rows.load(Ordering::Relaxed) >= MAX_ACCEPTED_IDS {
+            tracing::warn!(
+                cap = MAX_ACCEPTED_IDS,
+                "auth/oob: the accepted-id record is full; refusing until the sweep"
             );
+            return sealed(vti_trust_task_server::reject::reject_with(
+                &doc,
+                vti_trust_task_server::AcceptedIdsError::Unavailable.reject_reason(),
+            ));
         }
+        match records
+            .accepted
+            .claim(
+                &doc,
+                vti_trust_task_server::retain_until(&policy, &doc, now),
+                now,
+            )
+            .await
+        {
+            Ok(vti_trust_task_server::Acceptance::Fresh(claim)) => {
+                records.accepted_rows.fetch_add(1, Ordering::Relaxed);
+                Some(claim)
+            }
+            Ok(_) => {
+                return refusal(&doc, "notAuthorized", "document id already used", 403);
+            }
+            // An unusable `id` is `malformedRequest`; a record that cannot be
+            // consulted is `unavailable` — each as the framework names it.
+            Err(e) => {
+                tracing::warn!(error = ?e, "auth/oob: the accepted-id record refused a document");
+                return sealed(vti_trust_task_server::reject::reject_with(
+                    &doc,
+                    e.reject_reason(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let _poll = if is_redeem {
+        match Arc::clone(&state.oob.polls).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                if let Some(claim) = claim {
+                    claim.completed(None).await;
+                }
+                return refusal(
+                    &doc,
+                    "rateLimited",
+                    "too many sign-ins are waiting; try again shortly",
+                    429,
+                );
+            }
+        }
+    } else {
+        None
     };
 
-    let ip = https.ip.unwrap_or(NO_ADDRESS);
+    // The crate's per-address caps (open requests, open polls) and its
+    // same-network hint count the client's network, as this service's own
+    // limits do: an IPv6 client's whole block is one address.
+    let ip = state.client_ips.key_of(https.ip.unwrap_or(NO_ADDRESS));
     let header_text = |name: header::HeaderName| {
         https
             .headers
@@ -570,26 +852,27 @@ pub(crate) async fn exchange(
         header_text(header::HOST),
     );
     let signer = doc.issuer.clone().unwrap_or_default();
-    let is_redeem = type_uri == vti_oob_server::types::REDEEM_TYPE;
     let outcome = HttpContext::scope(
         ctx,
         Box::pin(vti_oob_server::dispatch(&host, doc, &type_uri, signer)),
     )
     .await;
-    claim.completed(None).await;
+    if let Some(claim) = claim {
+        claim.completed(None).await;
+    }
     let Some(outcome) = outcome else {
         // Unreachable: every row is a type `dispatch` routes.
         return SealedReply::Unavailable("this sign-in task is not served");
     };
     let mut reply = sealed(outcome);
+    let issued = if is_redeem { host.take_issued() } else { None };
     if let SealedReply::Document { status: 200, body } = &mut reply {
-        if is_redeem
-            && let Some(tokens) = host.take_issued()
+        if let Some(issued) = &issued
             && let Some(payload) = body.get_mut("payload").and_then(Value::as_object_mut)
         {
             payload.insert(
                 "ext".into(),
-                serde_json::json!({ SESSION_EXT_NAMESPACE: { "tokens": tokens } }),
+                serde_json::json!({ SESSION_EXT_NAMESPACE: { "tokens": issued.tokens } }),
             );
         }
         // Every success this service sends is signed. The steps are signed by
@@ -605,10 +888,31 @@ pub(crate) async fn exchange(
             .await
         {
             tracing::error!(error = %e, "auth/oob: could not sign a reply");
+            // The tokens never leave: end the session they belong to, so
+            // none is left behind that nobody holds.
+            if let Some(issued) = &issued {
+                end_session(state, &issued.session_id).await;
+            }
             return SealedReply::Unavailable("this service could not sign its reply");
         }
+    } else if let Some(issued) = &issued {
+        // A session was created but the reply is not a success: end it.
+        end_session(state, &issued.session_id).await;
     }
     reply
+}
+
+/// End a console session a wallet sign-in created but could not hand over.
+async fn end_session(state: &AppState, session_id: &str) {
+    if let Err(e) =
+        did_hosting_common::server::auth::session::delete_session(&state.sessions_ks, session_id)
+            .await
+    {
+        tracing::error!(error = %e, "auth/oob: could not end an undelivered session");
+    }
+    if let Err(e) = crate::trust_tasks_auth::delete_auth_proxy_meta(state, session_id).await {
+        tracing::warn!(error = %e, "auth/oob: could not drop an undelivered session's meta");
+    }
 }
 
 #[cfg(test)]

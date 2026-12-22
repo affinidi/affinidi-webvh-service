@@ -43,6 +43,23 @@ use crate::server::AppState;
 /// The longest DID an ACL lookup is asked about.
 const MAX_DID_LEN: usize = 512;
 
+/// The longest a console session from a wallet sign-in lasts, whatever the
+/// grant's `sessionEndsAt` asks for (up to the specification's 30 days): the
+/// eight hours this service has always given a wallet sign-in.
+pub const WALLET_SESSION_MAX_SECS: u64 = 8 * 3600;
+
+/// How long after its `issuedAt` an `auth/oob/*` document is accepted, and so
+/// how long its `id` is remembered. A sign-in is over in minutes; a stated
+/// `expiresAt` may shorten this, never lengthen it.
+pub const OOB_DOCUMENT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The console session [`OobHost::complete`] created: its bearer tokens for the
+/// `redeem` response, and its id, to end it if that response cannot be sent.
+pub(crate) struct Issued {
+    pub tokens: Value,
+    pub session_id: String,
+}
+
 /// The one result a sign-in here can ask for: a console session. A request
 /// naming any audience under [`SESSION_EXT`] is refused rather than read as
 /// this one.
@@ -73,9 +90,9 @@ impl Audience for ConsoleAudience {
 pub(crate) struct DidHostingOob<'a> {
     state: &'a AppState,
     records: &'a OobRecords,
-    /// The tokens of the console session [`OobHost::complete`] created, for
-    /// the `redeem` response.
-    issued: Mutex<Option<Value>>,
+    /// The console session [`OobHost::complete`] created, for the `redeem`
+    /// response.
+    issued: Mutex<Option<Issued>>,
 }
 
 impl<'a> DidHostingOob<'a> {
@@ -87,8 +104,8 @@ impl<'a> DidHostingOob<'a> {
         }
     }
 
-    /// The tokens [`OobHost::complete`] issued, once.
-    pub(crate) fn take_issued(&self) -> Option<Value> {
+    /// The session [`OobHost::complete`] issued, once.
+    pub(crate) fn take_issued(&self) -> Option<Issued> {
         self.issued.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
@@ -112,13 +129,14 @@ impl<'a> DidHostingOob<'a> {
     }
 
     /// The console session for an approved request: tokens bound to `K_b`,
-    /// never outliving the grant's `sessionEndsAt`.
+    /// never outliving the grant's `sessionEndsAt`, nor
+    /// [`WALLET_SESSION_MAX_SECS`].
     async fn create_session(
         &self,
         subject: &str,
         start_key: &str,
         not_after: u64,
-    ) -> Result<(Value, u64), String> {
+    ) -> Result<(Issued, u64), String> {
         let state = self.state;
         let role = did_hosting_common::server::acl::check_acl(&state.acl_ks, subject)
             .await
@@ -130,8 +148,11 @@ impl<'a> DidHostingOob<'a> {
         let now = now_epoch();
         let auth = &state.config.auth;
         // The absolute lifetime `auth/refresh` enforces: never past
-        // `sessionEndsAt`.
-        let ends_at = not_after.min(now + auth.absolute_session_lifetime);
+        // `sessionEndsAt`, never past eight hours, and never past the
+        // configured absolute lifetime of any session.
+        let ends_at = not_after
+            .min(now + WALLET_SESSION_MAX_SECS)
+            .min(now + auth.absolute_session_lifetime);
         let ttl = ends_at.saturating_sub(now).max(1);
         let tokens = create_authenticated_session(
             &state.sessions_ks,
@@ -148,9 +169,10 @@ impl<'a> DidHostingOob<'a> {
         crate::trust_tasks_auth::store_auth_proxy_meta(state, &tokens.session_id, None, ends_at)
             .await
             .map_err(|e| e.to_string())?;
+        let session_id = tokens.session_id.clone();
         let canonical = tokens.into_canonical();
         let tokens = serde_json::to_value(&canonical.tokens).map_err(|e| e.to_string())?;
-        Ok((tokens, ends_at))
+        Ok((Issued { tokens, session_id }, ends_at))
     }
 }
 
@@ -190,17 +212,6 @@ impl OobHost for DidHostingOob<'_> {
     }
 
     async fn sign_step(&self, response: &mut Value, proof: StepProof) -> Result<(), String> {
-        // `assertionMethod` only while the service is at level 1, where its
-        // one key is listed under every relationship; never at level 2 or 3,
-        // which serve no attested step (VTI-KEY-087). The crate asks before
-        // it gets here; this holds even if it did not.
-        if proof == StepProof::Attestation && !self.serves_attested_steps().await? {
-            return Err(
-                "this service separates its keys by role and signs no sign-in step for \
-                 assertionMethod (VTI-KEY-087)"
-                    .into(),
-            );
-        }
         let did = self
             .state
             .config
@@ -211,6 +222,25 @@ impl OobHost for DidHostingOob<'_> {
         // level 2 or 3 (VTI-KEY-081).
         let secret =
             crate::signing::control_signing_secret(self.state, did).map_err(|e| e.to_string())?;
+        // `assertionMethod` only while the service is at level 1, where its
+        // one key is listed under every relationship; never at level 2 or 3,
+        // which serve no attested step (VTI-KEY-087). The crate asks before
+        // it gets here; this holds even if it did not. And only with the key
+        // the level was read for: a level read before a move to level 2 never
+        // lets the new operational key sign for `assertionMethod`.
+        if proof == StepProof::Attestation
+            && !self
+                .state
+                .oob
+                .serves_attested_steps_with(self.state, &secret.id)
+                .await?
+        {
+            return Err(
+                "this service separates its keys by role and signs no sign-in step for \
+                 assertionMethod (VTI-KEY-087)"
+                    .into(),
+            );
+        }
         *response = sign_trust_task(
             response,
             &secret,
@@ -247,6 +277,17 @@ impl OobHost for DidHostingOob<'_> {
             .map_err(|e| AppError::Unauthorized(e.to_string()))?;
         doc.issuer
             .ok_or_else(|| AppError::Unauthorized("the document names no issuer".into()))
+    }
+
+    /// A short window: `issuedAt` required, at most
+    /// [`OOB_DOCUMENT_MAX_AGE`] old, and a stated `expiresAt` honoured only up
+    /// to that horizon — so no document can make this service remember its
+    /// `id` for longer than five minutes. The framework's default (a 30-day
+    /// expiry horizon) would let a stranger's documents fill the record.
+    fn freshness_policy(&self) -> trust_tasks_rs::FreshnessPolicy {
+        trust_tasks_rs::FreshnessPolicy::consequential()
+            .with_max_age(OOB_DOCUMENT_MAX_AGE)
+            .with_expiry_horizon(OOB_DOCUMENT_MAX_AGE)
     }
 
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {
@@ -307,8 +348,8 @@ impl OobHost for DidHostingOob<'_> {
             .create_session(subject, &approved.record.start_key, approved.not_after)
             .await
         {
-            Ok((tokens, ends_at)) => {
-                *self.issued.lock().unwrap_or_else(|p| p.into_inner()) = Some(tokens);
+            Ok((issued, ends_at)) => {
+                *self.issued.lock().unwrap_or_else(|p| p.into_inner()) = Some(issued);
                 let display_name = label.unwrap_or_else(|| subject.to_string());
                 Ok(Completion::Issued {
                     display_name: display_name.chars().take(128).collect(),

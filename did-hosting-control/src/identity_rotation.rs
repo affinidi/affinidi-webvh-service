@@ -89,6 +89,13 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
     // one here is free next to the DID resolution it is about to do.
     let secret_store = create_secret_store(&state.config)?;
 
+    // The document may change key assurance level with this reload (a move to
+    // level 2). Forget the level wallet sign-in read before the identity
+    // changes, not after; a reading is also only ever believed for the
+    // signing key it was read for, so no attested step is signed with the new
+    // operational key in between (VTI-KEY-087).
+    state.oob.forget_level();
+
     let outcome = identity::reload_service_identity(
         identity,
         &state.store,
@@ -101,11 +108,6 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
         state.config.identity.rotation_grace_secs(),
     )
     .await?;
-
-    // The document may have changed key assurance level (a move to level 2
-    // with this publish): wallet sign-in reads it again before it next
-    // decides whether to serve the attested exchange (VTI-KEY-087).
-    state.oob.forget_level();
 
     match outcome {
         ReloadOutcome::Unchanged => debug!("service identity unchanged"),
