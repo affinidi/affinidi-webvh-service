@@ -1274,3 +1274,61 @@ async fn one_request_cannot_fill_the_accepted_id_record() {
     let recorded = records.accepted_rows_now().await - before;
     assert_eq!(recorded, MAX_IDS_PER_REQUEST as usize, "and never recorded");
 }
+
+/// S1: every proof check is under a global ceiling. Once a budget is spent a
+/// document is refused `rateLimited` before its proof is looked at — a
+/// broken proof is not `notAuthorized` — and only the budget the document's
+/// request picks is consulted.
+#[tokio::test]
+async fn the_global_ceiling_refuses_before_any_proof_check() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    let broken = async |request_id: &str| {
+        let unsigned = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()), "type": CLAIM_V0_4_TYPE,
+            "issuer": w.approver.did, "recipient": harness::CONTROL,
+            "issuedAt": rfc3339(now_epoch()),
+            "parentThreadId": request_id, "payload": {"requestId": request_id},
+        });
+        let mut d = sign(unsigned, &w.approver.secret, "authentication").await;
+        d["proof"]["proofValue"] = json!("z3broken");
+        d
+    };
+
+    w.state.oob.spend_global_budget_for_tests(false);
+    let (status, _, body) = post(&w.state, &broken("BBBBBBBBBBBBBBBBBBBBBB").await, None).await;
+    assert_eq!((status, code(&body)), (429, "rateLimited"), "{body}");
+    // The live budget is untouched: a broken proof about a live request
+    // reaches the proof check, and is refused there.
+    let (status, _, body) = post(&w.state, &broken(&rid).await, None).await;
+    assert_eq!((status, code(&body)), (403, "notAuthorized"), "{body}");
+
+    w.state.oob.spend_global_budget_for_tests(true);
+    let (status, _, body) = post(&w.state, &broken(&rid).await, None).await;
+    assert_eq!((status, code(&body)), (429, "rateLimited"), "{body}");
+}
+
+/// L2: a `redeem` poll refused for want of a poll slot claims nothing, so it
+/// spends none of its request's ids.
+#[tokio::test]
+async fn a_refused_poll_spends_none_of_its_requests_ids() {
+    use super::http::MAX_IDS_PER_REQUEST;
+    let w = world(true).await;
+    let rid = w.request().await;
+    let polls = w.state.oob.polls_for_tests();
+    let held = Arc::clone(&polls)
+        .acquire_many_owned(super::http::MAX_OPEN_POLLS as u32)
+        .await
+        .unwrap();
+    for _ in 0..MAX_IDS_PER_REQUEST + 2 {
+        let (status, _, body) = w.redeem(&rid).await;
+        assert_eq!(status, 429, "{body}");
+        assert!(
+            body.to_string().contains("waiting"),
+            "refused for want of a poll slot, not for spent ids: {body}"
+        );
+    }
+    drop(held);
+    let (status, body) = w.claim(Exchange::Operational, &rid).await;
+    assert_eq!(status, 200, "the request still has its ids: {body}");
+}

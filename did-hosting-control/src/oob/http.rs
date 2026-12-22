@@ -19,10 +19,11 @@
 //!    header naming the portal's scheme, host and port, [`origin_is_portal`]),
 //!    and then a global limit on `request`, so addresses that multiply (many
 //!    hosts, or a too-broad `trusted_proxies`) still meet a ceiling. Every
-//!    other document meets a global ceiling in `exchange`, after one lookup
-//!    of the request it names: [`GLOBAL_LIVE_MAX_PER_MINUTE`] for a request
-//!    this service holds (and at most [`MAX_IDS_PER_REQUEST`] ids per
-//!    request), [`GLOBAL_OTHER_MAX_PER_MINUTE`] for the rest.
+//!    other document meets a global ceiling here too, after one lookup of the
+//!    request it names: [`GLOBAL_LIVE_MAX_PER_MINUTE`] for a request this
+//!    service holds, [`GLOBAL_OTHER_MAX_PER_MINUTE`] for the rest. So every
+//!    proof check is under a global ceiling. The lookup's answer is handed to
+//!    `exchange` (`HttpsFacts::admitted`), never repeated.
 //! 3. The gate's proof check: an Ed25519 `did:key` issuer, a proof by exactly
 //!    that key for one of [`KEY_PURPOSES`], verified locally with no DID
 //!    resolution (`verify_bound_key`). A refusal is rendered by `refuse` in
@@ -34,7 +35,9 @@
 //!    `OobHost::freshness_policy`), and its `id` is new, recorded in the
 //!    family's own accepted-id record, which a stranger's documents never
 //!    share with members'. An `id` is recorded only for a `request`, or for a
-//!    document about a request that exists, and the record holds at most
+//!    document about a request that exists (at most [`MAX_IDS_PER_REQUEST`]
+//!    per request, spent where it is recorded and given back when it is not,
+//!    a refused `redeem` poll included), and the record holds at most
 //!    [`MAX_ACCEPTED_IDS`] rows, refusing (retryably) past that rather than
 //!    growing. Global ceilings hold open requests ([`MAX_OPEN_REQUESTS`]) and
 //!    open `redeem` polls ([`MAX_OPEN_POLLS`]); the crate's own per-address
@@ -443,6 +446,18 @@ impl OobRuntime {
         self
     }
 
+    /// Spend the whole global budget for documents naming a request this
+    /// service holds (`live`), or for the rest.
+    #[cfg(test)]
+    pub(crate) fn spend_global_budget_for_tests(&self, live: bool) {
+        let limiter = if live {
+            &self.global_live_limiter
+        } else {
+            &self.global_other_limiter
+        };
+        while limiter.try_consume(()).is_ok() {}
+    }
+
     /// Answer [`Self::serves_attested_steps`] with `serves` from now on.
     #[cfg(test)]
     pub(crate) fn pin_level_for_tests(&self, serves: bool) {
@@ -781,6 +796,48 @@ pub(crate) async fn admit(
             ));
         }
     }
+    // Every other document meets a global ceiling here too, before the proof
+    // check, after one lookup of the request it names — which also decides,
+    // in `exchange`, whether its `id` is recorded. A document about a request
+    // this service holds spends the live budget; anything else the budget for
+    // documents naming no request. A store that cannot be read refuses (fails
+    // closed).
+    let named = if is_request {
+        None
+    } else {
+        let Some(records) = state.oob.records() else {
+            return Err(SealedReply::Unavailable(NOT_CONFIGURED));
+        };
+        let named = match records.names_a_request(doc).await {
+            Ok(named) => named,
+            Err(()) => {
+                return Err(sealed(vti_trust_task_server::reject::reject_with(
+                    doc,
+                    vti_trust_task_server::AcceptedIdsError::Unavailable.reject_reason(),
+                )));
+            }
+        };
+        let limiter = if named.is_some() {
+            &state.oob.global_live_limiter
+        } else {
+            &state.oob.global_other_limiter
+        };
+        if limiter.try_consume(()).is_err() {
+            return Err(refusal(
+                doc,
+                "rateLimited",
+                "the service is busy; try again shortly",
+                429,
+            ));
+        }
+        named
+    };
+    // Handed to `exchange`, which must not look it up again.
+    if https.admitted.set(named).is_err() {
+        return Err(SealedReply::Unavailable(
+            "this sign-in task was admitted twice",
+        ));
+    }
     tracing::debug!(target: "auth_oob", %ip, %type_uri, "auth/oob document admitted to its control_tasks row");
     Ok(())
 }
@@ -852,50 +909,25 @@ pub(crate) async fn exchange(
         }
     }
     // Record the `id` of a `request`, or of a document about a request that
-    // exists. A document about no request is refused by `dispatch` and
-    // changes nothing, so its `id` costs the record nothing.
-    // One lookup, which both picks the global budget and decides whether the
-    // `id` is recorded: a document about a request this service holds spends
-    // the live budget and one of that request's ids; anything else the
-    // budget for documents naming no request, and is not recorded. A store
-    // that cannot be read refuses (fails closed).
-    let live_request = if is_request {
-        None
-    } else {
-        let named = match records.names_a_request(&doc).await {
-            Ok(named) => named,
-            Err(()) => {
-                return sealed(vti_trust_task_server::reject::reject_with(
-                    &doc,
-                    vti_trust_task_server::AcceptedIdsError::Unavailable.reject_reason(),
-                ));
-            }
-        };
-        let limiter = if named.is_some() {
-            &state.oob.global_live_limiter
-        } else {
-            &state.oob.global_other_limiter
-        };
-        if limiter.try_consume(()).is_err() {
-            return refusal(
-                &doc,
-                "rateLimited",
-                "the service is busy; try again shortly",
-                429,
-            );
-        }
-        if let Some(request_id) = &named
-            && !records.spend_request_id(request_id)
-        {
-            return refusal(
-                &doc,
-                "rateLimited",
-                "too many documents for this sign-in request",
-                429,
-            );
-        }
-        named
+    // exists — as `admit` found it, before the proof check (the one lookup,
+    // never repeated here). A document about no request is refused by
+    // `dispatch` and changes nothing, so its `id` costs the record nothing.
+    // Admission always runs first; if it somehow did not, refuse.
+    let Some(live_request) = https.admitted.get().cloned() else {
+        return SealedReply::Unavailable("this sign-in task was not admitted");
     };
+    // Spent where the `id` is recorded: one of that request's
+    // [`MAX_IDS_PER_REQUEST`] ids, given back if the `id` is then not kept.
+    if let Some(request_id) = &live_request
+        && !records.spend_request_id(request_id)
+    {
+        return refusal(
+            &doc,
+            "rateLimited",
+            "too many documents for this sign-in request",
+            429,
+        );
+    }
     let refund = |records: &OobRecords| {
         if let Some(request_id) = &live_request {
             records.refund_request_id(request_id);
@@ -951,6 +983,9 @@ pub(crate) async fn exchange(
                 if let Some(claim) = claim {
                     claim.completed(None).await;
                 }
+                // Refused before it claimed anything: the poll costs the
+                // request none of its ids (L2).
+                refund(records);
                 return refusal(
                     &doc,
                     "rateLimited",

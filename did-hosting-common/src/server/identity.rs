@@ -292,6 +292,11 @@ pub struct ServiceIdentity {
     /// answers this instead of a secret. Set and cleared by
     /// [`reload_service_identity`].
     signing_suspended: std::sync::Mutex<Option<Suspension>>,
+
+    /// Bumped on every change of suspension state, either way: what tells a
+    /// caller its messaging listener — whose profile copied the secrets when
+    /// it was built — must be rebuilt ([`Self::listener_rebuild_needed`]).
+    signing_state: std::sync::atomic::AtomicU64,
 }
 
 /// Why, and on which document, signing was suspended.
@@ -303,6 +308,33 @@ struct Suspension {
 }
 
 impl ServiceIdentity {
+    /// A mark of the suspension state, to compare after a reload
+    /// ([`Self::listener_rebuild_needed`]).
+    pub fn signing_state_mark(&self) -> u64 {
+        self.signing_state.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a caller that took `mark` before a reload must rebuild its
+    /// messaging listener now: signing was suspended or resumed since, and
+    /// `outcome` (`None` for an error) is not one the caller already rebuilds
+    /// for. A listener's profile copied the secrets when it was built, so
+    /// without this a suspended key would go on signing TSP envelopes, and a
+    /// resumed one stay unable to.
+    pub fn listener_rebuild_needed(&self, mark: u64, outcome: Option<&ReloadOutcome>) -> bool {
+        if self.signing_state_mark() == mark {
+            return false;
+        }
+        !matches!(
+            outcome,
+            Some(
+                ReloadOutcome::MetadataUpdated { .. }
+                    | ReloadOutcome::Established { .. }
+                    | ReloadOutcome::Rotated { .. }
+                    | ReloadOutcome::RotatedWithoutOverlap { .. }
+            )
+        )
+    }
+
     /// Why signing is suspended, if it is.
     pub fn signing_suspension(&self) -> Option<String> {
         self.signing_suspended
@@ -338,6 +370,10 @@ impl ServiceIdentity {
                 Some(prev) => prev.version.max(version),
                 None => version,
             };
+            if held.is_none() {
+                self.signing_state
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             *held = Some(Suspension { reason, version });
         }
         let kid = self.current().signing_kid;
@@ -374,6 +410,8 @@ impl ServiceIdentity {
                 return false;
             }
             *held = None;
+            self.signing_state
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         let kid = self.current().signing_kid;
         if let Some(secret) = self.secret(&kid) {
@@ -483,6 +521,7 @@ impl ServiceIdentity {
             }),
             rotation: tokio::sync::Mutex::new(()),
             signing_suspended: std::sync::Mutex::new(None),
+            signing_state: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -550,6 +589,7 @@ impl ServiceIdentity {
             }),
             rotation: tokio::sync::Mutex::new(()),
             signing_suspended: std::sync::Mutex::new(None),
+            signing_state: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -575,6 +615,7 @@ impl ServiceIdentity {
             }),
             rotation: tokio::sync::Mutex::new(()),
             signing_suspended: std::sync::Mutex::new(None),
+            signing_state: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -954,6 +995,24 @@ pub async fn own_document_versioned(
     }
     let doc = did_resolver.resolve(did).await.ok()?.doc;
     serde_json::to_value(&doc).ok().map(|d| (d, None))
+}
+
+/// Whether this store holds a log for `did` at all, readable or not.
+async fn hosts_own_log(store: &Store, did: &str) -> bool {
+    let (Some(mnemonic), Ok(dids_ks)) = (
+        mnemonic_from_did(did),
+        store.keyspace(super::store::KS_DIDS),
+    ) else {
+        return false;
+    };
+    // A store error reads as hosted: it must not hand the decision to the
+    // network.
+    !matches!(
+        dids_ks
+            .get_raw(crate::did_ops::content_log_key(&mnemonic))
+            .await,
+        Ok(None)
+    )
 }
 
 /// Turn one specific, unfixable-in-place misconfiguration into an actionable
@@ -1423,6 +1482,7 @@ pub async fn load_identity(
         }),
         rotation: tokio::sync::Mutex::new(()),
         signing_suspended: std::sync::Mutex::new(None),
+        signing_state: std::sync::atomic::AtomicU64::new(0),
     }))
 }
 
@@ -1456,7 +1516,13 @@ async fn resolve_current_generation(
                 "DID document not resolvable — keeping the stored generation's key IDs"
             );
         }
-        return stored.cloned().map(|g| (g, false));
+        // A mark seen for another DID says nothing about this one.
+        return stored.cloned().map(|mut g| {
+            if g.did != did {
+                g.doc_version = None;
+            }
+            (g, false)
+        });
     };
     // Carry the existing id forward. Boot reconciles the *current* generation in
     // place; assigning a fresh id and retiring the old one is a rotation, and
@@ -1476,7 +1542,7 @@ async fn resolve_current_generation(
             ka_public_multibase: doc.ka_public_multibase,
             signing_public_multibase: doc.signing_public_multibase.clone(),
             key_roles: doc.separates_keys_by_role,
-            doc_version: stored.and_then(|g| g.doc_version).max(doc.version),
+            doc_version: carried_doc_version(did, stored, doc.version),
             mediator_did: mediator_did.map(str::to_string),
             protocols,
             created_at,
@@ -1485,6 +1551,38 @@ async fn resolve_current_generation(
         },
         true,
     ))
+}
+
+/// The did:webvh version high-water mark a new generation carries: the
+/// greater of the mark `previous` holds and `version` (the local log's, when
+/// the document came from it) — but only `previous`'s mark when it was seen for
+/// this same `did`, so a DID change starts the mark again.
+///
+/// A local log older than the mark (restored from a backup, or a data
+/// directory replaced) is what this service now serves: inheriting the mark
+/// would have every reload ignore it as stale forever, so it is warned about
+/// and the log's version becomes the mark.
+pub(crate) fn carried_doc_version(
+    did: &str,
+    previous: Option<&IdentityGeneration>,
+    version: Option<u64>,
+) -> Option<u64> {
+    let mark = previous
+        .filter(|g| g.did == did)
+        .and_then(|g| g.doc_version);
+    match (version, mark) {
+        (Some(v), Some(m)) if v < m => {
+            warn!(
+                did = did,
+                local_version = v,
+                recorded_version = m,
+                "the local DID log is older than a version this service has already seen \
+                 (restored from a backup?) — taking the local log's version as the mark"
+            );
+            Some(v)
+        }
+        _ => mark.max(version),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1596,6 +1694,20 @@ pub async fn reload_service_identity(
     else {
         return Ok(ReloadOutcome::Unresolvable);
     };
+
+    // This service hosts its own log but could not read a version from it:
+    // what the network serves (an edge, a cache, an older copy) decides
+    // nothing here, neither suspending signing nor resuming it. A service that
+    // does not host its own DID has only the network to go on; there an
+    // unversioned document may suspend (the fail-safe direction) but never
+    // resumes (`resume_signing` needs a version).
+    if version.is_none() && hosts_own_log(store, &identity.did).await {
+        warn!(
+            did = %identity.did,
+            "the local DID log could not be read; a resolved document is not used in its place"
+        );
+        return Ok(ReloadOutcome::Unresolvable);
+    }
 
     let doc = match screen_document(identity, &document, version).await {
         Ok(doc) => doc,
@@ -1759,7 +1871,7 @@ async fn reload_against(
         ka_public_multibase: doc.ka_public_multibase.clone(),
         signing_public_multibase: doc.signing_public_multibase.clone(),
         key_roles: doc.separates_keys_by_role,
-        doc_version: current.doc_version.max(doc.version),
+        doc_version: carried_doc_version(&identity.did, Some(&current), doc.version),
         mediator_did: mediator_did.map(str::to_string),
         protocols,
         created_at: now,

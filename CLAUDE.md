@@ -315,15 +315,24 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   unreadable key form refuses, never passes. A reload reads the local log
   first (`own_document_versioned`), ignores a document older than the
   generation's `doc_version`, and resumes only on a document at least as new
-  as the one that suspended (never an unversioned network one). Wallet
-  sign-in records at most `MAX_IDS_PER_REQUEST` ids per request. The service never signs its own DID log at level 2 or
+  as the one that suspended (never an unversioned network one; and when
+  this store hosts the own log at all, an unversioned document decides
+  nothing — `hosts_own_log`). The version mark carries over only for the
+  same DID, and a local log older than it becomes the mark
+  (`carried_doc_version`). Any change of suspension state rebuilds the
+  messaging listener, whatever the outcome
+  (`ServiceIdentity::listener_rebuild_needed`): its profile copied the
+  secrets. Wallet sign-in records at most `MAX_IDS_PER_REQUEST` ids per
+  request, spent where the id is recorded and refunded when it is not. The service never signs its own DID log at level 2 or
   3 (`own_did_entry::OwnEntryRefusal::KeyRoles`, `identity_rotate`): the VTA
   holds that log's update key.
 - **Wallet sign-in's bounds — do not loosen.** `auth/oob/*` documents are
   accepted for five minutes (`OobHost::freshness_policy`; `expiresAt` only
   shortens). An `id` is recorded only for a `request` or a document about a
   request that exists, under a fail-closed row cap (`MAX_ACCEPTED_IDS`).
-  Global ceilings on non-`request` documents, open requests and open polls;
+  Global ceilings on non-`request` documents (charged in `admit`, before the
+  proof check, after the one `names_a_request` lookup, whose answer reaches
+  `exchange` through `HttpsFacts::admitted`), open requests and open polls;
   the crate's per-address caps get `client_ips.key_of`, never the raw IP. The
   records are opened eagerly at startup under a per-data-directory lock
   (one control-plane process per data directory) and swept by the

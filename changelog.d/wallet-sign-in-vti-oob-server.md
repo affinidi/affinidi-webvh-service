@@ -52,7 +52,9 @@ does a sign-in record that cannot be read), and non-`request` documents, open
 requests (10,000) and open `redeem` polls (1,000) each have a global ceiling;
 documents about a live request have their own budget (12,000 a minute),
 apart from the 6,000 a minute for the rest, so junk cannot crowd out a real
-sign-in. One request has at most 24 ids recorded (its steps and polls);
+sign-in. Every global budget is charged before the document's proof is
+checked, so no proof check escapes a ceiling. One request has at most 24 ids
+recorded (its steps and polls; a poll refused for want of a slot spends none);
 past that its documents are refused unrecorded, so no request — anyone can
 open one — fills the record, and the budgets over the longest retention stay
 under half the cap. Per-address caps count an IPv6 client's
@@ -81,6 +83,12 @@ own hosted log first, ignores a document older than the newest version seen
 (recorded with the identity generation), and resumes signing only on a
 document at least as new as the one that suspended it — never on one
 resolved over the network, whose log cannot be seen; a restart re-checks.
+Where the service hosts its own log, a network-resolved document neither
+suspends nor resumes. The newest version seen is kept per DID (a DID change
+starts again), and a local log older than it (a restore) becomes the newest
+at boot, with a warning, rather than every later reload being ignored. Each
+suspend and resume rebuilds the messaging listener, so TSP and DIDComm stop
+signing with a suspended key and sign again once it resumes.
 `import-secrets` reads the service's own hosted log before resolving over the
 network, and `identity-rotate-keys` and `identity-scid-alias` hold the signing
 key to the document as boot does. A retired

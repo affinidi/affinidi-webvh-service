@@ -105,6 +105,7 @@ async fn identity_with(
         }),
         rotation: tokio::sync::Mutex::new(()),
         signing_suspended: std::sync::Mutex::new(None),
+        signing_state: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -1370,6 +1371,44 @@ async fn a_stale_or_unversioned_document_never_resumes_signing() {
     assert!(identity.resume_signing(Some(5)).await, "as new");
 }
 
+/// L-a: a listener's profile copied the secrets when it was built, so every
+/// change of suspension state — either way, whatever the reload's outcome —
+/// asks the caller to rebuild it; an outcome the caller already rebuilds for
+/// does not ask twice, and no change asks nothing.
+#[tokio::test]
+async fn every_suspend_or_resume_asks_for_a_listener_rebuild() {
+    let (current, signing, ka) = keyed_generation(0, "cur");
+    let identity = identity_with(vec![current], vec![signing, ka]).await;
+    let refused = ReloadOutcome::Refused { reason: "x".into() };
+
+    let mark = identity.signing_state_mark();
+    assert!(!identity.listener_rebuild_needed(mark, Some(&ReloadOutcome::Unchanged)));
+
+    identity.suspend_signing("test".into(), Some(2)).await;
+    assert!(
+        identity.listener_rebuild_needed(mark, Some(&refused)),
+        "on suspend"
+    );
+    assert!(identity.listener_rebuild_needed(mark, None), "on an error");
+    let mark = identity.signing_state_mark();
+    identity.suspend_signing("again".into(), Some(3)).await;
+    assert!(
+        !identity.listener_rebuild_needed(mark, Some(&refused)),
+        "still suspended is no change"
+    );
+
+    assert!(identity.resume_signing(Some(3)).await);
+    assert!(
+        identity.listener_rebuild_needed(mark, Some(&ReloadOutcome::Unchanged)),
+        "on resume"
+    );
+    assert!(
+        !identity
+            .listener_rebuild_needed(mark, Some(&ReloadOutcome::Established { generation: 0 })),
+        "the caller rebuilds for this outcome anyway"
+    );
+}
+
 /// L-b: a document read positively but naming no key this service may sign
 /// with (key roles, no operational key) suspends signing — not
 /// "unresolvable". And a guessed `#key-0` that is only a verification method,
@@ -1416,4 +1455,50 @@ fn a_newly_known_signing_key_reads_as_a_difference() {
     b.signing_public_multibase = Some("z6MkKnown".into());
     assert!(a.differs_from(&b));
     assert!(!b.differs_from(&a), "forgetting is not a change");
+}
+
+/// L1: the version mark carries over only for the same DID — a DID change
+/// starts it again — and a local log older than the mark (a restore) becomes
+/// the mark, with a warning, instead of having every later reload ignored.
+#[test]
+fn the_version_mark_is_kept_per_did_and_a_restored_log_resets_it() {
+    let mut previous = generation(0, &format!("{DID}#key-1"));
+    previous.doc_version = Some(7);
+
+    assert_eq!(carried_doc_version(DID, Some(&previous), Some(9)), Some(9));
+    assert_eq!(carried_doc_version(DID, Some(&previous), None), Some(7));
+    assert_eq!(carried_doc_version(DID, None, Some(3)), Some(3));
+    assert_eq!(
+        carried_doc_version(DID, Some(&previous), Some(4)),
+        Some(4),
+        "an older local log is what is served now"
+    );
+
+    let other = "did:webvh:example:beta";
+    assert_eq!(
+        carried_doc_version(other, Some(&previous), Some(2)),
+        Some(2),
+        "another DID's mark is not inherited"
+    );
+    assert_eq!(carried_doc_version(other, Some(&previous), None), None);
+}
+
+/// L3: whether this store hosts the service's own log — readable or not —
+/// is what keeps a network-resolved document from suspending or resuming.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_hosted_log_however_unreadable_keeps_the_network_out_of_signing() {
+    let store = fjall_store().await;
+    assert!(!hosts_own_log(&store, DID).await);
+    assert!(!hosts_own_log(&store, "did:key:z6Mk").await, "not hostable");
+
+    let mnemonic = mnemonic_from_did(DID).unwrap();
+    let ks = store.keyspace(super::super::store::KS_DIDS).unwrap();
+    ks.insert_raw(
+        crate::did_ops::content_log_key(&mnemonic),
+        b"not a log".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(hosts_own_log(&store, DID).await);
 }

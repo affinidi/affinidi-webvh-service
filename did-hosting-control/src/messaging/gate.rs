@@ -17,6 +17,10 @@ pub(crate) struct HttpsFacts<'a> {
     pub ip: Option<std::net::IpAddr>,
     pub headers: &'a axum::http::HeaderMap,
     pub body_len: usize,
+    /// What a bound-key row's admission found, for its handler to use rather
+    /// than look up again: wallet sign-in's request the document names
+    /// (`oob::http::admit`). Unset until admission runs.
+    pub admitted: std::sync::OnceLock<Option<String>>,
 }
 
 /// Route one Trust Task document, for **every** transport.

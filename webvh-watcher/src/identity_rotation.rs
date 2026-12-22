@@ -48,6 +48,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
 
     let secret_store = create_secret_store(&state.config)?;
 
+    let mark = identity.signing_state_mark();
     let outcome = identity::reload_service_identity(
         identity,
         &state.store,
@@ -60,7 +61,14 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
         },
         state.config.identity.rotation_grace_secs(),
     )
-    .await?;
+    .await;
+    // Signing suspended or resumed: the listener's profile copied the secrets
+    // when it was built, so rebuild it either way, whatever the outcome.
+    if identity.listener_rebuild_needed(mark, outcome.as_ref().ok()) {
+        info!("signing suspended or resumed — rebuilding listener");
+        rebuild_listener(state).await?;
+    }
+    let outcome = outcome?;
 
     match outcome {
         ReloadOutcome::Unchanged => debug!("watcher identity unchanged"),
