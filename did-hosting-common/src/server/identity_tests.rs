@@ -1519,7 +1519,15 @@ async fn own_log_versions_signed() -> (String, String, String, Secret) {
     use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
     let secret = Secret::generate_ed25519(None, None);
     let pk = secret.get_public_keymultibase().unwrap();
-    let doc = build_did_document("example.com", "svc", &pk, &DidDocumentOptions::default());
+    let ka = Secret::generate_x25519(None, None)
+        .unwrap()
+        .get_public_keymultibase()
+        .unwrap();
+    let options = DidDocumentOptions {
+        key_agreement_multibase: Some(&ka),
+        ..DidDocumentOptions::default()
+    };
+    let doc = build_did_document("example.com", "svc", &pk, &options);
     let (_scid, v1) = create_log_entry(&doc, &secret).await.unwrap();
     let head = crate::server::own_did_entry::own_log_head(&v1, &secret).unwrap();
     let did = head.document["id"].as_str().unwrap().to_string();
@@ -1738,4 +1746,88 @@ async fn an_accepted_older_log_is_reported_by_the_next_boot() {
         .clone()
         .expect("kept as a record");
     assert!(after.reported, "reported once");
+}
+
+/// Round 8: `identity-rotate-keys` reads the generations strictly, before
+/// anything is written. An undecodable record refuses the rotation and
+/// leaves the record, the secret store and the DID log as they were; a
+/// readable one rotates and records the appended version as the mark.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn rotate_keys_refuses_unreadable_generations_before_writing_anything() {
+    use crate::server::identity_rotate::{RotateKeys, rotate_keys};
+    let (did, v1, _v2, signing) = own_log_versions_signed().await;
+    let store = fjall_store().await;
+    let log_key = crate::did_ops::content_log_key(&mnemonic_from_did(&did).unwrap());
+    let dids_ks = store.keyspace(super::super::store::KS_DIDS).unwrap();
+    dids_ks
+        .insert_raw(log_key.clone(), v1.clone().into_bytes())
+        .await
+        .unwrap();
+    let identity_ks = store.keyspace(KS_IDENTITY).unwrap();
+    identity_ks
+        .insert_raw(gen_key(0), b"{not a generation".to_vec())
+        .await
+        .unwrap();
+    identity_ks
+        .insert(KEY_CURRENT.as_bytes().to_vec(), &0u64)
+        .await
+        .unwrap();
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let secret_store = MockSecretStore::new(server_secrets(&signing, &ka, Vec::new()));
+    let before = secret_store.snapshot();
+
+    let err = rotate_keys(
+        &store,
+        &secret_store,
+        &did,
+        RotateKeys::KeyAgreement,
+        None,
+        None,
+        3600,
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert!(err.to_string().contains("cannot be read"), "{err}");
+    assert_eq!(
+        identity_ks.get_raw(gen_key(0)).await.unwrap().as_deref(),
+        Some(&b"{not a generation"[..]),
+        "the record is untouched"
+    );
+    let after = secret_store.snapshot();
+    assert_eq!(
+        after.key_agreement_key, before.key_agreement_key,
+        "no orphaned secret"
+    );
+    assert!(after.retired.is_empty());
+    assert_eq!(
+        dids_ks.get_raw(log_key.clone()).await.unwrap(),
+        Some(v1.clone().into_bytes()),
+        "the log is untouched"
+    );
+
+    // A readable generation: the rotation goes through, and the version it
+    // appends becomes the mark.
+    let mut stored = generation(0, &format!("{did}#key-1"));
+    stored.did = did.clone();
+    stored.signing_kid = format!("{did}#key-0");
+    stored.doc_version = Some(1);
+    save_current_generation(&store, &identity_ks, &stored)
+        .await
+        .unwrap();
+    let report = rotate_keys(
+        &store,
+        &secret_store,
+        &did,
+        RotateKeys::KeyAgreement,
+        None,
+        None,
+        3600,
+    )
+    .await
+    .expect("rotated");
+    let current = load_generations(&identity_ks, now_epoch()).await.unwrap();
+    assert_eq!(current[0].id, report.new_generation);
+    assert_eq!(current[0].doc_version, Some(2));
 }

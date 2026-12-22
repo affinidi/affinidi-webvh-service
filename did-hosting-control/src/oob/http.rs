@@ -387,6 +387,10 @@ pub struct OobRuntime {
     /// reading the service's DID document.
     #[cfg(test)]
     pinned_level: Mutex<Option<bool>>,
+    /// Test-only: the global budget (live, other) reads as spent, held
+    /// regardless of the limiters' refill.
+    #[cfg(test)]
+    spent_for_tests: [std::sync::atomic::AtomicBool; 2],
 }
 
 /// One reading of the service's own key assurance level.
@@ -435,6 +439,8 @@ impl OobRuntime {
             level: Mutex::new(None),
             #[cfg(test)]
             pinned_level: Mutex::new(None),
+            #[cfg(test)]
+            spent_for_tests: Default::default(),
         }
     }
 
@@ -449,14 +455,27 @@ impl OobRuntime {
 
     /// Spend the whole global budget for documents naming a request this
     /// service holds (`live`), or for the rest.
+    ///
+    /// Held as spent, not drained: a drained bucket refills (12,000 a minute
+    /// is one token every 5 ms), which made a test of it flaky.
     #[cfg(test)]
     pub(crate) fn spend_global_budget_for_tests(&self, live: bool) {
+        self.spent_for_tests[usize::from(live)].store(true, Ordering::Relaxed);
+    }
+
+    /// Charge one document to the global budget for documents naming a live
+    /// request (`live`) or the rest; `false` when it is spent.
+    fn charge_global(&self, live: bool) -> bool {
+        #[cfg(test)]
+        if self.spent_for_tests[usize::from(live)].load(Ordering::Relaxed) {
+            return false;
+        }
         let limiter = if live {
             &self.global_live_limiter
         } else {
             &self.global_other_limiter
         };
-        while limiter.try_consume(()).is_ok() {}
+        limiter.try_consume(()).is_ok()
     }
 
     /// Answer [`Self::serves_attested_steps`] with `serves` from now on.
@@ -818,12 +837,7 @@ pub(crate) async fn admit(
                 )));
             }
         };
-        let limiter = if named.is_some() {
-            &state.oob.global_live_limiter
-        } else {
-            &state.oob.global_other_limiter
-        };
-        if limiter.try_consume(()).is_err() {
+        if !state.oob.charge_global(named.is_some()) {
             return Err(refusal(
                 doc,
                 "rateLimited",

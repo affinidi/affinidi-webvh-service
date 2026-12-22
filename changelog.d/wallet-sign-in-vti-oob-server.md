@@ -92,7 +92,10 @@ an older backup), since it may list a key since retired; the new offline
 `identity-accept-older-log` command accepts such a log deliberately, logged
 as a security alert and recorded on the identity generation, which the next
 boot reports once as a security alert. Identity generations that cannot be
-read now refuse startup rather than being skipped and overwritten. Generations
+read now refuse startup rather than being skipped and overwritten, and
+refuse `identity-rotate-keys` before it writes anything (no orphaned secret);
+a rotation also refuses a local log older than the version recorded, and
+records the version it appends. Generations
 recorded before this release carry no version mark, so the first boot after
 upgrading cannot detect an older log; the mark is recorded from then on. Each suspend and resume rebuilds the messaging
 listener, so TSP and DIDComm stop signing with a suspended key and sign

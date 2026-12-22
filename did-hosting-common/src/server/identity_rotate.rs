@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use crate::did_ops::content_log_key;
 use crate::server::auth::session::now_epoch;
 use crate::server::error::AppError;
-use crate::server::identity::{IdentityGeneration, load_generations, mnemonic_from_did};
+use crate::server::identity::{IdentityGeneration, load_generations_strict, mnemonic_from_did};
 use crate::server::secret_store::{RetiredKeys, SecretStore};
 use crate::server::store::{KS_DIDS, KS_IDENTITY, Store};
 
@@ -281,6 +281,41 @@ pub async fn rotate_keys(
         .ok_or_else(|| AppError::Config("the DID log is empty".into()))?;
     let current_doc = last.log_entry.get_state().clone();
     let params = last.validated_parameters.clone();
+    let log_version = crate::server::identity::version_number(last.log_entry.get_version_id());
+
+    // --- the generation records, read strictly, before anything is written
+    //
+    // A record that cannot be decoded is an error, never skipped: persisting
+    // from a partial reading would overwrite it and carry a lower version
+    // mark. Read before the secret store is touched, so a refused rotation
+    // leaves no orphaned secret.
+    let now = now_epoch();
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let live = load_generations_strict(&identity_ks, now)
+        .await
+        .map_err(|e| {
+            AppError::Config(format!(
+                "the identity generations cannot be read ({e}); refusing to rotate. See \
+                 docs/identity-rotation-runbook.md"
+            ))
+        })?;
+    let current = live.first().cloned().ok_or_else(|| {
+        AppError::Config(
+            "no identity generation recorded — start the service once so it can resolve its own \
+             DID, then rotate"
+                .into(),
+        )
+    })?;
+    // The log this rotation extends must not be older than a version already
+    // seen: boot would refuse it (it may list a key since retired).
+    if let (Some(v), Some(m)) = (log_version, current.doc_version)
+        && v < m
+    {
+        return Err(AppError::Config(format!(
+            "the local DID log is at version {v}, older than version {m} already seen; refusing \
+             to rotate on it. See `identity-accept-older-log`"
+        )));
+    }
 
     // A key-role identity (key assurance level 2 or 3) is not rotated here:
     // its log is signed by an update key the VTA holds, and its keys are
@@ -447,7 +482,6 @@ pub async fn rotate_keys(
     //
     // 3. The DID log last. Once this lands the document advertises the new key,
     //    and by then everything needed to honour both is already durable.
-    let now = now_epoch();
     let expires_at = now.saturating_add(grace_secs);
 
     if grace_secs > 0 {
@@ -481,17 +515,7 @@ pub async fn rotate_keys(
     }
     secret_store.set(&secrets).await?;
 
-    // 2. Generation records.
-    let identity_ks = store.keyspace(KS_IDENTITY)?;
-    let live = load_generations(&identity_ks, now).await?;
-    let current = live.first().cloned().ok_or_else(|| {
-        AppError::Config(
-            "no identity generation recorded — start the service once so it can resolve its own \
-             DID, then rotate"
-                .into(),
-        )
-    })?;
-
+    // 2. Generation records (read above).
     let mut retiring = current.clone();
     retiring.retired_at = Some(now);
     retiring.expires_at = Some(expires_at);
@@ -510,7 +534,8 @@ pub async fn rotate_keys(
         // The key that signs from now on: the minted one, or the one kept.
         signing_public_multibase: Some(new_signing_public),
         key_roles: false,
-        doc_version: current.doc_version,
+        // The entry this rotation appends is the newest version seen.
+        doc_version: current.doc_version.max(u64::try_from(version_count).ok()),
         older_log_accepted: current.older_log_accepted.clone(),
         mediator_did: current.mediator_did.clone(),
         protocols: current.protocols,
