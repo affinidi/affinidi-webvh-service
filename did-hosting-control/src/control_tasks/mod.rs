@@ -110,6 +110,9 @@ macro_rules! control_tasks {
         }
     ) => {
         /// Every Trust Task [`route`] serves, with the proof it requires.
+        // The attested sign-in exchange's versions are superseded; they stay
+        // served at key assurance level 1, as `vti_oob_server` serves them.
+        #[allow(deprecated)]
         pub(crate) const TASKS: &[(&str, ProofRule)] = &[
             $( (<$($seg)::+::Payload as trust_tasks_rs::Payload>::TYPE_URI, ProofRule::$rule), )*
             $( (<$($bseg)::+::Payload as trust_tasks_rs::Payload>::TYPE_URI, ProofRule::BoundKey($purposes)), )*
@@ -122,7 +125,7 @@ macro_rules! control_tasks {
         /// proof; `https` is then always present.
         // One argument per thing a row may be handed; a struct would only
         // rename them.
-        #[allow(clippy::too_many_arguments)]
+        #[allow(clippy::too_many_arguments, deprecated)]
         pub(crate) async fn route<V>(
             state: &AppState,
             bearer: Option<&AuthClaims>,
@@ -308,21 +311,28 @@ control_tasks! {
     tt_pk_revoke::start::v0_2 => Authentication, passkey::revoke_start;
     tt_pk_revoke::finish::v0_2 => Authentication, passkey::revoke_finish;
 
-    // Wallet sign-in with a trigger link: the browser's starter key `K_b`
-    // opens and redeems a request, the wallet's lock key `K_a` claims it and
-    // carries the member's `identify` and `grant` (verified inside the row,
-    // after the ACL check on their issuer, with `TransportBoundVerifier`).
-    // `identify` and `grant` are not rows: they are only ever carried, and
-    // one sent by itself is refused as an unsupported type. Only the latest
-    // version of each is served; any other is refused `unsupportedType`
-    // (`messaging::proof_rule`), which is what a wallet falls back on.
+    // Wallet sign-in with a trigger link, through `vti_oob_server`: the
+    // browser's starter key `K_b` opens and redeems a request, the wallet's
+    // lock key `K_a` claims it and carries the member's `identify` and `grant`
+    // (verified by `vti_oob_server` after the ACL check on their issuer, with
+    // `TransportBoundVerifier`). `identify` and `grant` are not rows: they are
+    // only ever carried, and one sent by itself is refused as an unsupported
+    // type. A row per version `vti_oob_server::URIS` serves: the attested
+    // exchange (`claim/0.2`, `prove/0.3`, `respond/0.3`, answered only at key
+    // assurance level 1, VTI-KEY-087) and the operational one (`claim/0.4`,
+    // `prove/0.6`, `respond/0.4`). Any other version is refused
+    // `unsupportedType` (`messaging::proof_rule`), which is what a wallet falls
+    // back on.
     @bound_key(crate::oob::http) {
-        tt_oob::request::v0_2 => crate::oob::service::KEY_PURPOSES, crate::oob::http::exchange;
-        tt_oob::claim::v0_2 => crate::oob::service::KEY_PURPOSES, crate::oob::http::exchange;
-        tt_oob::prove::v0_3 => crate::oob::service::KEY_PURPOSES, crate::oob::http::exchange;
-        tt_oob::respond::v0_3 => crate::oob::service::KEY_PURPOSES, crate::oob::http::exchange;
-        tt_oob::redeem::v0_2 => crate::oob::service::KEY_PURPOSES, crate::oob::http::exchange;
-        tt_oob::cancel::v0_1 => crate::oob::service::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::request::v0_2 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::claim::v0_2 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::claim::v0_4 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::prove::v0_3 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::prove::v0_6 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::respond::v0_3 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::respond::v0_4 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::redeem::v0_2 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::cancel::v0_1 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
     }
 }
 
@@ -416,7 +426,7 @@ where
                     <P as trust_tasks_rs::Payload>::TYPE_URI
                         == crate::account_register::REGISTER_TYPE_URI
                 }),
-                proof_vm: doc.proof.as_ref().map(|p| p.verification_method.clone()),
+                proof_vm: doc.proof.as_ref().and_then(trust_tasks_rs::ProofOrSet::as_single).map(|p| p.verification_method.clone()),
                 via: did_hosting_common::server::didcomm_profile::ObservedTransport::from_binding_uri(
                     transport.binding_uri(),
                 ),

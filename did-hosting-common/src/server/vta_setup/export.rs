@@ -324,10 +324,15 @@ pub fn open_sealed_did_secrets(
 
     let mut signing = None;
     let mut ka = None;
-    for entry in did_secrets.secrets {
+    for mut entry in did_secrets.secrets {
+        // `SecretEntry` zeroizes on drop, so the key is taken, not moved out.
         match entry.key_type {
-            KeyType::Ed25519 if signing.is_none() => signing = Some(entry.private_key_multibase),
-            KeyType::X25519 if ka.is_none() => ka = Some(entry.private_key_multibase),
+            KeyType::Ed25519 if signing.is_none() => {
+                signing = Some(std::mem::take(&mut entry.private_key_multibase))
+            }
+            KeyType::X25519 if ka.is_none() => {
+                ka = Some(std::mem::take(&mut entry.private_key_multibase))
+            }
             _ => {}
         }
     }

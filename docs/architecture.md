@@ -114,6 +114,16 @@ signed by its session key; wallet sign-in (`auth/oob/*`) uses keys the
 exchange itself binds. The generated catalogue is
 [trust-tasks.md](trust-tasks.md).
 
+Wallet sign-in is served by `vti-oob-server`, the implementation of the
+exchange the VTI services share; the control plane supplies the ACL as the
+eligibility rule, its identity as the step signer, and the console session
+`redeem` issues. It serves the operational exchange (`claim/0.4`,
+`prove/0.6`, `respond/0.4`, every step signed for `authentication`) and, while
+the service's own DID is at key assurance level 1, the attested one
+(`claim/0.2`, `prove/0.3`, `respond/0.3`). Once the service's DID separates
+its keys by role (level 2 or 3) it signs with its `operational` key and
+answers the attested versions `unsupportedVersion` (VTI-KEY-081, -087).
+
 Signers outside the ACL (anyone can mint a `did:key`) are kept away from
 what ACL members depend on: they never fill the shared replay cache, and
 their proofs are checked under strict resolution and rate bounds.

@@ -310,9 +310,10 @@ async fn settle_peer_error(
 ///   a browser's step, the origin — before any proof work. Then a proof
 ///   by exactly the issuer's own key, for one of the row's purposes,
 ///   verified locally (`verify_bound_key`); no ACL pre-filter (the key is
-///   never in the ACL) and no shared replay cache (the row keeps its own,
-///   which a stranger cannot fill; see `ProofRule::BoundKey`). The row
-///   then checks that the key is the one the exchange recorded.
+///   never in the ACL) and no shared replay cache (the family keeps its own
+///   accepted-id record, so a stranger's documents never fill the one
+///   members' requests are checked against; see `ProofRule::BoundKey`).
+///   The row then checks that the key is the one the exchange recorded.
 ///
 /// A document that carries a proof it was not required to carry is held
 /// to the same rule: a proof that is present is verified, never ignored.
@@ -448,6 +449,7 @@ impl Gate<'_, '_> {
             && doc
                 .proof
                 .as_ref()
+                .and_then(trust_tasks_rs::ProofOrSet::as_single)
                 .is_some_and(|p| !p.verification_method.starts_with("did:key:"))
         {
             warn!(sender, %type_uri, "trust task refused: a session ceremony must be signed by a did:key");
@@ -1069,7 +1071,7 @@ pub(crate) async fn withdraw_removed_member(state: &AppState, subject: &str) {
 /// is then refused as unsupported only once it has been proven.
 ///
 /// The one exception is an `auth/oob/*` version the table does not serve
-/// (only the latest of each task is). That family's callers are fresh
+/// (it serves the versions `vti_oob_server::URIS` lists). That family's callers are fresh
 /// `did:key`s that are never in the ACL, and a wallet negotiates the version
 /// by trying its newest and falling back only on `unsupportedType` (a
 /// `permissionDenied` from the pre-filter would end the sign-in instead). So

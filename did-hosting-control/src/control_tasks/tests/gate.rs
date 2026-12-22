@@ -273,12 +273,12 @@ fn existing_rows_keep_their_proof_rules() {
     assert_eq!(now, BEFORE);
 }
 
-/// The bound-key rows are exactly wallet sign-in's six outer tasks, each at
-/// its latest version only, each accepting the two proof purposes its
-/// clients sign for. `identify` and `grant` are carried, never rows.
+/// The bound-key rows are exactly the outer task versions `vti_oob_server`
+/// serves, each accepting the two proof purposes its clients sign for.
+/// `identify` and `grant` are carried, never rows.
 #[test]
 fn bound_key_rows_are_wallet_sign_in_and_nothing_else() {
-    use crate::oob::types::*;
+    use vti_oob_server::types::*;
     let bound: Vec<_> = TASKS
         .iter()
         .filter_map(|(uri, rule)| match rule {
@@ -289,17 +289,17 @@ fn bound_key_rows_are_wallet_sign_in_and_nothing_else() {
     let purposes: &[&str] = &["authentication", "assertionMethod"];
     assert_eq!(
         bound,
-        [
-            TYPE_REQUEST,
-            TYPE_CLAIM,
-            TYPE_PROVE,
-            TYPE_RESPOND,
-            TYPE_REDEEM,
-            TYPE_CANCEL
-        ]
-        .map(|uri| (uri, purposes))
+        vti_oob_server::URIS
+            .iter()
+            .map(|uri| (*uri, purposes))
+            .collect::<Vec<_>>()
     );
-    for carried in [TYPE_IDENTIFY, TYPE_GRANT] {
+    for carried in [
+        IDENTIFY_TYPE,
+        IDENTIFY_V0_2_TYPE,
+        GRANT_TYPE,
+        GRANT_V0_4_TYPE,
+    ] {
         assert_eq!(
             super::super::proof_rule(carried),
             None,
@@ -323,7 +323,7 @@ fn bound_key_rows_are_wallet_sign_in_and_nothing_else() {
 /// A `redeem` from a starter key `K_b`, for `request_id`.
 pub(super) async fn redeem_doc(starter: &Caller, request_id: &str, purpose: &str) -> Value {
     let doc = request(
-        crate::oob::types::TYPE_REDEEM,
+        vti_oob_server::types::REDEEM_TYPE,
         &starter.did,
         json!({ "requestId": request_id }),
     );
@@ -390,7 +390,7 @@ async fn an_unserved_prove_version_is_unsupported_so_a_wallet_falls_back() {
             signed(doc, &approver.key).await
         }
     };
-    let served = crate::oob::types::TYPE_PROVE;
+    let served = vti_oob_server::types::PROVE_TYPE;
     let reply = https(&state, None, prove(served).await).await;
     assert_ne!(code(&reply), "unsupportedType", "{served}: {reply}");
     // Only the latest version is served: an older one is refused exactly as
@@ -453,7 +453,7 @@ async fn bound_key_rows_need_a_proof_by_the_issuer_key_for_a_listed_purpose() {
     );
     // Unsigned.
     let doc = request(
-        crate::oob::types::TYPE_REDEEM,
+        vti_oob_server::types::REDEEM_TYPE,
         &starter.did,
         json!({ "requestId": NO_SUCH_REQUEST }),
     );
@@ -567,7 +567,7 @@ async fn bound_key_rows_refuse_an_oversized_document_before_its_proof() {
     let (state, _dir) = state().await;
     let starter = stranger(68);
     let mut doc = request(
-        crate::oob::types::TYPE_REDEEM,
+        vti_oob_server::types::REDEEM_TYPE,
         &starter.did,
         json!({ "requestId": NO_SUCH_REQUEST }),
     );

@@ -193,8 +193,8 @@ pub enum ProofRule {
     /// recipient, freshness and `(issuer, id)` replay, are the task's own
     /// checks: the shared replay cache is not used, because keys like these
     /// cost nothing to mint, and a stranger filling a shared cache would lock
-    /// every other task out (it fails closed). The task's own cache records an
-    /// id only once the document concerns a live exchange.
+    /// every other task out (it fails closed). The family keeps an
+    /// accepted-id record of its own, apart from members' requests.
     ///
     /// No bearer session takes part: a bound-key task is served exactly as if
     /// none were sent ([`Self::admits_bearer`]).

@@ -103,7 +103,7 @@ use serde::Serialize;
 use trust_tasks_proof::affinidi::{
     CachedDidResolver, ProofPurpose, ProofPurposeResolver, PurposeBound,
 };
-use trust_tasks_rs::{ProofVerifier, TrustTask, VerificationError};
+use trust_tasks_rs::{ProofOrSet, ProofVerifier, TrustTask, VerificationError};
 
 /// The only `proofPurpose` an operational (sender-bound) proof may carry.
 pub const OPERATIONAL_PROOF_PURPOSE: &str = "authentication";
@@ -732,7 +732,7 @@ impl TransportBoundVerifier {
     where
         P: Serialize + Send + Sync,
     {
-        if let Some(proof) = &doc.proof
+        if let Some(proof) = doc.proof.as_ref().and_then(ProofOrSet::as_single)
             && proof.proof_purpose != OPERATIONAL_PROOF_PURPOSE
         {
             return Err(VerificationError::MalformedProof(format!(
@@ -775,7 +775,7 @@ impl TransportBoundVerifier {
     where
         P: Serialize + Send + Sync,
     {
-        if let Some(proof) = &doc.proof
+        if let Some(proof) = doc.proof.as_ref().and_then(ProofOrSet::as_single)
             && proof.proof_purpose != APPROVAL_PROOF_PURPOSE
         {
             return Err(VerificationError::MalformedProof(format!(
@@ -836,6 +836,7 @@ impl TransportBoundVerifier {
         let vm = doc
             .proof
             .as_ref()
+            .and_then(ProofOrSet::as_single)
             .map(|p| p.verification_method.clone())
             .unwrap_or_default();
         if retryable
@@ -877,6 +878,15 @@ impl TransportBoundVerifier {
         let Some(proof) = &doc.proof else {
             return Err(VerificationError::MalformedProof(
                 "document carries no proof member".to_string(),
+            ));
+        };
+        // One proof, by the issuer. A proof set (framework 0.7) would need a
+        // rule for which member authorises the document; none of this
+        // service's tasks defines one, so a set is refused rather than read
+        // by its first member.
+        let Some(proof) = proof.as_single() else {
+            return Err(VerificationError::MalformedProof(
+                "a proof set is not accepted here; send a single proof".to_string(),
             ));
         };
 
@@ -958,6 +968,7 @@ impl ProofVerifier for TransportBoundVerifier {
         let purpose = doc
             .proof
             .as_ref()
+            .and_then(ProofOrSet::as_single)
             .map(|p| ProofPurpose::parse(&p.proof_purpose))
             .transpose()
             .map_err(map_error)?

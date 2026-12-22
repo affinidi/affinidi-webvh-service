@@ -90,7 +90,14 @@ async fn session_delegate_accepts_its_key_for_its_principal() {
         SignOptions::new().with_proof_purpose(OPERATIONAL_PROOF_PURPOSE),
     )
     .await;
-    let vm = doc.proof.as_ref().unwrap().verification_method.clone();
+    let vm = doc
+        .proof
+        .as_ref()
+        .unwrap()
+        .as_single()
+        .unwrap()
+        .verification_method
+        .clone();
     assert!(vm.starts_with(&signer_did));
     verifier()
         .with_session_delegate("did:web:alice.example", vm)
@@ -108,7 +115,14 @@ async fn session_delegate_rejects_other_principal() {
         .unwrap()
         .insert("issuer".to_string(), json!("did:web:admin.example"));
     let (doc, _) = sign(body).await;
-    let vm = doc.proof.as_ref().unwrap().verification_method.clone();
+    let vm = doc
+        .proof
+        .as_ref()
+        .unwrap()
+        .as_single()
+        .unwrap()
+        .verification_method
+        .clone();
     let err = verifier()
         .with_session_delegate("did:web:alice.example", vm)
         .verify(&doc)
@@ -142,7 +156,14 @@ async fn session_delegate_never_signs_an_approval() {
     let mut body = base_body();
     body["issuer"] = json!("did:web:alice.example");
     let (doc, _) = sign_with(body, approval).await;
-    let vm = doc.proof.as_ref().unwrap().verification_method.clone();
+    let vm = doc
+        .proof
+        .as_ref()
+        .unwrap()
+        .as_single()
+        .unwrap()
+        .verification_method
+        .clone();
     let delegated = verifier().with_session_delegate("did:web:alice.example", vm);
 
     let err = delegated
@@ -587,7 +608,15 @@ async fn without_forced_refresh_does_not_re_resolve() {
 #[tokio::test]
 async fn operational_verification_requires_authentication_purpose() {
     let doc = self_issued_doc().await;
-    assert_eq!(doc.proof.as_ref().unwrap().proof_purpose, "assertionMethod");
+    assert_eq!(
+        doc.proof
+            .as_ref()
+            .unwrap()
+            .as_single()
+            .unwrap()
+            .proof_purpose,
+        "assertionMethod"
+    );
     let err = verifier().verify_operational(&doc).await.unwrap_err();
     assert!(
         matches!(err, VerificationError::MalformedProof(_)),
@@ -684,7 +713,13 @@ async fn approval_verification_requires_assertion_method_purpose() {
         .await
         .unwrap();
     assert_eq!(
-        signed.proof.as_ref().unwrap().proof_purpose,
+        signed
+            .proof
+            .as_ref()
+            .unwrap()
+            .as_single()
+            .unwrap()
+            .proof_purpose,
         "authentication"
     );
     let err = verifier().verify_approval(&signed).await.unwrap_err();

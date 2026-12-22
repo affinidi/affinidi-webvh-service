@@ -102,6 +102,11 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
     )
     .await?;
 
+    // The document may have changed key assurance level (a move to level 2
+    // with this publish): wallet sign-in reads it again before it next
+    // decides whether to serve the attested exchange (VTI-KEY-087).
+    state.oob.forget_level();
+
     match outcome {
         ReloadOutcome::Unchanged => debug!("service identity unchanged"),
         ReloadOutcome::MetadataUpdated { generation } => {

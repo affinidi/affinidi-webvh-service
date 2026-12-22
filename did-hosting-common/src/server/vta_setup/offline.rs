@@ -523,9 +523,11 @@ pub fn open_offline_bootstrap_response(
             );
             let x25519_secret = ed25519_seed_to_x25519_secret(&seed.seed);
             let (xwing_secret, _) = derive_xwing_keypair(&seed.seed);
+            // A seed this old never asked for an ML-KEM-1024 (v3) bundle.
             open_bundle_by_version(
                 &x25519_secret,
                 Some(&xwing_secret),
+                None,
                 bundle,
                 Some(expect_digest),
                 PinnedOnlyPolicy::RequireOobDigest,

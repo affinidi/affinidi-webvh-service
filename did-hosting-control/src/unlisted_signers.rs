@@ -231,6 +231,7 @@ impl UnlistedSigners {
         let resolves = doc
             .proof
             .as_ref()
+            .and_then(trust_tasks_rs::ProofOrSet::as_single)
             .is_some_and(|p| !controller_did(&p.verification_method).starts_with("did:key:"));
         let _permit = if resolves {
             Some(self.admit_resolution().map_err(Ok)?)

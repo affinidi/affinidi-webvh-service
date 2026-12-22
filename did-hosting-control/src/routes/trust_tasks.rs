@@ -347,7 +347,12 @@ pub async fn dispatch_trust_task(
         .and_then(|a| a.session_pubkey_b58btc.as_deref())
         .filter(|_| crate::messaging::session_key_may_sign(&doc.type_uri.to_string()))
         .map(|pk| format!("did:key:{pk}#{pk}"));
-    if let (Some(auth), Some(proof)) = (auth.as_ref(), doc.proof.as_ref()) {
+    if let (Some(auth), Some(proof)) = (
+        auth.as_ref(),
+        doc.proof
+            .as_ref()
+            .and_then(trust_tasks_rs::ProofOrSet::as_single),
+    ) {
         let own_key = did_hosting_common::scid::same_reference(
             did_hosting_common::server::trust_tasks::verifier::controller_did(
                 &proof.verification_method,

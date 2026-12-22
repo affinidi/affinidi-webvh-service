@@ -192,14 +192,26 @@ const STANDING: &[(&str, &str)] = &[
     ),
     (
         "auth/oob/claim/0.2",
+        "the wallet's lock key `K_a` (HTTPS only; key assurance level 1 only)",
+    ),
+    (
+        "auth/oob/claim/0.4",
         "the wallet's lock key `K_a` (HTTPS only)",
     ),
     (
         "auth/oob/prove/0.3",
+        "`K_a`, carrying the member's `identify` (HTTPS only; key assurance level 1 only)",
+    ),
+    (
+        "auth/oob/prove/0.6",
         "`K_a`, carrying the member's `identify` (HTTPS only)",
     ),
     (
         "auth/oob/respond/0.3",
+        "`K_a`, carrying the member's `grant` (HTTPS only; key assurance level 1 only)",
+    ),
+    (
+        "auth/oob/respond/0.4",
         "`K_a`, carrying the member's `grant` (HTTPS only)",
     ),
     ("auth/oob/redeem/0.2", "`K_b` (HTTPS only)"),

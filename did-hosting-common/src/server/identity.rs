@@ -511,38 +511,21 @@ pub async fn resolve_identity_doc(
         );
         return None;
     }
-
-    let signing_kid = doc
-        .authentication
-        .first()
-        .map_or_else(|| format!("{did}#key-0"), |vr| vr.get_id().to_string());
-    let ka_kid = doc
-        .key_agreement
-        .first()
-        .map_or_else(|| format!("{did}#key-1"), |vr| vr.get_id().to_string());
-
-    // `publicKeyMultibase` is a flattened extra property on the verification
-    // method, not a typed field.
-    let ka_public_multibase = doc
-        .verification_method
-        .iter()
-        .find(|vm| vm.id.as_str() == ka_kid)
-        .and_then(|vm| vm.property_set.get("publicKeyMultibase"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
+    let current = match serde_json::to_value(&doc) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(did = did, "could not read the resolved DID document: {e}");
+            return None;
+        }
+    };
+    let resolved = kids_from_document(did, &current)?;
     debug!(
         did = did,
-        signing = %signing_kid,
-        key_agreement = %ka_kid,
+        signing = %resolved.signing_kid,
+        key_agreement = %resolved.ka_kid,
         "resolved own DID document"
     );
-
-    Some(ResolvedIdentityDoc {
-        signing_kid,
-        ka_kid,
-        ka_public_multibase,
-    })
+    Some(resolved)
 }
 
 /// Extract the identity's kids from a locally-stored `did.jsonl`, without the
@@ -575,34 +558,37 @@ pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<Res
 /// [`resolve_identity_doc`]'s extraction. Returns `None` when the document has
 /// neither relationship, so the caller falls back to the network path.
 fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<ResolvedIdentityDoc> {
+    use vta_sdk::node_keys::{NodeKeyError, NodeKeyIds};
     if current.get("authentication").is_none() && current.get("keyAgreement").is_none() {
         return None;
     }
-    // Each relationship entry is a bare kid string or an embedded VM object.
-    let kid_of = |entry: &serde_json::Value| -> Option<String> {
-        entry
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| entry.get("id").and_then(|v| v.as_str()).map(str::to_string))
+    // By relationship and role (VTI-KEY-150): at key assurance level 2 or 3
+    // the key that signs this service's Trust Tasks is its `operational` key
+    // (VTI-KEY-081), whichever `authentication` entry is listed first; and its
+    // key agreement key is its `messaging` key. A level-1 document gives its
+    // first `authentication` and `keyAgreement` entries, as before.
+    let (signing_kid, ka_kid) = match NodeKeyIds::from_document(did, current) {
+        Ok(ids) => (ids.authentication, ids.key_agreement),
+        // A document that lists only key agreement still names that key.
+        Err(NodeKeyError::NoSigningKey(_)) => (format!("{did}#key-0"), None),
+        // Key roles with no operational key: nothing here may sign operational
+        // material, and an attestation key never does (VTI-KEY-081). Refused
+        // rather than guessed, so the caller keeps its stored generation.
+        Err(e) => {
+            warn!(did = did, "own DID document: {e}");
+            return None;
+        }
     };
-    let signing_kid = current
-        .get("authentication")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(kid_of)
-        .unwrap_or_else(|| format!("{did}#key-0"));
-    let ka_kid = current
-        .get("keyAgreement")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(kid_of)
-        .unwrap_or_else(|| format!("{did}#key-1"));
+    let ka_kid = ka_kid.unwrap_or_else(|| format!("{did}#key-1"));
     let ka_public_multibase = current
         .get("verificationMethod")
         .and_then(|v| v.as_array())
         .and_then(|vms| {
-            vms.iter()
-                .find(|vm| vm.get("id").and_then(|i| i.as_str()) == Some(ka_kid.as_str()))
+            vms.iter().find(|vm| {
+                vm.get("id")
+                    .and_then(|i| i.as_str())
+                    .is_some_and(|id| id == ka_kid || absolute_kid(did, id) == ka_kid)
+            })
         })
         .and_then(|vm| vm.get("publicKeyMultibase"))
         .and_then(|v| v.as_str())
@@ -612,6 +598,61 @@ fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<Resolved
         ka_kid,
         ka_public_multibase,
     })
+}
+
+/// A verification-method id as an absolute DID URL: a relative `#fragment`
+/// is joined to `did`.
+fn absolute_kid(did: &str, id: &str) -> String {
+    if id.starts_with('#') {
+        format!("{did}{id}")
+    } else {
+        id.to_string()
+    }
+}
+
+/// Whether a DID document separates its keys by role: key assurance level 2
+/// or 3 (VTI-KEY-194), declared by `keyAssurance` or shown by `keyRoles`.
+///
+/// Such a service signs its Trust Tasks with its `operational` key only
+/// (VTI-KEY-081), and so serves no exchange whose steps it would sign for
+/// `assertionMethod` (VTI-KEY-087). A `keyAssurance` member that cannot be
+/// read is treated as level 2: refusing the attested exchange is the safe
+/// reading of a document whose level is unknown.
+pub fn separates_keys_by_role(document: &serde_json::Value) -> bool {
+    use vta_sdk::key_assurance::{KeyAssuranceLevel, read_declaration};
+    if document.get("keyRoles").is_some_and(|r| r.is_object()) {
+        return true;
+    }
+    match read_declaration(document) {
+        Ok(declared) => declared.level != KeyAssuranceLevel::SingleKey,
+        Err(_) => true,
+    }
+}
+
+/// The service's own current DID document: from its locally hosted log when
+/// this store holds it (authoritative, and no network), else resolved.
+/// `None` when neither answers.
+pub async fn own_document(
+    store: &Store,
+    did: &str,
+    did_resolver: &DIDCacheClient,
+) -> Option<serde_json::Value> {
+    if let (Some(mnemonic), Ok(dids_ks)) = (
+        mnemonic_from_did(did),
+        store.keyspace(super::store::KS_DIDS),
+    ) && let Some(log) = dids_ks
+        .get_raw(crate::did_ops::content_log_key(&mnemonic))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        && let Ok(state) = super::identity_rotate::load_validated_state(&log)
+        && let Some(last) = state.log_entries().last()
+    {
+        return Some(last.log_entry.get_state().clone());
+    }
+    let doc = did_resolver.resolve(did).await.ok()?.doc;
+    serde_json::to_value(&doc).ok()
 }
 
 /// Turn one specific, unfixable-in-place misconfiguration into an actionable

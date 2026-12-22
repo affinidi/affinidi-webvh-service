@@ -875,6 +875,55 @@ fn kids_from_document_extracts_the_did_document_shape() {
     assert_eq!(got.ka_public_multibase.as_deref(), Some("z6LSAgree"));
 }
 
+/// At key assurance level 2 the service signs with its `operational` key
+/// (VTI-KEY-081) and receives on its `messaging` key, whichever entries its
+/// relationships list first — never its `attestation` key, which the document
+/// also lists under `authentication` here.
+#[test]
+fn kids_from_document_picks_the_operational_and_messaging_keys_at_level_2() {
+    let did = "did:webvh:QmScid:host.example:node";
+    let doc = serde_json::json!({
+        "id": did,
+        "verificationMethod": [
+            { "id": "#attest", "type": "Multikey", "publicKeyMultibase": "z6MkAttest" },
+            { "id": "#op", "type": "Multikey", "publicKeyMultibase": "z6MkOp" },
+            { "id": "#auth", "type": "Multikey", "publicKeyMultibase": "z6MkAuth" },
+            { "id": "#msg", "type": "Multikey", "publicKeyMultibase": "z6LSMsg" },
+        ],
+        "authentication": ["#attest", "#op", "#auth"],
+        "assertionMethod": ["#attest"],
+        "keyAgreement": ["#msg"],
+        "keyRoles": {
+            "operational": ["#op"],
+            "attestation": ["#attest"],
+            "messaging": ["#msg"],
+            "authenticator": ["#auth"],
+        },
+        "keyAssurance": { "level": 2 },
+    });
+    let got = kids_from_document(did, &doc).expect("has relationships");
+    assert_eq!(got.signing_kid, format!("{did}#op"));
+    assert_eq!(got.ka_kid, format!("{did}#msg"));
+    assert_eq!(got.ka_public_multibase.as_deref(), Some("z6LSMsg"));
+}
+
+/// Key roles naming no operational key leave nothing to sign operational
+/// material with: no kids, so the stored generation is kept, rather than the
+/// attestation key being used.
+#[test]
+fn kids_from_document_refuses_key_roles_without_an_operational_key() {
+    let did = "did:webvh:QmScid:host.example:node";
+    let doc = serde_json::json!({
+        "id": did,
+        "verificationMethod": [
+            { "id": "#attest", "type": "Multikey", "publicKeyMultibase": "z6MkAttest" },
+        ],
+        "authentication": ["#attest"],
+        "keyRoles": { "attestation": ["#attest"] },
+    });
+    assert!(kids_from_document(did, &doc).is_none());
+}
+
 #[test]
 fn kids_from_document_none_without_relationships() {
     // No auth/keyAgreement → None, so the caller falls back to the network.

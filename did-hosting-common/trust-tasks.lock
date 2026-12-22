@@ -57,10 +57,22 @@ type_uri = "https://trusttasks.org/spec/auth/oob/claim/0.2"
 digest = "sha256:ae471bc35e6bf74a2d20a1dab1d1c9147c6d4b26ea42256e8c65761bf1933769"
 
 [[task]]
+slug = "auth/oob/claim"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/oob/claim/0.4"
+digest = "sha256:f0d6375bff90a183851bc7b702f2f4112487ce8beb695b6be53c7e2722cd6230"
+
+[[task]]
 slug = "auth/oob/grant"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.3"
 digest = "sha256:2b42976a728fee0f84824d749ee15ae65854777ced09dfad858059181f4a9e6e"
+
+[[task]]
+slug = "auth/oob/grant"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.4"
+digest = "sha256:d4ec04b399cc7c130a35158e138f943171a31f4e7dbf407158f4e3e5f5d5cb05"
 
 [[task]]
 slug = "auth/oob/identify"
@@ -69,10 +81,22 @@ type_uri = "https://trusttasks.org/spec/auth/oob/identify/0.1"
 digest = "sha256:07bd98d0bd9129ee2b09a429e2adf1042093a245b8b1de2f5f24ff74c25c7e39"
 
 [[task]]
+slug = "auth/oob/identify"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/oob/identify/0.2"
+digest = "sha256:3e44cfcb3d9d65a26a974cfc3b5c3f74e569bcd7453b154932a701ced866eba5"
+
+[[task]]
 slug = "auth/oob/prove"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.3"
 digest = "sha256:e32c7daf9e712a13ba49d0bdaee7125167c2d6412bad244aaceef1998278e934"
+
+[[task]]
+slug = "auth/oob/prove"
+version = "0.6"
+type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.6"
+digest = "sha256:8c964f0e79c8973f29736108ae7d23fc8b32f3b60bcb0010c40e44b7ec9aae6d"
 
 [[task]]
 slug = "auth/oob/redeem"
@@ -91,6 +115,12 @@ slug = "auth/oob/respond"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/respond/0.3"
 digest = "sha256:c42014166dc5cf15f7889262b0460643847d907786b34230fa10aa865f7c247a"
+
+[[task]]
+slug = "auth/oob/respond"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/oob/respond/0.4"
+digest = "sha256:ba0f0e68f6f4b24f178cfc0daeda0fb9ed4d69b4b12c1c23bcbc74d7a06b6a42"
 
 [[task]]
 slug = "auth/passkey/admin-list"

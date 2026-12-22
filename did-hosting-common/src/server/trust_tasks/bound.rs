@@ -375,6 +375,9 @@ pub fn proof_failure_reason(e: &VerificationError) -> &'static str {
             "the proof's verification method is not controlled by the document's issuer"
         }
         VerificationError::SignatureInvalid => "signature verification failed",
+        VerificationError::VerificationMethodUnavailable(_) => {
+            "the proof's verification method could not be obtained"
+        }
         VerificationError::Other(_) => "proof verification failed",
     }
 }
@@ -418,7 +421,11 @@ where
         .strip_prefix("did:key:")
         .filter(|mk| crate::server::auth::session::is_ed25519_multikey(mk))
         .ok_or(BoundKeyError::KeyUnsupported)?;
-    let proof = doc.proof.as_ref().ok_or(BoundKeyError::MissingProof)?;
+    let proof = doc
+        .proof
+        .as_ref()
+        .and_then(trust_tasks_rs::ProofOrSet::as_single)
+        .ok_or(BoundKeyError::MissingProof)?;
     if proof.verification_method != format!("{issuer}#{multikey}") {
         return Err(BoundKeyError::NotIssuerKey);
     }
@@ -752,7 +759,10 @@ mod tests {
     #[tokio::test]
     async fn documents_are_signed_for_authentication() {
         let (_, doc) = signed_by(1, ME).await;
-        assert_eq!(doc.proof.unwrap().proof_purpose, "authentication");
+        assert_eq!(
+            doc.proof.unwrap().into_vec()[0].proof_purpose,
+            "authentication"
+        );
     }
 
     /// A signer that cannot be resolved is a retryable condition, not a bad
@@ -768,9 +778,9 @@ mod tests {
         doc.issuer = Some(secret.id.split('#').next().unwrap().to_string());
         let mut signed = sign_document(&doc, &secret).await.unwrap();
         signed.issuer = Some(did.to_string());
-        let mut proof = signed.proof.take().unwrap();
+        let mut proof = signed.proof.take().unwrap().into_vec().remove(0);
         proof.verification_method = format!("{did}#key-1");
-        signed.proof = Some(proof);
+        signed.proof = Some(proof.into());
         let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
             .await
             .unwrap();

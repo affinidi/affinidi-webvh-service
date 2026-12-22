@@ -33,6 +33,10 @@ export type Capability = string;
  */
 export type CapabilityScope = CapabilityScopeCeiling | CapabilityScopeNone | CapabilityScopeListed;
 /**
+ * Discriminator: is this consumer a user-driven Companion or a headless Service?
+ */
+export type ConsumerKind = Companion | Service;
+/**
  * Opaque identifier of one of the maintainer's contexts, compared by the maintainer's own ancestry predicate. Its grammar is the maintainer's.
  */
 export type ContextPath = string;
@@ -53,7 +57,11 @@ export type KeyScope = KeyScopeAll | KeyScopeNone | KeyScopeListed;
 /**
  * The two-digit number the service chooses at claim, shows only to the starter (through redeem), and the approver types from the starter's screen. A string so that a leading zero survives.
  */
-export type MatchNumber = string;
+export type MatchNumber_AuthOobV0_1 = string;
+/**
+ * The number the service chooses at claim, shows only to the starter (through redeem), and the approver enters from the starter's screen: two digits for `login`, four digits for `deviceEnrol` (from 0.2; 0.1 allowed two only). A string so that a leading zero survives. A service MUST use the length its purpose sets, and MUST refuse an entered number of the other length as a mismatch.
+ */
+export type MatchNumber_AuthOobV0_2 = string;
 /**
  * How the request reaches the approver. A CLOSED list. Version 0.1 defines `scan`: the starter shows a trigger link (as a QR code that is also a clickable link, TRIGGER-LINK.md) and the approver's wallet reads it. `code` (a typed code of at least 8 characters, under strict rate limits) and `push` (sent to the approver's enrolled devices) are reserved names.
  */
@@ -63,13 +71,33 @@ export type Mode = "scan";
  */
 export type OobKey = string;
 /**
+ * What the request is for. A CLOSED list: each purpose has a fixed row in CONVENTIONS.md §3 stating what is revealed at each step, what the grant contains, what redeem returns and the window lengths. Version 0.2 defines `login` and `deviceEnrol`; version 0.1 defined `login` only. `stepUp` is a reserved name; adding a purpose is a new version of this component and of every task that references it, never an in-place edit. Named `OobPurpose` from 0.2, where 0.1 named it `Purpose`, so that it cannot be confused with the ACL family's `Purpose` (what content is used for), which the 0.2 scope records reference; the values on the wire are unchanged.
+ */
+export type OobPurpose = "login" | "deviceEnrol";
+/**
  * A web origin (`https://host[:port]`, no path, no trailing slash) — for `login`, the origin of the portal where the starter runs, which is the origin of the `serviceEndpoint` of the service's `SignInPortal` service in its DID document.
  */
-export type Origin = string;
+export type Origin_AuthOobV0_1 = string;
+/**
+ * A web origin (`https://host[:port]`, no path, no trailing slash). For `login`, the origin of the portal where the starter runs, which is the origin of the `serviceEndpoint` of the service's `SignInPortal` service in its DID document. For `deviceEnrol`, the origin of the `serviceEndpoint` of the service's `TrustTaskHTTPS` service in its DID document: the VTA endpoint the starter opened the request at.
+ */
+export type Origin_AuthOobV0_2 = string;
+/**
+ * An explicit purpose scope. Exactly one of two shapes, discriminated by `scope`: `any`, or `listed` with a NON-EMPTY list of purposes. The empty list is invalid, not a third shape.
+ */
+export type PurposeScope = PurposeScopeAny | PurposeScopeListed;
+/**
+ * What content is used for: a lowerCamelCase name registered in the VTI specification's purpose registry (Appendix H) — `personalisation`, `taskExecution`, `analytics`, `modelTraining` at the time of writing — or an absolute IRI naming a purpose defined elsewhere, such as a purpose of the W3C Data Privacy Vocabulary (`https://w3id.org/dpv#ServicePersonalisation`). Compared by exact string equality: a consumer MUST NOT treat a purpose it does not recognise as equal to any other, and grants only a request naming exactly a listed purpose (VTI-ACL-109). A registered name is never an IRI, because it contains no `:`.
+ */
+export type Purpose_AclV0_3 = Purpose_AclV0_31 & Purpose_AclV0_32;
+export type Purpose_AclV0_31 = {
+  [k: string]: unknown | undefined;
+};
+export type Purpose_AclV0_32 = string;
 /**
  * What the request is for. A CLOSED list: each purpose has a fixed row in CONVENTIONS.md §3 stating what is revealed at each step, what the grant contains, what redeem returns and the window lengths. Version 0.1 defines `login` only. `stepUp` and `deviceEnrol` are reserved names; adding one is a new version of this component and of every task that references it, never an in-place edit.
  */
-export type Purpose = "login";
+export type Purpose_AuthOobV0_1 = "login";
 /**
  * The service-generated handle of one request: 16 to 32 bytes from a cryptographically secure random source, written as unpadded base64url (22 to 43 characters; 16 bytes, 22 characters, is RECOMMENDED). It is also the nonce of the exchange, so the family needs no separate challenge, and it is the `_id` of the trigger link (VTI-LNK-033). Compared as a string. It confers no authority on its holder.
  */
@@ -243,6 +271,46 @@ export interface AclEntry {
   ext?: Ext;
 }
 /**
+ * The access a `deviceEnrol` grant lets the VTA write into its ACL for the starter key, chosen by the approver within the request's `RequestedScope`. Every member except `consumerKind` maps onto one member of the ACL entry (acl/_shared/0.3) the VTA creates; `consumerKind` is held by the VTA beside the entry, not in it. The entry never carries `approve` or `approveCapabilities` authority.
+ */
+export interface AclScope {
+  /**
+   * Where the client may act: the entry's act scope is `{"scope": "contexts", "contexts": [...]}` with exactly these. Chosen by the approver among the contexts it may itself grant in. Exactly one in this version; never `all`.
+   *
+   * @minItems 1
+   * @maxItems 1
+   */
+  contexts: [ContextPath];
+  /**
+   * The entry's role, in the VTA's own role vocabulary: a ceiling on the capabilities, as in the ACL family. Chosen by the approver; the VTA refuses a role it does not allow for an enrolled client or the approver could not confer.
+   */
+  role: string;
+  /**
+   * The capabilities the entry holds: `none`, or `listed` with every grant covered by the request's `capabilities` and none `additive`. `ceiling` is never valid here, because it would let the role, not the approver, decide; the schema refuses both `ceiling` and an `additive: true` grant (CONVENTIONS.md §7 A8).
+   */
+  capabilities: CapabilityScope;
+  /**
+   * The entry's purpose scope: within the request's `purposes`.
+   */
+  purposes: PurposeScope;
+  /**
+   * The entry's key scope: `none`, or `listed` within the request's `keys`, and intersected with the act scope as the ACL family defines. Never `all` (CONVENTIONS.md §7 A14).
+   */
+  keys: KeyScope;
+  /**
+   * When the entry stops conferring authority, as an RFC 3339 date-time: no later than the grant's `issuedAt` plus the request's `maxLifetimeDays`, checked at respond within the service's clock skew. Always present: an enrolment never lasts indefinitely.
+   */
+  expiresAt: string;
+  /**
+   * The entry's label, chosen by the approver; absent, the VTA uses the client's `displayName`. Confers nothing.
+   */
+  label?: string;
+  /**
+   * The request's `client.consumerKind`, unchanged. Repeated so that the signed grant states the kind of client the approver enrolled. The ACL entry has no such member: the VTA holds it beside the entry, and reads it when the client later sends device/register (auth/oob/redeem/0.3 service item 6, CONVENTIONS.md §7 A9).
+   */
+  consumerKind: ConsumerKind;
+}
+/**
  * Exactly the listed capabilities, intersected with the role's approve ceiling where the maintainer's roles define one.
  */
 export interface ApproveCapabilityScopeListed {
@@ -361,6 +429,14 @@ export interface CapabilityScopeListed {
 export interface CapabilityScopeNone {
   scope: "none";
 }
+export interface Companion {
+  kind: "companion";
+  formFactor: "browser" | "mobile" | "desktop";
+}
+export interface Service {
+  kind: "service";
+  serviceKind: "mediator" | "aiAgent" | "daemon";
+}
 export interface DidRecord {
   /**
    * Local path under which the DID is hosted (e.g. `alice`, `tenant/staff/alice`, `.well-known`). Compared by exact string equality (SPEC.md §4.8); producers SHOULD emit canonical form.
@@ -441,6 +517,19 @@ export interface DomainEntry {
    * Ecosystem-defined extension members per SPEC.md §4.5.1.
    */
   ext?: Ext;
+}
+/**
+ * Who asks to be enrolled, as the client states it in an auth/oob/request for `deviceEnrol`. Revealed only in step 2, to the lock holder, after an admin identity and number proof.
+ */
+export interface EnrolClient {
+  /**
+   * What kind of client asks to be enrolled, in the device family's own terms: a `companion` (`browser`, `mobile`, `desktop`) or a `service` (`mediator`, `aiAgent`, `daemon`). Self-asserted by the starter. The grant repeats it, and the VTA holds it beside the ACL entry the enrolment creates (CONVENTIONS §7 A9).
+   */
+  consumerKind: ConsumerKind;
+  /**
+   * The name the client gives itself (e.g. `Research agent on laptop`). Self-asserted and untrusted wherever rendered: an approver shows it as the client's own claim, never as a name the service vouches for.
+   */
+  displayName: string;
 }
 /**
  * Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.
@@ -713,6 +802,25 @@ export interface PublicKeyCredentialRequestOptions {
   userVerification?: "discouraged" | "preferred" | "required";
 }
 /**
+ * Any purpose except `modelTraining` (training, fine-tuning or evaluating a machine-learning model on the content), which `any` never grants (VTI-ACL-105).
+ */
+export interface PurposeScopeAny {
+  scope: "any";
+}
+/**
+ * Exactly the listed purposes. A request naming any other purpose is refused.
+ */
+export interface PurposeScopeListed {
+  scope: "listed";
+  /**
+   * Non-empty set of purposes. An empty array is invalid (it is not `any`).
+   *
+   * @minItems 1
+   * @maxItems 32
+   */
+  purposes: [Purpose_AclV0_3, ...Purpose_AclV0_3[]];
+}
+/**
  * How a self-registered account came to the service, as attribution: who sent it (`via`) and a free-text note (`label`). Never authority — a service MUST NOT authorise anything on it.
  */
 export interface Referral {
@@ -770,6 +878,29 @@ export interface RegisteredInstance {
   servedDomains?: string[];
   lastSeenAt?: string;
   ext?: Ext;
+}
+/**
+ * The ceiling a client asks to be enrolled under, stated in an auth/oob/request for `deviceEnrol` and repeated in step 2. It is a ceiling, not a grant: the approver chooses the scope (`AclScope`) and the service refuses a grant that exceeds this. Where the client may act (the contexts) is not part of the ceiling; the approver chooses it.
+ */
+export interface RequestedScope {
+  /**
+   * The most capabilities the client asks to hold, in the VTA's capability registry. Empty asks for none. A grant may hold these or fewer, never others.
+   *
+   * @maxItems 32
+   */
+  capabilities: CapabilityRef[];
+  /**
+   * The most purposes the client asks to use content it reads for. A grant may name these or fewer; `any` here lets the approver choose any purpose except `modelTraining`, which is granted only by naming it. A wallet shows `any` to the person as any purpose (CONVENTIONS.md §7 A14).
+   */
+  purposes: PurposeScope;
+  /**
+   * The most keys the client asks to invoke the VTA's signing oracle on: `none`, or `listed`. Never `all` for `deviceEnrol` (CONVENTIONS.md §7 A14). A grant may name these or fewer.
+   */
+  keys: KeyScope;
+  /**
+   * The longest the client asks the enrolment to last, in days from the grant's `issuedAt`. The grant's `aclScope.expiresAt` may be earlier, never later. There is no unbounded enrolment.
+   */
+  maxLifetimeDays: number;
 }
 /**
  * What the service reports about where the request came from. Revealed only in the step 2 response, to the lock holder, after a membership and number proof. Reported by the service, signed by it, and a heuristic: a relaying attacker controls what is observed.
@@ -853,19 +984,6 @@ export interface SelfRegistrationPolicy {
    */
   updatedBy?: string;
 }
-/**
- * Who the service says it is.
- */
-export interface Service {
-  /**
-   * The service's DID: the `recipient` of every request in the family, and the `_from` of the trigger link.
-   */
-  did: string;
-  /**
-   * The name the service calls itself. Supplied by the service: an approver shows the name from its OWN records and flags a difference from this one (VTI-LNK-104); it never shows this value as the community's name on its own authority.
-   */
-  name: string;
-}
 export interface ServiceInstance {
   /**
    * Stable identifier the control plane uses for this instance. SHOULD be derived from the instance's DID so it survives restarts.
@@ -921,6 +1039,32 @@ export interface ServiceInstance {
   lastHealthCheckAt?: string;
   registeredAt: string;
   ext?: Ext;
+}
+/**
+ * Who the service says it is.
+ */
+export interface Service_AuthOobV0_1 {
+  /**
+   * The service's DID: the `recipient` of every request in the family, and the `_from` of the trigger link.
+   */
+  did: string;
+  /**
+   * The name the service calls itself. Supplied by the service: an approver shows the name from its OWN records and flags a difference from this one (VTI-LNK-104); it never shows this value as the community's name on its own authority.
+   */
+  name: string;
+}
+/**
+ * Who the service says it is.
+ */
+export interface Service_AuthOobV0_2 {
+  /**
+   * The service's DID: the `recipient` of every request in the family, and the `_from` of the trigger link. For `deviceEnrol`, the DID of the VTA the client is enrolled at.
+   */
+  did: string;
+  /**
+   * The name the service calls itself. Supplied by the service: an approver shows the name from its OWN records and flags a difference from this one (VTI-LNK-104); it never shows this value as the community's name on its own authority.
+   */
+  name: string;
 }
 /**
  * A logical authentication context bound to a subject. Producers and consumers exchange Session-shaped data in challenge issuance, authentication responses, and introspection (whoami).
