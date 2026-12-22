@@ -215,6 +215,10 @@ impl IdentityCommand {
         match self {
             Self::IdentityList => cli_identity::run_list_generations(config.store()).await,
             Self::IdentityAcceptOlderLog => {
+                // Its security alert must reach a log: subcommands do not set
+                // tracing up otherwise. The reset is also recorded on the
+                // generation, and the next boot reports it.
+                super::config::init_tracing(&super::config::LogConfig::default());
                 cli_identity::run_accept_older_log(config.store(), config.server_did()).await
             }
             Self::IdentityRetireNow { generation } => {

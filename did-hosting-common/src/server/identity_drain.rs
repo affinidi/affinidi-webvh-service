@@ -203,6 +203,7 @@ mod tests {
             signing_public_multibase: None,
             key_roles: false,
             doc_version: None,
+            older_log_accepted: None,
             mediator_did: mediator.map(str::to_string),
             protocols: ProtocolSet {
                 didcomm: true,

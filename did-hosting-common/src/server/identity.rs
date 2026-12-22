@@ -144,6 +144,12 @@ pub struct IdentityGeneration {
     #[serde(default)]
     pub doc_version: Option<u64>,
 
+    /// The operator's deliberate acceptance of an older local log
+    /// (`identity-accept-older-log`), kept as a durable record so the next
+    /// boot reports it even if the command's own alert went nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_log_accepted: Option<OlderLogAcceptance>,
+
     /// The mediator this generation's listener connects to. Taken from
     /// config, not the document — the document advertises where *peers*
     /// should deliver, which must agree, but the two are set separately.
@@ -550,6 +556,7 @@ impl ServiceIdentity {
             signing_public_multibase: None,
             key_roles: false,
             doc_version: None,
+            older_log_accepted: None,
             mediator_did: None,
             protocols: ProtocolSet::default(),
             created_at: now_epoch(),
@@ -619,6 +626,7 @@ impl ServiceIdentity {
             signing_public_multibase: None,
             key_roles: false,
             doc_version: None,
+            older_log_accepted: None,
             mediator_did: Some(mediator_did.to_string()),
             protocols,
             created_at: now_epoch(),
@@ -1143,7 +1151,7 @@ pub async fn accept_older_local_log(store: &Store, did: &str) -> Result<(u64, u6
         .and_then(|doc| doc.version)
         .ok_or("the local DID log does not validate, or names no key this service may sign with")?;
     let identity_ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
-    let generations = load_generations(&identity_ks, now_epoch())
+    let generations = load_generations_strict(&identity_ks, now_epoch())
         .await
         .map_err(|e| e.to_string())?;
     let Some(mut current) = generations.into_iter().next().filter(|g| g.did == did) else {
@@ -1159,6 +1167,12 @@ pub async fn accept_older_local_log(store: &Store, did: &str) -> Result<(u64, u6
         }
     };
     current.doc_version = Some(version);
+    current.older_log_accepted = Some(OlderLogAcceptance {
+        at: now_epoch(),
+        from_version: previous,
+        to_version: version,
+        reported: false,
+    });
     save_current_generation(store, &identity_ks, &current)
         .await
         .map_err(|e| e.to_string())?;
@@ -1307,6 +1321,21 @@ fn public_matches(
     }
 }
 
+/// A deliberate acceptance of an older local DID log
+/// ([`IdentityGeneration::older_log_accepted`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OlderLogAcceptance {
+    /// Unix seconds.
+    pub at: u64,
+    /// The version mark before the reset.
+    pub from_version: u64,
+    /// The local log's version, the mark after.
+    pub to_version: u64,
+    /// Set once a boot has raised the security alert for it.
+    #[serde(default)]
+    pub reported: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -1321,15 +1350,54 @@ pub async fn load_generations(
     identity_ks: &KeyspaceHandle,
     now: u64,
 ) -> Result<Vec<IdentityGeneration>, AppError> {
+    read_generations(identity_ks, now, false).await
+}
+
+/// [`load_generations`] for boot: a record that cannot be decoded, or a
+/// current-generation pointer naming no record, is an error rather than
+/// skipped — boot must never act on (or persist over) a partial reading.
+pub async fn load_generations_strict(
+    identity_ks: &KeyspaceHandle,
+    now: u64,
+) -> Result<Vec<IdentityGeneration>, AppError> {
+    read_generations(identity_ks, now, true).await
+}
+
+async fn read_generations(
+    identity_ks: &KeyspaceHandle,
+    now: u64,
+    strict: bool,
+) -> Result<Vec<IdentityGeneration>, AppError> {
     let current_id: Option<u64> = identity_ks.get(KEY_CURRENT.as_bytes().to_vec()).await?;
 
     let mut generations: Vec<IdentityGeneration> = Vec::new();
-    for (_key, value) in identity_ks.prefix_iter_raw(GEN_PREFIX.as_bytes()).await? {
+    let mut current_seen = false;
+    for (key, value) in identity_ks.prefix_iter_raw(GEN_PREFIX.as_bytes()).await? {
         match serde_json::from_slice::<IdentityGeneration>(&value) {
-            Ok(record) if record.is_live(now) => generations.push(record),
-            Ok(record) => debug!(id = record.id, "identity generation expired — skipping"),
+            Ok(record) => {
+                current_seen |= Some(record.id) == current_id;
+                if record.is_live(now) {
+                    generations.push(record);
+                } else {
+                    debug!(id = record.id, "identity generation expired — skipping");
+                }
+            }
+            Err(e) if strict => {
+                return Err(AppError::Internal(format!(
+                    "identity generation record {} cannot be decoded: {e}",
+                    String::from_utf8_lossy(&key)
+                )));
+            }
             Err(e) => warn!("skipping unreadable identity generation record: {e}"),
         }
+    }
+    if strict
+        && let Some(id) = current_id
+        && !current_seen
+    {
+        return Err(AppError::Internal(format!(
+            "the current identity generation ({id}) has no record"
+        )));
     }
 
     // Current first; the rest newest-first behind it.
@@ -1469,12 +1537,22 @@ pub async fn load_identity(
     };
 
     let now = now_epoch();
-    let stored = load_generations(&identity_ks, now)
-        .await
-        .unwrap_or_else(|e| {
-            warn!("failed to read identity generations: {e} — treating as empty");
-            Vec::new()
-        });
+    // Never act on, or persist over, generations that could not be read: an
+    // empty reading would skip the older-log screen and overwrite the
+    // recorded version mark.
+    let stored = match load_generations_strict(&identity_ks, now).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            error!(
+                did = did,
+                security_alert = true,
+                "the identity store's generations cannot be read ({e}); refusing to start \
+                 rather than overwrite them. See docs/identity-rotation-runbook.md \
+                 (failure signatures)"
+            );
+            return None;
+        }
+    };
 
     // Read our own DID's log from the local store so identity resolution can
     // prefer it over the network. The server hosts this DID; at cold boot the
@@ -1537,6 +1615,7 @@ pub async fn load_identity(
                     signing_public_multibase: None,
                     key_roles: false,
                     doc_version: None,
+                    older_log_accepted: None,
                     mediator_did: mediator_did.map(str::to_string),
                     protocols,
                     created_at: now,
@@ -1560,6 +1639,26 @@ pub async fn load_identity(
             "{reason}"
         );
         return None;
+    }
+
+    // A deliberate older-log acceptance not yet reported: report it once, here,
+    // where the service's logging is set up.
+    let mut current = current;
+    let mut persist = persist;
+    if let Some(accepted) = current.older_log_accepted.as_mut()
+        && !accepted.reported
+    {
+        error!(
+            did = did,
+            accepted_at = accepted.at,
+            from_version = accepted.from_version,
+            to_version = accepted.to_version,
+            security_alert = true,
+            "an operator accepted an older local DID log (`identity-accept-older-log`): the \
+             version mark was reset; check the key the log lists is not one you retired"
+        );
+        accepted.reported = true;
+        persist = true;
     }
 
     if persist && let Err(e) = save_current_generation(store, &identity_ks, &current).await {
@@ -1700,6 +1799,9 @@ async fn resolve_current_generation(
             signing_public_multibase: doc.signing_public_multibase.clone(),
             key_roles: doc.separates_keys_by_role,
             doc_version: carried_doc_version(did, stored, doc.version),
+            older_log_accepted: stored
+                .filter(|g| g.did == did)
+                .and_then(|g| g.older_log_accepted.clone()),
             mediator_did: mediator_did.map(str::to_string),
             protocols,
             created_at,
@@ -2015,6 +2117,9 @@ async fn reload_against(
         signing_public_multibase: doc.signing_public_multibase.clone(),
         key_roles: doc.separates_keys_by_role,
         doc_version: carried_doc_version(&identity.did, Some(&current), doc.version),
+        older_log_accepted: Some(&current)
+            .filter(|g| g.did == identity.did)
+            .and_then(|g| g.older_log_accepted.clone()),
         mediator_did: mediator_did.map(str::to_string),
         protocols,
         created_at: now,

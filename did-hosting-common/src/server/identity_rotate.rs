@@ -511,6 +511,7 @@ pub async fn rotate_keys(
         signing_public_multibase: Some(new_signing_public),
         key_roles: false,
         doc_version: current.doc_version,
+        older_log_accepted: current.older_log_accepted.clone(),
         mediator_did: current.mediator_did.clone(),
         protocols: current.protocols,
         created_at: now,

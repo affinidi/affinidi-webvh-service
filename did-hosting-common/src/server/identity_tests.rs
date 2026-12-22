@@ -132,6 +132,7 @@ fn generation(id: u64, ka_kid: &str) -> IdentityGeneration {
         signing_public_multibase: None,
         key_roles: false,
         doc_version: None,
+        older_log_accepted: None,
         mediator_did: Some("did:web:mediator.example".into()),
         protocols: ProtocolSet {
             didcomm: true,
@@ -1509,6 +1510,12 @@ fn the_version_mark_is_kept_per_did() {
 
 /// A service's own did:webvh log at versions 1 and 2, and its DID.
 async fn own_log_versions() -> (String, String, String) {
+    let (did, v1, v2, _) = own_log_versions_signed().await;
+    (did, v1, v2)
+}
+
+/// [`own_log_versions`], with the key the document lists for signing.
+async fn own_log_versions_signed() -> (String, String, String, Secret) {
     use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
     let secret = Secret::generate_ed25519(None, None);
     let pk = secret.get_public_keymultibase().unwrap();
@@ -1521,7 +1528,7 @@ async fn own_log_versions() -> (String, String, String) {
     let (v2, _) = crate::server::own_did_entry::append_own_document_entry(&v1, &secret, &next)
         .await
         .unwrap();
-    (did, v1, v2)
+    (did, v1, v2, secret)
 }
 
 /// S1: at boot, a hosted log that cannot be read or does not validate never
@@ -1617,4 +1624,118 @@ async fn a_hosted_log_however_unreadable_keeps_the_network_out_of_signing() {
     .await
     .unwrap();
     assert!(hosts_own_log(&store, DID).await);
+}
+
+/// S1 (round 7): generations that cannot be read are never acted on or
+/// persisted over — boot is refused, and the undecodable record stays as it
+/// was, so the version mark it holds is not lost.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn boot_refuses_generations_it_cannot_read_and_leaves_them_untouched() {
+    let (did, v1, _v2, signing) = own_log_versions_signed().await;
+    let store = fjall_store().await;
+    store
+        .keyspace(super::super::store::KS_DIDS)
+        .unwrap()
+        .insert_raw(
+            crate::did_ops::content_log_key(&mnemonic_from_did(&did).unwrap()),
+            v1.into_bytes(),
+        )
+        .await
+        .unwrap();
+    let identity_ks = store.keyspace(KS_IDENTITY).unwrap();
+    identity_ks
+        .insert_raw(gen_key(0), b"{not a generation".to_vec())
+        .await
+        .unwrap();
+    identity_ks
+        .insert(KEY_CURRENT.as_bytes().to_vec(), &0u64)
+        .await
+        .unwrap();
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let secrets = server_secrets(&signing, &ka, Vec::new());
+    let protocols = ProtocolSet {
+        didcomm: false,
+        tsp: false,
+    };
+
+    assert!(
+        load_identity(Some(&did), None, protocols, &secrets, &store)
+            .await
+            .is_none(),
+        "refused"
+    );
+    assert_eq!(
+        identity_ks.get_raw(gen_key(0)).await.unwrap().as_deref(),
+        Some(&b"{not a generation"[..]),
+        "left untouched"
+    );
+    assert!(
+        load_generations_strict(&identity_ks, now_epoch())
+            .await
+            .is_err()
+    );
+}
+
+/// L1 (round 7): an older-log acceptance is recorded on the generation, and
+/// the next boot reports it once — durable even if the command's own alert
+/// went nowhere.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_accepted_older_log_is_reported_by_the_next_boot() {
+    let (did, v1, _v2, signing) = own_log_versions_signed().await;
+    let store = fjall_store().await;
+    store
+        .keyspace(super::super::store::KS_DIDS)
+        .unwrap()
+        .insert_raw(
+            crate::did_ops::content_log_key(&mnemonic_from_did(&did).unwrap()),
+            v1.into_bytes(),
+        )
+        .await
+        .unwrap();
+    let identity_ks = store.keyspace(KS_IDENTITY).unwrap();
+    let mut stored = generation(0, &format!("{did}#key-1"));
+    stored.did = did.clone();
+    stored.signing_kid = format!("{did}#key-0");
+    stored.doc_version = Some(2);
+    save_current_generation(&store, &identity_ks, &stored)
+        .await
+        .unwrap();
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let secrets = server_secrets(&signing, &ka, Vec::new());
+    let protocols = ProtocolSet {
+        didcomm: false,
+        tsp: false,
+    };
+
+    assert!(
+        load_identity(Some(&did), None, protocols, &secrets, &store)
+            .await
+            .is_none()
+    );
+    accept_older_local_log(&store, &did).await.unwrap();
+    let recorded = load_generations(&identity_ks, now_epoch()).await.unwrap()[0]
+        .older_log_accepted
+        .clone()
+        .expect("recorded");
+    assert_eq!(
+        (
+            recorded.from_version,
+            recorded.to_version,
+            recorded.reported
+        ),
+        (2, 1, false)
+    );
+
+    assert!(
+        load_identity(Some(&did), None, protocols, &secrets, &store)
+            .await
+            .is_some()
+    );
+    let after = load_generations(&identity_ks, now_epoch()).await.unwrap()[0]
+        .older_log_accepted
+        .clone()
+        .expect("kept as a record");
+    assert!(after.reported, "reported once");
 }

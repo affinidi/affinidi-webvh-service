@@ -321,7 +321,10 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   same DID (`carried_doc_version`). Boot refuses to start on a hosted log
   that cannot be read or validated (never a network copy in its place) or
   that is older than the mark (`screen_boot_log`); only the offline
-  `identity-accept-older-log` resets the mark, with a security alert. Any
+  `identity-accept-older-log` resets the mark, with a security alert, and
+  records it on the generation (`older_log_accepted`), which the next boot
+  reports once. Boot reads generations strictly (`load_generations_strict`):
+  one that cannot be decoded refuses to start and is never persisted over. Any
   change of suspension state rebuilds the messaging listener, whatever the
   outcome: its profile copied the secrets. The rebuild is claimed against
   the mark the listener was last built at
