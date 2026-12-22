@@ -356,7 +356,17 @@ pub async fn rotate_keys(
 
     // The key that will SIGN this entry. Always the *current* update key — the
     // entry that introduces a new one must be authorised by the old one, which is
-    // what makes the rotation verifiable to anyone walking the chain.
+    // what makes the rotation verifiable to anyone walking the chain. And it
+    // must be the key the current document lists for signing: the same check
+    // boot and every reload make.
+    let listed = crate::server::identity::kids_from_document(&did_id, &current_doc)
+        .ok_or_else(|| AppError::Config("the DID document names no signing key".into()))?;
+    crate::server::identity::signing_secret_matches(
+        &secrets.signing_key,
+        &listed.signing_kid,
+        listed.signing_public_multibase.as_deref(),
+    )
+    .map_err(AppError::Config)?;
     let signing = Secret::from_multibase(&secrets.signing_key, None)
         .map_err(|e| AppError::Config(format!("failed to decode signing_key: {e}")))?;
     let signing_multibase = signing
@@ -459,6 +469,13 @@ pub async fn rotate_keys(
             private,
         ));
     }
+    // The key that signs from now on: the minted one, or the one kept.
+    let new_signing_public = match &new_signing_private {
+        Some(private) => Secret::from_multibase(private, None)
+            .and_then(|s| s.get_public_keymultibase())
+            .map_err(|e| AppError::Config(format!("failed to derive the new signing key: {e}")))?,
+        None => signing_multibase.clone(),
+    };
     if let Some(private) = new_signing_private {
         zeroize::Zeroize::zeroize(&mut std::mem::replace(&mut secrets.signing_key, private));
     }
@@ -490,12 +507,10 @@ pub async fn rotate_keys(
         ka_public_multibase: new_ka_multibase
             .clone()
             .or(current.ka_public_multibase.clone()),
-        signing_public_multibase: if which.rotates_signing() {
-            None
-        } else {
-            current.signing_public_multibase.clone()
-        },
+        // The key that signs from now on: the minted one, or the one kept.
+        signing_public_multibase: Some(new_signing_public),
         key_roles: false,
+        doc_version: current.doc_version,
         mediator_did: current.mediator_did.clone(),
         protocols: current.protocols,
         created_at: now,

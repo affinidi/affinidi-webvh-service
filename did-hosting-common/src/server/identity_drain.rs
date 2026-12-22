@@ -202,6 +202,7 @@ mod tests {
             ka_public_multibase: None,
             signing_public_multibase: None,
             key_roles: false,
+            doc_version: None,
             mediator_did: mediator.map(str::to_string),
             protocols: ProtocolSet {
                 didcomm: true,

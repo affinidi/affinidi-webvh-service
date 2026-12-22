@@ -90,6 +90,30 @@ pub async fn set_identity_scid_alias(
     };
     let content = String::from_utf8(raw)
         .map_err(|e| AppError::Config(format!("DID log is not valid UTF-8: {e}")))?;
+    // The key that signs the entry must be the key the current document
+    // lists for signing: the same check boot and every reload make.
+    {
+        use didwebvh_rs::log_entry::LogEntryMethods;
+        let state = crate::server::identity_rotate::load_validated_state(&content)?;
+        let current = state
+            .log_entries()
+            .last()
+            .map(|e| e.log_entry.get_state().clone())
+            .ok_or_else(|| AppError::Config("the DID log is empty".into()))?;
+        let did_id = current
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(server_did)
+            .to_string();
+        let listed = crate::server::identity::kids_from_document(&did_id, &current)
+            .ok_or_else(|| AppError::Config("the DID document names no signing key".into()))?;
+        crate::server::identity::signing_secret_matches(
+            &secrets.signing_key,
+            &listed.signing_kid,
+            listed.signing_public_multibase.as_deref(),
+        )
+        .map_err(AppError::Config)?;
+    }
 
     let (new_log, alias, version_count) = append_scid_alias_entry(&content, &signer, list).await?;
     let did = crate::did_ops::extract_did_id(&new_log).unwrap_or_else(|| server_did.to_string());

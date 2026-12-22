@@ -1225,7 +1225,9 @@ async fn an_unreadable_record_fails_closed() {
 async fn a_suspended_signing_key_answers_nothing() {
     let w = world(true).await;
     let identity = w.state.identity.as_deref().unwrap();
-    identity.suspend_signing("test: the document lists another key".into());
+    identity
+        .suspend_signing("test: the document lists another key".into(), Some(2))
+        .await;
     let req = doc(
         &w.starter,
         REQUEST_TYPE,
@@ -1237,7 +1239,38 @@ async fn a_suspended_signing_key_answers_nothing() {
     let (_, _, body) = post(&w.state, &req, Some(PORTAL)).await;
     assert_eq!(code(&body), "unavailable", "{body}");
     assert!(body.get("proof").is_none(), "nothing signed: {body}");
-    identity.resume_signing();
+    assert!(identity.resume_signing(Some(2)).await);
     let rid = w.request().await;
     assert!(!rid.is_empty());
+}
+
+/// S2: one request cannot fill the accepted-id record. Documents naming it
+/// are recorded up to `MAX_IDS_PER_REQUEST`; past that they are refused,
+/// rate limited, and nothing more is recorded.
+#[tokio::test]
+async fn one_request_cannot_fill_the_accepted_id_record() {
+    use super::http::MAX_IDS_PER_REQUEST;
+    let w = world(true).await;
+    let rid = w.request().await;
+    let records = w.state.oob.records().unwrap();
+    let before = records.accepted_rows_now().await;
+    let junk = key(77);
+    let mut refused = 0;
+    for _ in 0..MAX_IDS_PER_REQUEST + 6 {
+        let d = doc(
+            &junk,
+            CLAIM_V0_4_TYPE,
+            json!({"requestId": rid}),
+            "authentication",
+            Some(&rid),
+        )
+        .await;
+        let (status, _, body) = post(&w.state, &d, None).await;
+        if status == 429 && code(&body) == "rateLimited" {
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 6, "everything past the per-request cap is refused");
+    let recorded = records.accepted_rows_now().await - before;
+    assert_eq!(recorded, MAX_IDS_PER_REQUEST as usize, "and never recorded");
 }

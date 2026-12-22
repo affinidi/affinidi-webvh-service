@@ -311,7 +311,12 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   the document (`settle_signing`); a key the document no longer lists
   suspends signing (`ServiceIdentity::suspend_signing`), and
   `identity_signing_secret` refuses while suspended, so every Trust Task is
-  answered `unavailable`. An unreadable key form refuses, never passes. The service never signs its own DID log at level 2 or
+  answered `unavailable`, and the key leaves the resolver and `secrets()`. An
+  unreadable key form refuses, never passes. A reload reads the local log
+  first (`own_document_versioned`), ignores a document older than the
+  generation's `doc_version`, and resumes only on a document at least as new
+  as the one that suspended (never an unversioned network one). Wallet
+  sign-in records at most `MAX_IDS_PER_REQUEST` ids per request. The service never signs its own DID log at level 2 or
   3 (`own_did_entry::OwnEntryRefusal::KeyRoles`, `identity_rotate`): the VTA
   holds that log's update key.
 - **Wallet sign-in's bounds — do not loosen.** `auth/oob/*` documents are

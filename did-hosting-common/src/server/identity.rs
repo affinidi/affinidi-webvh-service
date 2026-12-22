@@ -138,6 +138,12 @@ pub struct IdentityGeneration {
     #[serde(default)]
     pub key_roles: bool,
 
+    /// The highest did:webvh version number of this DID's document seen so
+    /// far: a document with a lower one is stale (a lagging edge or cache) and
+    /// is never acted on — above all, never to resume a suspended key.
+    #[serde(default)]
+    pub doc_version: Option<u64>,
+
     /// The mediator this generation's listener connects to. Taken from
     /// config, not the document — the document advertises where *peers*
     /// should deliver, which must agree, but the two are set separately.
@@ -176,7 +182,21 @@ impl IdentityGeneration {
             || self.mediator_did != other.mediator_did
             || self.protocols != other.protocols
             || self.key_roles != other.key_roles
+            || self.signing_public_differs_from(other)
             || self.key_material_differs_from(other)
+    }
+
+    /// Whether the signing key recorded for the generation changed, or is now
+    /// known where it was not (so a reload records it).
+    pub fn signing_public_differs_from(&self, other: &Self) -> bool {
+        match (
+            &self.signing_public_multibase,
+            &other.signing_public_multibase,
+        ) {
+            (Some(a), Some(b)) => a != b,
+            (None, Some(_)) => true,
+            _ => false,
+        }
     }
 
     /// Whether the *key material* behind `ka_kid` changed, as opposed to the kid.
@@ -271,7 +291,15 @@ pub struct ServiceIdentity {
     /// refused at every use; [`crate::server::trust_tasks::identity_signing_secret`]
     /// answers this instead of a secret. Set and cleared by
     /// [`reload_service_identity`].
-    signing_suspended: std::sync::Mutex<Option<String>>,
+    signing_suspended: std::sync::Mutex<Option<Suspension>>,
+}
+
+/// Why, and on which document, signing was suspended.
+#[derive(Debug, Clone)]
+struct Suspension {
+    reason: String,
+    /// The did:webvh version number of the document that suspended, when known.
+    version: Option<u64>,
 }
 
 impl ServiceIdentity {
@@ -280,37 +308,79 @@ impl ServiceIdentity {
         self.signing_suspended
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .as_ref()
+            .map(|s| s.reason.clone())
     }
 
-    /// Stop signing, for `reason`: loudly, once per change of reason.
-    pub fn suspend_signing(&self, reason: String) {
-        let mut held = self
-            .signing_suspended
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if held.as_deref() != Some(reason.as_str()) {
-            error!(
-                did = %self.did,
-                security_alert = true,
-                reason = %reason,
-                "SIGNING SUSPENDED: the current DID document no longer lists this service's \
-                 signing key, so it is retired and signs nothing; every Trust Task is refused \
-                 `unavailable` until the secret store holds the key the document lists"
-            );
+    /// Stop signing, for `reason`, read from a document at `version` (its
+    /// did:webvh version number, when known): loudly, once per change of
+    /// reason. The signing key also leaves the secrets resolver and every
+    /// messaging profile built from [`Self::secrets`], so no TSP or DIDComm
+    /// envelope is signed with it either.
+    pub async fn suspend_signing(&self, reason: String, version: Option<u64>) {
+        {
+            let mut held = self
+                .signing_suspended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if held.as_ref().map(|s| s.reason.as_str()) != Some(reason.as_str()) {
+                error!(
+                    did = %self.did,
+                    security_alert = true,
+                    reason = %reason,
+                    "SIGNING SUSPENDED: the current DID document no longer lists this service's \
+                     signing key, so it is retired and signs nothing; every Trust Task is refused \
+                     `unavailable` until the secret store holds the key the document lists"
+                );
+            }
+            // Never forget a newer document's suspension for an older one's.
+            let version = match held.as_ref() {
+                Some(prev) => prev.version.max(version),
+                None => version,
+            };
+            *held = Some(Suspension { reason, version });
         }
-        *held = Some(reason);
+        let kid = self.current().signing_kid;
+        self.secrets_resolver.remove_secret(&kid).await;
     }
 
-    /// Sign again: the document lists the key this service signs with.
-    pub fn resume_signing(&self) {
-        let mut held = self
-            .signing_suspended
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if held.take().is_some() {
-            info!(did = %self.did, "signing resumed: the DID document lists the signing key");
+    /// Sign again, on a document at `version` that lists the signing key —
+    /// but only a document at least as new as the one that suspended signing.
+    /// A document of unknown version (resolved over the network, which cannot
+    /// show a truncated log) never resumes; a restart re-checks at boot.
+    /// Returns whether signing is on afterwards.
+    pub async fn resume_signing(&self, version: Option<u64>) -> bool {
+        {
+            let mut held = self
+                .signing_suspended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(suspension) = held.as_ref() else {
+                return true;
+            };
+            let newer = match (version, suspension.version) {
+                (Some(v), Some(at)) => v >= at,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !newer {
+                warn!(
+                    did = %self.did,
+                    document_version = ?version,
+                    suspended_at = ?suspension.version,
+                    "signing stays suspended: the document that lists the signing key is not \
+                     known to be at least as new as the one that suspended it"
+                );
+                return false;
+            }
+            *held = None;
         }
+        let kid = self.current().signing_kid;
+        if let Some(secret) = self.secret(&kid) {
+            self.secrets_resolver.insert(secret).await;
+        }
+        info!(did = %self.did, "signing resumed: the DID document lists the signing key");
+        true
     }
 
     /// The generation currently advertised by the DID document.
@@ -326,7 +396,13 @@ impl ServiceIdentity {
 
     /// Key material for every live generation — the listener profile's secrets.
     pub fn secrets(&self) -> Vec<Secret> {
-        self.live.read().expect("identity lock").secrets.clone()
+        let secrets = self.live.read().expect("identity lock").secrets.clone();
+        if self.signing_suspension().is_none() {
+            return secrets;
+        }
+        // Suspended: the signing key is retired, so no profile carries it.
+        let kid = self.current().signing_kid;
+        secrets.into_iter().filter(|s| s.id != kid).collect()
     }
 
     /// The live secret with key id `kid`, if any — one copy rather than
@@ -389,6 +465,7 @@ impl ServiceIdentity {
             ka_public_multibase: None,
             signing_public_multibase: None,
             key_roles: false,
+            doc_version: None,
             mediator_did: None,
             protocols: ProtocolSet::default(),
             created_at: now_epoch(),
@@ -455,6 +532,7 @@ impl ServiceIdentity {
             ka_public_multibase: None,
             signing_public_multibase: None,
             key_roles: false,
+            doc_version: None,
             mediator_did: Some(mediator_did.to_string()),
             protocols,
             created_at: now_epoch(),
@@ -559,6 +637,10 @@ pub struct ResolvedIdentityDoc {
     /// Whether the document separates its keys by role (key assurance level
     /// 2 or 3: [`separates_keys_by_role`]).
     pub separates_keys_by_role: bool,
+    /// The did:webvh version number of the log entry the document came from,
+    /// when known (the locally hosted log); `None` for a document resolved
+    /// over the network, whose log cannot be seen.
+    pub version: Option<u64>,
 }
 
 /// Resolve the service's own DID document.
@@ -616,8 +698,10 @@ pub async fn resolve_identity_doc(
 /// the network path.
 pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<ResolvedIdentityDoc> {
     let state = super::identity_rotate::load_validated_state(log_content).ok()?;
-    let current = state.log_entries().last()?.log_entry.get_state();
-    let resolved = kids_from_document(did, current)?;
+    let last = state.log_entries().last()?;
+    let current = last.log_entry.get_state();
+    let mut resolved = kids_from_document(did, current)?;
+    resolved.version = version_number(last.log_entry.get_version_id());
     debug!(
         did = did,
         signing = %resolved.signing_kid,
@@ -625,6 +709,11 @@ pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<Res
         "resolved own DID document from the local log (no network)"
     );
     Some(resolved)
+}
+
+/// The version number of a did:webvh `versionId` (`<n>-<hash>`).
+pub fn version_number(version_id: &str) -> Option<u64> {
+    version_id.split_once('-')?.0.parse().ok()
 }
 
 /// Pure kid extraction from a DID document JSON — the shape `build_did_document`
@@ -678,10 +767,29 @@ pub fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<Reso
         .and_then(|vm| vm.get("publicKeyMultibase"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    // The signing key counts only if the document lists it for
+    // `authentication`: a guessed `#key-0` that is merely a verification
+    // method gives nothing to check against, and so refuses.
+    let authenticates = current
+        .get("authentication")
+        .and_then(|a| a.as_array())
+        .is_some_and(|a| {
+            a.iter().any(|k| {
+                k.as_str()
+                    .or_else(|| k.get("id").and_then(|i| i.as_str()))
+                    .is_some_and(|id| id == signing_kid || absolute_kid(did, id) == signing_kid)
+            })
+        });
+    let signing_public_multibase = if authenticates {
+        method_of(&signing_kid).and_then(ed25519_multikey_of)
+    } else {
+        None
+    };
     Some(ResolvedIdentityDoc {
         ka_public_multibase,
-        signing_public_multibase: method_of(&signing_kid).and_then(ed25519_multikey_of),
+        signing_public_multibase,
         separates_keys_by_role: separates_keys_by_role(current),
+        version: None,
         signing_kid,
         ka_kid,
     })
@@ -815,6 +923,18 @@ pub async fn own_document(
     did: &str,
     did_resolver: &DIDCacheClient,
 ) -> Option<serde_json::Value> {
+    own_document_versioned(store, did, did_resolver)
+        .await
+        .map(|(document, _)| document)
+}
+
+/// [`own_document`], with the did:webvh version number of the log entry it
+/// came from when it came from the local log (`None` when resolved).
+pub async fn own_document_versioned(
+    store: &Store,
+    did: &str,
+    did_resolver: &DIDCacheClient,
+) -> Option<(serde_json::Value, Option<u64>)> {
     if let (Some(mnemonic), Ok(dids_ks)) = (
         mnemonic_from_did(did),
         store.keyspace(super::store::KS_DIDS),
@@ -827,10 +947,13 @@ pub async fn own_document(
         && let Ok(state) = super::identity_rotate::load_validated_state(&log)
         && let Some(last) = state.log_entries().last()
     {
-        return Some(last.log_entry.get_state().clone());
+        return Some((
+            last.log_entry.get_state().clone(),
+            version_number(last.log_entry.get_version_id()),
+        ));
     }
     let doc = did_resolver.resolve(did).await.ok()?.doc;
-    serde_json::to_value(&doc).ok()
+    serde_json::to_value(&doc).ok().map(|d| (d, None))
 }
 
 /// Turn one specific, unfixable-in-place misconfiguration into an actionable
@@ -1200,6 +1323,7 @@ pub async fn load_identity(
                     ka_public_multibase: None,
                     signing_public_multibase: None,
                     key_roles: false,
+                    doc_version: None,
                     mediator_did: mediator_did.map(str::to_string),
                     protocols,
                     created_at: now,
@@ -1352,6 +1476,7 @@ async fn resolve_current_generation(
             ka_public_multibase: doc.ka_public_multibase,
             signing_public_multibase: doc.signing_public_multibase.clone(),
             key_roles: doc.separates_keys_by_role,
+            doc_version: stored.and_then(|g| g.doc_version).max(doc.version),
             mediator_did: mediator_did.map(str::to_string),
             protocols,
             created_at,
@@ -1464,8 +1589,17 @@ pub async fn reload_service_identity(
     // — the whole point is to notice it changed. The 300s TTL is far too slow.
     identity.did_resolver.remove(&identity.did).await;
 
-    let Some(doc) = resolve_identity_doc(&identity.did, &identity.did_resolver).await else {
+    // The local log first, as boot reads it: an edge or cache serving an
+    // older version must not decide what this service signs with.
+    let Some((document, version)) =
+        own_document_versioned(store, &identity.did, &identity.did_resolver).await
+    else {
         return Ok(ReloadOutcome::Unresolvable);
+    };
+
+    let doc = match screen_document(identity, &document, version).await {
+        Ok(doc) => doc,
+        Err(outcome) => return Ok(outcome),
     };
 
     let outcome = reload_against(
@@ -1477,34 +1611,83 @@ pub async fn reload_service_identity(
         grace_secs,
         &doc,
     )
-    .await?;
+    .await;
+    match outcome {
+        Ok(outcome) => Ok(settle_signing(identity, &doc, outcome).await),
+        // The document was read: an error changing the identity still
+        // suspends a key it no longer lists — and never resumes one.
+        Err(e) => {
+            if let Err(reason) = live_signer_listed(identity, &identity.current(), &doc) {
+                identity.suspend_signing(reason, doc.version).await;
+            }
+            Err(e)
+        }
+    }
+}
 
-    Ok(settle_signing(identity, &doc, outcome))
+/// What a reload makes of the document it read, before anything changes.
+///
+/// A document older than one already seen (did:webvh cannot show a truncated
+/// log to a resolver) is ignored: it neither suspends nor resumes. A document
+/// read but naming no key this service may sign with (key roles with no
+/// operational key) suspends signing — it is not "unresolvable".
+async fn screen_document(
+    identity: &ServiceIdentity,
+    document: &serde_json::Value,
+    version: Option<u64>,
+) -> Result<ResolvedIdentityDoc, ReloadOutcome> {
+    let high = identity.current().doc_version;
+    if let (Some(v), Some(h)) = (version, high)
+        && v < h
+    {
+        let reason = format!(
+            "the DID document read is version {v}, older than version {h} already seen; ignored"
+        );
+        warn!(did = %identity.did, "{reason}");
+        return Err(ReloadOutcome::Refused { reason });
+    }
+    let Some(mut doc) = kids_from_document(&identity.did, document) else {
+        let reason = "the DID document was read but names no key this service may sign with \
+                      (key roles with no operational key)"
+            .to_string();
+        identity.suspend_signing(reason.clone(), version).await;
+        return Err(ReloadOutcome::Refused { reason });
+    };
+    doc.version = version;
+    Ok(doc)
 }
 
 /// After every reload, whatever it changed or refused: does the document list
 /// the key this service now signs with? If not, that key is retired and signs
 /// nothing until it does (signing is suspended) — a raise to level 2 refused
 /// for want of the operational key leaves the level-1 key unlisted, and it
-/// must not go on signing (VTI-KEY-081). An `Unchanged` reload that finds the
-/// key unlisted is reported `Refused`.
-fn settle_signing(
+/// must not go on signing (VTI-KEY-081). Signing resumes only on a document at
+/// least as new as the one that suspended it. An `Unchanged` reload that
+/// leaves signing suspended is reported `Refused`.
+async fn settle_signing(
     identity: &ServiceIdentity,
     doc: &ResolvedIdentityDoc,
     outcome: ReloadOutcome,
 ) -> ReloadOutcome {
-    match live_signer_listed(identity, &identity.current(), doc) {
+    let suspended_because = match live_signer_listed(identity, &identity.current(), doc) {
         Ok(()) => {
-            identity.resume_signing();
-            outcome
+            if identity.resume_signing(doc.version).await {
+                return outcome;
+            }
+            "signing stays suspended: the document listing the key is not known to be at \
+             least as new as the one that suspended it"
+                .to_string()
         }
         Err(reason) => {
-            identity.suspend_signing(reason.clone());
-            match outcome {
-                ReloadOutcome::Unchanged => ReloadOutcome::Refused { reason },
-                other => other,
-            }
+            identity.suspend_signing(reason.clone(), doc.version).await;
+            reason
         }
+    };
+    match outcome {
+        ReloadOutcome::Unchanged => ReloadOutcome::Refused {
+            reason: suspended_because,
+        },
+        other => other,
     }
 }
 
@@ -1576,6 +1759,7 @@ async fn reload_against(
         ka_public_multibase: doc.ka_public_multibase.clone(),
         signing_public_multibase: doc.signing_public_multibase.clone(),
         key_roles: doc.separates_keys_by_role,
+        doc_version: current.doc_version.max(doc.version),
         mediator_did: mediator_did.map(str::to_string),
         protocols,
         created_at: now,
@@ -1620,6 +1804,14 @@ async fn reload_against(
     }
 
     if !current.differs_from(&candidate) {
+        // Record a newer version seen, quietly: it changes nothing else.
+        if candidate.doc_version > current.doc_version {
+            let seen = IdentityGeneration {
+                doc_version: candidate.doc_version,
+                ..current.clone()
+            };
+            update_current_generation_in_place(identity, store, &identity_ks, &seen).await?;
+        }
         debug!("identity unchanged");
         return Ok(ReloadOutcome::Unchanged);
     }

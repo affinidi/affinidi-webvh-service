@@ -17,9 +17,12 @@
 //!    per-address rate limits on every `auth/oob/*` document; `request` only
 //!    from the portal's origin (base design 12 item 10: exactly one `Origin`
 //!    header naming the portal's scheme, host and port, [`origin_is_portal`]),
-//!    and then a global limit on `request`, and on every other document, so
-//!    addresses that multiply (many hosts, or a too-broad `trusted_proxies`)
-//!    still meet a ceiling.
+//!    and then a global limit on `request`, so addresses that multiply (many
+//!    hosts, or a too-broad `trusted_proxies`) still meet a ceiling. Every
+//!    other document meets a global ceiling in `exchange`, after one lookup
+//!    of the request it names: [`GLOBAL_LIVE_MAX_PER_MINUTE`] for a request
+//!    this service holds (and at most [`MAX_IDS_PER_REQUEST`] ids per
+//!    request), [`GLOBAL_OTHER_MAX_PER_MINUTE`] for the rest.
 //! 3. The gate's proof check: an Ed25519 `did:key` issuer, a proof by exactly
 //!    that key for one of [`KEY_PURPOSES`], verified locally with no DID
 //!    resolution (`verify_bound_key`). A refusal is rendered by `refuse` in
@@ -104,9 +107,21 @@ pub const GLOBAL_OTHER_MAX_PER_MINUTE: u64 = 6_000;
 
 /// Every other `auth/oob/*` document that names a request this service holds,
 /// per minute from every address together: real wallet steps and polls, on a
-/// budget junk cannot spend. The disk stays bounded by `MAX_ACCEPTED_IDS`
-/// whatever this allows.
-pub const GLOBAL_LIVE_MAX_PER_MINUTE: u64 = 30_000;
+/// budget documents naming no request cannot spend.
+pub const GLOBAL_LIVE_MAX_PER_MINUTE: u64 = 12_000;
+
+/// The most document ids recorded for one sign-in request: its wallet steps
+/// (`claim`, a fallback `claim`, `prove`, `respond`, `cancel`) and its
+/// starter's `redeem` polls (one per 25-second hold across the four minutes a
+/// request is open, with room for retries). Past it the request's documents
+/// are refused, rate limited, without being recorded, so no one request can
+/// fill the record.
+pub const MAX_IDS_PER_REQUEST: u32 = 24;
+
+/// How long an id may stay in the record, at most, counted generously: the
+/// five-minute window, a future-dated `issuedAt` within the clock skew, the
+/// skew again on the retention, and a sweep interval before it is dropped.
+const ID_RETENTION_BOUND_SECS: u64 = 300 + 60 + 60 + 60 + 60;
 
 /// The most sign-in request records held at once (open, and ended ones kept
 /// for their retention); a `request` past it is refused as rate limited.
@@ -119,7 +134,17 @@ pub const MAX_OPEN_POLLS: usize = 1_000;
 /// window and the global ceilings it is never reached in honest use; past it
 /// a document is refused as `unavailable` (retryable), never admitted
 /// unrecorded and never recorded beyond it.
-pub const MAX_ACCEPTED_IDS: usize = 50_000;
+pub const MAX_ACCEPTED_IDS: usize = 250_000;
+
+// The disk bound: every id recorded spends the `request` or the live budget,
+// and stays at most `ID_RETENTION_BOUND_SECS`, so the record cannot hold more
+// than the two budgets over that time — kept under half the cap.
+const _: () = assert!(
+    ((GLOBAL_LIVE_MAX_PER_MINUTE + GLOBAL_REQUEST_MAX_PER_MINUTE) * ID_RETENTION_BOUND_SECS / 60)
+        as usize
+        * 2
+        < MAX_ACCEPTED_IDS
+);
 
 /// How long the service's own key assurance level is believed before its DID
 /// document is read again ([`OobRuntime::serves_attested_steps`]).
@@ -172,6 +197,10 @@ pub struct OobRecords {
     /// The accepted-id record's rows: counted up as ids are recorded,
     /// recounted from the record at every sweep.
     accepted_rows: AtomicUsize,
+    /// Ids recorded per sign-in request ([`MAX_IDS_PER_REQUEST`]), and when
+    /// the request was first seen; dropped by the sweep once the request can
+    /// no longer be open nor its ids retained.
+    per_request: Mutex<std::collections::HashMap<String, (u32, Instant)>>,
 }
 
 impl OobRecords {
@@ -212,6 +241,7 @@ impl OobRecords {
             accepted: StoreAcceptedIds::new(accepted_ks.clone()),
             accepted_ks,
             accepted_rows: AtomicUsize::new(0),
+            per_request: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -246,7 +276,10 @@ impl OobRecords {
     /// most four lookups, never one per payload member. Only a lookup:
     /// `vti_oob_server` checks every binding. `Err` when the records cannot
     /// be read, which refuses the document (fails closed).
-    pub(crate) async fn names_a_request(&self, doc: &TrustTask<Value>) -> Result<bool, ()> {
+    pub(crate) async fn names_a_request(
+        &self,
+        doc: &TrustTask<Value>,
+    ) -> Result<Option<String>, ()> {
         let payload = &doc.payload;
         let carried = |name: &str| {
             payload
@@ -266,7 +299,7 @@ impl OobRecords {
                 continue;
             }
             match vti_oob_server::load::<ConsoleAudience>(&self.requests, id).await {
-                Ok(Some(_)) => return Ok(true),
+                Ok(Some(_)) => return Ok(Some(id.to_string())),
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, "auth/oob: could not read the sign-in records");
@@ -274,7 +307,29 @@ impl OobRecords {
                 }
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// Spend one of `request_id`'s [`MAX_IDS_PER_REQUEST`] ids; `false` when
+    /// they are spent.
+    fn spend_request_id(&self, request_id: &str) -> bool {
+        let mut counts = self.per_request.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = counts
+            .entry(request_id.to_string())
+            .or_insert((0, Instant::now()));
+        if entry.0 >= MAX_IDS_PER_REQUEST {
+            return false;
+        }
+        entry.0 += 1;
+        true
+    }
+
+    /// Give back an id spent for a document that was then not recorded.
+    fn refund_request_id(&self, request_id: &str) {
+        let mut counts = self.per_request.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = counts.get_mut(request_id) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
     }
 
     pub(crate) async fn sweep(&self) {
@@ -289,6 +344,16 @@ impl OobRecords {
         {
             tracing::warn!(error = %e, "auth/oob: could not sweep expired document ids");
         }
+        let horizon = Duration::from_secs(
+            vti_oob_server::CLAIM_WINDOW_SECS
+                + vti_oob_server::DECISION_WINDOW_SECS
+                + vti_oob_server::ENDED_RETENTION_SECS
+                + ID_RETENTION_BOUND_SECS,
+        );
+        self.per_request
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, (_, first)| first.elapsed() < horizon);
         match self.accepted_ks.prefix_keys(ACCEPTED_ROW_PREFIX).await {
             Ok(keys) => self.accepted_rows.store(keys.len(), Ordering::Relaxed),
             Err(e) => tracing::warn!(error = %e, "auth/oob: could not count document ids"),
@@ -649,9 +714,9 @@ pub(crate) async fn admit(
     https: &HttpsFacts<'_>,
     doc: &TrustTask<Value>,
 ) -> Result<(), SealedReply> {
-    let Some(records) = state.oob.records() else {
+    if state.oob.records().is_none() {
         return Err(SealedReply::Unavailable(NOT_CONFIGURED));
-    };
+    }
     let Some((portal, _)) = state.config.public_url.as_deref().and_then(portal_origin) else {
         return Err(SealedReply::Unavailable(NOT_CONFIGURED));
     };
@@ -676,29 +741,6 @@ pub(crate) async fn admit(
     };
     if limiter.try_consume(key).is_err() {
         return Err(refusal(doc, "rateLimited", "too many requests", 429));
-    }
-    if !is_request {
-        // A document about a request this service holds spends the live
-        // budget; anything else the junk one, so junk cannot crowd out a
-        // real sign-in. A store that cannot be read refuses (fails closed).
-        let limiter = match records.names_a_request(doc).await {
-            Ok(true) => &state.oob.global_live_limiter,
-            Ok(false) => &state.oob.global_other_limiter,
-            Err(()) => {
-                return Err(sealed(vti_trust_task_server::reject::reject_with(
-                    doc,
-                    vti_trust_task_server::AcceptedIdsError::Unavailable.reject_reason(),
-                )));
-            }
-        };
-        if limiter.try_consume(()).is_err() {
-            return Err(refusal(
-                doc,
-                "rateLimited",
-                "the service is busy; try again shortly",
-                429,
-            ));
-        }
     }
     if is_request {
         // `request` only from the portal itself: a browser always sends
@@ -812,21 +854,56 @@ pub(crate) async fn exchange(
     // Record the `id` of a `request`, or of a document about a request that
     // exists. A document about no request is refused by `dispatch` and
     // changes nothing, so its `id` costs the record nothing.
-    let names_a_request = if is_request {
-        false
+    // One lookup, which both picks the global budget and decides whether the
+    // `id` is recorded: a document about a request this service holds spends
+    // the live budget and one of that request's ids; anything else the
+    // budget for documents naming no request, and is not recorded. A store
+    // that cannot be read refuses (fails closed).
+    let live_request = if is_request {
+        None
     } else {
-        match records.names_a_request(&doc).await {
-            Ok(names) => names,
+        let named = match records.names_a_request(&doc).await {
+            Ok(named) => named,
             Err(()) => {
                 return sealed(vti_trust_task_server::reject::reject_with(
                     &doc,
                     vti_trust_task_server::AcceptedIdsError::Unavailable.reject_reason(),
                 ));
             }
+        };
+        let limiter = if named.is_some() {
+            &state.oob.global_live_limiter
+        } else {
+            &state.oob.global_other_limiter
+        };
+        if limiter.try_consume(()).is_err() {
+            return refusal(
+                &doc,
+                "rateLimited",
+                "the service is busy; try again shortly",
+                429,
+            );
+        }
+        if let Some(request_id) = &named
+            && !records.spend_request_id(request_id)
+        {
+            return refusal(
+                &doc,
+                "rateLimited",
+                "too many documents for this sign-in request",
+                429,
+            );
+        }
+        named
+    };
+    let refund = |records: &OobRecords| {
+        if let Some(request_id) = &live_request {
+            records.refund_request_id(request_id);
         }
     };
-    let claim = if is_request || names_a_request {
+    let claim = if is_request || live_request.is_some() {
         if records.accepted_rows.load(Ordering::Relaxed) >= MAX_ACCEPTED_IDS {
+            refund(records);
             tracing::warn!(
                 cap = MAX_ACCEPTED_IDS,
                 "auth/oob: the accepted-id record is full; refusing until the sweep"
@@ -850,11 +927,13 @@ pub(crate) async fn exchange(
                 Some(claim)
             }
             Ok(_) => {
+                refund(records);
                 return refusal(&doc, "notAuthorized", "document id already used", 403);
             }
             // An unusable `id` is `malformedRequest`; a record that cannot be
             // consulted is `unavailable` — each as the framework names it.
             Err(e) => {
+                refund(records);
                 tracing::warn!(error = ?e, "auth/oob: the accepted-id record refused a document");
                 return sealed(vti_trust_task_server::reject::reject_with(
                     &doc,

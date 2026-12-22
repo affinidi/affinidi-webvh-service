@@ -129,6 +129,7 @@ fn generation(id: u64, ka_kid: &str) -> IdentityGeneration {
         ka_public_multibase: None,
         signing_public_multibase: None,
         key_roles: false,
+        doc_version: None,
         mediator_did: Some("did:web:mediator.example".into()),
         protocols: ProtocolSet {
             didcomm: true,
@@ -1236,11 +1237,11 @@ fn an_unreadable_document_refuses_a_key_role_generation() {
     assert!(check_boot_signing_key(&key, &g, false).is_ok());
 }
 
-/// L1 / L2: an `Unchanged` reload re-checks the key this service signs with.
-/// A document that no longer lists it (another key under the kid, or another
-/// signing kid — a raise to level 2 the secret store cannot follow) suspends
-/// signing, reported `Refused`; and `identity_signing_secret` refuses until a
-/// reload finds the key listed again.
+/// L1 / L2 / S1: an `Unchanged` reload re-checks the key this service signs
+/// with. A document that no longer lists it (another key under the kid, or
+/// another signing kid — a raise to level 2 the secret store cannot follow)
+/// suspends signing, and `identity_signing_secret` refuses; an older document
+/// that lists the key again never resumes it, a newer one does.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_one() {
@@ -1257,12 +1258,13 @@ async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_o
     let protocols = current.protocols;
     let mediator = current.mediator_did.clone();
 
-    let doc_with = |signing_kid: &str, public: Option<String>| ResolvedIdentityDoc {
+    let doc_with = |signing_kid: &str, public: Option<String>, version: u64| ResolvedIdentityDoc {
         signing_kid: signing_kid.to_string(),
         ka_kid: current.ka_kid.clone(),
         ka_public_multibase: None,
         signing_public_multibase: public,
         separates_keys_by_role: false,
+        version: Some(version),
     };
     let reload = async |doc: &ResolvedIdentityDoc| {
         let outcome = reload_against(
@@ -1276,36 +1278,52 @@ async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_o
         )
         .await
         .unwrap();
-        settle_signing(&identity, doc, outcome)
+        settle_signing(&identity, doc, outcome).await
     };
+    let own = current.signing_public_multibase.clone();
 
-    // Listed: unchanged, signing.
-    let listed = doc_with(
-        &current.signing_kid,
-        current.signing_public_multibase.clone(),
+    // Listed: unchanged, signing; the version seen is recorded.
+    assert_eq!(
+        reload(&doc_with(&current.signing_kid, own.clone(), 1)).await,
+        ReloadOutcome::Unchanged
     );
-    assert_eq!(reload(&listed).await, ReloadOutcome::Unchanged);
     assert!(identity.signing_suspension().is_none());
+    assert_eq!(identity.current().doc_version, Some(1));
 
-    // Same kid, another key: re-checked although nothing changed.
+    // Version 2 puts another key under the kid: suspended.
     let stranger = Secret::generate_ed25519(None, Some(&[24; 32]));
     let swapped = doc_with(
         &current.signing_kid,
         Some(stranger.get_public_keymultibase().unwrap()),
+        2,
     );
-    assert!(matches!(
-        reload(&swapped).await,
-        ReloadOutcome::Refused { .. }
-    ));
+    assert_ne!(reload(&swapped).await, ReloadOutcome::Unchanged);
     assert!(identity.signing_suspension().is_some());
     let err = crate::server::trust_tasks::identity_signing_secret(&identity, DID)
         .expect_err("a retired key signs nothing");
     assert!(err.to_string().contains("suspended"), "{err}");
+    // Nor does any messaging profile carry it (L-a).
+    assert!(
+        !identity
+            .secrets()
+            .iter()
+            .any(|s| s.id == current.signing_kid),
+        "the suspended key leaves the messaging secrets"
+    );
+
+    // S1: a lagging edge serves version 1 again, listing the key: stays
+    // suspended.
+    assert!(matches!(
+        reload(&doc_with(&current.signing_kid, own.clone(), 1)).await,
+        ReloadOutcome::Refused { .. }
+    ));
+    assert!(identity.signing_suspension().is_some());
 
     // A raise the secret store cannot follow: refused, still suspended.
     let raised = doc_with(
         &format!("{DID}#op"),
         Some(stranger.get_public_keymultibase().unwrap()),
+        3,
     );
     assert!(matches!(
         reload(&raised).await,
@@ -1313,8 +1331,89 @@ async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_o
     ));
     assert!(identity.signing_suspension().is_some());
 
-    // The document lists the key again: signing resumes.
-    assert_eq!(reload(&listed).await, ReloadOutcome::Unchanged);
+    // Version 4 lists the key again: signing resumes.
+    assert_eq!(
+        reload(&doc_with(&current.signing_kid, own, 4)).await,
+        ReloadOutcome::Unchanged
+    );
     assert!(identity.signing_suspension().is_none());
     assert!(crate::server::trust_tasks::identity_signing_secret(&identity, DID).is_ok());
+    assert!(
+        identity
+            .secrets()
+            .iter()
+            .any(|s| s.id == current.signing_kid)
+    );
+}
+
+/// S1: a document older than the newest seen is ignored outright; one of
+/// unknown version (resolved over the network) never resumes signing.
+#[tokio::test]
+async fn a_stale_or_unversioned_document_never_resumes_signing() {
+    let (mut current, signing, ka) = keyed_generation(0, "cur");
+    current.doc_version = Some(5);
+    let identity = identity_with(vec![current.clone()], vec![signing, ka]).await;
+    let level_1 = serde_json::json!({
+        "id": DID,
+        "authentication": [current.signing_kid],
+        "keyAgreement": [current.ka_kid],
+    });
+    let refused = screen_document(&identity, &level_1, Some(4))
+        .await
+        .expect_err("stale");
+    assert!(matches!(refused, ReloadOutcome::Refused { .. }));
+    assert!(screen_document(&identity, &level_1, Some(5)).await.is_ok());
+
+    identity.suspend_signing("test".into(), Some(5)).await;
+    assert!(!identity.resume_signing(None).await, "unknown version");
+    assert!(!identity.resume_signing(Some(4)).await, "older");
+    assert!(identity.resume_signing(Some(5)).await, "as new");
+}
+
+/// L-b: a document read positively but naming no key this service may sign
+/// with (key roles, no operational key) suspends signing — not
+/// "unresolvable". And a guessed `#key-0` that is only a verification method,
+/// not an `authentication` key, gives nothing to check against.
+#[tokio::test]
+async fn a_key_role_document_without_an_operational_key_suspends() {
+    let (current, signing, ka) = keyed_generation(0, "cur");
+    let identity = identity_with(vec![current.clone()], vec![signing.clone(), ka]).await;
+    let no_operational = serde_json::json!({
+        "id": DID,
+        "verificationMethod": [{ "id": format!("{DID}#attest"), "type": "Multikey",
+                                 "publicKeyMultibase": "z6MkAttest" }],
+        "authentication": [format!("{DID}#attest")],
+        "assertionMethod": [format!("{DID}#attest")],
+        "keyRoles": { "attestation": [format!("{DID}#attest")] },
+        "keyAssurance": { "level": 2 },
+    });
+    let refused = screen_document(&identity, &no_operational, Some(3))
+        .await
+        .expect_err("suspends");
+    assert!(matches!(refused, ReloadOutcome::Refused { .. }));
+    assert!(identity.signing_suspension().is_some());
+
+    let guessed = serde_json::json!({
+        "id": DID,
+        "verificationMethod": [{ "id": format!("{DID}#key-0"), "type": "Multikey",
+                                 "publicKeyMultibase": signing.get_public_keymultibase().unwrap() }],
+        "keyAgreement": [current.ka_kid],
+    });
+    let doc = kids_from_document(DID, &guessed).expect("key agreement only");
+    assert_eq!(doc.signing_kid, format!("{DID}#key-0"));
+    assert_eq!(
+        doc.signing_public_multibase, None,
+        "not an authentication key"
+    );
+}
+
+/// L-d: a reload fills in a signing key the stored generation did not
+/// record.
+#[test]
+fn a_newly_known_signing_key_reads_as_a_difference() {
+    let a = generation(0, &format!("{DID}#key-1"));
+    let mut b = a.clone();
+    b.signing_public_multibase = Some("z6MkKnown".into());
+    assert!(a.differs_from(&b));
+    assert!(!b.differs_from(&a), "forgetting is not a change");
 }
