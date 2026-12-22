@@ -104,6 +104,7 @@ async fn identity_with(
             secrets,
         }),
         rotation: tokio::sync::Mutex::new(()),
+        signing_suspended: std::sync::Mutex::new(None),
     })
 }
 
@@ -126,6 +127,8 @@ fn generation(id: u64, ka_kid: &str) -> IdentityGeneration {
         signing_kid: "did:webvh:example:alpha#key-0".into(),
         ka_kid: ka_kid.into(),
         ka_public_multibase: None,
+        signing_public_multibase: None,
+        key_roles: false,
         mediator_did: Some("did:web:mediator.example".into()),
         protocols: ProtocolSet {
             didcomm: true,
@@ -1171,4 +1174,147 @@ async fn the_sweep_never_strips_a_key_a_survivor_still_uses() {
             .is_some(),
         "the key the current generation is using must survive the sweep"
     );
+}
+
+/// L7: an Ed25519 OKP `publicKeyJwk` reads as the same key as its multikey;
+/// any other form is no key at all, and the signing check refuses it.
+#[test]
+fn a_signing_key_is_read_from_multibase_or_an_ed25519_jwk_and_nothing_else() {
+    use base64::Engine;
+    let secret = Secret::generate_ed25519(None, Some(&[21; 32]));
+    let multikey = secret.get_public_keymultibase().unwrap();
+    let raw = &multibase::decode(&multikey).unwrap().1[2..];
+    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    let jwk_method = serde_json::json!({
+        "id": "did:x#k", "type": "JsonWebKey2020",
+        "publicKeyJwk": { "kty": "OKP", "crv": "Ed25519", "x": x },
+    });
+    assert_eq!(
+        ed25519_multikey_of(&jwk_method).as_deref(),
+        Some(multikey.as_str())
+    );
+    for other in [
+        serde_json::json!({ "publicKeyJwk": { "kty": "OKP", "crv": "X25519", "x": x } }),
+        serde_json::json!({ "publicKeyJwk": { "kty": "EC", "crv": "P-256", "x": x, "y": x } }),
+        serde_json::json!({ "publicKeyBase58": "abc" }),
+        serde_json::json!({}),
+    ] {
+        assert_eq!(ed25519_multikey_of(&other), None, "{other}");
+    }
+    let key = secret.get_private_keymultibase().unwrap();
+    assert!(signing_secret_matches(&key, "did:x#k", Some(&multikey)).is_ok());
+    let err = signing_secret_matches(&key, "did:x#k", None).expect_err("unreadable refuses");
+    assert!(err.contains("cannot be checked"), "{err}");
+}
+
+/// L1: with no readable document, a generation that separates its keys by
+/// role and recorded no key refuses; one with a recorded key is held to it;
+/// only an unrecorded level-1 generation starts unchecked.
+#[test]
+fn an_unreadable_document_refuses_a_key_role_generation() {
+    let signing = Secret::generate_ed25519(None, Some(&[22; 32]));
+    let key = signing.get_private_keymultibase().unwrap();
+    let mut g = generation(0, &format!("{DID}#key-1"));
+    g.key_roles = true;
+    let err = check_boot_signing_key(&key, &g, false).expect_err("refused");
+    assert!(err.contains("separates its keys by role"), "{err}");
+
+    let other = Secret::generate_ed25519(None, Some(&[23; 32]));
+    g.signing_public_multibase = Some(other.get_public_keymultibase().unwrap());
+    assert!(
+        check_boot_signing_key(&key, &g, false).is_err(),
+        "held to the record"
+    );
+    g.signing_public_multibase = Some(signing.get_public_keymultibase().unwrap());
+    assert!(check_boot_signing_key(&key, &g, false).is_ok());
+
+    // Read from the document now but giving no readable key: refused.
+    g.signing_public_multibase = None;
+    g.key_roles = false;
+    assert!(check_boot_signing_key(&key, &g, true).is_err());
+    // An unrecorded level-1 generation with nothing to check against.
+    assert!(check_boot_signing_key(&key, &g, false).is_ok());
+}
+
+/// L1 / L2: an `Unchanged` reload re-checks the key this service signs with.
+/// A document that no longer lists it (another key under the kid, or another
+/// signing kid — a raise to level 2 the secret store cannot follow) suspends
+/// signing, reported `Refused`; and `identity_signing_secret` refuses until a
+/// reload finds the key listed again.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_one() {
+    let (current, signing, ka) = keyed_generation(0, "cur");
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    let mut current = current;
+    current.signing_public_multibase = Some(signing.get_public_keymultibase().unwrap());
+    save_current_generation(&store, &ks, &current)
+        .await
+        .unwrap();
+    let identity = identity_with(vec![current.clone()], vec![signing.clone(), ka.clone()]).await;
+    let secret_store = MockSecretStore::new(server_secrets(&signing, &ka, Vec::new()));
+    let protocols = current.protocols;
+    let mediator = current.mediator_did.clone();
+
+    let doc_with = |signing_kid: &str, public: Option<String>| ResolvedIdentityDoc {
+        signing_kid: signing_kid.to_string(),
+        ka_kid: current.ka_kid.clone(),
+        ka_public_multibase: None,
+        signing_public_multibase: public,
+        separates_keys_by_role: false,
+    };
+    let reload = async |doc: &ResolvedIdentityDoc| {
+        let outcome = reload_against(
+            &identity,
+            &store,
+            &secret_store,
+            mediator.as_deref(),
+            protocols,
+            3600,
+            doc,
+        )
+        .await
+        .unwrap();
+        settle_signing(&identity, doc, outcome)
+    };
+
+    // Listed: unchanged, signing.
+    let listed = doc_with(
+        &current.signing_kid,
+        current.signing_public_multibase.clone(),
+    );
+    assert_eq!(reload(&listed).await, ReloadOutcome::Unchanged);
+    assert!(identity.signing_suspension().is_none());
+
+    // Same kid, another key: re-checked although nothing changed.
+    let stranger = Secret::generate_ed25519(None, Some(&[24; 32]));
+    let swapped = doc_with(
+        &current.signing_kid,
+        Some(stranger.get_public_keymultibase().unwrap()),
+    );
+    assert!(matches!(
+        reload(&swapped).await,
+        ReloadOutcome::Refused { .. }
+    ));
+    assert!(identity.signing_suspension().is_some());
+    let err = crate::server::trust_tasks::identity_signing_secret(&identity, DID)
+        .expect_err("a retired key signs nothing");
+    assert!(err.to_string().contains("suspended"), "{err}");
+
+    // A raise the secret store cannot follow: refused, still suspended.
+    let raised = doc_with(
+        &format!("{DID}#op"),
+        Some(stranger.get_public_keymultibase().unwrap()),
+    );
+    assert!(matches!(
+        reload(&raised).await,
+        ReloadOutcome::Refused { .. }
+    ));
+    assert!(identity.signing_suspension().is_some());
+
+    // The document lists the key again: signing resumes.
+    assert_eq!(reload(&listed).await, ReloadOutcome::Unchanged);
+    assert!(identity.signing_suspension().is_none());
+    assert!(crate::server::trust_tasks::identity_signing_secret(&identity, DID).is_ok());
 }

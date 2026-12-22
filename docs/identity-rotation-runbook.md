@@ -183,6 +183,8 @@ re-resolved — it should be delivered *and answered*, not dropped.
 | `identity rotated WITHOUT a grace period` | The rotation reused the verification-method fragment. See above — the overlap is gone. |
 | `service identity unchanged` | The document's kids/mediator/protocols did not actually change. |
 | `the DID document lists … as this service's signing key, but the secret store holds a different private key` | At level 2 or 3 the signing key must be the document's `operational` key. Import the VTA bundle again (`import-secrets` picks the key by role and `key_id`) and restart. At boot this stops the service; on a reload the service keeps its current identity. |
+| `SIGNING SUSPENDED: the current DID document no longer lists this service's signing key` | A reload found the document naming a signing key (or a key under the kid) the service does not hold — typically a raise to level 2 before the operational key was imported. The service signs nothing and refuses every Trust Task `unavailable`. Import the key the document lists (`import-secrets`) and restart, or publish a document listing the held key; the next reload resumes signing. |
+| `the DID document gives no readable Ed25519 key for …` | The signing verification method has neither `publicKeyMultibase` nor an Ed25519 OKP `publicKeyJwk`, so the key cannot be checked and is not used. |
 | `no identity generation recorded — start the service once…` | The service has never resolved its own DID. Start it once, then rotate. |
 
 ### When a running node picks up a rotation published elsewhere

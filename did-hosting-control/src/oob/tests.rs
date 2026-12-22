@@ -1199,3 +1199,45 @@ async fn a_level_2_identity_signs_every_reply_with_its_operational_key() {
     assert_eq!(status, 200, "{redeemed}");
     verify(&redeemed).await;
 }
+
+// ---- the re-review's holds -------------------------------------------------
+
+/// L5: a sign-in record that cannot be read refuses the document that names
+/// it as `unavailable` — never admitted as if it named no request.
+#[tokio::test]
+async fn an_unreadable_record_fails_closed() {
+    let w = world(true).await;
+    let rid = "CCCCCCCCCCCCCCCCCCCCCC";
+    let records = w.state.oob.records().unwrap();
+    records
+        .requests
+        .insert_raw(vti_oob_server::record_key(rid), b"not a record".to_vec())
+        .await
+        .unwrap();
+    let (status, body) = w.claim(Exchange::Operational, rid).await;
+    assert_eq!(code(&body), "unavailable", "{status} {body}");
+}
+
+/// L2: once the service's DID document no longer lists the key it signs
+/// with, it signs nothing — a wallet's document is refused `unavailable`
+/// rather than answered with a retired key — until signing resumes.
+#[tokio::test]
+async fn a_suspended_signing_key_answers_nothing() {
+    let w = world(true).await;
+    let identity = w.state.identity.as_deref().unwrap();
+    identity.suspend_signing("test: the document lists another key".into());
+    let req = doc(
+        &w.starter,
+        REQUEST_TYPE,
+        json!({"purpose": "login", "mode": "scan"}),
+        "authentication",
+        None,
+    )
+    .await;
+    let (_, _, body) = post(&w.state, &req, Some(PORTAL)).await;
+    assert_eq!(code(&body), "unavailable", "{body}");
+    assert!(body.get("proof").is_none(), "nothing signed: {body}");
+    identity.resume_signing();
+    let rid = w.request().await;
+    assert!(!rid.is_empty());
+}

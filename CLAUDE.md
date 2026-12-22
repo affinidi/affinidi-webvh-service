@@ -307,7 +307,11 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   signing kid (`identity::signing_secret_matches`). A level is believed only
   for the signing kid it was read for (`serves_attested_steps_with`), and is
   forgotten *before* a reload. A retired generation never signs: its signing
-  key is never loaded. The service never signs its own DID log at level 2 or
+  key is never loaded. Every reload re-checks the live signing key against
+  the document (`settle_signing`); a key the document no longer lists
+  suspends signing (`ServiceIdentity::suspend_signing`), and
+  `identity_signing_secret` refuses while suspended, so every Trust Task is
+  answered `unavailable`. An unreadable key form refuses, never passes. The service never signs its own DID log at level 2 or
   3 (`own_did_entry::OwnEntryRefusal::KeyRoles`, `identity_rotate`): the VTA
   holds that log's update key.
 - **Wallet sign-in's bounds — do not loosen.** `auth/oob/*` documents are

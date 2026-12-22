@@ -64,14 +64,22 @@ pub(crate) async fn dispatch_trust_task_doc(
         Ok(secret) => secret,
         Err(e) => {
             tracing::error!(error = %e, "refusing trust task: this control plane cannot sign its replies");
+            // Suspended (its document no longer lists the key it would sign
+            // with): retryable, `unavailable`, until the key is fixed.
+            let suspended = state
+                .identity
+                .as_deref()
+                .is_some_and(|i| i.signing_suspension().is_some());
+            let reason = if suspended {
+                trust_tasks_rs::RejectReason::Unavailable { retry_after: None }
+            } else {
+                trust_tasks_rs::RejectReason::InternalError {
+                    reason: "this service cannot sign its replies".into(),
+                }
+            };
             return Ok(RoutedReply::Framework(Box::new(
                 did_hosting_common::server::trust_tasks::DispatchOutcome::Rejected(
-                    doc.reject_with(
-                        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                        trust_tasks_rs::RejectReason::InternalError {
-                            reason: "this service cannot sign its replies".into(),
-                        },
-                    ),
+                    doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), reason),
                 ),
             )));
         }

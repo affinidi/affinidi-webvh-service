@@ -490,6 +490,12 @@ pub async fn rotate_keys(
         ka_public_multibase: new_ka_multibase
             .clone()
             .or(current.ka_public_multibase.clone()),
+        signing_public_multibase: if which.rotates_signing() {
+            None
+        } else {
+            current.signing_public_multibase.clone()
+        },
+        key_roles: false,
         mediator_did: current.mediator_did.clone(),
         protocols: current.protocols,
         created_at: now,

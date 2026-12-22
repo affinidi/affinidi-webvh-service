@@ -478,6 +478,10 @@ pub fn identity_signing_secret(
     identity: &crate::server::identity::ServiceIdentity,
     expected_did: &str,
 ) -> Result<affinidi_tdk::secrets_resolver::secrets::Secret, SignError> {
+    // A key the current document no longer lists signs nothing.
+    if let Some(reason) = identity.signing_suspension() {
+        return Err(SignError(format!("signing is suspended: {reason}")));
+    }
     let generation = identity.current();
     if generation.did != expected_did {
         return Err(SignError(format!(

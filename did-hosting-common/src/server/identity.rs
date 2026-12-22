@@ -125,6 +125,19 @@ pub struct IdentityGeneration {
     #[serde(default)]
     pub ka_public_multibase: Option<String>,
 
+    /// The public key (multikey) the document listed under `signing_kid` when
+    /// this generation was recorded: what the stored signing key is held to
+    /// when the document cannot be read. `None` for a generation recorded
+    /// before this field existed, or from a document that did not give one.
+    #[serde(default)]
+    pub signing_public_multibase: Option<String>,
+
+    /// Whether the document separated its keys by role (key assurance level
+    /// 2 or 3) when this generation was recorded. Such a generation never
+    /// signs unchecked: with no document and no recorded key, it refuses.
+    #[serde(default)]
+    pub key_roles: bool,
+
     /// The mediator this generation's listener connects to. Taken from
     /// config, not the document — the document advertises where *peers*
     /// should deliver, which must agree, but the two are set separately.
@@ -162,6 +175,7 @@ impl IdentityGeneration {
             || self.ka_kid != other.ka_kid
             || self.mediator_did != other.mediator_did
             || self.protocols != other.protocols
+            || self.key_roles != other.key_roles
             || self.key_material_differs_from(other)
     }
 
@@ -249,9 +263,56 @@ pub struct ServiceIdentity {
     /// every publish: a burst coalesces behind this, and the second caller
     /// re-reads the DID document, finds nothing changed, and no-ops.
     rotation: tokio::sync::Mutex<()>,
+
+    /// Why this service has stopped signing, when it has: its current DID
+    /// document no longer lists the key it would sign with (a raise to key
+    /// assurance level 2 refused for want of the operational key, say). A
+    /// key the document no longer lists is retired, and a retired key is
+    /// refused at every use; [`crate::server::trust_tasks::identity_signing_secret`]
+    /// answers this instead of a secret. Set and cleared by
+    /// [`reload_service_identity`].
+    signing_suspended: std::sync::Mutex<Option<String>>,
 }
 
 impl ServiceIdentity {
+    /// Why signing is suspended, if it is.
+    pub fn signing_suspension(&self) -> Option<String> {
+        self.signing_suspended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Stop signing, for `reason`: loudly, once per change of reason.
+    pub fn suspend_signing(&self, reason: String) {
+        let mut held = self
+            .signing_suspended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if held.as_deref() != Some(reason.as_str()) {
+            error!(
+                did = %self.did,
+                security_alert = true,
+                reason = %reason,
+                "SIGNING SUSPENDED: the current DID document no longer lists this service's \
+                 signing key, so it is retired and signs nothing; every Trust Task is refused \
+                 `unavailable` until the secret store holds the key the document lists"
+            );
+        }
+        *held = Some(reason);
+    }
+
+    /// Sign again: the document lists the key this service signs with.
+    pub fn resume_signing(&self) {
+        let mut held = self
+            .signing_suspended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if held.take().is_some() {
+            info!(did = %self.did, "signing resumed: the DID document lists the signing key");
+        }
+    }
+
     /// The generation currently advertised by the DID document.
     pub fn current(&self) -> IdentityGeneration {
         // `load_identity` never constructs an empty generation list.
@@ -326,6 +387,8 @@ impl ServiceIdentity {
             signing_kid: secret.id.clone(),
             ka_kid: String::new(),
             ka_public_multibase: None,
+            signing_public_multibase: None,
+            key_roles: false,
             mediator_did: None,
             protocols: ProtocolSet::default(),
             created_at: now_epoch(),
@@ -342,6 +405,7 @@ impl ServiceIdentity {
                 secrets: vec![secret],
             }),
             rotation: tokio::sync::Mutex::new(()),
+            signing_suspended: std::sync::Mutex::new(None),
         }))
     }
 
@@ -389,6 +453,8 @@ impl ServiceIdentity {
             signing_kid: signing_secret.id.clone(),
             ka_kid: ka_secret.id.clone(),
             ka_public_multibase: None,
+            signing_public_multibase: None,
+            key_roles: false,
             mediator_did: Some(mediator_did.to_string()),
             protocols,
             created_at: now_epoch(),
@@ -405,6 +471,7 @@ impl ServiceIdentity {
                 secrets: vec![signing_secret, ka_secret],
             }),
             rotation: tokio::sync::Mutex::new(()),
+            signing_suspended: std::sync::Mutex::new(None),
         }))
     }
 
@@ -429,6 +496,7 @@ impl ServiceIdentity {
                 secrets: Vec::new(),
             }),
             rotation: tokio::sync::Mutex::new(()),
+            signing_suspended: std::sync::Mutex::new(None),
         })
     }
 }
@@ -488,6 +556,9 @@ pub struct ResolvedIdentityDoc {
     /// ([`signing_secret_matches`]), so a key-role identity never signs with
     /// a key its document does not list for that role.
     pub signing_public_multibase: Option<String>,
+    /// Whether the document separates its keys by role (key assurance level
+    /// 2 or 3: [`separates_keys_by_role`]).
+    pub separates_keys_by_role: bool,
 }
 
 /// Resolve the service's own DID document.
@@ -591,7 +662,7 @@ pub fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<Reso
         }
     };
     let ka_kid = ka_kid.unwrap_or_else(|| format!("{did}#key-1"));
-    let public_of = |kid: &str| {
+    let method_of = |kid: &str| {
         current
             .get("verificationMethod")
             .and_then(|v| v.as_array())
@@ -602,16 +673,44 @@ pub fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<Reso
                         .is_some_and(|id| id == kid || absolute_kid(did, id) == kid)
                 })
             })
-            .and_then(|vm| vm.get("publicKeyMultibase"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
     };
+    let ka_public_multibase = method_of(&ka_kid)
+        .and_then(|vm| vm.get("publicKeyMultibase"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     Some(ResolvedIdentityDoc {
-        ka_public_multibase: public_of(&ka_kid),
-        signing_public_multibase: public_of(&signing_kid),
+        ka_public_multibase,
+        signing_public_multibase: method_of(&signing_kid).and_then(ed25519_multikey_of),
+        separates_keys_by_role: separates_keys_by_role(current),
         signing_kid,
         ka_kid,
     })
+}
+
+/// An Ed25519 verification method's public key as a `z6Mk…` multikey, read
+/// from `publicKeyMultibase` or an Ed25519 OKP `publicKeyJwk`. `None` for any
+/// other form, which no signing key is ever checked against as a pass.
+pub fn ed25519_multikey_of(method: &serde_json::Value) -> Option<String> {
+    if let Some(multibase) = method.get("publicKeyMultibase").and_then(|v| v.as_str()) {
+        return Some(multibase.to_string());
+    }
+    let jwk = method.get("publicKeyJwk")?;
+    if jwk.get("kty").and_then(|v| v.as_str()) != Some("OKP")
+        || jwk.get("crv").and_then(|v| v.as_str()) != Some("Ed25519")
+        || jwk.get("d").is_some()
+    {
+        return None;
+    }
+    use base64::Engine;
+    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(jwk.get("x")?.as_str()?)
+        .ok()?;
+    if x.len() != 32 {
+        return None;
+    }
+    let mut prefixed = vec![0xed, 0x01];
+    prefixed.extend_from_slice(&x);
+    Some(multibase::encode(multibase::Base::Base58Btc, prefixed))
 }
 
 /// A verification-method id as an absolute DID URL: a relative `#fragment`
@@ -800,7 +899,63 @@ pub fn signing_secret_matches(
 ) -> Result<(), String> {
     let secret = Secret::from_multibase(signing_key, Some(signing_kid))
         .map_err(|e| format!("the stored signing key cannot be decoded: {e}"))?;
-    if secret_matches_document(&secret, advertised) {
+    let derived = secret
+        .get_public_keymultibase()
+        .map_err(|e| format!("could not derive the stored signing key's public key: {e}"))?;
+    public_matches(&derived, signing_kid, advertised)
+}
+
+/// The boot check of the stored signing key against `current`: against the
+/// key the document gave when it was read now (`from_document`), else against
+/// the key recorded with the stored generation. A generation of a key-role
+/// document with no recorded key refuses; only a level-1 generation recorded
+/// before keys were recorded, or the first-boot guess with nothing to check
+/// against, starts unchecked, and says so.
+fn check_boot_signing_key(
+    signing_key: &str,
+    current: &IdentityGeneration,
+    from_document: bool,
+) -> Result<(), String> {
+    if from_document || current.signing_public_multibase.is_some() {
+        return signing_secret_matches(
+            signing_key,
+            &current.signing_kid,
+            current.signing_public_multibase.as_deref(),
+        );
+    }
+    if current.key_roles {
+        return Err(format!(
+            "the DID document could not be read and the stored identity generation separates \
+             its keys by role but recorded no key for {}: the signing key cannot be checked, \
+             and is not used",
+            current.signing_kid
+        ));
+    }
+    warn!(
+        signing_kid = %current.signing_kid,
+        "the DID document could not be read and no signing key is recorded for this \
+         generation: starting without checking the signing key against the document"
+    );
+    Ok(())
+}
+
+/// Whether `derived` (a signing key's public multikey) is the key the
+/// document lists under `signing_kid`. A document that lists no key there,
+/// or lists it in a form that cannot be read as Ed25519, refuses: a signing
+/// key is never passed unchecked.
+fn public_matches(
+    derived: &str,
+    signing_kid: &str,
+    advertised: Option<&str>,
+) -> Result<(), String> {
+    let Some(advertised) = advertised else {
+        return Err(format!(
+            "the DID document gives no readable Ed25519 key for {signing_kid} \
+             (`publicKeyMultibase`, or an OKP `publicKeyJwk`), so this service's signing key \
+             cannot be checked against it, and is not used"
+        ));
+    };
+    if derived == advertised {
         Ok(())
     } else {
         Err(format!(
@@ -1017,9 +1172,9 @@ pub async fn load_identity(
     // do not write them: a guess persisted as a generation would cement the
     // wrong kids into the store, and the next successful resolve would look
     // like a rotation.
-    let (current, signing_public) = match current {
-        Some((generation, public)) => (Some(generation), public),
-        None => (None, None),
+    let (current, from_document) = match current {
+        Some((generation, from_document)) => (Some(generation), from_document),
+        None => (None, false),
     };
     let (current, persist) = match current {
         Some(generation) => {
@@ -1043,6 +1198,8 @@ pub async fn load_identity(
                     // is unknown too. `None` reads as "unknown" and never trips
                     // the diff — the placeholder must not look like a rotation.
                     ka_public_multibase: None,
+                    signing_public_multibase: None,
+                    key_roles: false,
                     mediator_did: mediator_did.map(str::to_string),
                     protocols,
                     created_at: now,
@@ -1058,12 +1215,13 @@ pub async fn load_identity(
     // kid — at key assurance level 2 or 3 the `operational` key. A mismatch is
     // refused, not warned about: every Trust Task this service signs would
     // carry the wrong key under that kid (VTI-KEY-081).
-    if let Err(reason) = signing_secret_matches(
-        &secrets.signing_key,
-        &current.signing_kid,
-        signing_public.as_deref(),
-    ) {
-        error!(did = did, signing_kid = %current.signing_kid, "{reason}");
+    if let Err(reason) = check_boot_signing_key(&secrets.signing_key, &current, from_document) {
+        error!(
+            did = did,
+            signing_kid = %current.signing_kid,
+            security_alert = true,
+            "{reason}"
+        );
         return None;
     }
 
@@ -1140,6 +1298,7 @@ pub async fn load_identity(
             secrets: all_secrets,
         }),
         rotation: tokio::sync::Mutex::new(()),
+        signing_suspended: std::sync::Mutex::new(None),
     }))
 }
 
@@ -1158,7 +1317,7 @@ async fn resolve_current_generation(
     local_log: Option<&str>,
     stored: Option<&IdentityGeneration>,
     now: u64,
-) -> Option<(IdentityGeneration, Option<String>)> {
+) -> Option<(IdentityGeneration, bool)> {
     // Prefer the locally-hosted log (authoritative, and available before the
     // HTTP listener / load balancer is), then fall back to the network resolve.
     let resolved = match local_log.and_then(|log| resolve_identity_doc_from_log(did, log)) {
@@ -1173,7 +1332,7 @@ async fn resolve_current_generation(
                 "DID document not resolvable — keeping the stored generation's key IDs"
             );
         }
-        return stored.cloned().map(|g| (g, None));
+        return stored.cloned().map(|g| (g, false));
     };
     // Carry the existing id forward. Boot reconciles the *current* generation in
     // place; assigning a fresh id and retiring the old one is a rotation, and
@@ -1191,13 +1350,15 @@ async fn resolve_current_generation(
             signing_kid: doc.signing_kid,
             ka_kid: doc.ka_kid,
             ka_public_multibase: doc.ka_public_multibase,
+            signing_public_multibase: doc.signing_public_multibase.clone(),
+            key_roles: doc.separates_keys_by_role,
             mediator_did: mediator_did.map(str::to_string),
             protocols,
             created_at,
             retired_at: None,
             expires_at: None,
         },
-        doc.signing_public_multibase,
+        true,
     ))
 }
 
@@ -1307,6 +1468,84 @@ pub async fn reload_service_identity(
         return Ok(ReloadOutcome::Unresolvable);
     };
 
+    let outcome = reload_against(
+        identity,
+        store,
+        secret_store,
+        mediator_did,
+        protocols,
+        grace_secs,
+        &doc,
+    )
+    .await?;
+
+    Ok(settle_signing(identity, &doc, outcome))
+}
+
+/// After every reload, whatever it changed or refused: does the document list
+/// the key this service now signs with? If not, that key is retired and signs
+/// nothing until it does (signing is suspended) — a raise to level 2 refused
+/// for want of the operational key leaves the level-1 key unlisted, and it
+/// must not go on signing (VTI-KEY-081). An `Unchanged` reload that finds the
+/// key unlisted is reported `Refused`.
+fn settle_signing(
+    identity: &ServiceIdentity,
+    doc: &ResolvedIdentityDoc,
+    outcome: ReloadOutcome,
+) -> ReloadOutcome {
+    match live_signer_listed(identity, &identity.current(), doc) {
+        Ok(()) => {
+            identity.resume_signing();
+            outcome
+        }
+        Err(reason) => {
+            identity.suspend_signing(reason.clone());
+            match outcome {
+                ReloadOutcome::Unchanged => ReloadOutcome::Refused { reason },
+                other => other,
+            }
+        }
+    }
+}
+
+/// Whether `doc` lists `current`'s signing kid as its signing key, with the
+/// key this service holds under it.
+fn live_signer_listed(
+    identity: &ServiceIdentity,
+    current: &IdentityGeneration,
+    doc: &ResolvedIdentityDoc,
+) -> Result<(), String> {
+    if doc.signing_kid != current.signing_kid {
+        return Err(format!(
+            "the DID document's signing key is now {}, not {} which this service holds; \
+             write {} to the secret store (by role: `import-secrets`)",
+            doc.signing_kid, current.signing_kid, doc.signing_kid
+        ));
+    }
+    let secret = identity
+        .secret(&current.signing_kid)
+        .ok_or_else(|| format!("no signing secret loaded for {}", current.signing_kid))?;
+    let derived = secret
+        .get_public_keymultibase()
+        .map_err(|e| format!("could not derive the signing key's public key: {e}"))?;
+    public_matches(
+        &derived,
+        &current.signing_kid,
+        doc.signing_public_multibase.as_deref(),
+    )
+}
+
+/// [`reload_service_identity`] against an already-resolved `doc`, under the
+/// rotation lock.
+async fn reload_against(
+    identity: &ServiceIdentity,
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    mediator_did: Option<&str>,
+    protocols: ProtocolSet,
+    grace_secs: u64,
+    doc: &ResolvedIdentityDoc,
+) -> Result<ReloadOutcome, AppError> {
     let current = identity.current();
     let now = now_epoch();
     let identity_ks = store.keyspace(KS_IDENTITY)?;
@@ -1335,6 +1574,8 @@ pub async fn reload_service_identity(
         signing_kid: doc.signing_kid.clone(),
         ka_kid: doc.ka_kid.clone(),
         ka_public_multibase: doc.ka_public_multibase.clone(),
+        signing_public_multibase: doc.signing_public_multibase.clone(),
+        key_roles: doc.separates_keys_by_role,
         mediator_did: mediator_did.map(str::to_string),
         protocols,
         created_at: now,

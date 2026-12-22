@@ -598,7 +598,7 @@ async fn import_secrets<C: ServiceConfig>(
         // identity's DID document when it resolves, so a key-role identity's
         // `operational` key is the one imported as the signing key. Offline,
         // the bundle's lead key; boot then holds it to the document.
-        let document = resolve_bundle_document(&bundle.did).await;
+        let document = resolve_bundle_document(config, &bundle.did).await;
         if document.is_none() {
             eprintln!(
                 "  Could not resolve {} — taking the bundle's lead keys; the service checks \
@@ -1059,12 +1059,28 @@ impl VtaCommand {
 #[path = "cli_tests.rs"]
 mod tests;
 
-/// The current DID document of `did`, if it resolves within a few seconds.
-async fn resolve_bundle_document(did: &str) -> Option<serde_json::Value> {
+/// The current DID document of `did`: from this service's own hosted log
+/// when it hosts `did` (so the role-based pick works offline, and first), else
+/// resolved within a few seconds.
+async fn resolve_bundle_document<C: ServiceConfig>(
+    config: &C,
+    did: &str,
+) -> Option<serde_json::Value> {
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
     let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
         .await
         .ok()?;
+    // The store is locked while the service runs; then only the network is
+    // asked, and the service checks the imported key against its log at start.
+    if let Ok(store) = super::store::Store::open(config.store()).await
+        && let Ok(Some(document)) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::identity::own_document(&store, did, &client),
+        )
+        .await
+    {
+        return Some(document);
+    }
     let resolved = tokio::time::timeout(std::time::Duration::from_secs(10), client.resolve(did))
         .await
         .ok()?

@@ -16,8 +16,10 @@ falls back to it from `claim/0.2`.
 
 Sign-in records now live in a small local store under the data directory
 (`<data_dir>/oob-sign-in`), opened and emptied at startup under a lock file
-(`<data_dir>/oob-sign-in.lock`): a second process on the same data directory
-refuses to start, and a store that cannot be opened stops startup. As before,
+(`<data_dir>/oob-sign-in.lock`): replicas sharing a data directory now fail
+to start (the second cannot take the lock), and a store that cannot be
+opened stops startup. The lock is advisory and not reliable on NFS or other
+network filesystems; keep the data directory on local storage. As before,
 no sign-in in progress survives a restart, and wallet sign-in needs a single
 control-plane replica. Ended requests and expired ids are swept by a new
 `auth-oob-sweep` periodic task. `request` and `redeem` replies are signed for
@@ -45,9 +47,12 @@ in an identity that is itself at key assurance level 2. It needs a
 `issuedAt`; a stated `expiresAt` can shorten that, never lengthen it, so no
 document makes the service remember its `id` for longer. An `id` is recorded
 only for a `request` or for a document about a request that exists, the
-record holds at most 50,000 ids and refuses as `unavailable` past that, and
-non-`request` documents, open requests (10,000) and open `redeem` polls
-(1,000) each have a global ceiling. Per-address caps count an IPv6 client's
+record holds at most 50,000 ids and refuses as `unavailable` past that (as
+does a sign-in record that cannot be read), and non-`request` documents, open
+requests (10,000) and open `redeem` polls (1,000) each have a global ceiling;
+documents about a live request have their own budget (30,000 a minute),
+apart from the 6,000 a minute for the rest, so junk cannot crowd out a real
+sign-in. Per-address caps count an IPv6 client's
 network, as every other per-address limit. An unusable document `id` is
 `malformedRequest`. A wallet session lasts at most eight hours whatever the
 grant's `sessionEndsAt`, and a `redeem` whose reply cannot be signed ends the
@@ -59,7 +64,16 @@ session it created.
 key-agreement keys by role and `key_id` — the document's `operational` and
 `messaging` keys — rather than the bundle's first Ed25519 and X25519 entries.
 Boot and every identity reload refuse a stored signing key that is not the
-private half of the key the DID document lists for signing. A retired
+private half of the key the DID document lists for signing — read as
+`publicKeyMultibase` or an Ed25519 `publicKeyJwk`, any other form refusing —
+and when the document cannot be read at boot, a generation that separates its
+keys by role is held to the key recorded with it, or refused. Every reload
+re-checks, `Unchanged` ones included: once the document no longer lists the
+key the service signs with (a raise to level 2 whose operational key is not
+in the secret store), signing is suspended, every Trust Task is refused
+`unavailable` and a security alert is logged, until the key is fixed.
+`import-secrets` reads the service's own hosted log before resolving over the
+network. A retired
 identity generation keeps only its key-agreement key: its signing key never
 signs again. A wallet sign-in believes the service's key assurance level only
 for the signing key it was read for, so the attested exchange is never signed
