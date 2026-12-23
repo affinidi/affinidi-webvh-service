@@ -375,6 +375,16 @@ impl OobHost for DidHostingOob<'_> {
     }
 
     async fn audit(&self, event: SignInEvent<'_, ConsoleAudience>) {
+        #[cfg(test)]
+        self.state
+            .oob
+            .audited_for_tests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((
+                event.stage.to_string(),
+                event.reason.unwrap_or_default().to_string(),
+            ));
         tracing::info!(
             audit = true,
             op = "auth/oob",

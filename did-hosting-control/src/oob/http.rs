@@ -392,6 +392,9 @@ pub struct OobRuntime {
     /// regardless of the limiters' refill.
     #[cfg(test)]
     spent_for_tests: [std::sync::atomic::AtomicBool; 2],
+    /// Tests: every step the host audited, as `(stage, reason)`.
+    #[cfg(test)]
+    pub(crate) audited_for_tests: Mutex<Vec<(String, String)>>,
 }
 
 /// One reading of the service's own key assurance level.
@@ -442,6 +445,8 @@ impl OobRuntime {
             pinned_level: Mutex::new(None),
             #[cfg(test)]
             spent_for_tests: Default::default(),
+            #[cfg(test)]
+            audited_for_tests: Mutex::new(Vec::new()),
         }
     }
 

@@ -1631,38 +1631,6 @@ async fn a_level_2_identity_the_acl_does_not_list_is_refused() {
     w.assert_no_session(&rid).await;
 }
 
-/// Every line a test's code logs, while the guard is held: the host writes
-/// each audited step as one `audit=true` line.
-#[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-    type Writer = Captured;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-impl Captured {
-    fn audit_lines(&self) -> Vec<String> {
-        String::from_utf8_lossy(&self.0.lock().unwrap())
-            .lines()
-            .filter(|l| l.contains("audit=true"))
-            .map(str::to_string)
-            .collect()
-    }
-}
-
 /// A member whose DID log is deactivated between `prove` and `respond` is
 /// refused at `respond`, though the DID cache still serves its document from
 /// before the deactivation: the grant door reads the log afresh. The refusal
@@ -1676,19 +1644,11 @@ async fn a_member_deactivated_before_respond_is_refused() {
         .as_ref()
         .unwrap()
         .pin_deactivation_for_tests(LEVEL_2_MEMBER, true);
-    let log = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_ansi(false)
-        .with_writer(log.clone())
-        .finish();
-    let (status, body) = {
-        let _guard = tracing::subscriber::set_default(subscriber);
-        w.respond(Exchange::Grant05, &rid, &step2).await
-    };
+    let before = w.state.oob.audited_for_tests.lock().unwrap().len();
+    let (status, body) = w.respond(Exchange::Grant05, &rid, &step2).await;
     assert_ne!(status, 200, "{body}");
     assert_eq!(code(&body), "notAuthorized", "{body}");
-    let audited = log.audit_lines();
+    let audited = w.state.oob.audited_for_tests.lock().unwrap()[before..].to_vec();
     assert_eq!(audited.len(), 1, "audited exactly once: {audited:?}");
     w.assert_no_session(&rid).await;
 }
