@@ -305,7 +305,7 @@ fn same_subject(a: &str, b: &str) -> bool {
 /// proof by it can claim only its own `did:key`.
 ///
 /// Reads the `session-key:` index, re-checking each session row, and refuses
-/// (`Err`) a key with more than [`MAX_SESSIONS_PER_KEY`] rows. Until a sweep
+/// (`Err`) a key with more than `MAX_SESSIONS_PER_KEY` (64) rows. Until a sweep
 /// has completed since the index existed (or since a restore), walks the
 /// `session:` rows instead: never answers from an index no sweep has built.
 pub async fn is_session_key_of(
