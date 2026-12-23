@@ -131,6 +131,38 @@ async fn self_signed_document_is_accepted() {
     assert_eq!(body["type"], format!("{LIST}#response"));
 }
 
+/// A proof set is refused on every route in, even one whose members would each
+/// be accepted alone: only one proof per document is checked against the
+/// session, so a second would go unchecked.
+#[tokio::test]
+async fn a_proof_set_is_refused() {
+    let h = harness().await;
+    let (admin, _, key) = did_key_signer(1);
+    let (_, _, stranger) = did_key_signer(2);
+    h.add_acl(&admin, Role::Admin).await;
+    let tok = token(&h, &admin, None).await;
+
+    let own = sign_as(list_doc(Some(&admin)), &key).await;
+    let mut unsigned = own.clone();
+    unsigned.as_object_mut().unwrap().remove("proof");
+    let other = sign_as(unsigned, &stranger).await;
+    for members in [
+        json!([own["proof"]]),
+        json!([own["proof"], own["proof"]]),
+        json!([own["proof"], other["proof"]]),
+        json!([other["proof"], own["proof"]]),
+    ] {
+        let mut set = own.clone();
+        set["proof"] = members;
+        let (status, body) = post(&h, &tok, &set).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["payload"]["code"], "proofInvalid", "{body}");
+    }
+    // The document itself is good: with its one proof it is accepted.
+    let (status, body) = post(&h, &tok, &own).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 #[tokio::test]
 async fn passkey_session_key_signing_for_its_subject_is_accepted() {
     let h = harness().await;

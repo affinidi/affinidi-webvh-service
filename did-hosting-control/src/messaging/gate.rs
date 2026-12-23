@@ -447,8 +447,9 @@ impl Gate<'_, '_> {
         if rule == ProofRule::SessionKey
             && doc
                 .proof
-                .as_ref()
-                .is_some_and(|p| !p.verification_method.starts_with("did:key:"))
+                .iter()
+                .flatten()
+                .any(|p| !p.verification_method.starts_with("did:key:"))
         {
             warn!(sender, %type_uri, "trust task refused: a session ceremony must be signed by a did:key");
             return Err(rejected(

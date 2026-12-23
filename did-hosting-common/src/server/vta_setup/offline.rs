@@ -526,6 +526,8 @@ pub fn open_offline_bootstrap_response(
             open_bundle_by_version(
                 &x25519_secret,
                 Some(&xwing_secret),
+                // No build ever asked for v3 (ML-KEM-1024), so it is refused.
+                None,
                 bundle,
                 Some(expect_digest),
                 PinnedOnlyPolicy::RequireOobDigest,

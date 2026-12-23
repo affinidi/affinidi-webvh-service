@@ -230,8 +230,9 @@ impl UnlistedSigners {
             .map_err(Err)?;
         let resolves = doc
             .proof
-            .as_ref()
-            .is_some_and(|p| !controller_did(&p.verification_method).starts_with("did:key:"));
+            .iter()
+            .flatten()
+            .any(|p| !controller_did(&p.verification_method).starts_with("did:key:"));
         let _permit = if resolves {
             Some(self.admit_resolution().map_err(Ok)?)
         } else {

@@ -264,9 +264,14 @@ pub(crate) async fn verify_session_bound_proof(
         return Ok(());
     };
 
-    let Some(proof) = doc.proof.as_ref() else {
+    // A proof set is not one proof by this key, and counts as none.
+    let Some(proof) = doc
+        .proof
+        .as_ref()
+        .and_then(trust_tasks_rs::ProofOrSet::as_single)
+    else {
         return Err(AppError::Authentication(
-            "refresh document must carry a proof from this session's key".into(),
+            "refresh document must carry one proof, from this session's key".into(),
         ));
     };
 

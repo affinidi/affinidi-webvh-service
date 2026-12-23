@@ -313,7 +313,7 @@ mod tests {
     /// `ProofPolicy::AcceptUnverified` — we just need a present
     /// `proof` member.
     fn add_stub_proof(doc: &mut TrustTask<revoke::Payload>) {
-        doc.proof = Some(trust_tasks_rs::Proof {
+        doc.proof = Some(trust_tasks_rs::ProofOrSet::Single(trust_tasks_rs::Proof {
             proof_type: "DataIntegrityProof".into(),
             cryptosuite: "eddsa-jcs-2022".into(),
             verification_method: "did:web:admin.example#key-1".into(),
@@ -321,7 +321,7 @@ mod tests {
             proof_purpose: "authentication".into(),
             proof_value: "z-stub".into(),
             extra: Default::default(),
-        });
+        }));
     }
 
     async fn harness() -> (Store, crate::server::store::KeyspaceHandle) {

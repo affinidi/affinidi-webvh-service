@@ -416,7 +416,7 @@ where
                     <P as trust_tasks_rs::Payload>::TYPE_URI
                         == crate::account_register::REGISTER_TYPE_URI
                 }),
-                proof_vm: doc.proof.as_ref().map(|p| p.verification_method.clone()),
+                proof_vm: doc.proof.as_ref().and_then(trust_tasks_rs::ProofOrSet::as_single).map(|p| p.verification_method.clone()),
                 via: did_hosting_common::server::didcomm_profile::ObservedTransport::from_binding_uri(
                     transport.binding_uri(),
                 ),

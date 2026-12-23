@@ -25,30 +25,31 @@ rust-version = "1.95.0"
 [workspace.dependencies]
 
 # Affinidi Trust Development Kit
-# Moves in lockstep with vta-sdk / vti-common: vta-sdk 0.110 and vti-common
-# 0.86 both depend on affinidi-tdk ^0.55, so all three resolve to a single
+# Moves in lockstep with vta-sdk / vti-common: vta-sdk 0.117 and vti-common
+# 0.93 both depend on affinidi-tdk ^0.61, so all three resolve to a single
 # affinidi-tdk copy. This number is not chosen independently — read it off
 # whichever vta-sdk/vti-common pair the block below pins, and move it in the
 # same commit. A plain `cargo update` that floats vti-common on its own is how
 # a second affinidi-tdk copy gets added; see the vta-sdk note.
-# 0.55, not 0.56: the VTI crates are on the 0.55 generation (data-integrity
-# 0.11, did-resolver-cache-sdk 0.11, messaging-sdk 0.55), and so is the test
-# mediator 0.63; 0.56 would put a second affinidi-tdk copy in the graph. A
-# requirement whose types reach our public API stays inside one breaking
-# generation.
-affinidi-tdk = "0.55"
+# 0.61 is the messaging-sdk 0.59 / trust-tasks-rs 0.48 generation, and the test
+# mediator 0.71 is on it too; any other would put a second affinidi-tdk copy in
+# the graph. A requirement whose types reach our public API stays inside one
+# breaking generation.
+affinidi-tdk = "0.61"
 # `tsp` feature: routes inbound TSP frames on the shared mediator socket
 # to the `TspHandler`. Without it the handler is stored but never invoked
 # (the crate compiles TSP support out).
-affinidi-messaging-didcomm-service = { version = "0.43.0", features = ["tsp"] }
-affinidi-tdk-common = "0.10"
+# 0.47.1 (and messaging-sdk 0.59.3): the first to send a message for the
+# service's own mediator to it directly, not in a forward it refuses.
+affinidi-messaging-didcomm-service = { version = "0.47.1", features = ["tsp"] }
+affinidi-tdk-common = "0.11"
 # 0.17.2 / 0.7.2: the TDK release that reads ML-DSA keys from an RFC 9964 AKP
 # JWK (and DIDComm JWS ML-DSA).
 affinidi-messaging-didcomm = "0.17.2"
 affinidi-secrets-resolver = "0.7.2"
 # ML-DSA (FIPS 204) verification for the ML-DSA-44/65/87 JWS a SIOPv2
 # `id_token` may carry (`server::didcomm_unpack`). The same 0.5 line
-# affinidi-tdk 0.55 and vta-sdk 0.110 are built on; the `ml-dsa` feature is
+# affinidi-tdk 0.61 and vta-sdk 0.117 are built on; the `ml-dsa` feature is
 # named here rather than left to whichever dependency happens to turn it on.
 # 0.5.2 decodes an AKP `publicKeyJwk` (RFC 9964) to its ML-DSA key.
 affinidi-crypto = { version = "0.5.2", default-features = false, features = ["ed25519", "ml-dsa"] }
@@ -352,7 +353,7 @@ affinidi-did-webs = "0.17.0"
 # (`session::TspPingSession`, `atm.tsp().send/unpack`) that the TSP
 # transport binding rides on. Pulls `affinidi-tdk/tsp` +
 # `affinidi-messaging-sdk/tsp`.
-vta-sdk = { version = "0.111", features = [
+vta-sdk = { version = "0.117", features = [
   "session",
   "provision-integration",
   "provision-client",
@@ -726,11 +727,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # `AcceptUnvalidated` (see `run_pipeline` in did-hosting-common): re-enable
 # more broadly only if a future spec's constraints are similarly
 # unrepresentable and need the same treatment.
-trust-tasks-rs = { version = "0.46.0", default-features = false }
-trust-tasks-https = { version = "0.47.0", default-features = false, features = ["server", "client", "jwt"] }
-trust-tasks-didcomm = { version = "0.48.0", default-features = false }
-trust-tasks-proof = { version = "0.48.1", default-features = false, features = ["affinidi"] }
-trust-tasks-build = "0.4.0"
+trust-tasks-rs = { version = "0.48.0", default-features = false }
+trust-tasks-https = { version = "0.49.0", default-features = false, features = ["server", "client", "jwt"] }
+trust-tasks-didcomm = { version = "0.50.0", default-features = false }
+trust-tasks-proof = { version = "0.50.0", default-features = false, features = ["affinidi"] }
+trust-tasks-build = "0.5.0"
 # Trust Spanning Protocol implementation for the Affinidi TDK. Consumed
 # directly for the outbound TSP send path and VID/envelope helpers. `messaging-core` pulls the
 # protocol-agnostic `affinidi-messaging-core` traits shared with DIDComm.
@@ -742,7 +743,7 @@ affinidi-tsp = { version = "0.7", features = ["messaging-core"] }
 # already resolves (transitively via vta-sdk / -didcomm-service), pinned here so
 # a crate can name it. Moves with that family; `tsp` feature exposes the store
 # surface.
-affinidi-messaging-sdk = { version = "0.55.1", features = ["tsp"] }
+affinidi-messaging-sdk = { version = "0.59.3", features = ["tsp"] }
 # Pinned to the same major.minor `trust-tasks-proof`'s `affinidi` feature
 # resolves, so the lock keeps a single copy (avoids the crypto-stack diamond).
 # Used directly by `did-hosting-common`'s `TransportBoundVerifier` for the

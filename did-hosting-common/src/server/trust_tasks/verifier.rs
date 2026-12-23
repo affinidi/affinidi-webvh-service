@@ -103,7 +103,7 @@ use serde::Serialize;
 use trust_tasks_proof::affinidi::{
     CachedDidResolver, ProofPurpose, ProofPurposeResolver, PurposeBound,
 };
-use trust_tasks_rs::{ProofVerifier, TrustTask, VerificationError};
+use trust_tasks_rs::{Proof, ProofOrSet, ProofVerifier, TrustTask, VerificationError};
 
 /// The only `proofPurpose` an operational (sender-bound) proof may carry.
 pub const OPERATIONAL_PROOF_PURPOSE: &str = "authentication";
@@ -732,7 +732,7 @@ impl TransportBoundVerifier {
     where
         P: Serialize + Send + Sync,
     {
-        if let Some(proof) = &doc.proof
+        if let Some(proof) = single_proof(doc)?
             && proof.proof_purpose != OPERATIONAL_PROOF_PURPOSE
         {
             return Err(VerificationError::MalformedProof(format!(
@@ -775,7 +775,7 @@ impl TransportBoundVerifier {
     where
         P: Serialize + Send + Sync,
     {
-        if let Some(proof) = &doc.proof
+        if let Some(proof) = single_proof(doc)?
             && proof.proof_purpose != APPROVAL_PROOF_PURPOSE
         {
             return Err(VerificationError::MalformedProof(format!(
@@ -836,6 +836,7 @@ impl TransportBoundVerifier {
         let vm = doc
             .proof
             .as_ref()
+            .and_then(ProofOrSet::as_single)
             .map(|p| p.verification_method.clone())
             .unwrap_or_default();
         if retryable
@@ -874,7 +875,7 @@ impl TransportBoundVerifier {
         P: Serialize + Send + Sync,
     {
         // ─── 1. Extract the proof.
-        let Some(proof) = &doc.proof else {
+        let Some(proof) = single_proof(doc)? else {
             return Err(VerificationError::MalformedProof(
                 "document carries no proof member".to_string(),
             ));
@@ -928,6 +929,20 @@ impl TransportBoundVerifier {
     }
 }
 
+/// `doc`'s proof, `None` when it carries none. A proof set (SPEC §4.7.4) is
+/// refused: every member of one has to verify, and each check here — the
+/// purpose, the issuer binding, the session delegate — looks at one proof. A
+/// set must never pass on the strength of a member somebody checked.
+pub(crate) fn single_proof<P>(doc: &TrustTask<P>) -> Result<Option<&Proof>, VerificationError> {
+    match &doc.proof {
+        None => Ok(None),
+        Some(ProofOrSet::Single(proof)) => Ok(Some(proof)),
+        Some(ProofOrSet::Set(_)) => Err(VerificationError::MalformedProof(
+            "a proof set is not accepted: sign the document with one proof".to_string(),
+        )),
+    }
+}
+
 /// The DID that controls a verification method URL (the part before `#`).
 pub fn controller_did(verification_method: &str) -> &str {
     verification_method
@@ -955,9 +970,7 @@ impl ProofVerifier for TransportBoundVerifier {
         P: Serialize + Send + Sync,
     {
         // The key must be authorised for the purpose the proof declares.
-        let purpose = doc
-            .proof
-            .as_ref()
+        let purpose = single_proof(doc)?
             .map(|p| ProofPurpose::parse(&p.proof_purpose))
             .transpose()
             .map_err(map_error)?
