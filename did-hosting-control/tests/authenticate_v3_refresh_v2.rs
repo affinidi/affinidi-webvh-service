@@ -820,6 +820,76 @@ async fn refresh_with_the_wrong_key_is_refused() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// A refresh token that was just spent mints nothing for a caller without the
+/// session key, on a session that bound one.
+///
+/// `handle_refresh` can answer a spent token with the tokens that replaced it,
+/// for a client that lost the reply, and it checks only the signer it is given.
+/// The bound-key check in `refresh_v2_arm` finds the session through the live
+/// token, so it does not run for a spent one. Two things keep that answer from
+/// ever being given here: `DidHostingSessionStore` keeps no refresh tombstones,
+/// and the session row holds the live token's digest, which that code cannot
+/// match. If both change, this test fails until the bound key is checked on
+/// that path too.
+#[tokio::test]
+async fn a_spent_refresh_token_mints_nothing_without_the_session_key() {
+    let h = harness().await;
+    let (principal, delegate, session_key, wrong_key) = (key(33), key(34), key(35), key(36));
+
+    let unsigned = |token: &str, issuer: Option<&str>| {
+        let mut d = refresh_doc(token, issuer.unwrap_or(&principal.did));
+        if issuer.is_none() {
+            d.as_object_mut().unwrap().remove("issuer");
+        }
+        d
+    };
+    // A login for each attempt, so that no attempt can end the session the
+    // next one is about.
+    for attempt in [
+        "unsigned, no issuer",
+        "unsigned, as the principal",
+        "unsigned, as the session key",
+        "signed by the principal",
+        "signed by another key",
+    ] {
+        let (spent, _, _) =
+            proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+        let d = sign(
+            refresh_doc(&spent, &session_key.did),
+            &session_key,
+            "authentication",
+        )
+        .await;
+        let (status, body) = post(&h, &d).await;
+        assert_eq!(status, StatusCode::OK, "{attempt}: {body}");
+
+        let d = match attempt {
+            "unsigned, no issuer" => unsigned(&spent, None),
+            "unsigned, as the principal" => unsigned(&spent, Some(&principal.did)),
+            "unsigned, as the session key" => unsigned(&spent, Some(&session_key.did)),
+            "signed by the principal" => {
+                sign(
+                    refresh_doc(&spent, &principal.did),
+                    &principal,
+                    "authentication",
+                )
+                .await
+            }
+            _ => {
+                sign(
+                    refresh_doc(&spent, &wrong_key.did),
+                    &wrong_key,
+                    "authentication",
+                )
+                .await
+            }
+        };
+        let (status, body) = post(&h, &d).await;
+        assert_ne!(status, StatusCode::OK, "{attempt}: {body}");
+        assert!(body["payload"]["tokens"].is_null(), "{attempt}: {body}");
+    }
+}
+
 /// A session that has already reached its `absoluteExpiresAt` refuses
 /// refresh outright, however valid the token and key — the producer must
 /// re-authenticate.
