@@ -9,6 +9,7 @@ use crate::error::AppError;
 use crate::signing::WitnessSigner;
 use crate::store::{KeyspaceHandle, Store};
 use crate::witness_keys::WitnessKeys;
+use did_hosting_common::server::error::QuotaKind;
 
 /// A witness identity managed by this service. Its private key is held only
 /// sealed to the witness key-encryption key (see [`crate::witness_keys`]).
@@ -105,26 +106,95 @@ pub async fn list_witnesses(witnesses_ks: &KeyspaceHandle) -> Result<Vec<Witness
     Ok(records)
 }
 
+/// Key prefix of the note that an identity's deletion is under way: its record
+/// is gone, its witnessed marks still have to go. See [`delete_witness`].
+const DELETING_PREFIX: &str = "deleting:";
+
+fn witnessed_prefix(witness_id: &str) -> String {
+    format!("witnessed:{witness_id}:")
+}
+
 /// Delete a witness record by its ID, with every witnessed mark it holds.
 ///
-/// One atomic write: the record (and the sealed key in it) and its marks go
-/// together, so a crash mid-delete cannot leave orphaned marks behind a
-/// deleted identity.
+/// One atomic write where the store takes it: the record (and the sealed key
+/// in it) and its marks go together, so a crash mid-delete cannot leave
+/// orphaned marks behind a deleted identity.
+///
+/// A store with bounded transactions refuses that write, whole, for an
+/// identity that has witnessed more DIDs than fit (100 on DynamoDB). The
+/// identity then goes first, in one atomic write that leaves a
+/// `deleting:{id}` note, and its marks follow. From that first write on it can
+/// sign nothing, so what is left is cleanup, which [`finish_pending_deletions`]
+/// resumes if this call is interrupted.
 pub async fn delete_witness(
     store: &Store,
     witnesses_ks: &KeyspaceHandle,
     witness_id: &str,
 ) -> Result<(), AppError> {
+    let record_key = format!("witness:{witness_id}");
     let mut batch = store.batch();
-    batch.remove(witnesses_ks, format!("witness:{witness_id}"));
+    batch.remove(witnesses_ks, record_key.as_str());
     // The identity's key is gone, so what it witnessed can never be extended.
-    for (key, _) in witnesses_ks
-        .prefix_iter_raw(format!("witnessed:{witness_id}:"))
+    for key in witnesses_ks
+        .prefix_keys_raw(witnessed_prefix(witness_id))
         .await?
     {
         batch.remove(witnesses_ks, key);
     }
-    batch.commit().await
+    match batch.commit().await {
+        Err(e) if e.quota_kind() == QuotaKind::Size => {}
+        done => return done,
+    }
+
+    let mut batch = store.batch();
+    batch.remove(witnesses_ks, record_key);
+    batch.insert_raw(
+        witnesses_ks,
+        format!("{DELETING_PREFIX}{witness_id}"),
+        b"1".to_vec(),
+    );
+    batch.commit().await?;
+    finish_deletion(store, witnesses_ks, witness_id).await
+}
+
+/// Remove a deleted identity's marks, then the note that they were pending, so
+/// the note outlives every mark. Safe to run again: it removes what is left.
+async fn finish_deletion(
+    store: &Store,
+    witnesses_ks: &KeyspaceHandle,
+    witness_id: &str,
+) -> Result<(), AppError> {
+    let mut batch = store.batch();
+    for key in witnesses_ks
+        .prefix_keys_raw(witnessed_prefix(witness_id))
+        .await?
+    {
+        batch.remove(witnesses_ks, key);
+    }
+    batch.commit_in_parts().await?;
+    witnesses_ks
+        .remove(format!("{DELETING_PREFIX}{witness_id}"))
+        .await
+}
+
+/// Finish the deletions an earlier run began and did not complete, and return
+/// how many. Run at startup.
+pub async fn finish_pending_deletions(
+    store: &Store,
+    witnesses_ks: &KeyspaceHandle,
+) -> Result<usize, AppError> {
+    let mut finished = 0;
+    for key in witnesses_ks.prefix_keys_raw(DELETING_PREFIX).await? {
+        let Some(witness_id) = std::str::from_utf8(&key)
+            .ok()
+            .and_then(|key| key.strip_prefix(DELETING_PREFIX))
+        else {
+            continue;
+        };
+        finish_deletion(store, witnesses_ks, witness_id).await?;
+        finished += 1;
+    }
+    Ok(finished)
 }
 
 /// How many times the identity's `proofs_signed` counter is re-read and
@@ -533,5 +603,73 @@ mod tests {
             !text.contains(crate::witness_keys::LEGACY_KEY_MEMBER),
             "{text}"
         );
+    }
+
+    async fn identity_with_marks(store: &Store, ks: &KeyspaceHandle, marks: usize) -> String {
+        let keys = WitnessKeys::generate().unwrap();
+        let id = create_witness(ks, &keys, None).await.unwrap().witness_id;
+        let mark = WitnessedMark {
+            version_number: 1,
+            version_id: "1-Qm".into(),
+        };
+        for i in 0..marks {
+            let scid = format!("scid{i:03}");
+            let held = read_witnessed_mark(ks, &id, &scid).await.unwrap();
+            assert!(
+                advance_witnessed_mark(store, ks, &id, &scid, &held, &mark)
+                    .await
+                    .unwrap()
+            );
+        }
+        id
+    }
+
+    async fn marks_left(ks: &KeyspaceHandle, witness_id: &str) -> usize {
+        ks.prefix_count(witnessed_prefix(witness_id)).await.unwrap()
+    }
+
+    /// An identity with more marks than one transaction holds is still
+    /// deletable, and takes nothing of another identity with it.
+    #[tokio::test]
+    async fn an_identity_with_more_marks_than_one_batch_holds_can_be_deleted() {
+        let (store, _dir) = temp_store().await;
+        let store = store.with_batch_limit(10);
+        let ks = store.keyspace(crate::store::KS_WITNESSES).unwrap();
+        let fits = identity_with_marks(&store, &ks, 9).await; // 10 writes
+        let over = identity_with_marks(&store, &ks, 10).await; // 11 writes
+        let other = identity_with_marks(&store, &ks, 3).await;
+
+        for id in [&fits, &over] {
+            delete_witness(&store, &ks, id).await.expect("deletable");
+            assert!(get_witness(&ks, id).await.unwrap().is_none());
+            assert_eq!(marks_left(&ks, id).await, 0);
+        }
+
+        assert_eq!(ks.prefix_count(DELETING_PREFIX).await.unwrap(), 0);
+        assert!(get_witness(&ks, &other).await.unwrap().is_some());
+        assert_eq!(marks_left(&ks, &other).await, 3);
+    }
+
+    /// A deletion stopped after its first write leaves marks and a note, and
+    /// no identity: the startup sweep clears them, and only them.
+    #[tokio::test]
+    async fn an_interrupted_deletion_is_finished_by_the_startup_sweep() {
+        let (store, _dir) = temp_store().await;
+        let store = store.with_batch_limit(10);
+        let ks = store.keyspace(crate::store::KS_WITNESSES).unwrap();
+        let id = identity_with_marks(&store, &ks, 25).await;
+        let other = identity_with_marks(&store, &ks, 3).await;
+        ks.remove(format!("witness:{id}")).await.unwrap();
+        ks.insert_raw(format!("{DELETING_PREFIX}{id}"), b"1".to_vec())
+            .await
+            .unwrap();
+        let listed = list_witnesses(&ks).await.unwrap();
+        assert_eq!(listed.len(), 1, "the note is not an identity");
+
+        assert_eq!(finish_pending_deletions(&store, &ks).await.unwrap(), 1);
+
+        assert_eq!(marks_left(&ks, &id).await, 0);
+        assert_eq!(marks_left(&ks, &other).await, 3);
+        assert_eq!(finish_pending_deletions(&store, &ks).await.unwrap(), 0);
     }
 }

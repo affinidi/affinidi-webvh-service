@@ -8,7 +8,7 @@
 use crate::auth::session::now_epoch;
 use crate::config::{
     AppConfig, AuthConfig, FeaturesConfig, HostingConfig, LogConfig, LogFormat, RegistryConfig,
-    SecretsConfig, ServerConfig, StoreConfig, TransportSelection, VtaConfig,
+    SecretsConfig, ServerConfig, TransportSelection, VtaConfig,
 };
 use crate::secret_store::{ServerSecrets, create_secret_store};
 use dialoguer::{Confirm, Input, Select};
@@ -139,7 +139,7 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
         runtime,
         secrets_config,
         &output_path,
-    );
+    )?;
     write_config_and_secrets(&config, &output_path, &server_secrets).await?;
 
     // 15. Admin ACL bootstrap
@@ -317,9 +317,9 @@ fn online_config(
     runtime: RuntimeAnswers,
     secrets: SecretsConfig,
     output_path: &Path,
-) -> AppConfig {
+) -> Result<AppConfig, did_hosting_common::server::error::AppError> {
     let (didcomm, tsp) = did_shape.transport.as_flags();
-    AppConfig {
+    Ok(AppConfig {
         features: FeaturesConfig {
             didcomm,
             tsp,
@@ -343,10 +343,10 @@ fn online_config(
             level: runtime.log_level,
             format: runtime.log_format,
         },
-        store: StoreConfig {
-            data_dir: PathBuf::from(&runtime.data_dir),
-            ..StoreConfig::default()
-        },
+        store: did_hosting_common::server::config::store_config_with_env(
+            PathBuf::from(&runtime.data_dir),
+            &["CONTROL_STORE"],
+        )?,
         fjall: Default::default(),
         auth: AuthConfig::default(),
         secrets,
@@ -364,7 +364,7 @@ fn online_config(
         stats_flush: Default::default(),
         stats: Default::default(),
         config_path: output_path.to_path_buf(),
-    }
+    })
 }
 
 /// Write `config` to `output_path`, then store `secrets` in the backend it
@@ -374,7 +374,7 @@ async fn write_config_and_secrets(
     output_path: &Path,
     secrets: &ServerSecrets,
 ) -> Result<(), AppError> {
-    let toml_str = toml::to_string_pretty(config)
+    let toml_str = did_hosting_common::server::config::setup_config_toml(config)
         .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
     std::fs::write(output_path, &toml_str)?;
     eprintln!("  Configuration written to {}", output_path.display());
@@ -1051,10 +1051,10 @@ pub async fn run_setup_offline_complete(
             level: state.log_level.clone(),
             format: state.log_format.clone(),
         },
-        store: StoreConfig {
-            data_dir: PathBuf::from(&state.data_dir),
-            ..StoreConfig::default()
-        },
+        store: did_hosting_common::server::config::store_config_with_env(
+            PathBuf::from(&state.data_dir),
+            &["CONTROL_STORE"],
+        )?,
         fjall: Default::default(),
         auth: AuthConfig::default(),
         secrets: state.secrets.clone(),
@@ -1074,7 +1074,7 @@ pub async fn run_setup_offline_complete(
         config_path: state.config_output.clone(),
     };
 
-    let toml_str = toml::to_string_pretty(&config)
+    let toml_str = did_hosting_common::server::config::setup_config_toml(&config)
         .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
     std::fs::write(&state.config_output, &toml_str)?;
     eprintln!(

@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+### Added — `store-dynamodb-single`, a DynamoDB backend on one table you provision
+
+Keeps every keyspace in one existing DynamoDB table with a composite key (`pk` the
+keyspace, `sk` the record key), instead of the table per keyspace `store-dynamodb`
+creates. It needs no table-management permissions, and prefix listings are `Query`
+calls on one partition. See `docs/store-dynamodb-single.md`.
+
+- `store.dynamodb_table_name` names the table; `store.dynamodb_key_namespace` lets
+  stores share one without sharing rows; `store.dynamodb_consistent_reads = false`
+  trades strongly consistent reads for cost.
+- When the daemon's two stores share the table, the witness store gets the key
+  namespace `witness`. A daemon upgraded from a build without it copies the
+  witness's `acl` and `witnesses` rows into the namespace once, on first boot. The
+  old `witnesses` rows stay for a rollback, with their signing keys unencrypted:
+  the document says when to delete them.
+
+### Fixed — a witness identity with many witnessed DIDs can be deleted
+
+On a store with bounded transactions, deleting an identity with 100 or more marks
+was always refused. It is now removed first and its marks after; an interrupted
+deletion is finished at the next start.
+
+### Fixed — a domain purge that could not delete every DID is retried
+
+The purge entry was cleared even when some DIDs could not be deleted, which left
+them held with nothing to retry them. It now stays queued.
+
+### Changed — setup
+
+- Setup applies the `<PREFIX>_STORE_*` environment variables, so it opens and
+  records the store the service will use.
+  A Redis URL or Cosmos DB connection string is used but not written to
+  `config.toml`: keep it in the service's environment.
+- `did-hosting-daemon setup` erases the setup key file once online provisioning has
+  succeeded.
+- Files written with secrets, the bootstrap request and the sealed export are
+  owner-only (0600), in directories created 0700.
+- Setup and the services' own listeners open their mediator accounts to senders not
+  explicitly denied, so a mediator that denies by default forwards replies to them.
+
 ## 0.12.0 (2026-11-25)
 
 ### Breaking — `did-hosting-common` lock-guard and invite signatures

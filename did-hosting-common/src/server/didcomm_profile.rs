@@ -605,6 +605,7 @@ fn own_listener_config(
     use affinidi_messaging_didcomm_service::{
         ListenerConfig, Protocols, RestartPolicy, RetryConfig,
     };
+    use affinidi_tdk::messaging::protocols::mediator::acls::AccessListModeType;
 
     // "Neither flag set but a mediator is configured" defaults to DIDComm-only
     // for back-compat.
@@ -621,6 +622,10 @@ fn own_listener_config(
         },
         auto_delete: true,
         protocols,
+        // A mediator that denies by default starts this account closed, and
+        // refuses to forward any peer's message to it. Open it to every sender
+        // not explicitly denied; who may do what is this service's own ACL.
+        acl_mode: Some(AccessListModeType::ExplicitDeny),
         ..Default::default()
     };
     // Persist this listener's TSP relationships (Rev 3 §7.2.2) across restarts
@@ -940,6 +945,7 @@ mod tests {
     #[tokio::test]
     async fn own_listener_config_carries_the_transports_and_tsp_relationship_store() {
         use affinidi_messaging_didcomm_service::Protocols;
+        use affinidi_tdk::messaging::protocols::mediator::acls::AccessListModeType;
 
         let dir = tempfile::tempdir().expect("temp dir");
         let store = crate::server::store::Store::open(&crate::server::config::StoreConfig {
@@ -960,6 +966,10 @@ mod tests {
                 own_listener_config("node", profile(), transports, &store).expect("listener");
             assert_eq!(listener.id, "node");
             assert_eq!(listener.protocols, protocols, "{transports:?}");
+            assert!(
+                matches!(listener.acl_mode, Some(AccessListModeType::ExplicitDeny)),
+                "the mediator must forward to it"
+            );
             assert_eq!(
                 listener.relationship_store.is_some(),
                 persists,

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     AppConfig, AuthConfig, FeaturesConfig, LimitsConfig, LogConfig, LogFormat, SecretsConfig,
-    ServerConfig, StoreConfig, TransportSelection, VtaConfig,
+    ServerConfig, TransportSelection, VtaConfig,
 };
 use crate::secret_store::{ServerSecrets, create_secret_store};
 use did_hosting_common::server::store::KS_DIDS;
@@ -214,10 +214,10 @@ pub async fn run_wizard(
             level: log_level,
             format: log_format,
         },
-        store: StoreConfig {
-            data_dir: PathBuf::from(&data_dir),
-            ..StoreConfig::default()
-        },
+        store: did_hosting_common::server::config::store_config_with_env(
+            PathBuf::from(&data_dir),
+            &["WEBVH_STORE", "DID_HOSTING_STORE"],
+        )?,
         fjall: Default::default(),
         auth: AuthConfig::default(),
         hosting: crate::config::HostingConfig::default(),
@@ -236,7 +236,7 @@ pub async fn run_wizard(
         config_path: output_path.clone(),
     };
 
-    let toml_str = toml::to_string_pretty(&config)?;
+    let toml_str = did_hosting_common::server::config::setup_config_toml(&config)?;
     std::fs::write(&output_path, &toml_str)?;
     eprintln!("  Configuration written to {}", output_path.display());
 
@@ -810,10 +810,10 @@ pub async fn run_setup_offline_complete(
             level: state.log_level.clone(),
             format: state.log_format.clone(),
         },
-        store: StoreConfig {
-            data_dir: PathBuf::from(&state.data_dir),
-            ..StoreConfig::default()
-        },
+        store: did_hosting_common::server::config::store_config_with_env(
+            PathBuf::from(&state.data_dir),
+            &["WEBVH_STORE", "DID_HOSTING_STORE"],
+        )?,
         fjall: Default::default(),
         auth: AuthConfig::default(),
         hosting: crate::config::HostingConfig::default(),
@@ -832,7 +832,7 @@ pub async fn run_setup_offline_complete(
         config_path: state.config_output.clone(),
     };
 
-    let toml_str = toml::to_string_pretty(&config)?;
+    let toml_str = did_hosting_common::server::config::setup_config_toml(&config)?;
     std::fs::write(&state.config_output, &toml_str)?;
     eprintln!(
         "  Configuration written to {}",

@@ -21,8 +21,8 @@
 //!   auth, Trust Task dispatch, DIDComm/TSP transports, identity,
 //!   migrations, stats), the `tasks` types, the `WebVHClient` and
 //!   `WitnessClient` HTTP clients and `outbound_client`.
-//! - `store-fjall`, `store-redis`, `store-dynamodb`, `store-firestore`,
-//!   `store-cosmosdb` — storage backends (each implies `server-core`).
+//! - `store-fjall`, `store-redis`, `store-dynamodb`, `store-dynamodb-single`,
+//!   `store-firestore`, `store-cosmosdb` — storage backends (each implies `server-core`).
 //! - `keyring`, `aws-secrets`, `gcp-secrets`, `azure-secrets`,
 //!   `vault-secrets`, `k8s-secrets` — secret-store backends.
 //! - `setup-wizard` — interactive setup prompts; `passkey` — WebAuthn

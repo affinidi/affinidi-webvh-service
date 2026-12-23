@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use did_hosting_common::server::config::{
     AuthConfig, IdentityConfig, IdentityMode, LogConfig, LogFormat as CommonLogFormat,
-    ServerConfig, StoreConfig, VtaConfig,
+    ServerConfig, StoreConfig, VtaConfig, store_config_with_env,
 };
 use did_hosting_common::server::error::AppError;
 use did_hosting_common::server::operator_messages::WebvhDaemonMessages;
@@ -39,6 +39,19 @@ pub async fn run_from_recipe(
     })?;
     require_service(&recipe, ServiceKind::Daemon).map_err(|e| AppError::Config(format!("{e}")))?;
     apply_recipe(recipe, setup_key_file, force_reprovision).await
+}
+
+/// The main and witness store configs a recipe-driven setup records: the given
+/// data directories with `DAEMON_STORE_*` and `DAEMON_WITNESS_STORE_*` applied,
+/// so setup opens the store the daemon will use (a DynamoDB table, say).
+fn store_configs(
+    store_path: PathBuf,
+    witness_store_path: PathBuf,
+) -> Result<(StoreConfig, StoreConfig), AppError> {
+    Ok((
+        store_config_with_env(store_path, &["DAEMON_STORE"])?,
+        store_config_with_env(witness_store_path, &["DAEMON_WITNESS_STORE"])?,
+    ))
 }
 
 pub async fn apply_recipe(
@@ -205,6 +218,7 @@ pub async fn apply_recipe(
         .unwrap_or_else(|| SetupRecipe::default_data_dir(ServiceKind::Daemon));
     let store_path = data_dir_root.join("store");
     let witness_store_path = data_dir_root.join("witness");
+    let (store_config, witness_store_config) = store_configs(store_path, witness_store_path)?;
 
     let enable = EnableConfig {
         control: recipe.daemon.enable_control.unwrap_or(true),
@@ -244,14 +258,8 @@ pub async fn apply_recipe(
         mediator_did: recipe.identity.mediator_did.clone(),
         public_url: Some(public_url.clone()),
         did_hosting_url: Some(public_url.clone()),
-        store: StoreConfig {
-            data_dir: store_path,
-            ..StoreConfig::default()
-        },
-        witness_store: StoreConfig {
-            data_dir: witness_store_path,
-            ..StoreConfig::default()
-        },
+        store: store_config,
+        witness_store: witness_store_config,
         fjall: Default::default(),
         limits: did_hosting_server::config::LimitsConfig::default(),
         vta: VtaConfig {
@@ -280,7 +288,7 @@ pub async fn apply_recipe(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let toml_str = toml::to_string_pretty(&config)
+    let toml_str = did_hosting_common::server::config::setup_config_toml(&config)
         .map_err(|e| AppError::Config(format!("toml encode: {e}")))?;
     std::fs::write(&recipe.output.config_path, &toml_str)?;
     eprintln!(
@@ -401,6 +409,14 @@ pub async fn apply_recipe(
     eprintln!();
     eprintln!("  [setup-recipe] setup complete");
     eprintln!();
+
+    // The key in the file was an admin at the VTA; provisioning is done with it.
+    if recipe.deployment.vta_mode == VtaMode::Online
+        && let Some(path) = setup_key_file.as_deref()
+    {
+        crate::setup_key_erase::erase_after_provision(path);
+    }
+
     eprintln!(
         "  Next: did-hosting-daemon --config {}",
         recipe.output.config_path.display()
@@ -678,5 +694,43 @@ mod force_reprovision_tests {
             )
             .await
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)] // `set_var`, under `ENV_LOCK`
+mod store_config_tests {
+    use super::*;
+
+    /// Each store takes its own variables, and neither the other's: a
+    /// deployment may name its table only in the environment.
+    #[test]
+    fn store_configs_take_each_stores_own_environment() {
+        let _guard = crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vars = [
+            ("DAEMON_STORE_DYNAMODB_TABLE_NAME", "main-table"),
+            ("DAEMON_STORE_DYNAMODB_REGION", "ap-southeast-1"),
+            ("DAEMON_WITNESS_STORE_DYNAMODB_TABLE_NAME", "witness-table"),
+            ("DAEMON_WITNESS_STORE_DYNAMODB_KEY_NAMESPACE", "w"),
+        ];
+        // SAFETY: serialised by ENV_LOCK; cleared again below.
+        unsafe { vars.iter().for_each(|(k, v)| std::env::set_var(k, v)) };
+        let configs = store_configs("/d/store".into(), "/d/witness".into());
+        unsafe { vars.iter().for_each(|(k, _)| std::env::remove_var(k)) };
+
+        let (store, witness) = configs.expect("valid environment");
+        assert_eq!(store.data_dir, PathBuf::from("/d/store"));
+        assert_eq!(store.dynamodb_table_name.as_deref(), Some("main-table"));
+        assert_eq!(store.dynamodb_region.as_deref(), Some("ap-southeast-1"));
+        assert_eq!(store.dynamodb_key_namespace, None);
+        assert_eq!(witness.data_dir, PathBuf::from("/d/witness"));
+        assert_eq!(
+            witness.dynamodb_table_name.as_deref(),
+            Some("witness-table")
+        );
+        assert_eq!(witness.dynamodb_region, None);
+        assert_eq!(witness.dynamodb_key_namespace.as_deref(), Some("w"));
     }
 }

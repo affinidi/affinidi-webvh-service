@@ -216,6 +216,7 @@ jobs:
           for feat in keyring aws-secrets gcp-secrets azure-secrets \
                      vault-secrets k8s-secrets \
                      store-fjall store-redis store-dynamodb \
+                     store-dynamodb-single \
                      store-firestore store-cosmosdb passkey \
                      setup-wizard metrics \
                      method-webvh method-web method-webs; do
@@ -330,6 +331,61 @@ jobs:
           cargo test -p did-hosting-common --no-default-features
           --features "${{ matrix.features }}" ${{ matrix.conformance }}
           -- --nocapture
+
+  # A job of its own, not a `test` matrix entry: this backend never creates its
+  # table, and its tests span two crates.
+  test-dynamodb-single:
+    name: cargo test (store-dynamodb-single)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local:3.3.2
+        ports:
+          - 8000:8000
+    env:
+      FEATURES: server-core,store-dynamodb-single,test-support,method-webvh,method-web
+      DYNAMODB_SINGLE_TEST_ENDPOINT: http://127.0.0.1:8000
+      WEBVH_TEST_DYNAMODB_TABLE: conformance
+      CARRY_OVER_TEST_TABLE: carry-over
+      AWS_ENDPOINT_URL: http://127.0.0.1:8000
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: conformance
+      AWS_SECRET_ACCESS_KEY: conformance
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-runner
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install libdbus-1-dev
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - name: Create the test tables
+        run: |
+          for table in "$WEBVH_TEST_DYNAMODB_TABLE" "$CARRY_OVER_TEST_TABLE"; do
+            aws dynamodb create-table --table-name "$table" \
+              --billing-mode PAY_PER_REQUEST \
+              --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+              --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE
+          done
+      - name: Backend unit tests
+        run: >
+          cargo test --locked -p did-hosting-common --lib --no-default-features
+          --features "$FEATURES" -- dynamodb
+      - name: Backend integration tests and store conformance
+        run: >
+          cargo test --locked -p did-hosting-common --no-default-features
+          --features "$FEATURES" --test dynamodb_single_table --test store_conformance
+      # The witness store's separation from the main store on a shared table
+      # exists only with this feature.
+      - name: Daemon single-table tests
+        run: >
+          cargo test --locked -p did-hosting-daemon --no-default-features
+          --features store-dynamodb-single,did-methods --bin did-hosting-daemon
+          -- single_table store_config --include-ignored
 
   test-default:
     name: cargo test (default features)
@@ -692,6 +748,7 @@ jobs:
           - store-fjall
           - store-redis
           - store-dynamodb
+          - store-dynamodb-single
           - store-firestore
           - store-cosmosdb
     steps:

@@ -24,9 +24,7 @@ use did_hosting_common::server::setup_recipe::{
 use did_hosting_common::server::{setup_prompts, vta_setup};
 use vta_sdk::provision_client::{EphemeralSetupKey, OperatorMessages};
 
-use crate::config::{
-    AppConfig, FeaturesConfig, LogConfig, ServerConfig, StoreConfig, SyncConfig, VtaConfig,
-};
+use crate::config::{AppConfig, FeaturesConfig, LogConfig, ServerConfig, SyncConfig, VtaConfig};
 use crate::error::AppError;
 
 type BoxError = Box<dyn std::error::Error>;
@@ -336,14 +334,14 @@ pub async fn apply_recipe(
                 .map(to_log_format)
                 .unwrap_or_default(),
         },
-        store: StoreConfig {
-            data_dir: recipe
+        store: did_hosting_common::server::config::store_config_with_env(
+            recipe
                 .server
                 .data_dir
                 .clone()
                 .unwrap_or_else(|| SetupRecipe::default_data_dir(ServiceKind::Watcher)),
-            ..StoreConfig::default()
-        },
+            &["WATCHER_STORE"],
+        )?,
         fjall: Default::default(),
         secrets: secrets_config.clone(),
         vta: VtaConfig {
@@ -365,7 +363,10 @@ pub async fn apply_recipe(
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&recipe.output.config_path, toml::to_string_pretty(&config)?)?;
+    std::fs::write(
+        &recipe.output.config_path,
+        did_hosting_common::server::config::setup_config_toml(&config)?,
+    )?;
     let secrets = ServerSecrets {
         signing_key: signing,
         key_agreement_key: ka,

@@ -226,7 +226,7 @@ Identity rotation of the daemon's own DID is owned by its control plane.
 | `did-methods` | on | `did:webvh` + `did:web` resolution |
 | `method-webs` | off | `did:webs` publication and resolution (pulls the KERI stack) |
 | `aws-secrets`, `gcp-secrets`, `azure-secrets`, `vault-secrets`, `k8s-secrets` | off | Other secrets backends |
-| `store-redis`, `store-dynamodb`, `store-firestore`, `store-cosmosdb` | off | Other store backends (exactly one store backend) |
+| `store-redis`, `store-dynamodb`, `store-dynamodb-single`, `store-firestore`, `store-cosmosdb` | off | Other store backends (exactly one store backend) |
 | `metrics` | off | Process counters, read with `fetch-metrics` (see [docs/metrics.md](../docs/metrics.md)) |
 
 Passkey/WebAuthn is always compiled in; it activates when `public_url` is

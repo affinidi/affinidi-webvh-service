@@ -11,6 +11,7 @@ use aws_sdk_dynamodb::operation::get_item::GetItemError;
 use aws_sdk_dynamodb::types::CancellationReason;
 use aws_sdk_dynamodb::types::error::TransactionCanceledException;
 
+use super::super::dynamodb_errors::{THROTTLED_CANCELLATION_CODES, THROTTLING_CODES};
 use super::*;
 
 fn get_failure(code: &str) -> SdkError<GetItemError, ()> {

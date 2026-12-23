@@ -171,10 +171,8 @@ pub async fn export_sealed_did_secrets(
     let digest = bundle_digest(&sealed);
     let armored = armor::encode(&sealed);
 
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(out_path, &armored).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    write_secret_file_0600(out_path, armored.as_bytes())
+        .map_err(|e| format!("write {}: {e}", out_path.display()))?;
 
     Ok(SealedExportInfo {
         out_path: out_path.to_path_buf(),

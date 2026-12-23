@@ -20,7 +20,7 @@ use vta_sdk::provision_client::{EphemeralSetupKey, OperatorMessages};
 
 use crate::config::{
     AppConfig, AuthConfig, FeaturesConfig, LimitsConfig, LogConfig, LogFormat, ServerConfig,
-    StatsConfig, StoreConfig, VtaConfig,
+    StatsConfig, VtaConfig,
 };
 use crate::error::AppError;
 use crate::secret_store::{ServerSecrets, create_secret_store};
@@ -267,10 +267,10 @@ pub async fn apply_recipe(
             level: log_level,
             format: log_format,
         },
-        store: StoreConfig {
+        store: did_hosting_common::server::config::store_config_with_env(
             data_dir,
-            ..StoreConfig::default()
-        },
+            &["WEBVH_STORE", "DID_HOSTING_STORE"],
+        )?,
         fjall: Default::default(),
         auth: AuthConfig::default(),
         hosting: crate::config::HostingConfig::default(),
@@ -296,7 +296,7 @@ pub async fn apply_recipe(
     }
     std::fs::write(
         &recipe.output.config_path,
-        toml::to_string_pretty(&config)
+        did_hosting_common::server::config::setup_config_toml(&config)
             .map_err(|e| AppError::Config(format!("toml encode: {e}")))?,
     )?;
     eprintln!(

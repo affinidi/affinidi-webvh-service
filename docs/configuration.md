@@ -119,9 +119,12 @@ crate READMEs). Keys for the other backends are accepted and ignored.
 | `data_dir` | fjall | per binary | `_DATA_DIR` |
 | `redis_url` | redis | — | `_REDIS_URL` |
 | `dynamodb_table_prefix` | dynamodb | `webvh` | `_DYNAMODB_TABLE_PREFIX` |
-| `dynamodb_region` | dynamodb | SDK default | `_DYNAMODB_REGION` |
+| `dynamodb_region` | dynamodb, dynamodb-single | SDK default | `_DYNAMODB_REGION` |
 | `dynamodb_billing_mode` | dynamodb | `pay_per_request` (or `provisioned:<read>:<write>`); applies only to tables the service creates | `_DYNAMODB_BILLING_MODE` |
 | `dynamodb_auto_create` | dynamodb | `true`; `false` refuses to start on a missing table (for pre-provisioned tables and roles without `dynamodb:CreateTable`) | `_DYNAMODB_AUTO_CREATE` (boolean) |
+| `dynamodb_table_name` | dynamodb-single | — (required): an existing table with string keys `pk` and `sk` | `_DYNAMODB_TABLE_NAME` |
+| `dynamodb_key_namespace` | dynamodb-single | none; the daemon's witness store gets `witness` when it shares the main store's table | `_DYNAMODB_KEY_NAMESPACE` |
+| `dynamodb_consistent_reads` | dynamodb-single | `true` | `_DYNAMODB_CONSISTENT_READS` (boolean) |
 | `firestore_project` | firestore | — | `_FIRESTORE_PROJECT` |
 | `firestore_database` | firestore | `(default)` | `_FIRESTORE_DATABASE` |
 | `cosmosdb_connection_string` | cosmosdb | — | `_COSMOSDB_CONNECTION_STRING` |

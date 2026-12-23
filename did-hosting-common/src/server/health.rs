@@ -301,6 +301,14 @@ fn locator_for(backend: &str, store: &StoreConfig) -> String {
             or(&store.dynamodb_table_prefix, "webvh"),
             or(&store.dynamodb_region, "from the environment")
         ),
+        "dynamodb-single" => {
+            let table = or(&store.dynamodb_table_name, "not set");
+            let region = or(&store.dynamodb_region, "from the environment");
+            match store.dynamodb_key_namespace.as_deref() {
+                Some(ns) => format!("table {table}, key namespace {ns}, region {region}"),
+                None => format!("table {table}, region {region}"),
+            }
+        }
         "firestore" => format!(
             "project {}, database {}",
             or(&store.firestore_project, "from the environment"),
@@ -323,6 +331,8 @@ pub fn active_store_backend() -> &'static str {
         "redis"
     } else if cfg!(feature = "store-dynamodb") {
         "dynamodb"
+    } else if cfg!(feature = "store-dynamodb-single") {
+        "dynamodb-single"
     } else if cfg!(feature = "store-firestore") {
         "firestore"
     } else if cfg!(feature = "store-cosmosdb") {

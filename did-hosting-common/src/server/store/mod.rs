@@ -1,13 +1,19 @@
 //! The storage abstraction: [`Store`], keyspace handles, batches and paged
-//! walks over one of the configured backends (fjall, Redis, DynamoDB,
-//! Firestore, Cosmos DB).
+//! walks over one of the configured backends (fjall, Redis, DynamoDB with a
+//! table per keyspace or a single table, Firestore, Cosmos DB).
 
+#[cfg(any(test, feature = "test-support"))]
+mod batch_limited;
 #[cfg(any(test, feature = "test-support"))]
 pub mod conformance;
 #[cfg(feature = "store-cosmosdb")]
 mod cosmosdb;
 #[cfg(feature = "store-dynamodb")]
 mod dynamodb;
+#[cfg(any(feature = "store-dynamodb", feature = "store-dynamodb-single"))]
+mod dynamodb_errors;
+#[cfg(feature = "store-dynamodb-single")]
+mod dynamodb_single;
 #[cfg(feature = "store-firestore")]
 mod firestore;
 #[cfg(feature = "store-fjall")]
@@ -90,6 +96,7 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// backend is logged here, not told to the caller.
 #[cfg(any(
     feature = "store-dynamodb",
+    feature = "store-dynamodb-single",
     feature = "store-firestore",
     feature = "store-cosmosdb"
 ))]
@@ -835,6 +842,11 @@ async fn create_backend(
     #[cfg(feature = "store-dynamodb")]
     {
         return dynamodb::DynamoDbBackend::open(config).await;
+    }
+
+    #[cfg(feature = "store-dynamodb-single")]
+    {
+        return dynamodb_single::SingleTableDynamoDbBackend::open(config).await;
     }
 
     #[cfg(feature = "store-firestore")]

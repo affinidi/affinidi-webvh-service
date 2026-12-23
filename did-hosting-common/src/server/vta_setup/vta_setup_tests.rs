@@ -587,3 +587,30 @@ fn build_ask_didcomm_only_uses_server_template_no_url() {
         Some(&serde_json::Value::String("did:key:z6MkMed".into())),
     );
 }
+
+/// The file is owner-only, so are the directories made for it, and writing it
+/// again neither fails nor loosens that. An existing directory keeps its mode.
+#[cfg(unix)]
+#[test]
+fn write_secret_file_0600_locks_down_the_file_and_the_directories_it_creates() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |p: &Path| std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let existing = tmp.path().join("existing");
+    std::fs::create_dir(&existing).expect("mkdir");
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let dir = existing.join("exports").join("secrets");
+    let path = dir.join("bundle");
+
+    for content in [b"first".as_slice(), b"second"] {
+        write_secret_file_0600(&path, content).expect("write");
+        assert_eq!(std::fs::read(&path).expect("read"), content);
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&existing.join("exports")), 0o700);
+    assert_eq!(mode(&existing), 0o755, "not ours to tighten");
+    assert_eq!(std::fs::read_dir(&dir).expect("read_dir").count(), 1);
+}

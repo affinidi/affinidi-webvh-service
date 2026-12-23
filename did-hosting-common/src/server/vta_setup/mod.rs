@@ -44,6 +44,9 @@ pub const SELF_MANAGED_DAEMON_ONLY: &str = "self-managed mode is daemon-only in 
 /// - The temp file's permissions are set before the data is written, so
 ///   the bytes are never readable to any other UID.
 ///
+/// Missing parent directories are created 0700, so another user cannot even
+/// list the names in them; an existing directory keeps its mode.
+///
 /// On non-Unix targets, falls back to standard `fs::write` (file ACLs are
 /// outside our control on Windows; the wizard prints the path so the operator
 /// can lock it down).
@@ -51,7 +54,10 @@ fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        let mut dirs = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+        dirs.recursive(true).create(parent)?;
     }
     #[cfg(unix)]
     {

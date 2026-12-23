@@ -31,9 +31,29 @@ pub fn namespace() -> String {
 /// Run every check against `store`, opening keyspaces under `ns`. Panics
 /// with the first contract violation.
 pub async fn run(store: &Store, ns: &str) {
-    round_trip(store, ns).await;
+    run_with(store, ns, Keys::Bytes).await;
+}
+
+/// The keys a backend can store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keys {
+    /// Any bytes.
+    Bytes,
+    /// UTF-8 only: the backend refuses any other key rather than alter it
+    /// (`store-dynamodb-single`, whose sort key is a DynamoDB string).
+    Utf8,
+}
+
+/// [`run`] for a backend that stores only the given kind of key. Every key
+/// the services write is UTF-8; `Keys::Utf8` swaps the suite's binary keys for
+/// awkward text ones and checks that a binary key is refused.
+pub async fn run_with(store: &Store, ns: &str, keys: Keys) {
+    if keys == Keys::Utf8 {
+        a_binary_key_is_refused(store, ns).await;
+    }
+    round_trip(store, ns, keys).await;
     keyspaces_are_isolated(store, ns).await;
-    prefix_scans_are_byte_exact(store, ns).await;
+    prefix_scans_are_byte_exact(store, ns, keys).await;
     prefix_pages_walk_every_row_once(store, ns).await;
     a_page_walk_survives_deleting_behind_it(store, ns).await;
     batches_apply_across_keyspaces(store, ns).await;
@@ -68,8 +88,22 @@ fn show(key: &[u8]) -> String {
     String::from_utf8_lossy(key).into_owned()
 }
 
+/// A backend that stores only UTF-8 keys refuses any other, alone or in a
+/// batch, and writes nothing.
+pub async fn a_binary_key_is_refused(store: &Store, ns: &str) {
+    let ks = ks(store, ns, "binkey");
+    let key = vec![0xff, 0x00];
+    assert!(ks.insert_raw(key.clone(), b"x".to_vec()).await.is_err());
+    assert!(ks.get_raw(key.clone()).await.is_err());
+    let mut batch = store.batch();
+    batch.insert_raw(&ks, "ok", b"x".to_vec());
+    batch.insert_raw(&ks, key, b"x".to_vec());
+    assert!(batch.commit().await.is_err());
+    assert_eq!(ks.prefix_count("").await.unwrap(), 0);
+}
+
 /// Insert, overwrite, read, check and remove single keys, binary ones too.
-pub async fn round_trip(store: &Store, ns: &str) {
+pub async fn round_trip(store: &Store, ns: &str, keys: Keys) {
     let ks = ks(store, ns, "roundtrip");
     assert_eq!(ks.get_raw("missing").await.unwrap(), None);
     assert!(!ks.contains_key("missing").await.unwrap());
@@ -85,7 +119,10 @@ pub async fn round_trip(store: &Store, ns: &str) {
     assert_eq!(ks.get_raw("k").await.unwrap(), Some(b"two".to_vec()));
     assert!(ks.contains_key("k").await.unwrap());
 
-    let binary_key = vec![0x00, 0xff, b'*', b'?', 0x80, b':'];
+    let binary_key = match keys {
+        Keys::Bytes => vec![0x00, 0xff, b'*', b'?', 0x80, b':'],
+        Keys::Utf8 => "\0\u{ff}*?\u{80}:".as_bytes().to_vec(),
+    };
     let binary_value = (0u8..=255).collect::<Vec<_>>();
     ks.insert_raw(binary_key.clone(), binary_value.clone())
         .await
@@ -126,7 +163,7 @@ pub async fn keyspaces_are_isolated(store: &Store, ns: &str) {
 
 /// Keys chosen so an encoding-level prefix match (base64 of the prefix, a
 /// glob pattern) would disagree with a byte-level one.
-fn scan_keys() -> Vec<Vec<u8>> {
+fn scan_keys(kind: Keys) -> Vec<Vec<u8>> {
     let mut keys: Vec<Vec<u8>> = [
         "did:abc",
         "did:Abc",
@@ -154,19 +191,33 @@ fn scan_keys() -> Vec<Vec<u8>> {
     .iter()
     .map(|s| s.as_bytes().to_vec())
     .collect();
-    keys.push(vec![0xff, 0x00, 0x01]);
-    keys.push(vec![0xff, 0x00, 0x02]);
-    keys.push(vec![0xff, 0xff]);
-    keys.push(vec![0x00, 0xff, 0x01]);
+    match kind {
+        Keys::Bytes => {
+            keys.push(vec![0xff, 0x00, 0x01]);
+            keys.push(vec![0xff, 0x00, 0x02]);
+            keys.push(vec![0xff, 0xff]);
+            keys.push(vec![0x00, 0xff, 0x01]);
+        }
+        Keys::Utf8 => {
+            for key in [
+                "\u{ff}\0\u{1}",
+                "\u{ff}\0\u{2}",
+                "\u{ff}\u{ff}",
+                "\0\u{ff}\u{1}",
+            ] {
+                keys.push(key.as_bytes().to_vec());
+            }
+        }
+    }
     keys
 }
 
 /// Every prefix of every key, lengths 1 to 9 and the empty prefix: the scan,
 /// the keys-only listing and the count each give exactly the keys that start
 /// with it, once each.
-pub async fn prefix_scans_are_byte_exact(store: &Store, ns: &str) {
+pub async fn prefix_scans_are_byte_exact(store: &Store, ns: &str, kind: Keys) {
     let ks = ks(store, ns, "scan");
-    let keys = scan_keys();
+    let keys = scan_keys(kind);
     for key in &keys {
         let mut value = b"v:".to_vec();
         value.extend_from_slice(key);
@@ -175,7 +226,10 @@ pub async fn prefix_scans_are_byte_exact(store: &Store, ns: &str) {
     let mut prefixes = BTreeSet::from([Vec::new(), b"a*".to_vec(), b"name:[".to_vec()]);
     for key in &keys {
         for len in 1..=key.len().min(9) {
-            prefixes.insert(key[..len].to_vec());
+            // Half a character is no prefix a text-only backend can look up.
+            if kind == Keys::Bytes || std::str::from_utf8(&key[..len]).is_ok() {
+                prefixes.insert(key[..len].to_vec());
+            }
         }
     }
     for prefix in prefixes {

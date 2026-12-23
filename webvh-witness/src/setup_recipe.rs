@@ -17,9 +17,7 @@ use did_hosting_common::server::vta_setup;
 use vta_sdk::provision_client::{EphemeralSetupKey, OperatorMessages};
 
 use crate::acl::{AclEntry, Role, store_acl_entry};
-use crate::config::{
-    AppConfig, FeaturesConfig, LogConfig, LogFormat, ServerConfig, StoreConfig, VtaConfig,
-};
+use crate::config::{AppConfig, FeaturesConfig, LogConfig, LogFormat, ServerConfig, VtaConfig};
 use crate::error::AppError;
 use crate::secret_store::{ServerSecrets, create_secret_store};
 use crate::store::Store;
@@ -205,10 +203,10 @@ pub async fn apply_recipe(
             level: log_level,
             format: log_format,
         },
-        store: StoreConfig {
+        store: did_hosting_common::server::config::store_config_with_env(
             data_dir,
-            ..StoreConfig::default()
-        },
+            &["WITNESS_STORE"],
+        )?,
         fjall: Default::default(),
         secrets: secrets_config.clone(),
         vta: VtaConfig {
@@ -226,7 +224,7 @@ pub async fn apply_recipe(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let toml_str = toml::to_string_pretty(&config)
+    let toml_str = did_hosting_common::server::config::setup_config_toml(&config)
         .map_err(|e| AppError::Config(format!("toml encode: {e}")))?;
     std::fs::write(&recipe.output.config_path, &toml_str)?;
     eprintln!(

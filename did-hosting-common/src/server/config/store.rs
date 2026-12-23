@@ -15,8 +15,22 @@ pub struct StoreConfig {
     pub redis_url: Option<String>,
     /// DynamoDB table name prefix (default: `"webvh"`). Used by `store-dynamodb` backend.
     pub dynamodb_table_prefix: Option<String>,
-    /// AWS region for DynamoDB. Used by `store-dynamodb` backend.
+    /// AWS region for DynamoDB. Used by the `store-dynamodb` and
+    /// `store-dynamodb-single` backends.
     pub dynamodb_region: Option<String>,
+    /// The one table the `store-dynamodb-single` backend keeps everything in.
+    /// Required by that backend. The table must already exist: the backend
+    /// neither creates nor describes it.
+    pub dynamodb_table_name: Option<String>,
+    /// Namespace for `store-dynamodb-single`'s rows. When set, a row's
+    /// partition key is `{namespace}#{keyspace}`, so several stores can share
+    /// a table without sharing rows; unset, it is the bare keyspace name.
+    /// ASCII letters, digits, `_`, `-` and `.`; at most 32 characters.
+    pub dynamodb_key_namespace: Option<String>,
+    /// Strongly consistent reads for `store-dynamodb-single`. Unset means
+    /// `true`; `false` reads at half the capacity, but a read may miss a
+    /// write that just completed.
+    pub dynamodb_consistent_reads: Option<bool>,
     /// How a table the `store-dynamodb` backend creates is billed:
     /// `pay_per_request` (the default, on-demand) or
     /// `provisioned:<read units>:<write units>`. Tables that already exist
@@ -56,6 +70,9 @@ impl std::fmt::Debug for StoreConfig {
             .field("redis_url", &self.redis_url.as_ref().map(|_| "<redacted>"))
             .field("dynamodb_table_prefix", &self.dynamodb_table_prefix)
             .field("dynamodb_region", &self.dynamodb_region)
+            .field("dynamodb_table_name", &self.dynamodb_table_name)
+            .field("dynamodb_key_namespace", &self.dynamodb_key_namespace)
+            .field("dynamodb_consistent_reads", &self.dynamodb_consistent_reads)
             .field("dynamodb_billing_mode", &self.dynamodb_billing_mode)
             .field("dynamodb_auto_create", &self.dynamodb_auto_create)
             .field("firestore_project", &self.firestore_project)
@@ -85,6 +102,9 @@ impl Default for StoreConfig {
             redis_url: None,
             dynamodb_table_prefix: None,
             dynamodb_region: None,
+            dynamodb_table_name: None,
+            dynamodb_key_namespace: None,
+            dynamodb_consistent_reads: None,
             dynamodb_billing_mode: None,
             dynamodb_auto_create: None,
             firestore_project: None,
@@ -94,6 +114,52 @@ impl Default for StoreConfig {
             cosmosdb_container: None,
             cosmosdb_region: None,
         }
+    }
+}
+
+/// A [`StoreConfig`] at `data_dir` with the store environment overrides
+/// applied, as a service's own config load would apply them.
+///
+/// Setup has no config file yet, so it builds its store config here: a backend
+/// that takes its table or connection from the environment would otherwise
+/// open (and record in the new config) a store the running service does not
+/// use. Each of `prefixes` is one [`apply_store_env_overrides`] takes, applied
+/// in order, so a later one wins.
+pub fn store_config_with_env(
+    data_dir: PathBuf,
+    prefixes: &[&str],
+) -> Result<StoreConfig, AppError> {
+    let mut store = StoreConfig {
+        data_dir,
+        ..StoreConfig::default()
+    };
+    for prefix in prefixes {
+        apply_store_env_overrides(prefix, &mut store)?;
+    }
+    Ok(store)
+}
+
+/// `config` as the TOML setup writes to the new config file, without store
+/// credentials.
+///
+/// Setup's stores come from [`store_config_with_env`], so a Redis URL or a
+/// Cosmos DB connection string in them is the operator's environment variable.
+/// Both can carry a password: they stay in the environment, where the service
+/// reads them again, and are never copied to disk.
+pub fn setup_config_toml<T: Serialize>(config: &T) -> Result<String, toml::ser::Error> {
+    let mut doc = toml::Table::try_from(config)?;
+    let mut held_credentials = false;
+    for store in ["store", "witness_store"] {
+        if let Some(store) = doc.get_mut(store).and_then(toml::Value::as_table_mut) {
+            for key in ["redis_url", "cosmosdb_connection_string"] {
+                held_credentials |= store.remove(key).is_some();
+            }
+        }
+    }
+    if held_credentials {
+        toml::to_string_pretty(&doc)
+    } else {
+        toml::to_string_pretty(config)
     }
 }
 
@@ -121,6 +187,18 @@ pub fn apply_store_env_overrides(prefix: &str, store: &mut StoreConfig) -> Resul
         store.dynamodb_table_prefix
     );
     env_opt!(&format!("{prefix}_DYNAMODB_REGION"), store.dynamodb_region);
+    env_opt!(
+        &format!("{prefix}_DYNAMODB_TABLE_NAME"),
+        store.dynamodb_table_name
+    );
+    env_opt!(
+        &format!("{prefix}_DYNAMODB_KEY_NAMESPACE"),
+        store.dynamodb_key_namespace
+    );
+    let consistent_reads_var = format!("{prefix}_DYNAMODB_CONSISTENT_READS");
+    if let Ok(v) = std::env::var(&consistent_reads_var) {
+        store.dynamodb_consistent_reads = Some(parse_env_bool(&consistent_reads_var, &v)?);
+    }
     env_opt!(
         &format!("{prefix}_DYNAMODB_BILLING_MODE"),
         store.dynamodb_billing_mode
@@ -151,4 +229,126 @@ pub fn apply_store_env_overrides(prefix: &str, store: &mut StoreConfig) -> Resul
     );
     env_opt!(&format!("{prefix}_COSMOSDB_REGION"), store.cosmosdb_region);
     Ok(())
+}
+
+// `std::env::set_var` / `remove_var` are `unsafe` in edition 2024; these tests
+// set variables no other test reads.
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests {
+    use super::*;
+
+    /// Set `vars` around `f`. Each test uses a prefix of its own, so tests
+    /// running in parallel never see one another's.
+    fn with_vars<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+        // SAFETY: test-only, and only the calling test touches these names.
+        unsafe { vars.iter().for_each(|(k, v)| std::env::set_var(k, v)) };
+        let out = f();
+        unsafe { vars.iter().for_each(|(k, _)| std::env::remove_var(k)) };
+        out
+    }
+
+    #[test]
+    fn env_overrides_set_the_single_table_fields() {
+        let store = with_vars(
+            &[
+                ("TEST_STORE_ENV_A_DYNAMODB_TABLE_NAME", "tbl"),
+                ("TEST_STORE_ENV_A_DYNAMODB_KEY_NAMESPACE", "witness"),
+                ("TEST_STORE_ENV_A_DYNAMODB_CONSISTENT_READS", "false"),
+            ],
+            || store_config_with_env(PathBuf::from("/d"), &["TEST_STORE_ENV_A"]),
+        )
+        .expect("valid overrides");
+        assert_eq!(store.dynamodb_table_name.as_deref(), Some("tbl"));
+        assert_eq!(store.dynamodb_key_namespace.as_deref(), Some("witness"));
+        assert_eq!(store.dynamodb_consistent_reads, Some(false));
+        assert_eq!(store.data_dir, PathBuf::from("/d"));
+    }
+
+    /// A typo must not silently weaken consistency.
+    #[test]
+    fn an_unparseable_consistent_reads_override_is_refused() {
+        let result = with_vars(
+            &[("TEST_STORE_ENV_B_DYNAMODB_CONSISTENT_READS", "flase")],
+            || store_config_with_env(PathBuf::from("/d"), &["TEST_STORE_ENV_B"]),
+        );
+        assert!(
+            matches!(&result, Err(AppError::Config(m)) if m.contains("CONSISTENT_READS")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn store_config_with_env_applies_the_prefixes_in_order() {
+        let store = with_vars(
+            &[
+                ("TEST_STORE_ENV_C1_DYNAMODB_TABLE_NAME", "first"),
+                ("TEST_STORE_ENV_C1_DYNAMODB_REGION", "eu-west-1"),
+                ("TEST_STORE_ENV_C2_DYNAMODB_TABLE_NAME", "second"),
+            ],
+            || {
+                store_config_with_env(
+                    PathBuf::from("/d"),
+                    &["TEST_STORE_ENV_C1", "TEST_STORE_ENV_C2"],
+                )
+            },
+        )
+        .expect("valid overrides");
+        assert_eq!(store.dynamodb_table_name.as_deref(), Some("second"));
+        assert_eq!(store.dynamodb_region.as_deref(), Some("eu-west-1"));
+    }
+
+    #[test]
+    fn the_single_table_fields_are_read_from_toml_and_optional() {
+        let store: StoreConfig = toml::from_str(
+            r#"
+            dynamodb_table_name = "webvh"
+            dynamodb_key_namespace = "witness"
+            dynamodb_consistent_reads = false
+            "#,
+        )
+        .expect("parse");
+        assert_eq!(store.dynamodb_table_name.as_deref(), Some("webvh"));
+        assert_eq!(store.dynamodb_key_namespace.as_deref(), Some("witness"));
+        assert_eq!(store.dynamodb_consistent_reads, Some(false));
+
+        let old: StoreConfig = toml::from_str("").expect("parse");
+        assert_eq!(old.dynamodb_table_name, None);
+        assert_eq!(old.dynamodb_consistent_reads, None);
+    }
+
+    /// Credentials given in the environment reach the store setup opens, and
+    /// never the file it writes.
+    #[test]
+    fn setup_config_toml_leaves_store_credentials_out() {
+        #[derive(Serialize)]
+        struct Config {
+            store: StoreConfig,
+            witness_store: StoreConfig,
+        }
+        let open = |prefix: &str| store_config_with_env(PathBuf::from("/d"), &[prefix]);
+        let (store, witness_store) = with_vars(
+            &[
+                ("TEST_STORE_ENV_D_REDIS_URL", "redis://u:hunter2@h"),
+                ("TEST_STORE_ENV_D_DYNAMODB_TABLE_NAME", "tbl"),
+                (
+                    "TEST_STORE_ENV_E_COSMOSDB_CONNECTION_STRING",
+                    "AccountKey=hunter2",
+                ),
+            ],
+            || (open("TEST_STORE_ENV_D"), open("TEST_STORE_ENV_E")),
+        );
+        let config = Config {
+            store: store.expect("valid"),
+            witness_store: witness_store.expect("valid"),
+        };
+        assert!(config.store.redis_url.is_some());
+
+        let written = setup_config_toml(&config).expect("serialise");
+
+        assert!(!written.contains("hunter2"), "{written}");
+        let doc: toml::Table = toml::from_str(&written).expect("valid TOML");
+        assert_eq!(doc["store"]["dynamodb_table_name"].as_str(), Some("tbl"));
+        assert_eq!(doc["witness_store"]["data_dir"].as_str(), Some("/d"));
+    }
 }

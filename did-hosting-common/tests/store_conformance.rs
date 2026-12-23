@@ -20,6 +20,14 @@
 //!   cargo test -p did-hosting-common --no-default-features \
 //!   --features server-core,store-dynamodb,test-support --test store_conformance
 //!
+//! # DynamoDB Local, single table: create the table first
+//! # (docs/store-dynamodb-single.md)
+//! WEBVH_TEST_DYNAMODB_TABLE=webvh AWS_ENDPOINT_URL=http://127.0.0.1:8000 \
+//!   AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+//!   cargo test -p did-hosting-common --no-default-features \
+//!   --features server-core,store-dynamodb-single,test-support \
+//!   --test store_conformance
+//!
 //! # Firestore emulator
 //! gcloud emulators firestore start --host-port=127.0.0.1:8080
 //! FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 WEBVH_TEST_FIRESTORE_PROJECT=demo-webvh \
@@ -37,6 +45,7 @@
     any(
         feature = "store-redis",
         feature = "store-dynamodb",
+        feature = "store-dynamodb-single",
         feature = "store-firestore",
         feature = "store-cosmosdb"
     )
@@ -57,6 +66,11 @@ fn configured() -> Option<StoreConfig> {
     {
         var("WEBVH_TEST_DYNAMODB")?;
         config.dynamodb_table_prefix = Some("conformance".into());
+        config.dynamodb_region = var("AWS_REGION").or(Some("us-east-1".into()));
+    }
+    #[cfg(feature = "store-dynamodb-single")]
+    {
+        config.dynamodb_table_name = Some(var("WEBVH_TEST_DYNAMODB_TABLE")?);
         config.dynamodb_region = var("AWS_REGION").or(Some("us-east-1".into()));
     }
     #[cfg(feature = "store-firestore")]
@@ -80,7 +94,12 @@ async fn backend_meets_the_store_contract() {
     let store = Store::open(&config).await.expect("open the store");
     let ns = conformance::namespace();
     eprintln!("store conformance under namespace {ns}");
-    conformance::run(&store, &ns).await;
+    let keys = if cfg!(feature = "store-dynamodb-single") {
+        conformance::Keys::Utf8
+    } else {
+        conformance::Keys::Bytes
+    };
+    conformance::run_with(&store, &ns, keys).await;
 }
 
 /// A database written before the Redis index existed still lists its rows:

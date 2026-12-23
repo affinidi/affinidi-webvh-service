@@ -212,6 +212,7 @@ external services.
 | Fjall (default, embedded) | `store-fjall`     | `store.data_dir`                                                                                             |
 | Redis                     | `store-redis`     | `store.redis_url`                                                                                            |
 | AWS DynamoDB              | `store-dynamodb`  | `store.dynamodb_table_prefix`, `store.dynamodb_region`, `store.dynamodb_billing_mode`, `store.dynamodb_auto_create` |
+| AWS DynamoDB, one table you provision | `store-dynamodb-single` | `store.dynamodb_table_name` (required), `store.dynamodb_region`, `store.dynamodb_key_namespace`, `store.dynamodb_consistent_reads`; see [docs/store-dynamodb-single.md](../docs/store-dynamodb-single.md) |
 | Google Firestore          | `store-firestore` | `store.firestore_project`, `store.firestore_database`                                                        |
 | Azure Cosmos DB           | `store-cosmosdb`  | `store.cosmosdb_connection_string`, `store.cosmosdb_database`, `store.cosmosdb_container`, `store.cosmosdb_region` |
 

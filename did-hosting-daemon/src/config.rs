@@ -205,13 +205,103 @@ pub fn shared_witness_store_refusal() -> String {
      the control plane's ACL, and every `service` entry there (each registered edge) could \
      have the witness sign. Give [witness_store] its own data: a different `data_dir`, Redis \
      database or server, `dynamodb_table_prefix` (for example \"webvh-witness\"), \
-     `firestore_database` or `cosmosdb_database`. To keep the witness identities and its \
-     ACL, copy the `witnesses` and `acl` keyspaces into the new location first (see the \
+     `dynamodb_table_name`, `dynamodb_key_namespace`, `firestore_database` or \
+     `cosmosdb_database`. To keep the witness identities and its ACL, copy the `witnesses` and `acl` keyspaces into the new location first (see the \
      CHANGELOG)."
         .to_string()
 }
 
+/// Key namespace the daemon gives its witness store when both its stores share
+/// one DynamoDB single table and neither names a namespace.
+#[cfg(feature = "store-dynamodb-single")]
+const DEFAULT_WITNESS_KEY_NAMESPACE: &str = "witness";
+
+/// A DynamoDB table as a store config names it: the table name, and the region
+/// and account when the config says which (an ARN carries both; a bare name
+/// takes its region from `dynamodb_region` and has no account of its own).
+#[cfg(feature = "store-dynamodb-single")]
+struct TableRef<'a> {
+    name: &'a str,
+    region: Option<&'a str>,
+    account: Option<&'a str>,
+}
+
+/// DynamoDB accepts a table's ARN (`arn:aws:dynamodb:<region>:<account>:table/<name>`)
+/// wherever it accepts its name, so `webvh` and the ARN of `webvh` are one table.
+/// Anything that is not a table ARN is taken as a bare name.
+#[cfg(feature = "store-dynamodb-single")]
+fn table_ref(config: &StoreConfig) -> Option<TableRef<'_>> {
+    let raw = config.dynamodb_table_name.as_deref()?;
+    let arn = raw.splitn(6, ':').collect::<Vec<_>>();
+    if let [prefix, _partition, "dynamodb", region, account, resource] = arn[..]
+        && prefix == "arn"
+        && let Some(rest) = resource.strip_prefix("table/")
+    {
+        let name = rest.split('/').next().unwrap_or(rest);
+        return Some(TableRef {
+            name,
+            region: Some(region).filter(|r| !r.is_empty()),
+            account: Some(account).filter(|a| !a.is_empty()),
+        });
+    }
+    Some(TableRef {
+        name: raw,
+        region: config.dynamodb_region.as_deref(),
+        account: None,
+    })
+}
+
+/// Whether two store configs can resolve to the same DynamoDB table: the same
+/// table (a name and an ARN of it count as the same), in regions and accounts
+/// that are not provably different. An unset region or account means "whatever
+/// the environment says", which may be the other store's, so it is treated as
+/// possibly the same (fail closed).
+#[cfg(feature = "store-dynamodb-single")]
+fn same_single_table(a: &StoreConfig, b: &StoreConfig) -> bool {
+    let (Some(x), Some(y)) = (table_ref(a), table_ref(b)) else {
+        return false;
+    };
+    let provably_different =
+        |p: Option<&str>, q: Option<&str>| matches!((p, q), (Some(p), Some(q)) if p != q);
+    x.name == y.name
+        && !provably_different(x.region, y.region)
+        && !provably_different(x.account, y.account)
+}
+
+/// Keep the daemon's main store and witness store on separate rows of a shared
+/// DynamoDB single table.
+///
+/// Both stores open keyspaces with the same names (`acl`, `witnesses`), so on
+/// one table they would be the same rows. When they share a table and neither
+/// names a key namespace, the witness store gets
+/// [`DEFAULT_WITNESS_KEY_NAMESPACE`]; the main store keeps bare keyspace names,
+/// so its existing rows stay where they are. Anything else is left as
+/// configured: two stores that still reach the same rows are found, and
+/// refused, by [`witness_store_shares_main_data`] at startup.
+#[cfg(feature = "store-dynamodb-single")]
+fn separate_witness_store(config: &mut DaemonConfig) {
+    if same_single_table(&config.store, &config.witness_store)
+        && config.store.dynamodb_key_namespace.is_none()
+        && config.witness_store.dynamodb_key_namespace.is_none()
+    {
+        config.witness_store.dynamodb_key_namespace =
+            Some(DEFAULT_WITNESS_KEY_NAMESPACE.to_string());
+    }
+}
+
 impl DaemonConfig {
+    /// Whether the witness store is on the main store's table under the
+    /// namespace [`separate_witness_store`] gives it, so a daemon from before
+    /// that namespace kept the witness's rows in the main store's partitions
+    /// and they need carrying over (`witness_carry_over`).
+    #[cfg(feature = "store-dynamodb-single")]
+    pub fn witness_rows_were_shared(&self) -> bool {
+        same_single_table(&self.store, &self.witness_store)
+            && self.store.dynamodb_key_namespace.is_none()
+            && self.witness_store.dynamodb_key_namespace.as_deref()
+                == Some(DEFAULT_WITNESS_KEY_NAMESPACE)
+    }
+
     pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
         let path = Self::resolve_path(config_path);
 
@@ -290,6 +380,8 @@ impl DaemonConfig {
             "DAEMON_WITNESS_STORE",
             &mut config.witness_store,
         )?;
+        #[cfg(feature = "store-dynamodb-single")]
+        separate_witness_store(&mut config);
         // DAEMON_SERVER_RESOLVE_CACHE_* — Cache-Control on DID resolution.
         config.server.resolve_cache.apply_env_overrides("DAEMON")?;
         // DAEMON_REPLAY_* — anti-replay cache bounds. Also validates `[replay]`.
@@ -483,6 +575,11 @@ impl did_hosting_control::cli::StatsSettings for DaemonConfig {
         &self.stats
     }
 }
+
+/// Held by tests that set process-wide `DAEMON_*` variables, so they cannot see
+/// each other's values.
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -856,4 +953,237 @@ context_id = "webvh"
     // against parallel tests in the same process (env vars are
     // process-wide), and the daemon's override code is just a 3-arm
     // match — not worth a serialised mutex harness.
+
+    /// The two stores of one daemon, as a deployment that runs both on the
+    /// single-table backend would configure them.
+    #[cfg(feature = "store-dynamodb-single")]
+    #[allow(unsafe_code)] // `set_var`, under `ENV_LOCK`
+    mod single_table {
+        use super::*;
+        use did_hosting_common::server::config::StoreConfig;
+
+        fn stores(
+            main: (Option<&str>, Option<&str>, Option<&str>),
+            witness: (Option<&str>, Option<&str>, Option<&str>),
+        ) -> DaemonConfig {
+            // Each tuple is (table, region, namespace).
+            let to_store =
+                |(table, region, ns): (Option<&str>, Option<&str>, Option<&str>)| StoreConfig {
+                    dynamodb_table_name: table.map(str::to_string),
+                    dynamodb_region: region.map(str::to_string),
+                    dynamodb_key_namespace: ns.map(str::to_string),
+                    ..StoreConfig::default()
+                };
+            let mut config: DaemonConfig = toml::from_str(SELF_MANAGED_TOML).expect("parse");
+            config.store = to_store(main);
+            config.witness_store = to_store(witness);
+            config
+        }
+
+        const T: Option<&str> = Some("webvh");
+
+        #[test]
+        fn a_shared_table_gives_the_witness_store_its_own_namespace() {
+            let mut c = stores((T, None, None), (T, None, None));
+            separate_witness_store(&mut c);
+            assert_eq!(
+                c.witness_store.dynamodb_key_namespace.as_deref(),
+                Some("witness")
+            );
+            assert_eq!(
+                c.store.dynamodb_key_namespace, None,
+                "the main store's rows must not move"
+            );
+        }
+
+        #[test]
+        fn only_the_namespace_the_daemon_assigns_carries_the_shared_rows_over() {
+            let shared = |main, witness| {
+                let mut c = stores(main, witness);
+                separate_witness_store(&mut c);
+                c.witness_rows_were_shared()
+            };
+            assert!(
+                shared((T, None, None), (T, None, None)),
+                "one table, no namespace: the rows were shared"
+            );
+            assert!(
+                !shared((T, None, None), (Some("webvh-witness"), None, None)),
+                "separate tables never shared rows"
+            );
+            assert!(
+                !shared((T, None, None), (T, None, Some("w2"))),
+                "an operator's own namespace is theirs to seed"
+            );
+            assert!(
+                !shared((T, None, Some("main")), (T, None, None)),
+                "a namespaced main store never shared its partitions"
+            );
+        }
+
+        #[test]
+        fn separate_tables_are_left_alone() {
+            // An operator already on separate tables must not have their witness
+            // rows re-addressed.
+            let mut c = stores((T, None, None), (Some("webvh-witness"), None, None));
+            separate_witness_store(&mut c);
+            assert_eq!(c.witness_store.dynamodb_key_namespace, None);
+        }
+
+        #[test]
+        fn an_explicit_witness_namespace_is_kept() {
+            let mut c = stores((T, None, None), (T, None, Some("w2")));
+            separate_witness_store(&mut c);
+            assert_eq!(
+                c.witness_store.dynamodb_key_namespace.as_deref(),
+                Some("w2")
+            );
+        }
+
+        #[test]
+        fn a_namespace_on_the_main_store_alone_already_separates_them() {
+            let mut c = stores((T, None, Some("main")), (T, None, None));
+            separate_witness_store(&mut c);
+            assert_eq!(
+                c.witness_store.dynamodb_key_namespace, None,
+                "nothing to add"
+            );
+        }
+
+        /// Not given another namespace behind the operator's back: the startup
+        /// check refuses the pair.
+        #[test]
+        fn identical_explicit_namespaces_are_left_for_the_startup_check() {
+            let mut c = stores((T, None, Some("x")), (T, None, Some("x")));
+            separate_witness_store(&mut c);
+            assert_eq!(c.witness_store.dynamodb_key_namespace.as_deref(), Some("x"));
+        }
+
+        #[test]
+        fn different_regions_are_different_tables() {
+            let mut c = stores((T, Some("us-east-1"), None), (T, Some("eu-west-1"), None));
+            separate_witness_store(&mut c);
+            assert_eq!(c.witness_store.dynamodb_key_namespace, None);
+        }
+
+        #[test]
+        fn an_unknown_region_is_treated_as_possibly_the_same_table() {
+            // `None` means "whatever the environment says", which may be the other
+            // store's region: fail closed.
+            let mut c = stores((T, None, None), (T, Some("us-east-1"), None));
+            separate_witness_store(&mut c);
+            assert_eq!(
+                c.witness_store.dynamodb_key_namespace.as_deref(),
+                Some("witness")
+            );
+        }
+
+        const ARN: Option<&str> = Some("arn:aws:dynamodb:us-east-1:111122223333:table/webvh");
+
+        #[test]
+        fn a_name_and_the_arn_of_that_table_are_the_same_table() {
+            // DynamoDB accepts either for one table; comparing the raw strings
+            // would let the witness store share the main store's rows unseen.
+            for (main, witness) in [(T, ARN), (ARN, T), (ARN, ARN)] {
+                let mut c = stores((main, None, None), (witness, None, None));
+                separate_witness_store(&mut c);
+                assert_eq!(
+                    c.witness_store.dynamodb_key_namespace.as_deref(),
+                    Some("witness"),
+                    "{main:?} vs {witness:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_arn_and_a_name_in_a_different_region_are_different_tables() {
+            let mut c = stores((ARN, None, None), (T, Some("eu-west-1"), None));
+            separate_witness_store(&mut c);
+            assert_eq!(c.witness_store.dynamodb_key_namespace, None);
+
+            // The same name in the ARN's own region is the same table.
+            let mut c = stores((ARN, None, None), (T, Some("us-east-1"), None));
+            separate_witness_store(&mut c);
+            assert_eq!(
+                c.witness_store.dynamodb_key_namespace.as_deref(),
+                Some("witness")
+            );
+        }
+
+        #[test]
+        fn arns_of_different_accounts_regions_or_tables_are_different_tables() {
+            for other in [
+                "arn:aws:dynamodb:us-east-1:999999999999:table/webvh",
+                "arn:aws:dynamodb:eu-west-1:111122223333:table/webvh",
+                "arn:aws:dynamodb:us-east-1:111122223333:table/webvh-witness",
+            ] {
+                let mut c = stores((ARN, None, None), (Some(other), None, None));
+                separate_witness_store(&mut c);
+                assert_eq!(c.witness_store.dynamodb_key_namespace, None, "{other}");
+            }
+        }
+
+        #[test]
+        fn an_arn_naming_the_same_table_with_a_stream_or_index_suffix_resolves_to_the_table() {
+            let with_index = Some("arn:aws:dynamodb:us-east-1:111122223333:table/webvh/index/gsi");
+            let mut c = stores((T, None, None), (with_index, None, None));
+            separate_witness_store(&mut c);
+            assert_eq!(
+                c.witness_store.dynamodb_key_namespace.as_deref(),
+                Some("witness")
+            );
+        }
+
+        #[test]
+        fn a_name_that_merely_starts_like_an_arn_is_a_plain_name() {
+            // Not a dynamodb table ARN: compared as a literal name.
+            let other = Some("arn:aws:s3:::webvh");
+            let mut c = stores((T, None, None), (other, None, None));
+            separate_witness_store(&mut c);
+            assert_eq!(c.witness_store.dynamodb_key_namespace, None);
+        }
+
+        #[test]
+        fn stores_without_a_table_name_are_not_checked() {
+            let mut c = stores((None, None, None), (None, None, None));
+            separate_witness_store(&mut c);
+            assert_eq!(c.witness_store.dynamodb_key_namespace, None);
+        }
+
+        #[test]
+        fn load_separates_the_stores_when_both_use_the_same_env_table() {
+            // The usual single-table deployment: both stores get
+            // the same table through the environment.
+            let _guard = crate::config::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (_dir, path) = write_temp_config(SELF_MANAGED_TOML);
+            // SAFETY: serialised by ENV_LOCK; no other thread reads these names.
+            unsafe {
+                std::env::set_var("DAEMON_STORE_DYNAMODB_TABLE_NAME", "shared");
+                std::env::set_var("DAEMON_WITNESS_STORE_DYNAMODB_TABLE_NAME", "shared");
+            }
+            let loaded = DaemonConfig::load(Some(path));
+            unsafe {
+                std::env::remove_var("DAEMON_STORE_DYNAMODB_TABLE_NAME");
+                std::env::remove_var("DAEMON_WITNESS_STORE_DYNAMODB_TABLE_NAME");
+            }
+            let config = loaded.expect("loads");
+            assert_eq!(config.store.dynamodb_table_name.as_deref(), Some("shared"));
+            assert_eq!(config.store.dynamodb_key_namespace, None);
+            assert_eq!(
+                config.witness_store.dynamodb_key_namespace.as_deref(),
+                Some("witness")
+            );
+            // The embedded witness is built from this store config.
+            assert_eq!(
+                config
+                    .witness_config()
+                    .store
+                    .dynamodb_key_namespace
+                    .as_deref(),
+                Some("witness")
+            );
+        }
+    }
 }

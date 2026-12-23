@@ -85,7 +85,8 @@ services share.
 | `server-core` | off | Server infrastructure, the client types (`WebVHClient`, `tasks`). Every feature below except the `method-*` ones enables it. |
 | `store-fjall` | off | Embedded fjall store. |
 | `store-redis` | off | Redis store. |
-| `store-dynamodb` | off | AWS DynamoDB store. |
+| `store-dynamodb` | off | AWS DynamoDB store (one table per keyspace). |
+| `store-dynamodb-single` | off | AWS DynamoDB store on one table you provision (see [docs/store-dynamodb-single.md](../docs/store-dynamodb-single.md)). |
 | `store-firestore` | off | Google Cloud Firestore store. |
 | `store-cosmosdb` | off | Azure Cosmos DB store (one container, `cosmosdb_container`). |
 | `keyring` | off | OS keyring secrets backend (macOS, Windows, Linux Secret Service). |

@@ -487,6 +487,7 @@ startup error. Compile in only the backends you use (`aws-secrets`,
 | `<PREFIX>_STORE_DYNAMODB_REGION` | AWS region for DynamoDB |
 | `<PREFIX>_STORE_DYNAMODB_BILLING_MODE` | `pay_per_request` (default) or `provisioned:<read>:<write>`, for tables the service creates |
 | `<PREFIX>_STORE_DYNAMODB_AUTO_CREATE` | `false` to refuse, rather than create, a missing table |
+| `<PREFIX>_STORE_DYNAMODB_TABLE_NAME`, `_DYNAMODB_KEY_NAMESPACE`, `_DYNAMODB_CONSISTENT_READS` | `store-dynamodb-single`: the table (required), an optional partition-key namespace, and strongly consistent reads (default `true`); see [store-dynamodb-single.md](store-dynamodb-single.md) |
 | `<PREFIX>_STORE_FIRESTORE_PROJECT`, `_FIRESTORE_DATABASE` | Firestore project and database id |
 | `<PREFIX>_STORE_COSMOSDB_CONNECTION_STRING` | Cosmos DB `AccountEndpoint=...;AccountKey=...` |
 | `<PREFIX>_STORE_COSMOSDB_DATABASE` | Cosmos DB database name |
@@ -496,7 +497,7 @@ startup error. Compile in only the backends you use (`aws-secrets`,
 The daemon's second store, `[witness_store]`, takes the same variables under
 `DAEMON_WITNESS_STORE_` (for example `DAEMON_WITNESS_STORE_REDIS_URL`).
 Exactly one of `store-fjall`, `store-redis`, `store-dynamodb`,
-`store-firestore`, `store-cosmosdb` is compiled in.
+`store-dynamodb-single`, `store-firestore`, `store-cosmosdb` is compiled in.
 
 ### Fjall memory settings (`store-fjall` only)
 

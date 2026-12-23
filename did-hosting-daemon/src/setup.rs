@@ -15,7 +15,7 @@ use dialoguer::{Confirm, Input, MultiSelect, Select};
 use did_hosting_common::did::{DidDocumentOptions, build_did_document, create_log_entry};
 use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, IdentityConfig, IdentityMode, LogConfig, LogFormat, ServerConfig,
-    StoreConfig, TransportSelection, VtaConfig,
+    TransportSelection, VtaConfig, store_config_with_env,
 };
 use did_hosting_common::server::operator_messages::WebvhDaemonMessages;
 use did_hosting_common::server::secret_store::{ServerSecrets, create_secret_store};
@@ -207,14 +207,8 @@ pub async fn run_wizard(
         mediator_did: mediator_did.clone(),
         public_url: Some(public_url.clone()),
         did_hosting_url: Some(public_url.clone()),
-        store: StoreConfig {
-            data_dir: store_path,
-            ..StoreConfig::default()
-        },
-        witness_store: StoreConfig {
-            data_dir: witness_store_path,
-            ..StoreConfig::default()
-        },
+        store: store_config_with_env(store_path, &["DAEMON_STORE"])?,
+        witness_store: store_config_with_env(witness_store_path, &["DAEMON_WITNESS_STORE"])?,
         fjall: Default::default(),
         limits: did_hosting_server::config::LimitsConfig::default(),
         vta: VtaConfig {
@@ -261,6 +255,11 @@ pub async fn run_wizard(
         admin,
     )
     .await?;
+
+    // The key in the file was an admin at the VTA; provisioning is done with it.
+    if let Some(path) = preloaded_setup_key_file.as_deref() {
+        crate::setup_key_erase::erase_after_provision(path);
+    }
 
     eprintln!();
     eprintln!("  Setup complete!");
@@ -1085,14 +1084,8 @@ async fn run_self_managed_setup(
         mediator_did: mediator_did.clone(),
         public_url: Some(public_url.clone()),
         did_hosting_url: Some(public_url.clone()),
-        store: StoreConfig {
-            data_dir: store_path,
-            ..StoreConfig::default()
-        },
-        witness_store: StoreConfig {
-            data_dir: witness_store_path,
-            ..StoreConfig::default()
-        },
+        store: store_config_with_env(store_path, &["DAEMON_STORE"])?,
+        witness_store: store_config_with_env(witness_store_path, &["DAEMON_WITNESS_STORE"])?,
         fjall: Default::default(),
         limits: did_hosting_server::config::LimitsConfig::default(),
         vta: VtaConfig::default(),
@@ -1461,14 +1454,8 @@ pub async fn run_setup_offline_complete(
         mediator_did: state.mediator_did.clone(),
         public_url: Some(state.public_url.clone()),
         did_hosting_url: Some(state.public_url.clone()),
-        store: StoreConfig {
-            data_dir: store_path,
-            ..StoreConfig::default()
-        },
-        witness_store: StoreConfig {
-            data_dir: witness_store_path,
-            ..StoreConfig::default()
-        },
+        store: store_config_with_env(store_path, &["DAEMON_STORE"])?,
+        witness_store: store_config_with_env(witness_store_path, &["DAEMON_WITNESS_STORE"])?,
         fjall: Default::default(),
         limits: did_hosting_server::config::LimitsConfig::default(),
         vta: VtaConfig {
@@ -1653,7 +1640,7 @@ async fn finalize_daemon_setup(
     did_path: &str,
     admin: AdminChoice,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let toml_str = toml::to_string_pretty(config)?;
+    let toml_str = did_hosting_common::server::config::setup_config_toml(config)?;
     std::fs::write(output_path, &toml_str)?;
     eprintln!("  Configuration written to {}", output_path.display());
 

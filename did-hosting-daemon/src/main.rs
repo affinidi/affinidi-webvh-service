@@ -7,7 +7,10 @@
 mod backup;
 mod config;
 mod setup;
+mod setup_key_erase;
 mod setup_recipe;
+#[cfg(any(feature = "store-dynamodb-single", test))]
+mod witness_carry_over;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -397,6 +400,27 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
             Err(e) => {
                 return Err(AppError::Internal(format!(
                     "could not check that [witness_store] is separate from [store]: {e}"
+                )));
+            }
+        }
+    }
+
+    // The witness's rows, once, when it has just been given a namespace of its
+    // own on the main store's table. Before anything seals its keys or serves:
+    // a failure stops the daemon rather than run a witness with no ACL.
+    #[cfg(feature = "store-dynamodb-single")]
+    if config.witness_rows_were_shared() {
+        use witness_carry_over::{CarryOver, carry_over_witness_rows};
+        match carry_over_witness_rows(&main_store, &witness_store).await {
+            Ok(CarryOver::AlreadyDone) => {}
+            Ok(CarryOver::Done { copied, skipped }) => info!(
+                ?copied,
+                ?skipped,
+                "witness rows carried over into the witness store's key namespace"
+            ),
+            Err(e) => {
+                return Err(AppError::Internal(format!(
+                    "carrying the witness's rows into its key namespace failed: {e}"
                 )));
             }
         }
@@ -998,6 +1022,7 @@ async fn build_witness(
     state
         .trust_tasks_rate_limiter
         .spawn_gc(rate_limit_gc.clone());
+    state.resume_pending_deletions().await;
 
     let router = webvh_witness::routes::router().with_state(state);
     info!("witness service initialized");

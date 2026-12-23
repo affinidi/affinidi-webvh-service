@@ -321,8 +321,15 @@ affinidi-did-webs = "0.14.0"
 # (`session::TspPingSession`, `atm.tsp().send/unpack`) that the TSP
 # transport binding rides on. Pulls `affinidi-tdk/tsp` +
 # `affinidi-messaging-sdk/tsp`.
+#
+# `acl-setup` feature: when setup connects to a mediator as its ephemeral
+# `did:key`, the SDK opens that account to senders not explicitly denied. A
+# mediator that denies by default otherwise refuses to forward the VTA's reply,
+# and setup times out waiting for it. The running services' listeners open their
+# own accounts (`acl_mode` in `didcomm_profile.rs`).
 vta-sdk = { version = "0.94.0", features = [
   "session",
+  "acl-setup",
   "provision-integration",
   "provision-client",
   "client",

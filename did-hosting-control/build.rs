@@ -7,6 +7,7 @@ fn main() {
         cfg!(feature = "store-fjall"),
         cfg!(feature = "store-redis"),
         cfg!(feature = "store-dynamodb"),
+        cfg!(feature = "store-dynamodb-single"),
         cfg!(feature = "store-firestore"),
         cfg!(feature = "store-cosmosdb"),
     ];
@@ -18,13 +19,15 @@ fn main() {
     if enabled_count == 0 {
         panic!(
             "No storage backend selected. Enable exactly one: \
-             store-fjall, store-redis, store-dynamodb, store-firestore, or store-cosmosdb"
+             store-fjall, store-redis, store-dynamodb, store-dynamodb-single, \
+             store-firestore, or store-cosmosdb"
         );
     }
     if enabled_count > 1 {
         panic!(
             "Multiple storage backends selected. Enable exactly one: \
-             store-fjall, store-redis, store-dynamodb, store-firestore, or store-cosmosdb"
+             store-fjall, store-redis, store-dynamodb, store-dynamodb-single, \
+             store-firestore, or store-cosmosdb"
         );
     }
 

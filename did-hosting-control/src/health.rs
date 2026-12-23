@@ -28,6 +28,10 @@ pub async fn run_health(config_path: Option<PathBuf>) -> Result<HealthReport, Bo
     health::print_feature("store-fjall", cfg!(feature = "store-fjall"));
     health::print_feature("store-redis", cfg!(feature = "store-redis"));
     health::print_feature("store-dynamodb", cfg!(feature = "store-dynamodb"));
+    health::print_feature(
+        "store-dynamodb-single",
+        cfg!(feature = "store-dynamodb-single"),
+    );
     health::print_feature("store-firestore", cfg!(feature = "store-firestore"));
     health::print_feature("store-cosmosdb", cfg!(feature = "store-cosmosdb"));
     health::print_feature("keyring", cfg!(feature = "keyring"));

@@ -51,6 +51,9 @@ server-core = [
 store-fjall = ["server-core", "dep:fjall"]
 store-redis = ["server-core", "dep:redis"]
 store-dynamodb = ["server-core", "dep:aws-sdk-dynamodb", "dep:aws-config"]
+# One DynamoDB table, provisioned by the operator, for every keyspace. Needs
+# `store.dynamodb_table_name`. See docs/store-dynamodb-single.md.
+store-dynamodb-single = ["server-core", "dep:aws-sdk-dynamodb", "dep:aws-config"]
 store-firestore = ["server-core", "dep:firestore", "dep:futures"]
 store-cosmosdb = ["server-core", "dep:azure_data_cosmos", "dep:azure_core", "dep:futures"]
 # Runs the Cosmos DB backend's unit tests against the Cosmos DB SDK's

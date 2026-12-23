@@ -89,6 +89,19 @@ pub async fn run_sweep_once_locked(
             continue;
         }
         match purge_domain_dids_locked(store, &entry.domain, &entry.reason, locks).await {
+            Ok(report) if report.failed > 0 => {
+                // Clearing the entry would strand the DIDs still held, with
+                // nothing left to retry their purge.
+                warn!(
+                    domain = %entry.domain,
+                    reason = %entry.reason,
+                    deleted = report.deleted,
+                    failed = report.failed,
+                    "purge sweep: some DIDs could not be deleted; entry retained for next tick"
+                );
+                sweep.dids_deleted += report.deleted;
+                sweep.purged_dids.extend(report.purged);
+            }
             Ok(report) => {
                 info!(
                     domain = %entry.domain,
@@ -564,5 +577,31 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A DID the store would not delete is still held, so its purge stays
+    /// queued for the next tick, which finishes it.
+    #[tokio::test]
+    async fn sweep_keeps_the_entry_while_a_did_could_not_be_deleted() {
+        let store = fjall_store().await;
+        seed(&store, "stuck", "stuck.example").await;
+        schedule(&store, "stuck.example", 0, 1, "grace-expired", "did:c")
+            .await
+            .unwrap();
+        let queued = async || {
+            pending_purge::get(&store, "stuck.example")
+                .await
+                .unwrap()
+                .is_some()
+        };
+
+        // Every deletion batch is refused.
+        let sweep = run_sweep_once(&store.with_batch_limit(0)).await;
+        assert_eq!((sweep.entries, sweep.dids_deleted), (0, 0));
+        assert!(queued().await, "the purge stays queued");
+
+        let sweep = run_sweep_once(&store).await;
+        assert_eq!((sweep.entries, sweep.dids_deleted), (1, 1));
+        assert!(!queued().await);
     }
 }

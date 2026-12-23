@@ -126,6 +126,18 @@ impl AppState {
             ),
         })
     }
+
+    /// Finish any identity deletion an earlier run began and did not complete
+    /// (see [`crate::witness_ops::delete_witness`]). Run once at startup,
+    /// before serving. A failure is logged, not fatal: what is left belongs to
+    /// an identity that no longer exists, and the next start tries again.
+    pub async fn resume_pending_deletions(&self) {
+        match crate::witness_ops::finish_pending_deletions(&self.store, &self.witnesses_ks).await {
+            Ok(0) => {}
+            Ok(finished) => info!(finished, "finished interrupted witness deletions"),
+            Err(e) => warn!(error = %e, "could not finish interrupted witness deletions"),
+        }
+    }
 }
 
 pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Result<(), AppError> {
@@ -168,6 +180,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     };
 
     let state = AppState::new(store.clone(), config, identity, witness_keys)?;
+    state.resume_pending_deletions().await;
 
     // Log startup configuration
     info!("--- enabled services ---");
