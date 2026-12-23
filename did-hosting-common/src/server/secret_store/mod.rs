@@ -393,6 +393,13 @@ pub struct RetiredKeys {
     /// like `key_agreement_key`. Empty for a generation that held none.
     #[serde(default, skip_serializing_if = "OperatingKeys::is_empty")]
     pub operating_keys: OperatingKeys,
+    /// When set, the Unix second after which the entry is dropped even
+    /// though no generation names it: keys an import replaced offline (its
+    /// generation is reconciled in place at the next start, so no generation
+    /// expires them). `None` — every entry a rotation retires — lives as long
+    /// as the generation that names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 impl std::fmt::Debug for RetiredKeys {
@@ -403,6 +410,7 @@ impl std::fmt::Debug for RetiredKeys {
             .field("signing_kid", &self.signing_kid)
             .field("signing_key", &"<redacted>")
             .field("operating_keys", &self.operating_keys)
+            .field("expires_at", &self.expires_at)
             .finish()
     }
 }

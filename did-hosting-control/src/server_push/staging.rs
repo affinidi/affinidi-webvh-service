@@ -70,12 +70,24 @@ pub(crate) struct StagedSync {
     mnemonic: String,
     staged: usize,
     deferred: Vec<String>,
+    /// Whether every target that should hold the slot was reached: the
+    /// registry was read (active edges, or none registered — a daemon, or a
+    /// control plane before its first edge, which then gets a full sync),
+    /// and no row failed to stage.
+    complete: bool,
 }
 
 impl StagedSync {
     /// After the batch committed, still holding the slot's lock: queue the
     /// targets past [`MAX_TRANSACTIONAL_TARGETS`] and wake the worker.
     pub(crate) async fn finish(self, state: &AppState) {
+        let _ = self.finish_reporting(state).await;
+    }
+
+    /// [`Self::finish`], returning whether every target was queued (the
+    /// staging was complete and every deferred row was enqueued).
+    pub(crate) async fn finish_reporting(self, state: &AppState) -> bool {
+        let mut complete = self.complete;
         for target in &self.deferred {
             if let Err(e) = crate::outbox::enqueue_ref_locked(
                 state,
@@ -87,11 +99,23 @@ impl StagedSync {
             .await
             {
                 crate::outbox::note_enqueue_failure(target, "DID sync", &e);
+                complete = false;
             }
         }
         if self.staged > 0 || !self.deferred.is_empty() {
             state.outbox_notify.notify_one();
         }
+        complete
+    }
+
+    /// Whether every target was staged or deferred.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Whether rows remain to be queued after the commit.
+    pub(crate) fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
     }
 }
 
@@ -159,10 +183,17 @@ pub(crate) async fn stage_did_sync(
 
     match push_targets(&state.registry_ks).await {
         PushTargets::Active(servers) => {
+            staged.complete = true;
             for (server_did, _) in servers {
                 if !targets.contains(&server_did) {
                     targets.push(server_did);
                 }
+            }
+        }
+        PushTargets::NoneRegistered => {
+            staged.complete = true;
+            if watchers.is_empty() {
+                PushTargets::NoneRegistered.log("DID sync", mnemonic);
             }
         }
         other if watchers.is_empty() => other.log("DID sync", mnemonic),
@@ -189,7 +220,10 @@ pub(crate) async fn stage_did_sync(
                 debug!(target_did = %target, mnemonic, ?change, "DID sync: queued");
             }
             Ok(false) => debug!(target_did = %target, mnemonic, "DID sync: already queued"),
-            Err(e) => crate::outbox::note_enqueue_failure(&target, "DID sync", &e),
+            Err(e) => {
+                crate::outbox::note_enqueue_failure(&target, "DID sync", &e);
+                staged.complete = false;
+            }
         }
     }
     staged
@@ -250,9 +284,12 @@ pub fn notify_servers_delete(state: &AppState, mnemonic: String) {
 /// replaced it offline: the import records the slot
 /// ([`did_hosting_common::server::identity_import_log::OWN_LOG_SYNC_PENDING_KEY`])
 /// in the batch that stores the log, and this — run at start — stages the
-/// sync and clears the record in one transaction, under the slot's lock. A
-/// start that fails before the commit leaves the record, and the next one
-/// queues it. Returns whether a sync was queued.
+/// sync and clears the record in one transaction, under the slot's lock. The
+/// record is kept — and the next start queues again (a row already queued
+/// is not queued twice) — unless every target was reached: the registry was
+/// read and lists active edges (or none registered, when the first edge to
+/// register gets a full sync), and no row failed. Returns whether the record
+/// was cleared.
 pub async fn push_own_log_if_pending(state: &AppState) -> Result<bool, String> {
     use did_hosting_common::server::identity_import_log::OWN_LOG_SYNC_PENDING_KEY;
     use did_hosting_common::server::store::KS_IDENTITY;
@@ -295,12 +332,29 @@ pub async fn push_own_log_if_pending(state: &AppState) -> Result<bool, String> {
         DidChange::Published { log: &log },
     )
     .await;
-    batch.remove(&identity_ks, OWN_LOG_SYNC_PENDING_KEY);
+    let complete = staged.is_complete();
+    let cleared_in_batch = complete && !staged.has_deferred();
+    if cleared_in_batch {
+        batch.remove(&identity_ks, OWN_LOG_SYNC_PENDING_KEY);
+    }
     batch
         .commit()
         .await
         .map_err(|e| format!("queueing the own DID log sync: {e}"))?;
-    staged.finish(state).await;
+    let finished = staged.finish_reporting(state).await;
+    if !complete || !finished {
+        warn!(
+            mnemonic = %mnemonic,
+            "own DID log: not every server could be reached; the next start queues it again"
+        );
+        return Ok(false);
+    }
+    if !cleared_in_batch {
+        identity_ks
+            .remove(OWN_LOG_SYNC_PENDING_KEY)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     tracing::info!(mnemonic = %mnemonic, "queued the imported own DID log to the servers");
     Ok(true)
 }

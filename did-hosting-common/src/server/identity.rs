@@ -2791,6 +2791,7 @@ fn retired_keys_for(
         } else {
             Default::default()
         },
+        expires_at: None,
     })
 }
 
@@ -2921,6 +2922,8 @@ pub async fn run_sweep_once(
         .map(|g| g.id)
         .collect();
 
+    sweep_expired_retired_keys(secret_store, &live, now).await;
+
     if doomed_ids.is_empty() {
         return 0;
     }
@@ -2972,6 +2975,53 @@ pub async fn run_sweep_once(
     }
 
     reaped
+}
+
+/// Drop retired key material that carries its own expiry
+/// ([`RetiredKeys::expires_at`]: keys an import replaced offline) once the
+/// expiry passes and no live generation names its kid. Entries without an
+/// expiry go with their generation ([`expire_generation`]).
+async fn sweep_expired_retired_keys(
+    secret_store: &dyn SecretStore,
+    live: &[IdentityGeneration],
+    now: u64,
+) {
+    // At most once an hour: the secret store may be a paid remote service,
+    // and these entries are kept for a grace period, not to the second.
+    static LAST_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last = LAST_RUN.load(std::sync::atomic::Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 3600 {
+        return;
+    }
+    LAST_RUN.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+    let Ok(Some(mut secrets)) = secret_store.get().await else {
+        return;
+    };
+    let dropped = drop_expired_retired(&mut secrets.retired, live, now);
+    if dropped == 0 {
+        return;
+    }
+    match secret_store.set(&secrets).await {
+        Ok(()) => info!(
+            dropped,
+            "identity sweep: dropped expired retired key material"
+        ),
+        Err(e) => warn!("identity sweep: could not drop expired retired key material: {e}"),
+    }
+}
+
+/// Remove from `retired` every entry whose own expiry has passed and whose
+/// kid no live generation names; returns how many were removed.
+fn drop_expired_retired(
+    retired: &mut Vec<RetiredKeys>,
+    live: &[IdentityGeneration],
+    now: u64,
+) -> usize {
+    let before = retired.len();
+    retired.retain(|r| {
+        r.expires_at.is_none_or(|at| at > now) || live.iter().any(|g| g.ka_kid == r.ka_kid)
+    });
+    before - retired.len()
 }
 
 /// Expire one generation early, regardless of its grace period — the kill

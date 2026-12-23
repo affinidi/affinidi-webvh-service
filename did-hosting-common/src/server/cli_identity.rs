@@ -257,6 +257,13 @@ pub async fn run_import_log(
     let log = read(did_log)?;
     let witness = did_witness.map(read).transpose()?;
 
+    // A local store is locked while the service runs, so opening it proves
+    // the service is stopped. A remote one keeps no lease this could check.
+    eprintln!(
+        "  WARNING: the service must be stopped. On a remote store (Redis, DynamoDB, \
+         Firestore, Cosmos DB) nothing stops a running process from writing over this \
+         import: stop every process using the store first."
+    );
     let store = Store::open(store_config).await?;
     let secret_store = create_secret_store(secrets_config, config_path)?;
     let imported = match import_own_log(

@@ -635,7 +635,10 @@ Options:
           The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
-          Overwrite existing secrets without prompting
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
   -h, --help
           Print help
@@ -704,7 +707,10 @@ Options:
           The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
-          Overwrite existing secrets without prompting
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
   -h, --help
           Print help
@@ -1453,7 +1459,10 @@ Options:
           The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
-          Overwrite existing secrets without prompting
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
   -h, --help
           Print help
@@ -1522,7 +1531,10 @@ Options:
           The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
-          Overwrite existing secrets without prompting
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
   -h, --help
           Print help
@@ -2494,7 +2506,10 @@ Options:
           The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
-          Overwrite existing secrets without prompting
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
   -h, --help
           Print help
@@ -2563,7 +2578,10 @@ Options:
           The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
-          Overwrite existing secrets without prompting
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
   -h, --help
           Print help

@@ -5,20 +5,27 @@
 //!   `server_did` is refused unless the operator says the service is taking
 //!   a new identity (`--new-identity`).
 //! - **Which keys** (VTI-VTA-033, VTI-KEY-114). Only operational and
-//!   messaging keys are stored. A key the identity's document binds to
-//!   `attestation` or `update`, or — at key assurance level 2 or 3 — one its
-//!   log authorises as an update key, refuses the whole bundle. A bundle
-//!   staged ahead of its document cannot be checked against roles the local
-//!   document does not show yet; `identity-import-log` checks the held keys
-//!   against the new log before publishing it.
+//!   messaging keys are stored. The whole bundle is refused if it carries a
+//!   key the identity's document binds to `attestation` or `update`, a key
+//!   the hosted log commits to by a next-key hash, or a key the hosted log
+//!   lists in `updateKeys` (at level 1, the document's own signing key is
+//!   the update key by design and is the one exception). At level 2 the
+//!   hosted log must be readable for that check, or nothing is stored. A
+//!   bundle staged ahead of its document cannot be checked against roles the
+//!   local document does not show yet; `identity-import-log` checks every
+//!   held key, retired ones included, against the new log before publishing
+//!   it.
 //! - **The pair.** The signing and key-agreement keys, by role and kid
 //!   against the document (VTI-KEY-081); for a raise staged ahead of its
 //!   document, the held pair the current document lists.
-//! - **What is replaced is retired, not dropped.** The identity's previous
-//!   keys go into `retired` under the kids the current document gives them,
-//!   so no key material is lost by a re-import; `retired` holds keys only
-//!   for decryption, and only while a generation that names them is live.
-//!   A new key may not reuse a retired key's kid with other material.
+//! - **Key-agreement keys are retired, not dropped.** The identity's
+//!   previous key-agreement keys go into `retired` (retired material is for
+//!   decryption only, so signing keys are not kept), under the kids the
+//!   current document gives them, with an expiry: the generation they
+//!   belonged to is reconciled in place at the next start, so no generation
+//!   expires them, and the identity sweep drops them once the expiry passes.
+//!   A new key may not reuse a retired key-agreement kid with other
+//!   material.
 //! - **Not keys of the identity.** The JWT signing key and the VTA
 //!   credential are kept when the bundle is the held identity's — unless
 //!   `--rotate-jwt-key` — and otherwise replaced (a fresh JWT key, no
@@ -43,17 +50,25 @@ pub struct ImportFlags {
     pub vta_credential: Option<String>,
     /// The bundle is a new identity for this service (`--new-identity`).
     pub new_identity: bool,
+    /// Replace held secrets that cannot be read (`--discard-unreadable`).
+    pub discard_unreadable: bool,
 }
 
 /// What is known about the identity the bundle is imported into.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ImportContext<'a> {
     /// The configured `server_did`, if any.
     pub server_did: Option<&'a str>,
     /// The identity's current DID document, when it resolves.
     pub document: Option<&'a serde_json::Value>,
-    /// The update-key material of the identity's hosted log, when held.
-    pub update_keys: UpdateKeyMaterial,
+    /// The update-key material of the identity's hosted log, or why it could
+    /// not be read.
+    pub hosted_log: Result<UpdateKeyMaterial, String>,
+    /// The current Unix second.
+    pub now: u64,
+    /// How long keys this import retires are kept (`[identity]
+    /// rotation_grace_period`).
+    pub retain_secs: u64,
 }
 
 /// The secrets to store, and what to tell the operator about them.
@@ -121,9 +136,9 @@ pub fn plan_bundle_import(
             &bundle.did,
             ctx.document,
             held,
-            &signing,
             &ka,
             &operating_keys,
+            ctx.now.saturating_add(ctx.retain_secs),
             &mut retired,
             &mut notes,
         );
@@ -147,25 +162,25 @@ pub fn plan_bundle_import(
     })
 }
 
-/// Whether `held` are keys of the identity `did`: the pair its current
-/// document lists, an operating key under one of its kids, or a key the
-/// bundle carries too. Anything else — the keys of an identity the service
-/// is leaving — is not.
+/// Whether `held` are provably keys of the identity `did`: either the
+/// signing and key-agreement pair its current document lists, or a key the
+/// bundle (issued for `did`) carries too. A kid alone proves nothing — it is
+/// a label anyone can give a key — so keys tied to `did` by neither are
+/// treated as another identity's.
 fn holds_identity(
     did: &str,
     document: Option<&serde_json::Value>,
     held: &ServerSecrets,
     bundle: &vta_sdk::did_secrets::DidSecretsBundle,
 ) -> bool {
-    let prefix = format!("{did}#");
     staged_raise_pair(did, document, Some(held)).is_some()
-        || held
-            .operating_keys
-            .iter()
-            .any(|k| k.kid.starts_with(&prefix))
         || bundle.secrets.iter().any(|e| {
             e.private_key_multibase == held.signing_key
                 || e.private_key_multibase == held.key_agreement_key
+                || held
+                    .operating_keys
+                    .iter()
+                    .any(|k| k.private == e.private_key_multibase)
         })
 }
 
@@ -197,18 +212,39 @@ pub fn plan_pair_import(
     })
 }
 
-/// VTI-VTA-033 at level 2 or 3: no key of the bundle is one the identity's
-/// hosted log authorises as an update key (or commits to by a next-key
-/// hash). At level 1 the service's own signing key is its update key by
-/// design, so nothing is refused there.
+/// VTI-VTA-033: no key of the bundle is one the identity's hosted log
+/// commits to by a next-key hash or lists in `updateKeys`, at any level. At
+/// level 1 the document's own signing key is the update key by design, and
+/// is the one key `updateKeys` may name. At level 2 or 3 the hosted log must
+/// have been read: without it the bundle cannot be checked, and is refused.
 fn refuse_update_keys(
     bundle: &vta_sdk::did_secrets::DidSecretsBundle,
     ctx: &ImportContext<'_>,
     operating_keys: &[OperatingKey],
 ) -> Result<(), String> {
-    if !ctx.document.is_some_and(separates_keys_by_role) {
-        return Ok(());
-    }
+    let key_roles = ctx.document.is_some_and(separates_keys_by_role);
+    let update = match &ctx.hosted_log {
+        Ok(update) => update,
+        Err(reason) if key_roles => {
+            return Err(format!(
+                "{}'s DID document separates keys by role, but its hosted DID log cannot be read \
+                 ({reason}), so the bundle cannot be checked against the log's update keys \
+                 (VTI-VTA-033). Nothing was stored. Run the import with the service stopped (its \
+                 store is locked while it runs), on the node that hosts the DID",
+                bundle.did
+            ));
+        }
+        // Level 1, log unread: the document's roles were checked; the
+        // update keys are checked again by `identity-import-log`.
+        Err(_) => return Ok(()),
+    };
+    let level1_signing = (!key_roles)
+        .then(|| {
+            ctx.document
+                .and_then(|d| kids_from_document(&bundle.did, d))
+        })
+        .flatten()
+        .and_then(|k| k.signing_public_multibase);
     for key in operating_keys {
         let Ok(public) = key
             .to_secret()
@@ -216,11 +252,19 @@ fn refuse_update_keys(
         else {
             continue;
         };
-        if ctx.update_keys.names(&public) {
+        let committed = update.commits_to(&public);
+        let listed = update.lists(&public) && level1_signing.as_deref() != Some(public.as_str());
+        if committed || listed {
             return Err(format!(
-                "the secrets bundle carries {}, which {}'s DID log authorises as an update key; \
-                 update keys never leave the VTA (VTI-VTA-033). Nothing was stored",
-                key.kid, bundle.did
+                "the secrets bundle carries {}, which {}'s DID log {}; update keys never leave \
+                 the VTA (VTI-VTA-033). Nothing was stored",
+                key.kid,
+                bundle.did,
+                if committed {
+                    "commits to as its next update key (nextKeyHashes)"
+                } else {
+                    "authorises as an update key"
+                }
             ));
         }
     }
@@ -252,16 +296,18 @@ fn refuse_retired_kid_reuse(
     Ok(())
 }
 
-/// File the held identity's keys the import replaces into `retired`, under
-/// the kids its current document gives them.
+/// File the held identity's key-agreement keys the import replaces into
+/// `retired`, under the kids its current document gives them, until
+/// `expires_at`. Retired material only ever decrypts, so signing keys are
+/// not kept.
 #[allow(clippy::too_many_arguments)]
 fn retire_replaced(
     did: &str,
     document: Option<&serde_json::Value>,
     held: &ServerSecrets,
-    signing: &str,
     ka: &str,
     new_keys: &[OperatingKey],
+    expires_at: u64,
     retired: &mut Vec<RetiredKeys>,
     notes: &mut Vec<String>,
 ) {
@@ -277,11 +323,16 @@ fn retire_replaced(
     let reused = |kid: &str| new_keys.iter().any(|n| n.kid == kid);
     let mut lost = held.operating_keys.clone();
     let mut replaced_in_place = 0;
+    let mut signing_dropped = 0;
     lost.retain(|k| {
         if new_keys
             .iter()
             .any(|n| n.kid == k.kid && n.private == k.private)
         {
+            return false;
+        }
+        if !k.is_key_agreement() {
+            signing_dropped += 1;
             return false;
         }
         if reused(&k.kid) {
@@ -290,30 +341,36 @@ fn retire_replaced(
         }
         true
     });
-    let pair_changed = held.signing_key != signing || held.key_agreement_key != ka;
-    let pair_kept = pair_changed && !reused(&ka_kid);
-    if pair_changed && !pair_kept {
+    let held_ka = held.key_agreement_key_for(&ka_kid).to_string();
+    let ka_changed = held_ka != ka;
+    let ka_kept = ka_changed && !reused(&ka_kid);
+    if ka_changed && !ka_kept {
         replaced_in_place += 1;
     }
     if replaced_in_place > 0 {
         notes.push(format!(
-            "{replaced_in_place} held key(s) are replaced under the same kid and not kept: a \
-             kid names one key."
+            "{replaced_in_place} held key-agreement key(s) are replaced under the same kid and \
+             not kept: a kid names one key. Re-key under new kids to keep them decrypting."
         ));
     }
-    if lost.is_empty() && !pair_kept {
+    if signing_dropped > 0 {
+        notes.push(format!(
+            "{signing_dropped} replaced signing key(s) are not kept: retired keys only decrypt."
+        ));
+    }
+    if lost.is_empty() && !ka_kept {
         return;
     }
     notes.push(format!(
-        "Keeping the replaced keys of {did} in the retired set (under {ka_kid}); they are never \
-         used to sign."
+        "Keeping the replaced key-agreement keys of {did} in the retired set (under {ka_kid}) \
+         until the rotation grace period passes."
     ));
     match retired.iter_mut().find(|r| r.ka_kid == ka_kid) {
         Some(entry) => {
-            if pair_kept && entry.key_agreement_key != held.key_agreement_key_for(&ka_kid) {
+            if ka_kept && entry.key_agreement_key != held_ka {
                 notes.push(format!(
                     "The retired set already holds another key under {ka_kid}; the replaced \
-                     pair is not kept beside it (a kid names one key)."
+                     key is not kept beside it (a kid names one key)."
                 ));
             }
             for key in lost.iter() {
@@ -322,13 +379,17 @@ fn retire_replaced(
                 }
             }
             entry.operating_keys.keep_unreadable_of(&lost);
+            if let Some(at) = entry.expires_at.as_mut() {
+                *at = (*at).max(expires_at);
+            }
         }
         None => retired.push(RetiredKeys {
-            key_agreement_key: held.key_agreement_key_for(&ka_kid).to_string(),
-            signing_key: held.signing_key_for(&signing_kid).to_string(),
+            key_agreement_key: if ka_kept { held_ka } else { String::new() },
+            signing_key: String::new(),
             ka_kid,
             signing_kid,
             operating_keys: lost,
+            expires_at: Some(expires_at),
         }),
     }
 }
@@ -348,7 +409,11 @@ fn non_identity_secrets(
             key.clone()
         }
         (None, Some(held)) if !flags.rotate_jwt_key && !held.jwt_signing_key.is_empty() => {
-            notes.push("Keeping the existing JWT signing key.".into());
+            notes.push(
+                "Keeping the existing JWT signing key (pass --rotate-jwt-key if it may be \
+                 compromised)."
+                    .into(),
+            );
             held.jwt_signing_key.clone()
         }
         (None, _) => {

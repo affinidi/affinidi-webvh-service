@@ -730,6 +730,7 @@ fn zeroize_clears_every_key() {
         signing_kid: "did:example:a#key-1".into(),
         signing_key: "z6Mkretired".into(),
         operating_keys: Default::default(),
+        expires_at: None,
     });
     let mut env = StoredSecrets {
         secrets: Some(keys),

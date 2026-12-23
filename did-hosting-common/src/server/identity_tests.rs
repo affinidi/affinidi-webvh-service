@@ -418,6 +418,7 @@ async fn a_retired_generation_reads_its_key_material_from_the_retired_set() {
             signing_kid: old_gen.signing_kid.clone(),
             signing_key: old_signing.get_private_keymultibase().unwrap(),
             operating_keys: Default::default(),
+            expires_at: None,
         }],
     );
 
@@ -477,6 +478,7 @@ async fn the_sweep_reaps_an_expired_generation_and_stops_honouring_its_key() {
         signing_kid: old_gen.signing_kid.clone(),
         signing_key: old_signing.get_private_keymultibase().unwrap(),
         operating_keys: Default::default(),
+        expires_at: None,
     };
     let secret_store =
         MockSecretStore::new(server_secrets(&new_signing, &new_ka, vec![retired_entry]));
@@ -749,6 +751,7 @@ async fn retire_now_drops_the_key_immediately() {
             signing_kid: old_gen.signing_kid.clone(),
             signing_key: old_signing.get_private_keymultibase().unwrap(),
             operating_keys: Default::default(),
+            expires_at: None,
         }],
     ));
     ks.insert(gen_key(old_gen.id), &old_gen).await.unwrap();
@@ -1854,6 +1857,8 @@ struct RaiseFixture {
     msg_pq: Secret,
     /// The attestation key, which stays at the VTA: in the document only.
     attest: Secret,
+    /// The update key the raise moves the log to, which stays at the VTA.
+    vta_update: Secret,
 }
 
 impl RaiseFixture {
@@ -1890,6 +1895,7 @@ impl RaiseFixture {
             msg_x: Secret::generate_x25519(None, None).unwrap(),
             msg_pq: Secret::generate_ml_kem_1024(None, None),
             attest: Secret::generate_ed25519(None, None),
+            vta_update: Secret::generate_ed25519(None, None),
         }
     }
 
@@ -1925,9 +1931,40 @@ impl RaiseFixture {
         })
     }
 
-    /// The level-1 log extended by the raise.
+    /// The level-1 log extended by the raise, signed with the level-1 update
+    /// key and handing the log to the VTA's update key, as a raise does.
     async fn raised_log(&self) -> String {
-        self.append(&self.v1, &self.level2_doc()).await
+        self.raise(&self.v1, &self.level2_doc()).await
+    }
+
+    /// Append `doc` to `log`, moving `updateKeys` to the VTA's key.
+    async fn raise(&self, log: &str, doc: &serde_json::Value) -> String {
+        let mut state = crate::server::identity_rotate::load_validated_state(log).unwrap();
+        let mut signer = self.update.clone();
+        let pk = signer.get_public_keymultibase().unwrap();
+        signer.id = format!("did:key:{pk}#{pk}");
+        // versionTime strictly increases at one-second resolution.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        state
+            .create_log_entry(
+                None,
+                doc,
+                &didwebvh_rs::parameters::Parameters {
+                    update_keys: Some(std::sync::Arc::new(vec![didwebvh_rs::Multibase::new(
+                        self.vta_update.get_public_keymultibase().unwrap(),
+                    )])),
+                    ..Default::default()
+                },
+                &signer,
+            )
+            .await
+            .unwrap();
+        state
+            .log_entries()
+            .iter()
+            .map(|e| serde_json::to_string(&e.log_entry).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     async fn append(&self, log: &str, doc: &serde_json::Value) -> String {
@@ -2181,6 +2218,7 @@ async fn secrets_for_returns_every_key_agreement_key() {
         signing_kid: fx.kid("op-ed"),
         signing_key: fx.op_ed.get_private_keymultibase().unwrap(),
         operating_keys: secrets.operating_keys.clone(),
+        expires_at: None,
     });
     let ids: Vec<String> = secrets_for(&retired, &with_retired)
         .into_iter()
@@ -2436,7 +2474,7 @@ async fn role_key_material_installs_every_key() {
 async fn raised_with(fx: &RaiseFixture, edit: impl FnOnce(&mut serde_json::Value)) -> String {
     let mut doc = fx.level2_doc();
     edit(&mut doc);
-    fx.append(&fx.v1, &doc).await
+    fx.raise(&fx.v1, &doc).await
 }
 
 /// `identity-import-log` refuses a log no newer than the version mark the
@@ -2656,7 +2694,7 @@ async fn identity_import_log_refuses_holding_an_attestation_or_update_key() {
 
     for (kid, key, what) in [
         ("held-attest", &fx.attest, "attestation"),
-        ("held-update", &fx.update, "update"),
+        ("held-update", &fx.vta_update, "update"),
     ] {
         let store = fx.hosted_store(&fx.v1).await;
         let mut secrets = fx.imported_secrets();
@@ -2679,6 +2717,75 @@ async fn identity_import_log_refuses_holding_an_attestation_or_update_key() {
             other => panic!("{what}: {other}"),
         }
     }
+
+    // Hidden where a lookup by kid would not find it: in the retired set, or
+    // as the legacy key behind a same-kid operating key.
+    let store = fx.hosted_store(&fx.v1).await;
+    let mut secrets = fx.imported_secrets();
+    secrets.retired.push(RetiredKeys {
+        ka_kid: fx.kid("old"),
+        key_agreement_key: fx.old_ka.get_private_keymultibase().unwrap(),
+        signing_kid: fx.kid("old-sig"),
+        signing_key: String::new(),
+        operating_keys: vec![extra("retired-attest", &fx.attest)].into(),
+        expires_at: Some(1),
+    });
+    let err = import_own_log(
+        &store,
+        &MockSecretStore::new(secrets),
+        &fx.did,
+        &raised,
+        None,
+        Default::default(),
+    )
+    .await
+    .expect_err("a retired attestation key");
+    assert!(
+        matches!(&err, ImportLogError::HoldsVtaKey { what, .. } if what.contains("attestation")),
+        "{err}"
+    );
+    let store = fx.hosted_store(&fx.v1).await;
+    let mut secrets = fx.imported_secrets();
+    secrets.signing_key = fx.vta_update.get_private_keymultibase().unwrap();
+    let err = import_own_log(
+        &store,
+        &MockSecretStore::new(secrets),
+        &fx.did,
+        &raised,
+        None,
+        Default::default(),
+    )
+    .await
+    .expect_err("a legacy update key");
+    assert!(
+        matches!(&err, ImportLogError::HoldsVtaKey { what, .. } if what.contains("update")),
+        "{err}"
+    );
+}
+
+/// Retired material an import filed with its own expiry is dropped once the
+/// expiry passes, unless a live generation still names its kid; entries
+/// without an expiry go only with their generation.
+#[test]
+fn expired_import_retired_keys_are_dropped() {
+    let entry = |ka_kid: &str, expires_at| RetiredKeys {
+        ka_kid: ka_kid.into(),
+        key_agreement_key: "z".into(),
+        signing_kid: String::new(),
+        signing_key: String::new(),
+        operating_keys: Default::default(),
+        expires_at,
+    };
+    let mut retired = vec![
+        entry("expired", Some(10)),
+        entry("pending", Some(100)),
+        entry("generation's", None),
+        entry("named", Some(10)),
+    ];
+    let live = vec![generation(1, "named")];
+    assert_eq!(drop_expired_retired(&mut retired, &live, 50), 1);
+    let kids: Vec<&str> = retired.iter().map(|r| r.ka_kid.as_str()).collect();
+    assert_eq!(kids, vec!["pending", "generation's", "named"]);
 }
 
 /// The import removes witness proofs of the old log when the new one has

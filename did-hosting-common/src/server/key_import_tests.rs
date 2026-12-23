@@ -1,6 +1,7 @@
 //! Tests for [`super`].
 
 use super::*;
+use crate::server::identity_import_log::UpdateKeyMaterial;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::keys::KeyType;
@@ -113,11 +114,30 @@ impl Level2 {
     }
 }
 
+const NOW: u64 = 1_000_000;
+const RETAIN: u64 = 3600;
+
 fn ctx(document: Option<&serde_json::Value>) -> ImportContext<'_> {
     ImportContext {
         server_did: Some(DID),
         document,
-        update_keys: Default::default(),
+        hosted_log: Ok(Default::default()),
+        now: NOW,
+        retain_secs: RETAIN,
+    }
+}
+
+fn ctx_with(
+    document: Option<&serde_json::Value>,
+    update_keys: Vec<String>,
+    next_key_hashes: Vec<String>,
+) -> ImportContext<'_> {
+    ImportContext {
+        hosted_log: Ok(UpdateKeyMaterial {
+            update_keys,
+            next_key_hashes,
+        }),
+        ..ctx(document)
     }
 }
 
@@ -175,8 +195,7 @@ fn another_identitys_bundle_needs_new_identity_and_keeps_nothing() {
     // old identity's, and nothing of them is kept.
     let moved = ImportContext {
         server_did: Some(other),
-        document: None,
-        update_keys: Default::default(),
+        ..ctx(None)
     };
     let plan = plan_bundle_import(&theirs, &moved, Some(&existing), &flags).unwrap();
     assert_ne!(plan.secrets.jwt_signing_key, existing.jwt_signing_key);
@@ -249,19 +268,20 @@ fn a_reimport_of_the_held_identity_keeps_or_rotates_the_jwt_key() {
     assert_eq!(plan.secrets.vta_credential, None);
 }
 
-/// A re-key files the replaced keys — the pair and any extra operating key
-/// the new bundle does not carry — into `retired` instead of dropping them.
+/// A re-key files the replaced key-agreement keys into `retired`, with an
+/// expiry, instead of dropping them; replaced signing keys are not kept
+/// (retired material only decrypts).
 #[test]
-fn a_rekey_retires_the_replaced_keys() {
+fn a_rekey_retires_only_the_replaced_key_agreement_keys() {
     let fx = Level2::new();
     let doc = fx.doc();
     let mut existing = fx.existing();
-    let gone = Secret::generate_ed25519(None, None);
+    // Ties the held secrets to the identity: the bundle carries it too.
     existing.operating_keys.push(OperatingKey {
-        kid: kid("gone"),
-        role: super::super::secret_store::OperatingKeyRole::Operational,
-        key_type: KeyType::Ed25519,
-        private: sk(&gone),
+        kid: kid("msg"),
+        role: super::super::secret_store::OperatingKeyRole::Messaging,
+        key_type: KeyType::X25519,
+        private: sk(&fx.msg),
     });
     let plan = plan_bundle_import(
         &fx.bundle(),
@@ -270,20 +290,18 @@ fn a_rekey_retires_the_replaced_keys() {
         &ImportFlags::default(),
     )
     .unwrap();
+    assert_eq!(plan.secrets.signing_key, sk(&fx.op));
     assert_eq!(plan.secrets.retired.len(), 1);
     let retired = &plan.secrets.retired[0];
     // The held pair is not the document's (it already names the new keys),
-    // so it is filed under the level-1 kids.
+    // so it is filed under the level-1 kids, until the grace period passes.
     assert_eq!(retired.ka_kid, kid("key-1"));
     assert_eq!(retired.key_agreement_key, sk(&fx.old_ka));
-    assert_eq!(retired.signing_key, sk(&fx.old_signing));
+    assert_eq!(retired.signing_key, "", "a retired signing key is not kept");
+    assert_eq!(retired.expires_at, Some(NOW + RETAIN));
     assert_eq!(
-        retired
-            .operating_keys
-            .iter()
-            .map(|k| k.kid.as_str())
-            .collect::<Vec<_>>(),
-        vec![kid("gone").as_str()]
+        plan.secrets.jwt_signing_key, existing.jwt_signing_key,
+        "the held identity's JWT key is kept"
     );
 
     // Importing the same bundle again retires nothing more.
@@ -295,6 +313,58 @@ fn a_rekey_retires_the_replaced_keys() {
     )
     .unwrap();
     assert_eq!(again.secrets.retired.len(), 1);
+}
+
+/// A raise staged on a level-1 document keeps the held pair; extra keys the
+/// bundle drops are retired if they decrypt, and not kept if they sign.
+#[test]
+fn a_staged_raise_retires_dropped_key_agreement_extras_only() {
+    let fx = Level2::new();
+    let doc = level1_doc(&fx.old_signing, &fx.old_ka);
+    let mut existing = fx.existing();
+    let gone_ka = Secret::generate_x25519(None, None).unwrap();
+    let gone_sig = Secret::generate_ed25519(None, None);
+    for (frag, role, key_type, secret) in [
+        (
+            "gone-ka",
+            super::super::secret_store::OperatingKeyRole::Messaging,
+            KeyType::X25519,
+            &gone_ka,
+        ),
+        (
+            "gone-sig",
+            super::super::secret_store::OperatingKeyRole::Operational,
+            KeyType::Ed25519,
+            &gone_sig,
+        ),
+    ] {
+        existing.operating_keys.push(OperatingKey {
+            kid: kid(frag),
+            role,
+            key_type,
+            private: sk(secret),
+        });
+    }
+    let plan = plan_bundle_import(
+        &fx.bundle(),
+        &ctx(Some(&doc)),
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.secrets.signing_key, sk(&fx.old_signing), "staged");
+    assert_eq!(plan.secrets.retired.len(), 1);
+    let retired = &plan.secrets.retired[0];
+    assert_eq!(retired.ka_kid, kid("key-1"));
+    assert_eq!(
+        retired
+            .operating_keys
+            .iter()
+            .map(|k| k.kid.as_str())
+            .collect::<Vec<_>>(),
+        vec![kid("gone-ka").as_str()]
+    );
+    assert_eq!(retired.signing_key, "");
 }
 
 /// A new key may not reuse a retired kid with other material.
@@ -309,6 +379,7 @@ fn a_key_reusing_a_retired_kid_is_refused() {
         signing_kid: kid("key-0"),
         signing_key: sk(&fx.old_signing),
         operating_keys: Default::default(),
+        expires_at: None,
     });
     let err = plan_bundle_import(
         &fx.bundle(),
@@ -321,11 +392,12 @@ fn a_key_reusing_a_retired_kid_is_refused() {
     assert!(err.contains(&kid("msg")), "{err}");
 }
 
-/// VTI-VTA-033: at level 2 a bundle carrying a key the hosted log
-/// authorises as an update key is refused, whether or not the document binds
-/// it to a role; at level 1 the signing key is the update key by design.
+/// VTI-VTA-033: a bundle key the hosted log commits to by a next-key hash
+/// is refused at every level, and one it lists in `updateKeys` too — but at
+/// level 1 the document's own signing key is the update key by design. At
+/// level 2 an unreadable hosted log refuses the bundle.
 #[test]
-fn a_bundle_carrying_an_update_key_is_refused_at_level_2() {
+fn a_bundle_carrying_an_update_key_is_refused() {
     let fx = Level2::new();
     let doc = fx.doc();
     let update = Secret::generate_ed25519(None, None);
@@ -337,21 +409,30 @@ fn a_bundle_carrying_an_update_key_is_refused_at_level_2() {
             ("upd", KeyType::Ed25519, &update),
         ],
     );
-    let mut context = ctx(Some(&doc));
-    context.update_keys.update_keys = vec![pk(&update)];
-    let err = plan_bundle_import(&with_update, &context, None, &ImportFlags::default())
-        .err()
-        .expect("refused");
+    let hash = || vec![Secret::base58_hash_string(&pk(&update)).unwrap()];
+    let refused = |c: &ImportContext<'_>, b: &DidSecretsBundle| {
+        plan_bundle_import(b, c, None, &ImportFlags::default())
+            .err()
+            .expect("refused")
+    };
+    let err = refused(
+        &ctx_with(Some(&doc), vec![pk(&update)], vec![]),
+        &with_update,
+    );
     assert!(err.contains("VTI-VTA-033"), "{err}");
+    let err = refused(&ctx_with(Some(&doc), vec![], hash()), &with_update);
+    assert!(err.contains("nextKeyHashes"), "{err}");
 
-    // Committed to by a next-key hash: refused too.
-    let mut context = ctx(Some(&doc));
-    context.update_keys.next_key_hashes = vec![Secret::base58_hash_string(&pk(&update)).unwrap()];
-    plan_bundle_import(&with_update, &context, None, &ImportFlags::default())
-        .err()
-        .expect("refused by hash");
+    // Level 2, the hosted log unreadable: refused, saying why.
+    let unread = ImportContext {
+        hosted_log: Err("the store cannot be opened: locked".into()),
+        ..ctx(Some(&doc))
+    };
+    let err = refused(&unread, &fx.bundle());
+    assert!(err.contains("locked"), "{err}");
 
-    // Level 1: the signing key is the update key.
+    // Level 1: the document's signing key may be the update key; any other
+    // listed or committed key is refused.
     let l1 = level1_doc(&fx.old_signing, &fx.old_ka);
     let l1_bundle = bundle(
         DID,
@@ -360,8 +441,30 @@ fn a_bundle_carrying_an_update_key_is_refused_at_level_2() {
             ("key-1", KeyType::X25519, &fx.old_ka),
         ],
     );
-    let mut context = ctx(Some(&l1));
-    context.update_keys.update_keys = vec![pk(&fx.old_signing)];
-    plan_bundle_import(&l1_bundle, &context, None, &ImportFlags::default())
-        .expect("level 1 imports");
+    plan_bundle_import(
+        &l1_bundle,
+        &ctx_with(Some(&l1), vec![pk(&fx.old_signing)], vec![]),
+        None,
+        &ImportFlags::default(),
+    )
+    .expect("level 1 imports");
+    let mut l1_with_update = l1_bundle.clone();
+    l1_with_update
+        .secrets
+        .extend(with_update.secrets[2..].iter().cloned());
+    refused(
+        &ctx_with(Some(&l1), vec![pk(&fx.old_signing), pk(&update)], vec![]),
+        &l1_with_update,
+    );
+    refused(
+        &ctx_with(Some(&l1), vec![pk(&fx.old_signing)], hash()),
+        &l1_with_update,
+    );
+    // Level 1, the log unreadable: the document's roles are all there is.
+    let unread_l1 = ImportContext {
+        hosted_log: Err("no log".into()),
+        ..ctx(Some(&l1))
+    };
+    plan_bundle_import(&l1_bundle, &unread_l1, None, &ImportFlags::default())
+        .expect("level 1, log unread");
 }

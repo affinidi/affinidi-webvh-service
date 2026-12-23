@@ -503,9 +503,13 @@ pub enum KeysCommand {
         /// taking a new identity (set `server_did` to it first)
         #[arg(long)]
         new_identity: bool,
-        /// Overwrite existing secrets without prompting
+        /// Overwrite existing (readable) secrets without prompting
         #[arg(long)]
         force: bool,
+        /// Replace held secrets that cannot be read (nothing they hold is
+        /// kept); without it an unreadable secret store refuses the import
+        #[arg(long)]
+        discard_unreadable: bool,
     },
     /// Export this service's DID + signing/KA keys as an HPKE-sealed
     /// migration bundle.
@@ -564,9 +568,13 @@ pub enum KeysCommand {
         /// taking a new identity (set `server_did` to it first).
         #[arg(long)]
         new_identity: bool,
-        /// Overwrite existing secrets without prompting.
+        /// Overwrite existing (readable) secrets without prompting.
         #[arg(long)]
         force: bool,
+        /// Replace held secrets that cannot be read (nothing they hold is
+        /// kept); without it an unreadable secret store refuses the import.
+        #[arg(long)]
+        discard_unreadable: bool,
     },
 }
 
@@ -584,12 +592,14 @@ impl KeysCommand {
                 vta_credential,
                 new_identity,
                 force,
+                discard_unreadable,
             } => {
                 let flags = super::key_import::ImportFlags {
                     jwt_key,
                     rotate_jwt_key,
                     vta_credential,
                     new_identity,
+                    discard_unreadable,
                 };
                 import_secrets(&config, vta_bundle, signing_key, ka_key, flags, force).await
             }
@@ -607,12 +617,14 @@ impl KeysCommand {
                 rotate_jwt_key,
                 new_identity,
                 force,
+                discard_unreadable,
             } => {
                 let flags = super::key_import::ImportFlags {
                     jwt_key,
                     rotate_jwt_key,
                     vta_credential: None,
                     new_identity,
+                    discard_unreadable,
                 };
                 import_sealed(
                     &config,
@@ -631,13 +643,13 @@ impl KeysCommand {
 
 /// What an import knows of the identity `did`: its current DID document
 /// (from this service's hosted log, else resolved) and the update-key
-/// material of its hosted log, when this store holds it.
+/// material of its hosted log, or why the log could not be read.
 async fn import_context_for<C: ServiceConfig>(
     config: &C,
     did: &str,
 ) -> (
     Option<serde_json::Value>,
-    super::identity_import_log::UpdateKeyMaterial,
+    Result<super::identity_import_log::UpdateKeyMaterial, String>,
 ) {
     let document = resolve_bundle_document(config, did).await;
     if document.is_none() {
@@ -646,34 +658,52 @@ async fn import_context_for<C: ServiceConfig>(
              them against its DID document at start"
         );
     }
-    let mut update_keys = super::identity_import_log::UpdateKeyMaterial::default();
-    if let Ok(store) = super::store::Store::open(config.store()).await
-        && let Some(mnemonic) = super::identity::mnemonic_from_did(did)
-        && let Ok(ks) = store.keyspace(super::store::KS_DIDS)
-        && let Ok(Some(bytes)) = ks.get_raw(crate::did_ops::content_log_key(&mnemonic)).await
-    {
-        update_keys =
-            super::identity_import_log::UpdateKeyMaterial::of_log(&String::from_utf8_lossy(&bytes));
-    }
-    (document, update_keys)
+    (document, read_hosted_update_keys(config, did).await)
+}
+
+/// The update-key material of the log this store hosts for `did`.
+async fn read_hosted_update_keys<C: ServiceConfig>(
+    config: &C,
+    did: &str,
+) -> Result<super::identity_import_log::UpdateKeyMaterial, String> {
+    let store = super::store::Store::open(config.store())
+        .await
+        .map_err(|e| format!("the store cannot be opened: {e}"))?;
+    let mnemonic = super::identity::mnemonic_from_did(did)
+        .ok_or_else(|| format!("{did} is not a did:webvh identifier this service hosts"))?;
+    let bytes = store
+        .keyspace(super::store::KS_DIDS)
+        .map_err(|e| format!("the DID keyspace: {e}"))?
+        .get_raw(crate::did_ops::content_log_key(&mnemonic))
+        .await
+        .map_err(|e| format!("the hosted DID log: {e}"))?
+        .ok_or_else(|| "this store hosts no DID log for it".to_string())?;
+    let log =
+        String::from_utf8(bytes).map_err(|_| "the hosted DID log is not UTF-8".to_string())?;
+    super::identity_import_log::UpdateKeyMaterial::of_log(&log)
 }
 
 /// The secrets held now. Unreadable ones refuse the import, unless
-/// `--force` says to replace them anyway (then nothing is carried over).
+/// `--discard-unreadable` says to replace them anyway (then nothing they
+/// held is carried over). `--force` alone only overwrites readable secrets.
 async fn read_existing_secrets(
     secret_store: &dyn super::secret_store::SecretStore,
-    force: bool,
+    discard_unreadable: bool,
 ) -> Result<Option<super::secret_store::ServerSecrets>, Box<dyn std::error::Error>> {
     match secret_store.get().await {
         Ok(existing) => Ok(existing),
-        Err(e) if force => {
+        Err(e) if discard_unreadable => {
             eprintln!(
-                "  WARNING: the held secrets cannot be read ({e}); --force replaces them, and \
-                 nothing they hold (retired keys, JWT key, VTA credential) is kept."
+                "  WARNING: the held secrets cannot be read ({e}); --discard-unreadable replaces \
+                 them, and nothing they hold (retired keys, JWT key, VTA credential) is kept."
             );
             Ok(None)
         }
-        Err(e) => Err(format!("the held secrets cannot be read: {e}").into()),
+        Err(e) => Err(format!(
+            "the held secrets cannot be read: {e}. Nothing was written. If they are lost for \
+             good, run again with --discard-unreadable to replace them"
+        )
+        .into()),
     }
 }
 
@@ -705,7 +735,7 @@ async fn import_secrets<C: ServiceConfig>(
     use vta_sdk::did_secrets::DidSecretsBundle;
 
     let secret_store = create_secret_store(config.secrets(), config.config_path())?;
-    let existing = read_existing_secrets(secret_store.as_ref(), force).await?;
+    let existing = read_existing_secrets(secret_store.as_ref(), flags.discard_unreadable).await?;
 
     if !force && existing.is_some() {
         return Err("secrets already exist — use --force to overwrite".into());
@@ -726,11 +756,13 @@ async fn import_secrets<C: ServiceConfig>(
             .map_err(|e| format!("failed to decode VTA secrets bundle: {e}"))?;
         eprintln!("  VTA bundle decoded for DID: {}", bundle.did);
         eprintln!("  Found {} secret(s)", bundle.secrets.len());
-        let (document, update_keys) = import_context_for(config, &bundle.did).await;
+        let (document, hosted_log) = import_context_for(config, &bundle.did).await;
         let ctx = ImportContext {
             server_did: config.server_did(),
             document: document.as_ref(),
-            update_keys,
+            hosted_log,
+            now: super::auth::session::now_epoch(),
+            retain_secs: config.identity().rotation_grace_secs(),
         };
         plan_bundle_import(&bundle, &ctx, existing.as_ref(), &flags)?
     } else if let Some(signing) = signing_key {
@@ -915,7 +947,7 @@ async fn import_sealed<C: ServiceConfig>(
     use super::vta_setup::open_sealed_did_secrets;
 
     let secret_store = create_secret_store(config.secrets(), config.config_path())?;
-    let existing = read_existing_secrets(secret_store.as_ref(), force).await?;
+    let existing = read_existing_secrets(secret_store.as_ref(), flags.discard_unreadable).await?;
 
     if !force && existing.is_some() {
         return Err("secrets already exist — use --force to overwrite".into());
@@ -935,11 +967,13 @@ async fn import_sealed<C: ServiceConfig>(
 
     // By role and kid against the identity's DID document, as
     // `import-secrets --vta-bundle` reads a bundle.
-    let (document, update_keys) = import_context_for(config, &result.bundle.did).await;
+    let (document, hosted_log) = import_context_for(config, &result.bundle.did).await;
     let ctx = ImportContext {
         server_did: config.server_did(),
         document: document.as_ref(),
-        update_keys,
+        hosted_log,
+        now: super::auth::session::now_epoch(),
+        retain_secs: config.identity().rotation_grace_secs(),
     };
     let plan = plan_bundle_import(&result.bundle, &ctx, existing.as_ref(), &flags)?;
     store_import_plan(secret_store.as_ref(), plan).await?;

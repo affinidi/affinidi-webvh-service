@@ -494,6 +494,7 @@ pub async fn rotate_keys(
             signing_kid: retired_signing_kid.clone(),
             signing_key: secrets.signing_key.clone(),
             operating_keys: Default::default(),
+            expires_at: None,
         });
     }
     // `replace` rather than assignment, so the outgoing copy is wiped here

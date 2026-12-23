@@ -408,15 +408,27 @@ Both forms of step 2 list every key they store, by role, type and kid.
   identity's, both are kept. `--rotate-jwt-key` replaces the JWT key (which
   signs every console session out), and `--jwt-key` sets it. A bundle the
   service cannot tie to the held keys gets a fresh JWT key and no credential.
-- **Which keys.** Only operational and messaging keys are stored. A key the
-  document binds to `attestation` or `update`, or one the hosted level-2 log
-  authorises as an update key (`updateKeys`, `nextKeyHashes`), refuses the
-  whole bundle (VTI-VTA-033). A bundle staged ahead of its document is checked
-  again in step 3, against the roles of the new log.
-- **Nothing is dropped.** Keys the import replaces move to the retired set,
-  which only ever decrypts and is swept when no live generation names them.
-  A key the bundle gives under a retired key-agreement kid with other
-  material is refused, because a kid names one key.
+- **Which keys.** Only operational and messaging keys are stored. The whole
+  bundle is refused (VTI-VTA-033) if it carries a key the document binds to
+  `attestation` or `update`, a key the hosted log commits to in
+  `nextKeyHashes`, or a key the hosted log lists in `updateKeys`. At level 1
+  the document's own signing key is the update key, which is the one
+  exception. At level 2 the hosted log must be readable (service stopped,
+  on the node that hosts the DID), or nothing is stored. A bundle staged
+  ahead of its document is checked again in step 3, against the roles of
+  the new log.
+- **Replaced key-agreement keys are retired.** They are kept in the retired
+  set until the rotation grace period passes, then swept. Replaced signing
+  keys are not kept, because retired keys only decrypt. A key the bundle
+  gives under a retired key-agreement kid with other material is refused,
+  because a kid names one key.
+- **Re-key under new kids.** A key re-issued under the kid of the key it
+  replaces cannot be kept beside it, so the old key stops decrypting at
+  once. Ask the VTA for keys under new fragments.
+- **Unreadable secrets.** If the held secrets cannot be read, the import is
+  refused. `--force` only overwrites secrets it can read.
+  `--discard-unreadable` replaces unreadable ones, and keeps nothing they
+  held.
 
 A post-quantum key is sealed only to a post-quantum (v2) request. The local
 document is still the level-1 one at this point, so the bundle need not hold
@@ -444,7 +456,8 @@ Step 3 checks these things:
   Ed25519 key, the key-agreement key (whose public key the document must
   give), and every key listed under `keyRoles.messaging`, ML-KEM included;
 - no key the secret store holds is one the new log makes an `attestation` or
-  `update` key (VTI-KEY-114).
+  `update` key (VTI-KEY-114). This covers operating keys, the legacy signing
+  and key-agreement keys, and retired keys.
 
 Only then does it write the log, the slot's record and, on a server or
 daemon, the high-water mark, in one write, where `bootstrap-did` put the
@@ -512,6 +525,8 @@ reach the service until it re-resolves (at most the DID cache TTL).
 | `this store holds no DID log for <did>` | This store does not host the service's own log (or its record), so there is nothing to extend. Run the command on the node that hosts it (control plane or daemon). |
 | `the DID log does not verify: …` | The file is truncated or altered, or a witness proof is missing or wrong. Get the log again, with its `did-witness.json` if it names witnesses. |
 | `the secrets bundle carries <kid>, which the DID document binds to a role whose keys never leave the VTA` or `… which <did>'s DID log authorises as an update key` | The bundle holds an `attestation` or `update` key. Those keys must stay at the VTA (VTI-VTA-033). Nothing was stored. Ask the VTA for a bundle of the service's own context. |
+| `… DID document separates keys by role, but its hosted DID log cannot be read (…)` | At level 2 the bundle is checked against the hosted log's update keys, and the log could not be read. Stop the service (its store is locked while it runs) and run the import on the node that hosts the DID. Nothing was stored. |
+| `the held secrets cannot be read: … run again with --discard-unreadable` | The secret store holds secrets this build cannot read. Fix the backend if you can. Pass `--discard-unreadable` only if they are lost for good. |
 | `the bundle is for <did>, and this service's DID (server_did) is …` | The bundle is another identity's. If the service is taking that identity, set `server_did` to it and pass `--new-identity`. |
 | `refusing to seal post-quantum keys under X25519 alone` (`export-sealed`) | After the raise, the service holds post-quantum keys. Ask the receiver for a post-quantum (v2) bootstrap request. |
 

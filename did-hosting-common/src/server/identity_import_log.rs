@@ -108,16 +108,17 @@ pub struct UpdateKeyMaterial {
 
 impl UpdateKeyMaterial {
     /// The update-key material of `log`'s last entry, from its validated
-    /// parameters. Empty for a log that does not validate.
-    pub fn of_log(log: &str) -> Self {
-        let Ok(state) = crate::server::identity_rotate::load_validated_state(log) else {
-            return Self::default();
-        };
-        let Some(last) = state.log_entries().last() else {
-            return Self::default();
-        };
+    /// parameters. `Err` for a log that does not validate: its update keys
+    /// are unknown, never "none".
+    pub fn of_log(log: &str) -> Result<Self, String> {
+        let state = crate::server::identity_rotate::load_validated_state(log)
+            .map_err(|e| format!("the DID log does not validate: {e}"))?;
+        let last = state
+            .log_entries()
+            .last()
+            .ok_or_else(|| "the DID log is empty".to_string())?;
         let params = &last.validated_parameters;
-        Self {
+        Ok(Self {
             update_keys: params
                 .update_keys
                 .as_deref()
@@ -130,17 +131,24 @@ impl UpdateKeyMaterial {
                 .as_deref()
                 .map(|h| h.iter().map(|k| k.as_str().to_string()).collect())
                 .unwrap_or_default(),
-        }
+        })
+    }
+
+    /// Whether `public` is one of the active update keys.
+    pub fn lists(&self, public: &str) -> bool {
+        self.update_keys.iter().any(|k| k == public)
+    }
+
+    /// Whether a next-key hash commits to `public`.
+    pub fn commits_to(&self, public: &str) -> bool {
+        affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(public)
+            .is_ok_and(|hash| self.next_key_hashes.contains(&hash))
     }
 
     /// Whether the key with public multikey `public` is one of these: an
     /// update key, or committed to by a next-key hash.
     pub fn names(&self, public: &str) -> bool {
-        if self.update_keys.iter().any(|k| k == public) {
-            return true;
-        }
-        affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(public)
-            .is_ok_and(|hash| self.next_key_hashes.contains(&hash))
+        self.lists(public) || self.commits_to(public)
     }
 }
 
@@ -401,7 +409,7 @@ pub async fn import_own_log(
                 })?;
         check_held_public(&kid, "messaging", &advertised, held_public(&secrets, &kid))?;
     }
-    check_no_vta_keys(server_did, &document, new_log, &secrets, &doc)?;
+    check_no_vta_keys(server_did, &document, new_log, &secrets)?;
 
     // Where `bootstrap-did` put the first version: the log under the slot,
     // its witness proofs beside it (or none, when the new log names no
@@ -512,8 +520,9 @@ fn check_held_public(
     }
 }
 
-/// VTI-KEY-114: no key this service holds — an operating key, or the key it
-/// signs or decrypts with — is one the new log makes an `attestation` or
+/// VTI-KEY-114: no key this service holds — an operating key, the legacy
+/// signing and key-agreement keys, or any retired key — is one the new log
+/// makes an `attestation` or
 /// `update` key: bound to either role, an active `updateKeys` entry, or
 /// committed to by `nextKeyHashes`. Checked at key assurance level 2 or 3,
 /// where the VTA holds those keys; at level 1 the service's own signing key
@@ -523,13 +532,12 @@ fn check_no_vta_keys(
     document: &serde_json::Value,
     log: &str,
     secrets: &ServerSecrets,
-    doc: &crate::server::identity::ResolvedIdentityDoc,
 ) -> Result<(), ImportLogError> {
     use crate::server::identity::{method_public_multibase, role_members};
     if !separates_keys_by_role(document) {
         return Ok(());
     }
-    let update = UpdateKeyMaterial::of_log(log);
+    let update = UpdateKeyMaterial::of_log(log).map_err(ImportLogError::Invalid)?;
     let mut bound: Vec<(String, &'static str)> = Vec::new();
     for (role, what) in [
         ("attestation", "an attestation key"),
@@ -542,28 +550,59 @@ fn check_no_vta_keys(
             bound.push((kid, what));
         }
     }
-    let mut held: Vec<(String, String)> = Vec::new();
-    for key in secrets.operating_keys.iter() {
-        if let Ok(public) = key
-            .to_secret()
+    // Everything the secret store holds, wherever: the operating keys (by
+    // kid and by key), the legacy pair (a same-kid operating key can hide it
+    // from a lookup by kid) and every retired key — retired material is
+    // still held, and a raise staged on a level-1 document may have filed a
+    // key there before its role was known.
+    let mut held: Vec<(String, String, bool)> = Vec::new();
+    let public_of = |private: &str| {
+        affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(private, None)
+            .and_then(|s| s.get_public_keymultibase())
+            .ok()
+    };
+    let operating_public = |key: &crate::server::secret_store::OperatingKey| {
+        key.to_secret()
             .and_then(|s| s.get_public_keymultibase().map_err(|e| e.to_string()))
-        {
-            held.push((key.kid.clone(), public));
+            .ok()
+    };
+    for key in secrets.operating_keys.iter() {
+        if let Some(public) = operating_public(key) {
+            held.push((key.kid.clone(), public, true));
         }
     }
-    for (kid, private) in [
-        (&doc.signing_kid, secrets.signing_key_for(&doc.signing_kid)),
-        (&doc.ka_kid, secrets.key_agreement_key_for(&doc.ka_kid)),
+    for (label, private) in [
+        ("the held signing key", secrets.signing_key.as_str()),
+        (
+            "the held key-agreement key",
+            secrets.key_agreement_key.as_str(),
+        ),
     ] {
-        if let Ok(public) =
-            affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(private, None)
-                .and_then(|s| s.get_public_keymultibase())
-        {
-            held.push((kid.clone(), public));
+        if let Some(public) = public_of(private) {
+            held.push((label.to_string(), public, false));
         }
     }
-    for (kid, public) in held {
-        if let Some((_, what)) = bound.iter().find(|(b, _)| *b == public || *b == kid) {
+    for retired in &secrets.retired {
+        for private in [&retired.key_agreement_key, &retired.signing_key] {
+            if let Some(public) = (!private.is_empty()).then(|| public_of(private)).flatten() {
+                held.push((
+                    format!("a retired key under {}", retired.ka_kid),
+                    public,
+                    false,
+                ));
+            }
+        }
+        for key in retired.operating_keys.iter() {
+            if let Some(public) = operating_public(key) {
+                held.push((format!("{} (retired)", key.kid), public, false));
+            }
+        }
+    }
+    for (kid, public, by_kid) in held {
+        if let Some((_, what)) = bound
+            .iter()
+            .find(|(b, _)| *b == public || (by_kid && *b == kid))
+        {
             return Err(ImportLogError::HoldsVtaKey { kid, what });
         }
         if update.names(&public) {
