@@ -9,13 +9,25 @@
 //!   attested exchange (`claim/0.2`, `prove/0.3`, `respond/0.3`), signed for
 //!   `assertionMethod`, are served only at level 1 (VTI-KEY-087,
 //!   [`super::OobRuntime::serves_attested_steps`]).
-//! - **Carried proofs**: the shared
-//!   [`did_hosting_common::server::trust_tasks::TransportBoundVerifier`] —
-//!   `identify` under the member's `authentication` relationship, a grant under
-//!   its `assertionMethod` relationship, never by a session delegate.
+//! - **Carried proofs**: `identify` under the member's `authentication`
+//!   relationship, by the shared
+//!   [`did_hosting_common::server::trust_tasks::TransportBoundVerifier`]; a
+//!   grant by the approval verifier the VTC uses, under the relationship its
+//!   version names — `assertionMethod` for `grant/0.3` and `0.4`,
+//!   `authentication` for `grant/0.5`, the operational exchange a member at
+//!   key assurance level 2 sends (VTI-KEY-089) — and from such a member only
+//!   under its `operational` key (VTI-KEY-234), and never from a DID whose
+//!   log is deactivated. A grant signed by the session key of one of the
+//!   approver's own console sessions is refused in every version
+//!   (VTI-KEY-235).
 //! - **What `redeem` issues**: an ordinary console session with `K_b` as its
 //!   session key, its bearer tokens handed back under `ext`
-//!   ([`super::http::SESSION_EXT_NAMESPACE`]).
+//!   ([`super::http::SESSION_EXT_NAMESPACE`]). `redeem` re-checks the ACL
+//!   but **not** the approver's deactivation, which `respond` read fresh from
+//!   the log: a deactivation landing between the two is not seen. The window
+//!   is bounded by the exchange's decision window
+//!   ([`vti_oob_server::DECISION_WINDOW_SECS`], from the claim, covering
+//!   `respond` and `redeem` alike), so it is at most that long.
 //!
 //! The service has one audience, the console ([`ConsoleAudience`]), and
 //! offers no `signingScope`.
@@ -23,7 +35,9 @@
 use std::net::IpAddr;
 use std::sync::Mutex;
 
-use did_hosting_common::server::auth::session::{create_authenticated_session, now_epoch};
+use did_hosting_common::server::auth::session::{
+    create_authenticated_session, is_session_key_of, now_epoch,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{CryptoSuite, SignOptions, sign_trust_task};
@@ -263,20 +277,69 @@ impl OobHost for DidHostingOob<'_> {
             .ok_or_else(|| AppError::Unauthorized("the document names no issuer".into()))
     }
 
-    async fn verify_assertion(
-        &self,
-        received: &Value,
-        _type_uri: &str,
-    ) -> Result<String, AppError> {
-        let doc = parse(received)?;
-        // Under the approver's own `assertionMethod` relationship, never by a
-        // session delegate.
-        self.verifier()?
-            .verify_approval(&doc)
+    /// The approval verifier the VTC uses
+    /// ([`vti_trust_task_server::verify::verify_received_approval_proof`]),
+    /// over the grant **as received**: the relationship its version names —
+    /// `assertionMethod` for `grant/0.3` and `0.4`, `authentication` for
+    /// `grant/0.5` (VTI-KEY-089) — by a key the member lists there
+    /// (VTI-KEY-022); and from a member that separates its keys by role (key
+    /// assurance level 2 or 3), only a method bound to `operational`, whatever
+    /// the version, never one bound to `authenticator` (VTI-KEY-101,
+    /// VTI-KEY-234).
+    ///
+    /// Resolved through this service's DID cache, which serves a document
+    /// cached before a deactivation, so the proven signer is then held to a
+    /// fresh read of its DID log
+    /// ([`TransportBoundVerifier::require_not_deactivated`]): a deactivated
+    /// `did:webvh` (or `did:scid`) identity is refused at this door as at
+    /// every other. The whole check is bounded by
+    /// [`OobHost::carried_proof_timeout`], as resolving the `identify` is.
+    ///
+    /// [`TransportBoundVerifier::require_not_deactivated`]: did_hosting_common::server::trust_tasks::TransportBoundVerifier::require_not_deactivated
+    async fn verify_grant(&self, received: &Value, type_uri: &str) -> Result<String, AppError> {
+        let check = async {
+            let resolver = vta_sdk::trust_task_proof::TrustTaskVmResolver::from_optional(
+                self.state.did_resolver.clone(),
+            );
+            let signer = vti_trust_task_server::verify::verify_received_approval_proof(
+                &resolver, received, type_uri,
+            )
+            .await?;
+            self.verifier()?
+                .require_not_deactivated(&signer)
+                .await
+                .map_err(|e| AppError::Unauthorized(e.to_string()))?;
+            Ok(signer)
+        };
+        tokio::time::timeout(self.carried_proof_timeout(), check)
             .await
-            .map_err(|e| AppError::Unauthorized(e.to_string()))?;
-        doc.issuer
-            .ok_or_else(|| AppError::Unauthorized("the document names no issuer".into()))
+            .map_err(|_| {
+                AppError::Unauthorized("the approver's DID did not resolve in time".into())
+            })?
+    }
+
+    /// Whether `signer` is the session key of one of the approver's own
+    /// console sessions ([`is_session_key_of`]) — a key that signs for the
+    /// approver, not as the approver: from `grant/0.5` it signs for
+    /// `authentication` as the member does, so only this record tells them
+    /// apart (VTI-KEY-235).
+    ///
+    /// The crate asks this only once the grant's signer is its issuer, the
+    /// DID that identified at `prove`, so the approver is `signer` itself.
+    /// Another subject's session naming the same key does not count: a
+    /// session key is bound without proof of possession, and counting it would
+    /// let one member lock another out.
+    /// Bounded like the grant's verification ([`Self::carried_proof_timeout`]),
+    /// and over at most `MAX_SESSIONS_PER_KEY` index rows: a lookup that runs
+    /// out of time or rows is an `Err`, which the crate refuses (fails closed).
+    async fn acts_for_approver(&self, signer: &str) -> Result<bool, AppError> {
+        tokio::time::timeout(
+            self.carried_proof_timeout(),
+            is_session_key_of(&self.state.sessions_ks, signer, signer),
+        )
+        .await
+        .map_err(|_| AppError::Internal("session lookup timed out".into()))?
+        .map_err(|e| AppError::Internal(format!("session lookup: {e}")))
     }
 
     /// A short window: `issuedAt` required, at most
@@ -289,6 +352,12 @@ impl OobHost for DidHostingOob<'_> {
             .with_max_age(OOB_DOCUMENT_MAX_AGE)
             .with_expiry_horizon(OOB_DOCUMENT_MAX_AGE)
     }
+
+    // `prove_refusal_floor` is the crate's default, as the VTC's is: every
+    // refused `prove` is held to two seconds, so its timing does not say
+    // whether a DID is in the ACL (T15, VTI-OPS-035). Sign-in is served over
+    // HTTPS only, where the wait holds the caller's own connection and no
+    // shared pool (`vti_common::inbound_slot`).
 
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {
         &self.records.accepted
@@ -318,6 +387,16 @@ impl OobHost for DidHostingOob<'_> {
     }
 
     async fn audit(&self, event: SignInEvent<'_, ConsoleAudience>) {
+        #[cfg(test)]
+        self.state
+            .oob
+            .audited_for_tests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((
+                event.stage.to_string(),
+                event.reason.unwrap_or_default().to_string(),
+            ));
         tracing::info!(
             audit = true,
             op = "auth/oob",
