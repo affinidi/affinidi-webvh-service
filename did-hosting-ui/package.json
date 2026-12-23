@@ -17,7 +17,7 @@
   "dependencies": {
     "@expo-google-fonts/figtree": "^0.4.1",
     "@expo/metro-runtime": "~58.0.14",
-    "expo": "^58.0.26",
+    "expo": "^58.1.0",
     "expo-clipboard": "~58.0.3",
     "expo-constants": "~58.0.12",
     "expo-font": "~58.0.8",
@@ -63,7 +63,9 @@
       "typescript": "~6.0.3"
     },
     "cross-spawn": "^7.1.1",
-    "terser": "^5.51.3"
+    "terser": "^5.51.3",
+    "plist": "^5.0.1",
+    "parse5": "^8.1.1"
   },
   "engines": {
     "node": ">=24.3.0"
