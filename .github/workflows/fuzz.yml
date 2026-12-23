@@ -68,16 +68,12 @@ jobs:
           - target: witness_proof_for_version
             features: server-core
     steps:
-      # Checkout runs before harden-runner. With `egress-policy: block`,
-      # harden-runner admits github.com only at the addresses it sees resolved
-      # once it is running, but git can connect to a github.com address the
-      # runner resolved (and cached) earlier, while setting up the job. That
-      # connection is dropped, and checkout fails three times within
-      # milliseconds (exit 128): one random fuzz target per run or so, on PRs
-      # and on the nightly schedule alike. Checkout is first-party, talks only
-      # to github.com and runs no repository code, so nothing that could
-      # exfiltrate runs before the egress block below starts; every
-      # third-party build step still runs after it.
+      # The egress block below is already active here: harden-runner starts it in
+      # a pre step, which runs before every listed step, so the order of these two
+      # does not matter. The block admits github.com only at the addresses the
+      # agent resolved itself. With v2.21.1 git could be given another one, and
+      # checkout then failed (exit 128) on random targets; if that comes back,
+      # look at the agent's DNS handling and not at the step order.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -94,7 +90,7 @@ jobs:
       # storage. Without them a crash reproducer cannot be uploaded — the one
       # artifact this job exists to produce — and the cache degrades to a silent
       # full rebuild every night, since cache failures are only warnings.
-      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
