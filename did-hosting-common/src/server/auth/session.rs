@@ -130,10 +130,29 @@ fn session_pubkey_prefix(multikey: &str) -> String {
     format!("session-key:{multikey}:")
 }
 
-/// Set once the sweep has indexed every session row written before the
-/// `session-key:` index existed. Until then [`is_session_key_of`] walks the
-/// rows instead, so a lookup never answers from an incomplete index.
+/// Set once a sweep has walked every session row and indexed each one bound
+/// to a session key. Until then [`is_session_key_of`] walks the rows instead,
+/// so a lookup never answers from an index no sweep has completed.
+///
+/// The marker means only "a complete sweep has run": every sweep re-indexes
+/// every live keyed row, so a row that arrives without its index row after the
+/// marker is set (an older release sharing the store, a restored backup) is
+/// indexed by the next sweep. A restore also clears the marker
+/// ([`invalidate_session_key_index`]), so the walk answers until then.
 const SESSION_KEY_INDEX_MARKER: &str = "session-key-index:v1";
+
+/// The most `session-key:` rows [`is_session_key_of`] reads for one key. A
+/// session key is a browser's ephemeral key, bound to one session; more rows
+/// than this for one key are refused rather than read (fails closed).
+const MAX_SESSIONS_PER_KEY: usize = 64;
+
+/// Clear the marker that says the `session-key:` index is complete, so
+/// [`is_session_key_of`] walks the session rows until the next sweep has
+/// re-indexed them: for a restore, which writes session rows with or without
+/// their index rows.
+pub async fn invalidate_session_key_index(sessions: &KeyspaceHandle) -> Result<(), AppError> {
+    sessions.remove(SESSION_KEY_INDEX_MARKER).await
+}
 
 /// `session`'s `session-key:` index row, when it is bound to a session key.
 fn session_pubkey_index(session: &Session) -> Option<String> {
@@ -285,10 +304,10 @@ fn same_subject(a: &str, b: &str) -> bool {
 /// with no DID document that could list it as anyone else's method, so a
 /// proof by it can claim only its own `did:key`.
 ///
-/// Reads the `session-key:` index, re-checking each session row; until the
-/// sweep has indexed rows written before the index existed, walks the
-/// `session:` rows instead (fails closed: never answers from an incomplete
-/// index).
+/// Reads the `session-key:` index, re-checking each session row, and refuses
+/// (`Err`) a key with more than [`MAX_SESSIONS_PER_KEY`] rows. Until a sweep
+/// has completed since the index existed (or since a restore), walks the
+/// `session:` rows instead: never answers from an index no sweep has built.
 pub async fn is_session_key_of(
     sessions: &KeyspaceHandle,
     approver: &str,
@@ -312,10 +331,15 @@ pub async fn is_session_key_of(
         }
         return Ok(false);
     }
-    for (_, value) in sessions
+    let rows = sessions
         .prefix_iter_raw(session_pubkey_prefix(multikey))
-        .await?
-    {
+        .await?;
+    if rows.len() > MAX_SESSIONS_PER_KEY {
+        return Err(AppError::Internal(format!(
+            "more than {MAX_SESSIONS_PER_KEY} sessions record one session key; refusing to read them"
+        )));
+    }
+    for (_, value) in rows {
         let Ok(session_id) = String::from_utf8(value) else {
             continue;
         };
@@ -770,10 +794,10 @@ pub async fn cleanup_expired_sessions(
     let mut walk = sessions.walk("session:", CLEANUP_PAGE_ROWS);
     let now = now_epoch();
     let mut removed = 0u64;
-    // Rows written before the `session-key:` index existed are indexed by the
-    // first sweep that finds the marker unset; it is set once that sweep has
-    // walked every row (sessions written meanwhile index themselves).
-    let backfill = !sessions.contains_key(SESSION_KEY_INDEX_MARKER).await?;
+    // Every live keyed row is (re-)indexed, so a row that came without its
+    // index row (written before the index existed, by an older release
+    // sharing the store, or by a restore) is found by the index after this
+    // sweep; the marker is set once a sweep has walked every row.
     // Each remaining session's stored refresh token, for the index sweep below.
     let mut live_refresh = std::collections::HashMap::new();
 
@@ -809,7 +833,9 @@ pub async fn cleanup_expired_sessions(
                 }
                 removed += 1;
             } else {
-                if backfill && let Some(index) = session_pubkey_index(&session) {
+                if let Some(index) = session_pubkey_index(&session)
+                    && !sessions.contains_key(index.clone()).await?
+                {
                     sessions
                         .insert_raw(index, session.session_id.as_bytes().to_vec())
                         .await?;
@@ -820,7 +846,7 @@ pub async fn cleanup_expired_sessions(
             }
         }
     }
-    if backfill {
+    if !sessions.contains_key(SESSION_KEY_INDEX_MARKER).await? {
         sessions
             .insert_raw(SESSION_KEY_INDEX_MARKER, b"1".to_vec())
             .await?;
@@ -2170,6 +2196,65 @@ mod session_key_index_tests {
                 .unwrap()
         );
         assert!(!is_session_key_of(&ks, &approver, &approver).await.unwrap());
+    }
+
+    /// With the marker already set, a session row that arrives without its
+    /// index row (an older release sharing the store, a restore) is indexed
+    /// by the next sweep; a restore clears the marker so the walk finds it
+    /// before then.
+    #[tokio::test]
+    async fn every_sweep_indexes_a_row_that_came_without_its_index_row() {
+        let (ks, _dir) = make_ks().await;
+        marked(&ks).await;
+        let approver = format!("did:key:{KEY}");
+        ks.insert(
+            session_key("s-late"),
+            &session(&approver, "s-late", Some(KEY)),
+        )
+        .await
+        .unwrap();
+        // The index alone does not know it yet.
+        assert!(!is_session_key_of(&ks, &approver, &approver).await.unwrap());
+        // A restore clears the marker: the walk finds it.
+        invalidate_session_key_index(&ks).await.unwrap();
+        assert!(is_session_key_of(&ks, &approver, &approver).await.unwrap());
+        // The next sweep indexes it and sets the marker again.
+        cleanup_expired_sessions(&ks, 300).await.unwrap();
+        assert!(ks.contains_key(SESSION_KEY_INDEX_MARKER).await.unwrap());
+        assert!(
+            ks.contains_key(session_pubkey_key(KEY, "s-late"))
+                .await
+                .unwrap()
+        );
+        assert!(is_session_key_of(&ks, &approver, &approver).await.unwrap());
+
+        // And so with the marker set throughout.
+        ks.insert(
+            session_key("s-later"),
+            &session(&approver, "s-later", Some(KEY)),
+        )
+        .await
+        .unwrap();
+        cleanup_expired_sessions(&ks, 300).await.unwrap();
+        assert!(
+            ks.contains_key(session_pubkey_key(KEY, "s-later"))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// More rows for one key than any session key has are refused, not read.
+    #[tokio::test]
+    async fn too_many_rows_for_one_key_are_refused() {
+        let (ks, _dir) = make_ks().await;
+        marked(&ks).await;
+        for i in 0..=MAX_SESSIONS_PER_KEY {
+            ks.insert_raw(session_pubkey_key(KEY, &format!("s-{i}")), b"x".to_vec())
+                .await
+                .unwrap();
+        }
+        let approver = format!("did:key:{KEY}");
+        assert!(is_session_key_of(&ks, &approver, &approver).await.is_err());
     }
 
     /// A session row written before the index existed is found by the walk

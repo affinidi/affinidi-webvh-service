@@ -22,7 +22,12 @@
 //!   (VTI-KEY-235).
 //! - **What `redeem` issues**: an ordinary console session with `K_b` as its
 //!   session key, its bearer tokens handed back under `ext`
-//!   ([`super::http::SESSION_EXT_NAMESPACE`]).
+//!   ([`super::http::SESSION_EXT_NAMESPACE`]). `redeem` re-checks the ACL
+//!   but **not** the approver's deactivation, which `respond` read fresh from
+//!   the log: a deactivation landing between the two is not seen. The window
+//!   is bounded by the exchange's decision window
+//!   ([`vti_oob_server::DECISION_WINDOW_SECS`], from the claim, covering
+//!   `respond` and `redeem` alike), so it is at most that long.
 //!
 //! The service has one audience, the console ([`ConsoleAudience`]), and
 //! offers no `signingScope`.
@@ -324,10 +329,17 @@ impl OobHost for DidHostingOob<'_> {
     /// Another subject's session naming the same key does not count: a
     /// session key is bound without proof of possession, and counting it would
     /// let one member lock another out.
+    /// Bounded like the grant's verification ([`Self::carried_proof_timeout`]),
+    /// and over at most `MAX_SESSIONS_PER_KEY` index rows: a lookup that runs
+    /// out of time or rows is an `Err`, which the crate refuses (fails closed).
     async fn acts_for_approver(&self, signer: &str) -> Result<bool, AppError> {
-        is_session_key_of(&self.state.sessions_ks, signer, signer)
-            .await
-            .map_err(|e| AppError::Internal(format!("session lookup: {e}")))
+        tokio::time::timeout(
+            self.carried_proof_timeout(),
+            is_session_key_of(&self.state.sessions_ks, signer, signer),
+        )
+        .await
+        .map_err(|_| AppError::Internal("session lookup timed out".into()))?
+        .map_err(|e| AppError::Internal(format!("session lookup: {e}")))
     }
 
     /// A short window: `issuedAt` required, at most

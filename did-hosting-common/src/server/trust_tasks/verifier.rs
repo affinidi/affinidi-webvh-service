@@ -711,8 +711,12 @@ impl TransportBoundVerifier {
     /// before a deactivation — so a deactivated identity is refused at that
     /// door too. Costs one log read; call it once per authentication.
     ///
-    /// A DID of any other method has no deactivation to read and passes. A
-    /// log that cannot be read, a bare `did:scid` whose log cannot be found,
+    /// A DID of any other method passes, as it does under the shared
+    /// [`SignerKeyResolver`] policy every other door applies: `did:key` and
+    /// `did:peer` cannot be deactivated, and a `did:webs` signer's
+    /// deactivation is **not tracked** here (its KERI event log is not
+    /// read) — a known limit, the same at the grant door as at every other.
+    /// A log that cannot be read, a bare `did:scid` whose log cannot be found,
     /// or a `did:webvh` on a verifier with no DID cache (a caller-supplied
     /// resolver) is refused: an unreadable log proves nothing (fails closed).
     pub async fn require_not_deactivated(&self, did: &str) -> Result<(), VerifyFailure> {
