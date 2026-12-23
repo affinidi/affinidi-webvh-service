@@ -121,14 +121,18 @@ pub(crate) async fn local_signer(
     // A management-UI session signs as its subject with the session's bound
     // `did:key`; the stored document cannot know that key, and refusing it
     // here would lock every hosted-DID admin out of the UI.
-    let self_signed = doc.proof.as_ref().is_some_and(|p| {
-        scid::same_reference(
-            did_hosting_common::server::trust_tasks::verifier::controller_did(
-                &p.verification_method,
-            ),
-            issuer,
-        )
-    });
+    let self_signed = doc
+        .proof
+        .as_ref()
+        .and_then(trust_tasks_rs::ProofOrSet::as_single)
+        .is_some_and(|p| {
+            scid::same_reference(
+                did_hosting_common::server::trust_tasks::verifier::controller_did(
+                    &p.verification_method,
+                ),
+                issuer,
+            )
+        });
     if !self_signed {
         return Ok(None);
     }

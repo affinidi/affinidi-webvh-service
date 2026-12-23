@@ -440,7 +440,7 @@ mod tests {
     /// pipeline takes the verifier path. The proof shape isn't
     /// validated by the stub verifiers — we just need it present.
     fn add_stub_proof(doc: &mut TrustTask<grant::Payload>) {
-        doc.proof = Some(trust_tasks_rs::Proof {
+        doc.proof = Some(trust_tasks_rs::ProofOrSet::Single(trust_tasks_rs::Proof {
             proof_type: "DataIntegrityProof".into(),
             cryptosuite: "eddsa-rdfc-2022".into(),
             verification_method: "did:web:admin.example#key-1".into(),
@@ -448,7 +448,7 @@ mod tests {
             proof_purpose: "authentication".into(),
             proof_value: "z-stub".into(),
             extra: Default::default(),
-        });
+        }));
     }
 
     #[tokio::test]
