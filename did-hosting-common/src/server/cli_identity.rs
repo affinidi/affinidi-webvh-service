@@ -173,6 +173,26 @@ pub async fn run_retire_generation(
     Ok(())
 }
 
+/// `identity-accept-older-log` — accept a local DID log older than the
+/// newest version recorded, resetting the mark. Offline.
+pub async fn run_accept_older_log(
+    store_config: &StoreConfig,
+    server_did: Option<&str>,
+) -> CliResult {
+    let did = server_did.ok_or("server_did is not set — this service has no identity")?;
+    let store = Store::open(store_config).await?;
+    let (previous, accepted) = crate::server::identity::accept_older_local_log(&store, did).await?;
+    eprintln!();
+    eprintln!("  Accepted the older local DID log for {did}.");
+    eprintln!("    recorded version : {previous}");
+    eprintln!("    now              : {accepted}");
+    eprintln!();
+    eprintln!("  The service will start on this log and sign with the key it lists. Make");
+    eprintln!("  sure that key is not one you retired; if it is, publish a new version first.");
+    eprintln!();
+    Ok(())
+}
+
 /// `identity-scid-alias list|remove` — list or remove the did:scid alias
 /// (`did:scid:vh:1:<scid>?src=…`) in the service's own DID document, as a new
 /// log entry signed by the service's current update key. Offline: the

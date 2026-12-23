@@ -269,27 +269,84 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   binding of the same dispatch: the document's proof authorises, a bearer
   session is optional context.
 - **Bound-key rows: `auth/oob/*`** (wallet sign-in with a trigger link,
-  `did-hosting-control/src/oob`). Its six outer tasks are the
-  `@bound_key(...)` rows of the table, typed with
-  `did_hosting_common::tasks::auth::oob`. Their issuers are fresh Ed25519
-  `did:key`s the exchange binds (`K_a`, `K_b`), never in the ACL, so
+  `did-hosting-control/src/oob`). Served through **`vti_oob_server`**, the
+  one implementation of the exchange the VTI services share: never extend a
+  local copy of the state machine; a change to the exchange lands there and
+  arrives here as a version bump. The control plane supplies only its
+  `OobHost` (`oob::host`: the ACL as the eligibility rule, its identity as
+  the step signer, `TransportBoundVerifier` for the carried `identify` and
+  `grant`, the console session `redeem` issues). Each version
+  `vti_oob_server::URIS` serves is a `@bound_key(...)` row of the table,
+  typed with `did_hosting_common::tasks::auth::oob`. Their issuers are fresh
+  Ed25519 `did:key`s the exchange binds (`K_a`, `K_b`), never in the ACL, so
   `ProofRule::BoundKey` differs from the other rules in exactly these ways,
   and no others: HTTPS only; any bearer session is ignored; the family's
   admission (size, per-address and global limits, the portal `Origin` on
   `request`) runs before any proof work; the proof must be by the issuer's
   own key for a purpose the row lists, verified locally
   (`verify_bound_key`); no ACL pre-filter; and no shared replay cache — the
-  state machine keeps its own, recorded only for a live request, because a
-  stranger can mint keys for free and the shared cache fails closed for every
-  task. The row's state machine then checks the key is the one the request
-  recorded, the envelope, and the members' documents (`identify` for
-  `authentication`, `grant` for `assertionMethod`, via
-  `TransportBoundVerifier`, after an ACL check on the issuer string). Its
-  replies are `RoutedReply::Sealed`: signed by the row (step 1 and step 2 for
-  `assertionMethod`, per contract C5; the step 2 bytes are bound into the
-  grant), so the router does not re-sign them. Don't give `BoundKey` to a
-  task whose signer is a DID the service knows; that is what the other rules
-  are for.
+  family keeps its own accepted-id record (`oob::http::exchange`, which also
+  checks the outer document's recipient and freshness, as a spine would),
+  because a stranger can mint keys for free and the shared cache fails closed
+  for every task. Its records live in a small local fjall store of their own
+  under the data directory, emptied at boot. Its replies are
+  `RoutedReply::Sealed`: steps signed by `vti_oob_server` through the host,
+  so the router does not re-sign them. Don't give `BoundKey` to a task whose
+  signer is a DID the service knows; that is what the other rules are for.
+- **Key assurance level 2 and wallet sign-in.** At level 2 or 3 the service
+  signs Trust Tasks with its `operational` key only (VTI-KEY-081;
+  `identity::kids_from_document` picks it by role, `vta_sdk::node_keys`), and
+  serves none of the attested exchange (`claim/0.2`, `prove/0.3`,
+  `respond/0.3`), answering them `unsupportedVersion` (VTI-KEY-087,
+  `OobRuntime::serves_attested_steps`, read from its own DID document). The
+  operational exchange (`claim/0.4`, `prove/0.6`, `respond/0.4`) is served at
+  every level.
+  The signing *key* must match: a VTA bundle is imported by role and
+  `key_id` (`identity::identity_keys_from_bundle`), and boot and every
+  reload refuse a stored signing key that is not the document's key for the
+  signing kid (`identity::signing_secret_matches`). A level is believed only
+  for the signing kid it was read for (`serves_attested_steps_with`), and is
+  forgotten *before* a reload. A retired generation never signs: its signing
+  key is never loaded. Every reload re-checks the live signing key against
+  the document (`settle_signing`); a key the document no longer lists
+  suspends signing (`ServiceIdentity::suspend_signing`), and
+  `identity_signing_secret` refuses while suspended, so every Trust Task is
+  answered `unavailable`, and the key leaves the resolver and `secrets()`. An
+  unreadable key form refuses, never passes. A reload reads the local log
+  first (`own_document_versioned`), ignores a document older than the
+  generation's `doc_version`, and resumes only on a document at least as new
+  as the one that suspended (never an unversioned network one; and when
+  this store hosts the own log at all, an unversioned document decides
+  nothing — `hosts_own_log`). The version mark carries over only for the
+  same DID (`carried_doc_version`). Boot refuses to start on a hosted log
+  that cannot be read or validated (never a network copy in its place) or
+  that is older than the mark (`screen_boot_log`); only the offline
+  `identity-accept-older-log` resets the mark, with a security alert, and
+  records it on the generation (`older_log_accepted`), which the next boot
+  reports once. Boot reads generations strictly (`load_generations_strict`):
+  one that cannot be decoded refuses to start and is never persisted over. Any
+  change of suspension state rebuilds the messaging listener, whatever the
+  outcome: its profile copied the secrets. The rebuild is claimed against
+  the mark the listener was last built at
+  (`ServiceIdentity::claim_listener_rebuild`, noted by
+  `rebuild_own_listener`), so a failed one is retried and concurrent reloads
+  rebuild once. Wallet sign-in records at most `MAX_IDS_PER_REQUEST` ids per
+  request, spent where the id is recorded and refunded when it is not; a
+  `redeem` takes its poll slot before either. The service never signs its own DID log at level 2 or
+  3 (`own_did_entry::OwnEntryRefusal::KeyRoles`, `identity_rotate`): the VTA
+  holds that log's update key.
+- **Wallet sign-in's bounds — do not loosen.** `auth/oob/*` documents are
+  accepted for five minutes (`OobHost::freshness_policy`; `expiresAt` only
+  shortens). An `id` is recorded only for a `request` or a document about a
+  request that exists, under a fail-closed row cap (`MAX_ACCEPTED_IDS`).
+  Global ceilings on non-`request` documents (charged in `admit`, before the
+  proof check, after the one `names_a_request` lookup, whose answer reaches
+  `exchange` through `HttpsFacts::admitted`), open requests and open polls;
+  the crate's per-address caps get `client_ips.key_of`, never the raw IP. The
+  records are opened eagerly at startup under a per-data-directory lock
+  (one control-plane process per data directory) and swept by the
+  `auth-oob-sweep` periodic task. A wallet session lasts at most eight hours;
+  a `redeem` whose reply cannot be signed ends the session it created.
 - **Two passkey stores.** Login (`purpose: session`) passkeys live in
   `KS_SESSIONS`; step-up-only passkeys in `KS_PASSKEY_STEP_UP`. The login
   ceremony reads `KS_SESSIONS` only — never make it read both. Enrolment
@@ -309,16 +366,14 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   service signs, approval *requests* included, is `authentication`. Decisions
   (consent, step-up) are checked with `TransportBoundVerifier::verify_approval`
   — `assertionMethod` purpose *and* relationship, deactivation check — never
-  the bare `ProofVerifier::verify`. **The one exception** is the `auth/oob/*`
-  replies to the approver's wallet key `K_a`: step 1 (`claim`), step 2
-  (`prove`), `respond`, and `cancel` sent by `K_a`. The cross-repo sign-in
-  contract (C5), as the wallet and the VTC implement it, requires them
-  signed for `assertionMethod`: the wallet checks every reply it receives
-  for that purpose, shows step 1 and step 2 to the member as the service's
-  statement, and binds step 2 into the member's grant via `contextDigest`.
-  Replies to the starter's `K_b` (`request`, `redeem`, `cancel` sent by
-  `K_b`), like every other service reply, are `authentication`. Don't widen
-  the exception further; it goes when the contract does.
+  the bare `ProofVerifier::verify`. **The one exception** is the attested
+  `auth/oob/*` exchange at key assurance level 1: its replies to the
+  approver's wallet key `K_a` (step 1 `claim/0.2`, step 2 `prove/0.3`,
+  `respond/0.3`, and a `cancel` sent by `K_a`) are signed for
+  `assertionMethod`, as that exchange's specifications require. The
+  operational exchange (`claim/0.4`, `prove/0.6`, `respond/0.4`) signs every
+  step for `authentication`, and at level 2 or 3 it is the only one served.
+  Don't widen the exception further; it goes when the attested exchange does.
 - **An edge never answers a document that failed `verify_control_plane`** —
   no signed refusal (it would settle an op the control plane never sent), no
   unsigned one. Transient failures (unresolvable signer DID, storage/I-O) are

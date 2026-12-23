@@ -17,6 +17,10 @@ pub(crate) struct HttpsFacts<'a> {
     pub ip: Option<std::net::IpAddr>,
     pub headers: &'a axum::http::HeaderMap,
     pub body_len: usize,
+    /// What a bound-key row's admission found, for its handler to use rather
+    /// than look up again: wallet sign-in's request the document names
+    /// (`oob::http::admit`). Unset until admission runs.
+    pub admitted: std::sync::OnceLock<Option<String>>,
 }
 
 /// Route one Trust Task document, for **every** transport.
@@ -64,14 +68,22 @@ pub(crate) async fn dispatch_trust_task_doc(
         Ok(secret) => secret,
         Err(e) => {
             tracing::error!(error = %e, "refusing trust task: this control plane cannot sign its replies");
+            // Suspended (its document no longer lists the key it would sign
+            // with): retryable, `unavailable`, until the key is fixed.
+            let suspended = state
+                .identity
+                .as_deref()
+                .is_some_and(|i| i.signing_suspension().is_some());
+            let reason = if suspended {
+                trust_tasks_rs::RejectReason::Unavailable { retry_after: None }
+            } else {
+                trust_tasks_rs::RejectReason::InternalError {
+                    reason: "this service cannot sign its replies".into(),
+                }
+            };
             return Ok(RoutedReply::Framework(Box::new(
                 did_hosting_common::server::trust_tasks::DispatchOutcome::Rejected(
-                    doc.reject_with(
-                        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                        trust_tasks_rs::RejectReason::InternalError {
-                            reason: "this service cannot sign its replies".into(),
-                        },
-                    ),
+                    doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), reason),
                 ),
             )));
         }
@@ -310,9 +322,10 @@ async fn settle_peer_error(
 ///   a browser's step, the origin — before any proof work. Then a proof
 ///   by exactly the issuer's own key, for one of the row's purposes,
 ///   verified locally (`verify_bound_key`); no ACL pre-filter (the key is
-///   never in the ACL) and no shared replay cache (the row keeps its own,
-///   which a stranger cannot fill; see `ProofRule::BoundKey`). The row
-///   then checks that the key is the one the exchange recorded.
+///   never in the ACL) and no shared replay cache (the family keeps its own
+///   accepted-id record, so a stranger's documents never fill the one
+///   members' requests are checked against; see `ProofRule::BoundKey`).
+///   The row then checks that the key is the one the exchange recorded.
 ///
 /// A document that carries a proof it was not required to carry is held
 /// to the same rule: a proof that is present is verified, never ignored.
@@ -1070,7 +1083,7 @@ pub(crate) async fn withdraw_removed_member(state: &AppState, subject: &str) {
 /// is then refused as unsupported only once it has been proven.
 ///
 /// The one exception is an `auth/oob/*` version the table does not serve
-/// (only the latest of each task is). That family's callers are fresh
+/// (it serves the versions `vti_oob_server::URIS` lists). That family's callers are fresh
 /// `did:key`s that are never in the ACL, and a wallet negotiates the version
 /// by trying its newest and falling back only on `unsupportedType` (a
 /// `permissionDenied` from the pre-filter would end the sign-in instead). So

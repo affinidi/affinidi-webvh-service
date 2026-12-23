@@ -125,6 +125,31 @@ pub struct IdentityGeneration {
     #[serde(default)]
     pub ka_public_multibase: Option<String>,
 
+    /// The public key (multikey) the document listed under `signing_kid` when
+    /// this generation was recorded: what the stored signing key is held to
+    /// when the document cannot be read. `None` for a generation recorded
+    /// before this field existed, or from a document that did not give one.
+    #[serde(default)]
+    pub signing_public_multibase: Option<String>,
+
+    /// Whether the document separated its keys by role (key assurance level
+    /// 2 or 3) when this generation was recorded. Such a generation never
+    /// signs unchecked: with no document and no recorded key, it refuses.
+    #[serde(default)]
+    pub key_roles: bool,
+
+    /// The highest did:webvh version number of this DID's document seen so
+    /// far: a document with a lower one is stale (a lagging edge or cache) and
+    /// is never acted on — above all, never to resume a suspended key.
+    #[serde(default)]
+    pub doc_version: Option<u64>,
+
+    /// The operator's deliberate acceptance of an older local log
+    /// (`identity-accept-older-log`), kept as a durable record so the next
+    /// boot reports it even if the command's own alert went nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_log_accepted: Option<OlderLogAcceptance>,
+
     /// The mediator this generation's listener connects to. Taken from
     /// config, not the document — the document advertises where *peers*
     /// should deliver, which must agree, but the two are set separately.
@@ -162,7 +187,22 @@ impl IdentityGeneration {
             || self.ka_kid != other.ka_kid
             || self.mediator_did != other.mediator_did
             || self.protocols != other.protocols
+            || self.key_roles != other.key_roles
+            || self.signing_public_differs_from(other)
             || self.key_material_differs_from(other)
+    }
+
+    /// Whether the signing key recorded for the generation changed, or is now
+    /// known where it was not (so a reload records it).
+    pub fn signing_public_differs_from(&self, other: &Self) -> bool {
+        match (
+            &self.signing_public_multibase,
+            &other.signing_public_multibase,
+        ) {
+            (Some(a), Some(b)) => a != b,
+            (None, Some(_)) => true,
+            _ => false,
+        }
     }
 
     /// Whether the *key material* behind `ka_kid` changed, as opposed to the kid.
@@ -249,9 +289,190 @@ pub struct ServiceIdentity {
     /// every publish: a burst coalesces behind this, and the second caller
     /// re-reads the DID document, finds nothing changed, and no-ops.
     rotation: tokio::sync::Mutex<()>,
+
+    /// Why this service has stopped signing, when it has: its current DID
+    /// document no longer lists the key it would sign with (a raise to key
+    /// assurance level 2 refused for want of the operational key, say). A
+    /// key the document no longer lists is retired, and a retired key is
+    /// refused at every use; [`crate::server::trust_tasks::identity_signing_secret`]
+    /// answers this instead of a secret. Set and cleared by
+    /// [`reload_service_identity`].
+    signing_suspended: std::sync::Mutex<Option<Suspension>>,
+
+    /// Bumped on every change of suspension state, either way: what tells a
+    /// caller its messaging listener — whose profile copied the secrets when
+    /// it was built — must be rebuilt ([`Self::claim_listener_rebuild`]).
+    signing_state: std::sync::atomic::AtomicU64,
+
+    /// The [`Self::signing_state`] the messaging listener was last built at
+    /// (`didcomm_profile::rebuild_own_listener` notes it on success). Compared
+    /// against, not a mark taken before a reload, so a failed rebuild is
+    /// retried by the next reload.
+    listener_built: std::sync::atomic::AtomicU64,
+}
+
+/// A claim on the listener rebuild a change of suspension state calls for
+/// ([`ServiceIdentity::claim_listener_rebuild`]). Give it back with
+/// [`ServiceIdentity::release_listener_claim`] if the rebuild fails.
+#[derive(Debug)]
+#[must_use]
+pub struct ListenerClaim {
+    previous: u64,
+    claimed: u64,
+}
+
+/// Why, and on which document, signing was suspended.
+#[derive(Debug, Clone)]
+struct Suspension {
+    reason: String,
+    /// The did:webvh version number of the document that suspended, when known.
+    version: Option<u64>,
 }
 
 impl ServiceIdentity {
+    /// A mark of the suspension state: a counter bumped on every suspend
+    /// and resume.
+    pub fn signing_state_mark(&self) -> u64 {
+        self.signing_state.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Record that the messaging listener was built at `mark` (taken before
+    /// its secrets were read). Never moves backwards.
+    pub fn note_listener_built(&self, mark: u64) {
+        self.listener_built
+            .fetch_max(mark, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Claim the listener rebuild a change of suspension state calls for:
+    /// `Some` when signing was suspended or resumed since the listener was
+    /// last built, and `outcome` (`None` for an error) is not one the caller
+    /// rebuilds for anyway (that rebuild notes the mark itself). A listener's
+    /// profile copied the secrets when it was built, so without this a
+    /// suspended key would go on signing TSP envelopes, and a resumed one stay
+    /// unable to.
+    ///
+    /// Compare-and-set: of two concurrent reloads only one gets the claim, so
+    /// the listener is rebuilt once. A rebuild that fails gives the claim back
+    /// ([`Self::release_listener_claim`]), and the next reload retries it.
+    pub fn claim_listener_rebuild(&self, outcome: Option<&ReloadOutcome>) -> Option<ListenerClaim> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if matches!(
+            outcome,
+            Some(
+                ReloadOutcome::MetadataUpdated { .. }
+                    | ReloadOutcome::Established { .. }
+                    | ReloadOutcome::Rotated { .. }
+                    | ReloadOutcome::RotatedWithoutOverlap { .. }
+            )
+        ) {
+            return None;
+        }
+        let claimed = self.signing_state_mark();
+        let previous = self.listener_built.load(SeqCst);
+        if previous >= claimed {
+            return None;
+        }
+        self.listener_built
+            .compare_exchange(previous, claimed, SeqCst, SeqCst)
+            .ok()
+            .map(|_| ListenerClaim { previous, claimed })
+    }
+
+    /// Give back a claim whose rebuild failed, unless a later build has
+    /// moved the mark on since.
+    pub fn release_listener_claim(&self, claim: ListenerClaim) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self
+            .listener_built
+            .compare_exchange(claim.claimed, claim.previous, SeqCst, SeqCst);
+    }
+
+    /// Why signing is suspended, if it is.
+    pub fn signing_suspension(&self) -> Option<String> {
+        self.signing_suspended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|s| s.reason.clone())
+    }
+
+    /// Stop signing, for `reason`, read from a document at `version` (its
+    /// did:webvh version number, when known): loudly, once per change of
+    /// reason. The signing key also leaves the secrets resolver and every
+    /// messaging profile built from [`Self::secrets`], so no TSP or DIDComm
+    /// envelope is signed with it either.
+    pub async fn suspend_signing(&self, reason: String, version: Option<u64>) {
+        {
+            let mut held = self
+                .signing_suspended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if held.as_ref().map(|s| s.reason.as_str()) != Some(reason.as_str()) {
+                error!(
+                    did = %self.did,
+                    security_alert = true,
+                    reason = %reason,
+                    "SIGNING SUSPENDED: the current DID document no longer lists this service's \
+                     signing key, so it is retired and signs nothing; every Trust Task is refused \
+                     `unavailable` until the secret store holds the key the document lists"
+                );
+            }
+            // Never forget a newer document's suspension for an older one's.
+            let version = match held.as_ref() {
+                Some(prev) => prev.version.max(version),
+                None => version,
+            };
+            if held.is_none() {
+                self.signing_state
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            *held = Some(Suspension { reason, version });
+        }
+        let kid = self.current().signing_kid;
+        self.secrets_resolver.remove_secret(&kid).await;
+    }
+
+    /// Sign again, on a document at `version` that lists the signing key —
+    /// but only a document at least as new as the one that suspended signing.
+    /// A document of unknown version (resolved over the network, which cannot
+    /// show a truncated log) never resumes; a restart re-checks at boot.
+    /// Returns whether signing is on afterwards.
+    pub async fn resume_signing(&self, version: Option<u64>) -> bool {
+        {
+            let mut held = self
+                .signing_suspended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(suspension) = held.as_ref() else {
+                return true;
+            };
+            let newer = match (version, suspension.version) {
+                (Some(v), Some(at)) => v >= at,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !newer {
+                warn!(
+                    did = %self.did,
+                    document_version = ?version,
+                    suspended_at = ?suspension.version,
+                    "signing stays suspended: the document that lists the signing key is not \
+                     known to be at least as new as the one that suspended it"
+                );
+                return false;
+            }
+            *held = None;
+            self.signing_state
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let kid = self.current().signing_kid;
+        if let Some(secret) = self.secret(&kid) {
+            self.secrets_resolver.insert(secret).await;
+        }
+        info!(did = %self.did, "signing resumed: the DID document lists the signing key");
+        true
+    }
+
     /// The generation currently advertised by the DID document.
     pub fn current(&self) -> IdentityGeneration {
         // `load_identity` never constructs an empty generation list.
@@ -265,7 +486,13 @@ impl ServiceIdentity {
 
     /// Key material for every live generation — the listener profile's secrets.
     pub fn secrets(&self) -> Vec<Secret> {
-        self.live.read().expect("identity lock").secrets.clone()
+        let secrets = self.live.read().expect("identity lock").secrets.clone();
+        if self.signing_suspension().is_none() {
+            return secrets;
+        }
+        // Suspended: the signing key is retired, so no profile carries it.
+        let kid = self.current().signing_kid;
+        secrets.into_iter().filter(|s| s.id != kid).collect()
     }
 
     /// The live secret with key id `kid`, if any — one copy rather than
@@ -326,6 +553,10 @@ impl ServiceIdentity {
             signing_kid: secret.id.clone(),
             ka_kid: String::new(),
             ka_public_multibase: None,
+            signing_public_multibase: None,
+            key_roles: false,
+            doc_version: None,
+            older_log_accepted: None,
             mediator_did: None,
             protocols: ProtocolSet::default(),
             created_at: now_epoch(),
@@ -342,6 +573,9 @@ impl ServiceIdentity {
                 secrets: vec![secret],
             }),
             rotation: tokio::sync::Mutex::new(()),
+            signing_suspended: std::sync::Mutex::new(None),
+            signing_state: std::sync::atomic::AtomicU64::new(0),
+            listener_built: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -389,6 +623,10 @@ impl ServiceIdentity {
             signing_kid: signing_secret.id.clone(),
             ka_kid: ka_secret.id.clone(),
             ka_public_multibase: None,
+            signing_public_multibase: None,
+            key_roles: false,
+            doc_version: None,
+            older_log_accepted: None,
             mediator_did: Some(mediator_did.to_string()),
             protocols,
             created_at: now_epoch(),
@@ -405,6 +643,9 @@ impl ServiceIdentity {
                 secrets: vec![signing_secret, ka_secret],
             }),
             rotation: tokio::sync::Mutex::new(()),
+            signing_suspended: std::sync::Mutex::new(None),
+            signing_state: std::sync::atomic::AtomicU64::new(0),
+            listener_built: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -429,6 +670,9 @@ impl ServiceIdentity {
                 secrets: Vec::new(),
             }),
             rotation: tokio::sync::Mutex::new(()),
+            signing_suspended: std::sync::Mutex::new(None),
+            signing_state: std::sync::atomic::AtomicU64::new(0),
+            listener_built: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -483,6 +727,18 @@ pub struct ResolvedIdentityDoc {
     pub ka_kid: String,
     /// `publicKeyMultibase` advertised for `ka_kid`, if the document exposes it.
     pub ka_public_multibase: Option<String>,
+    /// `publicKeyMultibase` advertised for `signing_kid`, if the document
+    /// exposes it: what the stored signing key is checked against
+    /// ([`signing_secret_matches`]), so a key-role identity never signs with
+    /// a key its document does not list for that role.
+    pub signing_public_multibase: Option<String>,
+    /// Whether the document separates its keys by role (key assurance level
+    /// 2 or 3: [`separates_keys_by_role`]).
+    pub separates_keys_by_role: bool,
+    /// The did:webvh version number of the log entry the document came from,
+    /// when known (the locally hosted log); `None` for a document resolved
+    /// over the network, whose log cannot be seen.
+    pub version: Option<u64>,
 }
 
 /// Resolve the service's own DID document.
@@ -511,38 +767,21 @@ pub async fn resolve_identity_doc(
         );
         return None;
     }
-
-    let signing_kid = doc
-        .authentication
-        .first()
-        .map_or_else(|| format!("{did}#key-0"), |vr| vr.get_id().to_string());
-    let ka_kid = doc
-        .key_agreement
-        .first()
-        .map_or_else(|| format!("{did}#key-1"), |vr| vr.get_id().to_string());
-
-    // `publicKeyMultibase` is a flattened extra property on the verification
-    // method, not a typed field.
-    let ka_public_multibase = doc
-        .verification_method
-        .iter()
-        .find(|vm| vm.id.as_str() == ka_kid)
-        .and_then(|vm| vm.property_set.get("publicKeyMultibase"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
+    let current = match serde_json::to_value(&doc) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(did = did, "could not read the resolved DID document: {e}");
+            return None;
+        }
+    };
+    let resolved = kids_from_document(did, &current)?;
     debug!(
         did = did,
-        signing = %signing_kid,
-        key_agreement = %ka_kid,
+        signing = %resolved.signing_kid,
+        key_agreement = %resolved.ka_kid,
         "resolved own DID document"
     );
-
-    Some(ResolvedIdentityDoc {
-        signing_kid,
-        ka_kid,
-        ka_public_multibase,
-    })
+    Some(resolved)
 }
 
 /// Extract the identity's kids from a locally-stored `did.jsonl`, without the
@@ -557,8 +796,10 @@ pub async fn resolve_identity_doc(
 /// the network path.
 pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<ResolvedIdentityDoc> {
     let state = super::identity_rotate::load_validated_state(log_content).ok()?;
-    let current = state.log_entries().last()?.log_entry.get_state();
-    let resolved = kids_from_document(did, current)?;
+    let last = state.log_entries().last()?;
+    let current = last.log_entry.get_state();
+    let mut resolved = kids_from_document(did, current)?;
+    resolved.version = version_number(last.log_entry.get_version_id());
     debug!(
         did = did,
         signing = %resolved.signing_kid,
@@ -568,50 +809,382 @@ pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<Res
     Some(resolved)
 }
 
+/// The version number of a did:webvh `versionId` (`<n>-<hash>`).
+pub fn version_number(version_id: &str) -> Option<u64> {
+    version_id.split_once('-')?.0.parse().ok()
+}
+
 /// Pure kid extraction from a DID document JSON — the shape `build_did_document`
 /// emits (`authentication`/`keyAgreement` are arrays of bare kid strings, and
 /// `publicKeyMultibase` is a flat property on the verification method). Split
 /// out so the mapping is unit-tested without a validated log, mirroring
 /// [`resolve_identity_doc`]'s extraction. Returns `None` when the document has
 /// neither relationship, so the caller falls back to the network path.
-fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<ResolvedIdentityDoc> {
+pub fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<ResolvedIdentityDoc> {
+    use vta_sdk::node_keys::{NodeKeyError, NodeKeyIds};
     if current.get("authentication").is_none() && current.get("keyAgreement").is_none() {
         return None;
     }
-    // Each relationship entry is a bare kid string or an embedded VM object.
-    let kid_of = |entry: &serde_json::Value| -> Option<String> {
-        entry
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| entry.get("id").and_then(|v| v.as_str()).map(str::to_string))
+    // By relationship and role (VTI-KEY-150): at key assurance level 2 or 3
+    // the key that signs this service's Trust Tasks is its `operational` key
+    // (VTI-KEY-081), whichever `authentication` entry is listed first; and its
+    // key agreement key is its `messaging` key. A level-1 document gives its
+    // first `authentication` and `keyAgreement` entries, as before.
+    //
+    // TODO(VTI): `NodeKeyIds::from_document`'s fallbacks for a key-role
+    // document (to `authentication[0]` / `keyAgreement[0]` when a role is
+    // absent) are being tightened in vta-sdk; this follows whatever it
+    // returns rather than re-implementing the rule here. The signing key
+    // itself is held to the document regardless ([`signing_secret_matches`]).
+    let (signing_kid, ka_kid) = match NodeKeyIds::from_document(did, current) {
+        Ok(ids) => (ids.authentication, ids.key_agreement),
+        // A document that lists only key agreement still names that key.
+        Err(NodeKeyError::NoSigningKey(_)) => (format!("{did}#key-0"), None),
+        // Key roles with no operational key: nothing here may sign operational
+        // material, and an attestation key never does (VTI-KEY-081). Refused
+        // rather than guessed, so the caller keeps its stored generation.
+        Err(e) => {
+            warn!(did = did, "own DID document: {e}");
+            return None;
+        }
     };
-    let signing_kid = current
-        .get("authentication")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(kid_of)
-        .unwrap_or_else(|| format!("{did}#key-0"));
-    let ka_kid = current
-        .get("keyAgreement")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(kid_of)
-        .unwrap_or_else(|| format!("{did}#key-1"));
-    let ka_public_multibase = current
-        .get("verificationMethod")
-        .and_then(|v| v.as_array())
-        .and_then(|vms| {
-            vms.iter()
-                .find(|vm| vm.get("id").and_then(|i| i.as_str()) == Some(ka_kid.as_str()))
-        })
+    let ka_kid = ka_kid.unwrap_or_else(|| format!("{did}#key-1"));
+    let method_of = |kid: &str| {
+        current
+            .get("verificationMethod")
+            .and_then(|v| v.as_array())
+            .and_then(|vms| {
+                vms.iter().find(|vm| {
+                    vm.get("id")
+                        .and_then(|i| i.as_str())
+                        .is_some_and(|id| id == kid || absolute_kid(did, id) == kid)
+                })
+            })
+    };
+    let ka_public_multibase = method_of(&ka_kid)
         .and_then(|vm| vm.get("publicKeyMultibase"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    // The signing key counts only if the document lists it for
+    // `authentication`: a guessed `#key-0` that is merely a verification
+    // method gives nothing to check against, and so refuses.
+    let authenticates = current
+        .get("authentication")
+        .and_then(|a| a.as_array())
+        .is_some_and(|a| {
+            a.iter().any(|k| {
+                k.as_str()
+                    .or_else(|| k.get("id").and_then(|i| i.as_str()))
+                    .is_some_and(|id| id == signing_kid || absolute_kid(did, id) == signing_kid)
+            })
+        });
+    let signing_public_multibase = if authenticates {
+        method_of(&signing_kid).and_then(ed25519_multikey_of)
+    } else {
+        None
+    };
     Some(ResolvedIdentityDoc {
+        ka_public_multibase,
+        signing_public_multibase,
+        separates_keys_by_role: separates_keys_by_role(current),
+        version: None,
         signing_kid,
         ka_kid,
-        ka_public_multibase,
     })
+}
+
+/// An Ed25519 verification method's public key as a `z6Mk…` multikey, read
+/// from `publicKeyMultibase` or an Ed25519 OKP `publicKeyJwk`. `None` for any
+/// other form, which no signing key is ever checked against as a pass.
+pub fn ed25519_multikey_of(method: &serde_json::Value) -> Option<String> {
+    if let Some(multibase) = method.get("publicKeyMultibase").and_then(|v| v.as_str()) {
+        return Some(multibase.to_string());
+    }
+    let jwk = method.get("publicKeyJwk")?;
+    if jwk.get("kty").and_then(|v| v.as_str()) != Some("OKP")
+        || jwk.get("crv").and_then(|v| v.as_str()) != Some("Ed25519")
+        || jwk.get("d").is_some()
+    {
+        return None;
+    }
+    use base64::Engine;
+    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(jwk.get("x")?.as_str()?)
+        .ok()?;
+    if x.len() != 32 {
+        return None;
+    }
+    let mut prefixed = vec![0xed, 0x01];
+    prefixed.extend_from_slice(&x);
+    Some(multibase::encode(multibase::Base::Base58Btc, prefixed))
+}
+
+/// A verification-method id as an absolute DID URL: a relative `#fragment`
+/// is joined to `did`.
+fn absolute_kid(did: &str, id: &str) -> String {
+    if id.starts_with('#') {
+        format!("{did}{id}")
+    } else {
+        id.to_string()
+    }
+}
+
+/// The signing and key-agreement private keys (multibase) a VTA secrets
+/// bundle holds for this service's identity, picked **by role and `key_id`**,
+/// never by position.
+///
+/// With the identity's DID document: the key it lists for authentication — a
+/// key-role document's `operational` key (VTI-KEY-081,
+/// `DidSecretsBundle::trust_task_signing_key_for`) — and the key it lists for
+/// key agreement (`messaging`, else `keyAgreement[0]`), each matched to a
+/// bundle entry by `key_id`. A bundle missing either is refused rather than
+/// another key taken in its place.
+///
+/// Without the document (an offline import): the bundle's lead Ed25519 key,
+/// which a VTA-built bundle puts first for exactly this
+/// (`lead_with_trust_task_signing_key`), and its first X25519 key. Boot and
+/// every identity reload then hold the stored signing key to the document
+/// ([`signing_secret_matches`]), so a wrong pick is refused, never used.
+pub fn identity_keys_from_bundle(
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+    document: Option<&serde_json::Value>,
+) -> Result<(String, String), String> {
+    use vta_sdk::keys::KeyType;
+    let Some(document) = document else {
+        let signing = bundle
+            .trust_task_signing_key()
+            .ok_or("the secrets bundle holds no Ed25519 signing key")?;
+        let ka = bundle
+            .secrets
+            .iter()
+            .find(|e| matches!(e.key_type, KeyType::X25519))
+            .ok_or("the secrets bundle holds no X25519 key agreement key")?;
+        return Ok((
+            signing.private_key_multibase.clone(),
+            ka.private_key_multibase.clone(),
+        ));
+    };
+    let did = bundle.did.as_str();
+    let resolved = kids_from_document(did, document).ok_or(
+        "the identity's DID document names no operational (authentication) key to sign with",
+    )?;
+    let signing = bundle.trust_task_signing_key_for(document).ok_or_else(|| {
+        format!(
+            "the secrets bundle does not hold {}, the key the DID document lists for signing",
+            resolved.signing_kid
+        )
+    })?;
+    let ka = bundle
+        .secrets
+        .iter()
+        .find(|e| {
+            matches!(e.key_type, KeyType::X25519)
+                && (e.key_id == resolved.ka_kid || absolute_kid(did, &e.key_id) == resolved.ka_kid)
+        })
+        .ok_or_else(|| {
+            format!(
+                "the secrets bundle does not hold {}, the key the DID document lists for key \
+                 agreement",
+                resolved.ka_kid
+            )
+        })?;
+    Ok((
+        signing.private_key_multibase.clone(),
+        ka.private_key_multibase.clone(),
+    ))
+}
+
+/// Whether a DID document separates its keys by role: key assurance level 2
+/// or 3 (VTI-KEY-194), declared by `keyAssurance` or shown by `keyRoles`.
+///
+/// Such a service signs its Trust Tasks with its `operational` key only
+/// (VTI-KEY-081), and so serves no exchange whose steps it would sign for
+/// `assertionMethod` (VTI-KEY-087). A `keyAssurance` member that cannot be
+/// read is treated as level 2: refusing the attested exchange is the safe
+/// reading of a document whose level is unknown.
+pub fn separates_keys_by_role(document: &serde_json::Value) -> bool {
+    use vta_sdk::key_assurance::{KeyAssuranceLevel, read_declaration};
+    if document.get("keyRoles").is_some_and(|r| r.is_object()) {
+        return true;
+    }
+    match read_declaration(document) {
+        Ok(declared) => declared.level != KeyAssuranceLevel::SingleKey,
+        Err(_) => true,
+    }
+}
+
+/// The service's own current DID document: from its locally hosted log when
+/// this store holds it (authoritative, and no network), else resolved.
+/// `None` when neither answers.
+pub async fn own_document(
+    store: &Store,
+    did: &str,
+    did_resolver: &DIDCacheClient,
+) -> Option<serde_json::Value> {
+    own_document_versioned(store, did, did_resolver)
+        .await
+        .map(|(document, _)| document)
+}
+
+/// [`own_document`], with the did:webvh version number of the log entry it
+/// came from when it came from the local log (`None` when resolved).
+pub async fn own_document_versioned(
+    store: &Store,
+    did: &str,
+    did_resolver: &DIDCacheClient,
+) -> Option<(serde_json::Value, Option<u64>)> {
+    if let (Some(mnemonic), Ok(dids_ks)) = (
+        mnemonic_from_did(did),
+        store.keyspace(super::store::KS_DIDS),
+    ) && let Some(log) = dids_ks
+        .get_raw(crate::did_ops::content_log_key(&mnemonic))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        && let Ok(state) = super::identity_rotate::load_validated_state(&log)
+        && let Some(last) = state.log_entries().last()
+    {
+        return Some((
+            last.log_entry.get_state().clone(),
+            version_number(last.log_entry.get_version_id()),
+        ));
+    }
+    let doc = did_resolver.resolve(did).await.ok()?.doc;
+    serde_json::to_value(&doc).ok().map(|d| (d, None))
+}
+
+/// Whether this store holds a log for `did` at all, readable or not.
+async fn hosts_own_log(store: &Store, did: &str) -> bool {
+    !matches!(read_own_log(store, did).await, OwnLog::NotHosted)
+}
+
+/// This store's copy of the service's own DID log.
+#[derive(Debug)]
+enum OwnLog {
+    /// No log for this DID here (or not a DID this service could host).
+    NotHosted,
+    Hosted(String),
+    /// Present but unreadable — a store error, or not UTF-8. Never handed to
+    /// the network in its place.
+    Unreadable(String),
+}
+
+async fn read_own_log(store: &Store, did: &str) -> OwnLog {
+    let Some(mnemonic) = mnemonic_from_did(did) else {
+        return OwnLog::NotHosted;
+    };
+    let dids_ks = match store.keyspace(super::store::KS_DIDS) {
+        Ok(ks) => ks,
+        Err(e) => return OwnLog::Unreadable(format!("the DID keyspace could not be opened: {e}")),
+    };
+    match dids_ks
+        .get_raw(crate::did_ops::content_log_key(&mnemonic))
+        .await
+    {
+        Ok(None) => OwnLog::NotHosted,
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(log) => OwnLog::Hosted(log),
+            Err(_) => OwnLog::Unreadable("the DID log is not UTF-8".into()),
+        },
+        Err(e) => OwnLog::Unreadable(format!("the DID log could not be read: {e}")),
+    }
+}
+
+/// The boot rules for the service's own hosted log, beside
+/// [`reload_service_identity`]'s: a hosted log that cannot be read, or names
+/// no key this service may sign with, never falls back to the network; and a
+/// log older than the newest version recorded for this DID (a restore from
+/// an older backup, a replaced data directory, or tampering) is not adopted —
+/// it may list a key since retired. Both refuse to start.
+/// `identity-accept-older-log` resets the mark deliberately.
+fn screen_boot_log(
+    did: &str,
+    own_log: &OwnLog,
+    stored: Option<&IdentityGeneration>,
+) -> Result<Option<ResolvedIdentityDoc>, String> {
+    let log = match own_log {
+        OwnLog::NotHosted => return Ok(None),
+        OwnLog::Unreadable(why) => {
+            return Err(format!(
+                "this service hosts its own DID log but cannot read it ({why}); refusing to \
+                 start rather than trust a network copy"
+            ));
+        }
+        OwnLog::Hosted(log) => log,
+    };
+    let Some(doc) = resolve_identity_doc_from_log(did, log) else {
+        return Err(
+            "this service hosts its own DID log but it does not validate, or names no \
+                    key this service may sign with; refusing to start rather than trust a \
+                    network copy"
+                .into(),
+        );
+    };
+    let mark = stored.filter(|g| g.did == did).and_then(|g| g.doc_version);
+    if let (Some(v), Some(m)) = (doc.version, mark)
+        && v < m
+    {
+        return Err(format!(
+            "the local DID log is at version {v}, older than version {m} this service has \
+             already seen (restored from an older backup?). It may list a key since retired, \
+             so it is not adopted. If the older log is intended, run `identity-accept-older-log` \
+             with the service stopped, then start it"
+        ));
+    }
+    Ok(Some(doc))
+}
+
+/// `identity-accept-older-log`: deliberately accept a local log older than
+/// the newest version recorded for the service's own DID, resetting the mark
+/// to the log's version. Offline (the service stopped). Returns the previous
+/// mark and the new one.
+pub async fn accept_older_local_log(store: &Store, did: &str) -> Result<(u64, u64), String> {
+    let log = match read_own_log(store, did).await {
+        OwnLog::Hosted(log) => log,
+        OwnLog::NotHosted => {
+            return Err("this store does not host the service's own DID log".into());
+        }
+        OwnLog::Unreadable(why) => return Err(format!("the local DID log cannot be read: {why}")),
+    };
+    let version = resolve_identity_doc_from_log(did, &log)
+        .and_then(|doc| doc.version)
+        .ok_or("the local DID log does not validate, or names no key this service may sign with")?;
+    let identity_ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    let generations = load_generations_strict(&identity_ks, now_epoch())
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(mut current) = generations.into_iter().next().filter(|g| g.did == did) else {
+        return Err("no identity generation is recorded for this DID; nothing to accept".into());
+    };
+    let previous = match current.doc_version {
+        Some(m) if m > version => m,
+        _ => {
+            return Err(format!(
+                "the local DID log (version {version}) is not older than the version recorded; \
+                 nothing to accept"
+            ));
+        }
+    };
+    current.doc_version = Some(version);
+    current.older_log_accepted = Some(OlderLogAcceptance {
+        at: now_epoch(),
+        from_version: previous,
+        to_version: version,
+        reported: false,
+    });
+    save_current_generation(store, &identity_ks, &current)
+        .await
+        .map_err(|e| e.to_string())?;
+    store.persist().await.map_err(|e| e.to_string())?;
+    error!(
+        did = did,
+        previous_version = previous,
+        accepted_version = version,
+        security_alert = true,
+        "an older local DID log was accepted by the operator: the version mark was reset"
+    );
+    Ok((previous, version))
 }
 
 /// Turn one specific, unfixable-in-place misconfiguration into an actionable
@@ -663,6 +1236,106 @@ fn secret_matches_document(secret: &Secret, advertised: Option<&str>) -> bool {
     }
 }
 
+/// Whether `signing_key` (multibase) is the private half of the key the
+/// document lists under `signing_kid`. `Err` says what is wrong, for a refusal.
+///
+/// Unlike `secret_matches_document` this is a hard gate: at key assurance
+/// level 2 or 3 the signing kid is the `operational` key, and a secret store
+/// still holding another key of the identity (its attestation key, say) would
+/// otherwise sign Trust Tasks under the operational kid with the wrong key —
+/// every proof failing at the peer, or worse, signing with a key whose role
+/// forbids it (VTI-KEY-081). A document that does not expose the key cannot
+/// be checked, and passes.
+pub fn signing_secret_matches(
+    signing_key: &str,
+    signing_kid: &str,
+    advertised: Option<&str>,
+) -> Result<(), String> {
+    let secret = Secret::from_multibase(signing_key, Some(signing_kid))
+        .map_err(|e| format!("the stored signing key cannot be decoded: {e}"))?;
+    let derived = secret
+        .get_public_keymultibase()
+        .map_err(|e| format!("could not derive the stored signing key's public key: {e}"))?;
+    public_matches(&derived, signing_kid, advertised)
+}
+
+/// The boot check of the stored signing key against `current`: against the
+/// key the document gave when it was read now (`from_document`), else against
+/// the key recorded with the stored generation. A generation of a key-role
+/// document with no recorded key refuses; only a level-1 generation recorded
+/// before keys were recorded, or the first-boot guess with nothing to check
+/// against, starts unchecked, and says so.
+fn check_boot_signing_key(
+    signing_key: &str,
+    current: &IdentityGeneration,
+    from_document: bool,
+) -> Result<(), String> {
+    if from_document || current.signing_public_multibase.is_some() {
+        return signing_secret_matches(
+            signing_key,
+            &current.signing_kid,
+            current.signing_public_multibase.as_deref(),
+        );
+    }
+    if current.key_roles {
+        return Err(format!(
+            "the DID document could not be read and the stored identity generation separates \
+             its keys by role but recorded no key for {}: the signing key cannot be checked, \
+             and is not used",
+            current.signing_kid
+        ));
+    }
+    warn!(
+        signing_kid = %current.signing_kid,
+        "the DID document could not be read and no signing key is recorded for this \
+         generation: starting without checking the signing key against the document"
+    );
+    Ok(())
+}
+
+/// Whether `derived` (a signing key's public multikey) is the key the
+/// document lists under `signing_kid`. A document that lists no key there,
+/// or lists it in a form that cannot be read as Ed25519, refuses: a signing
+/// key is never passed unchecked.
+fn public_matches(
+    derived: &str,
+    signing_kid: &str,
+    advertised: Option<&str>,
+) -> Result<(), String> {
+    let Some(advertised) = advertised else {
+        return Err(format!(
+            "the DID document gives no readable Ed25519 key for {signing_kid} \
+             (`publicKeyMultibase`, or an OKP `publicKeyJwk`), so this service's signing key \
+             cannot be checked against it, and is not used"
+        ));
+    };
+    if derived == advertised {
+        Ok(())
+    } else {
+        Err(format!(
+            "the DID document lists {signing_kid} as this service's signing key, but the secret \
+             store holds a different private key. At key assurance level 2 or 3 that is the \
+             `operational` key: import the identity's operational key as the signing key \
+             (`import-secrets`, which picks it by role), then restart"
+        ))
+    }
+}
+
+/// A deliberate acceptance of an older local DID log
+/// ([`IdentityGeneration::older_log_accepted`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OlderLogAcceptance {
+    /// Unix seconds.
+    pub at: u64,
+    /// The version mark before the reset.
+    pub from_version: u64,
+    /// The local log's version, the mark after.
+    pub to_version: u64,
+    /// Set once a boot has raised the security alert for it.
+    #[serde(default)]
+    pub reported: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -677,15 +1350,54 @@ pub async fn load_generations(
     identity_ks: &KeyspaceHandle,
     now: u64,
 ) -> Result<Vec<IdentityGeneration>, AppError> {
+    read_generations(identity_ks, now, false).await
+}
+
+/// [`load_generations`] for boot: a record that cannot be decoded, or a
+/// current-generation pointer naming no record, is an error rather than
+/// skipped — boot must never act on (or persist over) a partial reading.
+pub async fn load_generations_strict(
+    identity_ks: &KeyspaceHandle,
+    now: u64,
+) -> Result<Vec<IdentityGeneration>, AppError> {
+    read_generations(identity_ks, now, true).await
+}
+
+async fn read_generations(
+    identity_ks: &KeyspaceHandle,
+    now: u64,
+    strict: bool,
+) -> Result<Vec<IdentityGeneration>, AppError> {
     let current_id: Option<u64> = identity_ks.get(KEY_CURRENT.as_bytes().to_vec()).await?;
 
     let mut generations: Vec<IdentityGeneration> = Vec::new();
-    for (_key, value) in identity_ks.prefix_iter_raw(GEN_PREFIX.as_bytes()).await? {
+    let mut current_seen = false;
+    for (key, value) in identity_ks.prefix_iter_raw(GEN_PREFIX.as_bytes()).await? {
         match serde_json::from_slice::<IdentityGeneration>(&value) {
-            Ok(record) if record.is_live(now) => generations.push(record),
-            Ok(record) => debug!(id = record.id, "identity generation expired — skipping"),
+            Ok(record) => {
+                current_seen |= Some(record.id) == current_id;
+                if record.is_live(now) {
+                    generations.push(record);
+                } else {
+                    debug!(id = record.id, "identity generation expired — skipping");
+                }
+            }
+            Err(e) if strict => {
+                return Err(AppError::Internal(format!(
+                    "identity generation record {} cannot be decoded: {e}",
+                    String::from_utf8_lossy(&key)
+                )));
+            }
             Err(e) => warn!("skipping unreadable identity generation record: {e}"),
         }
+    }
+    if strict
+        && let Some(id) = current_id
+        && !current_seen
+    {
+        return Err(AppError::Internal(format!(
+            "the current identity generation ({id}) has no record"
+        )));
     }
 
     // Current first; the rest newest-first behind it.
@@ -749,9 +1461,15 @@ fn secrets_for(generation: &IdentityGeneration, secrets: &ServerSecrets) -> Vec<
     };
 
     let mut out = Vec::new();
-    match Secret::from_multibase(signing_key, Some(&generation.signing_kid)) {
-        Ok(secret) => out.push(secret),
-        Err(e) => warn!("failed to decode signing_key: {e}"),
+    // A retired generation is kept to *decrypt* what peers with a stale
+    // document still send it; it never signs. Its signing key is not loaded,
+    // so no lookup by kid can return it — not even when the new generation
+    // reuses the signing kid.
+    if generation.retired_at.is_none() {
+        match Secret::from_multibase(signing_key, Some(&generation.signing_kid)) {
+            Ok(secret) => out.push(secret),
+            Err(e) => warn!("failed to decode signing_key: {e}"),
+        }
     }
     match Secret::from_multibase(ka_key, Some(&generation.ka_kid)) {
         Ok(secret) => out.push(secret),
@@ -819,29 +1537,35 @@ pub async fn load_identity(
     };
 
     let now = now_epoch();
-    let stored = load_generations(&identity_ks, now)
-        .await
-        .unwrap_or_else(|e| {
-            warn!("failed to read identity generations: {e} — treating as empty");
-            Vec::new()
-        });
+    // Never act on, or persist over, generations that could not be read: an
+    // empty reading would skip the older-log screen and overwrite the
+    // recorded version mark.
+    let stored = match load_generations_strict(&identity_ks, now).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            error!(
+                did = did,
+                security_alert = true,
+                "the identity store's generations cannot be read ({e}); refusing to start \
+                 rather than overwrite them. See docs/identity-rotation-runbook.md \
+                 (failure signatures)"
+            );
+            return None;
+        }
+    };
 
     // Read our own DID's log from the local store so identity resolution can
     // prefer it over the network. The server hosts this DID; at cold boot the
     // public URL (behind a load balancer) may 502 before the instance is
     // healthy, and resolving over the wire is pointless when the authoritative
     // copy is right here.
-    let local_log: Option<String> = match (
-        mnemonic_from_did(did),
-        store.keyspace(super::store::KS_DIDS),
-    ) {
-        (Some(mnemonic), Ok(dids_ks)) => dids_ks
-            .get_raw(crate::did_ops::content_log_key(&mnemonic))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|bytes| String::from_utf8(bytes).ok()),
-        _ => None,
+    let own_log = read_own_log(store, did).await;
+    let from_log = match screen_boot_log(did, &own_log, stored.first()) {
+        Ok(from_log) => from_log,
+        Err(reason) => {
+            error!(did = did, security_alert = true, "{reason}");
+            return None;
+        }
     };
 
     let current = resolve_current_generation(
@@ -849,7 +1573,7 @@ pub async fn load_identity(
         mediator_did,
         protocols,
         &did_resolver,
-        local_log.as_deref(),
+        from_log,
         stored.first(),
         now,
     )
@@ -862,6 +1586,10 @@ pub async fn load_identity(
     // do not write them: a guess persisted as a generation would cement the
     // wrong kids into the store, and the next successful resolve would look
     // like a rotation.
+    let (current, from_document) = match current {
+        Some((generation, from_document)) => (Some(generation), from_document),
+        None => (None, false),
+    };
     let (current, persist) = match current {
         Some(generation) => {
             let persist = stored.first() != Some(&generation);
@@ -884,6 +1612,10 @@ pub async fn load_identity(
                     // is unknown too. `None` reads as "unknown" and never trips
                     // the diff — the placeholder must not look like a rotation.
                     ka_public_multibase: None,
+                    signing_public_multibase: None,
+                    key_roles: false,
+                    doc_version: None,
+                    older_log_accepted: None,
                     mediator_did: mediator_did.map(str::to_string),
                     protocols,
                     created_at: now,
@@ -894,6 +1626,40 @@ pub async fn load_identity(
             )
         }
     };
+
+    // The signing key must be the one the document lists under the signing
+    // kid — at key assurance level 2 or 3 the `operational` key. A mismatch is
+    // refused, not warned about: every Trust Task this service signs would
+    // carry the wrong key under that kid (VTI-KEY-081).
+    if let Err(reason) = check_boot_signing_key(&secrets.signing_key, &current, from_document) {
+        error!(
+            did = did,
+            signing_kid = %current.signing_kid,
+            security_alert = true,
+            "{reason}"
+        );
+        return None;
+    }
+
+    // A deliberate older-log acceptance not yet reported: report it once, here,
+    // where the service's logging is set up.
+    let mut current = current;
+    let mut persist = persist;
+    if let Some(accepted) = current.older_log_accepted.as_mut()
+        && !accepted.reported
+    {
+        error!(
+            did = did,
+            accepted_at = accepted.at,
+            from_version = accepted.from_version,
+            to_version = accepted.to_version,
+            security_alert = true,
+            "an operator accepted an older local DID log (`identity-accept-older-log`): the \
+             version mark was reset; check the key the log lists is not one you retired"
+        );
+        accepted.reported = true;
+        persist = true;
+    }
 
     if persist && let Err(e) = save_current_generation(store, &identity_ks, &current).await {
         // Not fatal: the in-memory identity is correct and the service can
@@ -968,6 +1734,9 @@ pub async fn load_identity(
             secrets: all_secrets,
         }),
         rotation: tokio::sync::Mutex::new(()),
+        signing_suspended: std::sync::Mutex::new(None),
+        signing_state: std::sync::atomic::AtomicU64::new(0),
+        listener_built: std::sync::atomic::AtomicU64::new(0),
     }))
 }
 
@@ -983,13 +1752,15 @@ async fn resolve_current_generation(
     mediator_did: Option<&str>,
     protocols: ProtocolSet,
     did_resolver: &DIDCacheClient,
-    local_log: Option<&str>,
+    from_log: Option<ResolvedIdentityDoc>,
     stored: Option<&IdentityGeneration>,
     now: u64,
-) -> Option<IdentityGeneration> {
+) -> Option<(IdentityGeneration, bool)> {
     // Prefer the locally-hosted log (authoritative, and available before the
-    // HTTP listener / load balancer is), then fall back to the network resolve.
-    let resolved = match local_log.and_then(|log| resolve_identity_doc_from_log(did, log)) {
+    // HTTP listener / load balancer is, already screened by
+    // `screen_boot_log`); only a DID this store does not host falls back to
+    // the network resolve.
+    let resolved = match from_log {
         Some(from_log) => Some(from_log),
         None => resolve_identity_doc(did, did_resolver).await,
     };
@@ -1001,7 +1772,13 @@ async fn resolve_current_generation(
                 "DID document not resolvable — keeping the stored generation's key IDs"
             );
         }
-        return stored.cloned();
+        // A mark seen for another DID says nothing about this one.
+        return stored.cloned().map(|mut g| {
+            if g.did != did {
+                g.doc_version = None;
+            }
+            (g, false)
+        });
     };
     // Carry the existing id forward. Boot reconciles the *current* generation in
     // place; assigning a fresh id and retiring the old one is a rotation, and
@@ -1012,18 +1789,45 @@ async fn resolve_current_generation(
     let id = stored.map_or(0, |g| g.id);
     let created_at = stored.map_or(now, |g| g.created_at);
 
-    Some(IdentityGeneration {
-        id,
-        did: did.to_string(),
-        signing_kid: doc.signing_kid,
-        ka_kid: doc.ka_kid,
-        ka_public_multibase: doc.ka_public_multibase,
-        mediator_did: mediator_did.map(str::to_string),
-        protocols,
-        created_at,
-        retired_at: None,
-        expires_at: None,
-    })
+    Some((
+        IdentityGeneration {
+            id,
+            did: did.to_string(),
+            signing_kid: doc.signing_kid,
+            ka_kid: doc.ka_kid,
+            ka_public_multibase: doc.ka_public_multibase,
+            signing_public_multibase: doc.signing_public_multibase.clone(),
+            key_roles: doc.separates_keys_by_role,
+            doc_version: carried_doc_version(did, stored, doc.version),
+            older_log_accepted: stored
+                .filter(|g| g.did == did)
+                .and_then(|g| g.older_log_accepted.clone()),
+            mediator_did: mediator_did.map(str::to_string),
+            protocols,
+            created_at,
+            retired_at: None,
+            expires_at: None,
+        },
+        true,
+    ))
+}
+
+/// The did:webvh version high-water mark a new generation carries: the
+/// greater of the mark `previous` holds and `version` (the local log's, when
+/// the document came from it) — but only `previous`'s mark when it was seen for
+/// this same `did`, so a DID change starts the mark again.
+///
+/// A local log older than the mark never gets here: boot refuses it
+/// ([`screen_boot_log`]) and a reload ignores it (`screen_document`).
+pub(crate) fn carried_doc_version(
+    did: &str,
+    previous: Option<&IdentityGeneration>,
+    version: Option<u64>,
+) -> Option<u64> {
+    previous
+        .filter(|g| g.did == did)
+        .and_then(|g| g.doc_version)
+        .max(version)
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,10 +1932,160 @@ pub async fn reload_service_identity(
     // — the whole point is to notice it changed. The 300s TTL is far too slow.
     identity.did_resolver.remove(&identity.did).await;
 
-    let Some(doc) = resolve_identity_doc(&identity.did, &identity.did_resolver).await else {
+    // The local log first, as boot reads it: an edge or cache serving an
+    // older version must not decide what this service signs with.
+    let Some((document, version)) =
+        own_document_versioned(store, &identity.did, &identity.did_resolver).await
+    else {
         return Ok(ReloadOutcome::Unresolvable);
     };
 
+    // This service hosts its own log but could not read a version from it:
+    // what the network serves (an edge, a cache, an older copy) decides
+    // nothing here, neither suspending signing nor resuming it. A service that
+    // does not host its own DID has only the network to go on; there an
+    // unversioned document may suspend (the fail-safe direction) but never
+    // resumes (`resume_signing` needs a version).
+    if version.is_none() && hosts_own_log(store, &identity.did).await {
+        warn!(
+            did = %identity.did,
+            "the local DID log could not be read; a resolved document is not used in its place"
+        );
+        return Ok(ReloadOutcome::Unresolvable);
+    }
+
+    let doc = match screen_document(identity, &document, version).await {
+        Ok(doc) => doc,
+        Err(outcome) => return Ok(outcome),
+    };
+
+    let outcome = reload_against(
+        identity,
+        store,
+        secret_store,
+        mediator_did,
+        protocols,
+        grace_secs,
+        &doc,
+    )
+    .await;
+    match outcome {
+        Ok(outcome) => Ok(settle_signing(identity, &doc, outcome).await),
+        // The document was read: an error changing the identity still
+        // suspends a key it no longer lists — and never resumes one.
+        Err(e) => {
+            if let Err(reason) = live_signer_listed(identity, &identity.current(), &doc) {
+                identity.suspend_signing(reason, doc.version).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// What a reload makes of the document it read, before anything changes.
+///
+/// A document older than one already seen (did:webvh cannot show a truncated
+/// log to a resolver) is ignored: it neither suspends nor resumes. A document
+/// read but naming no key this service may sign with (key roles with no
+/// operational key) suspends signing — it is not "unresolvable".
+async fn screen_document(
+    identity: &ServiceIdentity,
+    document: &serde_json::Value,
+    version: Option<u64>,
+) -> Result<ResolvedIdentityDoc, ReloadOutcome> {
+    let high = identity.current().doc_version;
+    if let (Some(v), Some(h)) = (version, high)
+        && v < h
+    {
+        let reason = format!(
+            "the DID document read is version {v}, older than version {h} already seen; ignored"
+        );
+        warn!(did = %identity.did, "{reason}");
+        return Err(ReloadOutcome::Refused { reason });
+    }
+    let Some(mut doc) = kids_from_document(&identity.did, document) else {
+        let reason = "the DID document was read but names no key this service may sign with \
+                      (key roles with no operational key)"
+            .to_string();
+        identity.suspend_signing(reason.clone(), version).await;
+        return Err(ReloadOutcome::Refused { reason });
+    };
+    doc.version = version;
+    Ok(doc)
+}
+
+/// After every reload, whatever it changed or refused: does the document list
+/// the key this service now signs with? If not, that key is retired and signs
+/// nothing until it does (signing is suspended) — a raise to level 2 refused
+/// for want of the operational key leaves the level-1 key unlisted, and it
+/// must not go on signing (VTI-KEY-081). Signing resumes only on a document at
+/// least as new as the one that suspended it. An `Unchanged` reload that
+/// leaves signing suspended is reported `Refused`.
+async fn settle_signing(
+    identity: &ServiceIdentity,
+    doc: &ResolvedIdentityDoc,
+    outcome: ReloadOutcome,
+) -> ReloadOutcome {
+    let suspended_because = match live_signer_listed(identity, &identity.current(), doc) {
+        Ok(()) => {
+            if identity.resume_signing(doc.version).await {
+                return outcome;
+            }
+            "signing stays suspended: the document listing the key is not known to be at \
+             least as new as the one that suspended it"
+                .to_string()
+        }
+        Err(reason) => {
+            identity.suspend_signing(reason.clone(), doc.version).await;
+            reason
+        }
+    };
+    match outcome {
+        ReloadOutcome::Unchanged => ReloadOutcome::Refused {
+            reason: suspended_because,
+        },
+        other => other,
+    }
+}
+
+/// Whether `doc` lists `current`'s signing kid as its signing key, with the
+/// key this service holds under it.
+fn live_signer_listed(
+    identity: &ServiceIdentity,
+    current: &IdentityGeneration,
+    doc: &ResolvedIdentityDoc,
+) -> Result<(), String> {
+    if doc.signing_kid != current.signing_kid {
+        return Err(format!(
+            "the DID document's signing key is now {}, not {} which this service holds; \
+             write {} to the secret store (by role: `import-secrets`)",
+            doc.signing_kid, current.signing_kid, doc.signing_kid
+        ));
+    }
+    let secret = identity
+        .secret(&current.signing_kid)
+        .ok_or_else(|| format!("no signing secret loaded for {}", current.signing_kid))?;
+    let derived = secret
+        .get_public_keymultibase()
+        .map_err(|e| format!("could not derive the signing key's public key: {e}"))?;
+    public_matches(
+        &derived,
+        &current.signing_kid,
+        doc.signing_public_multibase.as_deref(),
+    )
+}
+
+/// [`reload_service_identity`] against an already-resolved `doc`, under the
+/// rotation lock.
+async fn reload_against(
+    identity: &ServiceIdentity,
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    mediator_did: Option<&str>,
+    protocols: ProtocolSet,
+    grace_secs: u64,
+    doc: &ResolvedIdentityDoc,
+) -> Result<ReloadOutcome, AppError> {
     let current = identity.current();
     let now = now_epoch();
     let identity_ks = store.keyspace(KS_IDENTITY)?;
@@ -1160,12 +2114,39 @@ pub async fn reload_service_identity(
         signing_kid: doc.signing_kid.clone(),
         ka_kid: doc.ka_kid.clone(),
         ka_public_multibase: doc.ka_public_multibase.clone(),
+        signing_public_multibase: doc.signing_public_multibase.clone(),
+        key_roles: doc.separates_keys_by_role,
+        doc_version: carried_doc_version(&identity.did, Some(&current), doc.version),
+        older_log_accepted: Some(&current)
+            .filter(|g| g.did == identity.did)
+            .and_then(|g| g.older_log_accepted.clone()),
         mediator_did: mediator_did.map(str::to_string),
         protocols,
         created_at: now,
         retired_at: None,
         expires_at: None,
     };
+
+    // Whatever the document now names as the signing key, the secret store
+    // must hold its private half before it is adopted (VTI-KEY-081): a move to
+    // key assurance level 2 changes the signing kid to the `operational` key.
+    if persisted.is_none()
+        || current.signing_kid != candidate.signing_kid
+        || current.differs_from(&candidate)
+    {
+        let Some(stored) = secret_store.get().await? else {
+            return Ok(ReloadOutcome::Refused {
+                reason: "secret store holds no server secrets".into(),
+            });
+        };
+        if let Err(reason) = signing_secret_matches(
+            &stored.signing_key,
+            &candidate.signing_kid,
+            doc.signing_public_multibase.as_deref(),
+        ) {
+            return Ok(ReloadOutcome::Refused { reason });
+        }
+    }
 
     if persisted.is_none() {
         // First real resolve. Replace the placeholder in place — no retirement,
@@ -1183,6 +2164,14 @@ pub async fn reload_service_identity(
     }
 
     if !current.differs_from(&candidate) {
+        // Record a newer version seen, quietly: it changes nothing else.
+        if candidate.doc_version > current.doc_version {
+            let seen = IdentityGeneration {
+                doc_version: candidate.doc_version,
+                ..current.clone()
+            };
+            update_current_generation_in_place(identity, store, &identity_ks, &seen).await?;
+        }
         debug!("identity unchanged");
         return Ok(ReloadOutcome::Unchanged);
     }
@@ -1310,6 +2299,15 @@ pub async fn reload_service_identity(
     for secret in &new_secrets {
         identity.secrets_resolver.insert(secret.clone()).await;
     }
+    // The outgoing signing key stops signing now: a retired generation is kept
+    // to decrypt, never to sign. Its private half is in `secrets.retired` for
+    // the record; it leaves the resolver and the live set here.
+    if retiring.signing_kid != candidate.signing_kid {
+        identity
+            .secrets_resolver
+            .remove_secret(&retiring.signing_kid)
+            .await;
+    }
 
     {
         let mut live = identity.live.write().expect("identity lock");
@@ -1324,7 +2322,17 @@ pub async fn reload_service_identity(
             // Everything the old live set held stays: the retiring generation's
             // keys are exactly the ones peers with a stale document are still
             // encrypting to.
-            all.extend(live.secrets.iter().cloned());
+            all.extend(
+                live.secrets
+                    .iter()
+                    // Only the retired generations' key-agreement keys: a
+                    // retired signing key never signs.
+                    .filter(|s| {
+                        s.id != candidate.signing_kid
+                            && generations.iter().skip(1).any(|g| g.ka_kid == s.id)
+                    })
+                    .cloned(),
+            );
         }
         live.generations = generations;
         live.secrets = all;

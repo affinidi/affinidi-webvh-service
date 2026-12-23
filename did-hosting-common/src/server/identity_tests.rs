@@ -104,6 +104,9 @@ async fn identity_with(
             secrets,
         }),
         rotation: tokio::sync::Mutex::new(()),
+        signing_suspended: std::sync::Mutex::new(None),
+        signing_state: std::sync::atomic::AtomicU64::new(0),
+        listener_built: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -126,6 +129,10 @@ fn generation(id: u64, ka_kid: &str) -> IdentityGeneration {
         signing_kid: "did:webvh:example:alpha#key-0".into(),
         ka_kid: ka_kid.into(),
         ka_public_multibase: None,
+        signing_public_multibase: None,
+        key_roles: false,
+        doc_version: None,
+        older_log_accepted: None,
         mediator_did: Some("did:web:mediator.example".into()),
         protocols: ProtocolSet {
             didcomm: true,
@@ -419,7 +426,15 @@ async fn a_retired_generation_reads_its_key_material_from_the_retired_set() {
     assert!(current.iter().any(|s| s.id == new_gen.ka_kid));
 
     let retired = secrets_for(&old_gen, &secrets);
-    assert_eq!(retired.len(), 2, "retired generation's keys must come back");
+    assert_eq!(
+        retired.len(),
+        1,
+        "only the retired key-agreement key comes back: a retired key never signs"
+    );
+    assert!(
+        !retired.iter().any(|s| s.id == old_gen.signing_kid),
+        "a retired generation's signing key is never loaded"
+    );
     let ka = retired
         .iter()
         .find(|s| s.id == old_gen.ka_kid)
@@ -875,6 +890,153 @@ fn kids_from_document_extracts_the_did_document_shape() {
     assert_eq!(got.ka_public_multibase.as_deref(), Some("z6LSAgree"));
 }
 
+/// At key assurance level 2 the service signs with its `operational` key
+/// (VTI-KEY-081) and receives on its `messaging` key, whichever entries its
+/// relationships list first — never its `attestation` key, which the document
+/// also lists under `authentication` here.
+#[test]
+fn kids_from_document_picks_the_operational_and_messaging_keys_at_level_2() {
+    let did = "did:webvh:QmScid:host.example:node";
+    let doc = serde_json::json!({
+        "id": did,
+        "verificationMethod": [
+            { "id": "#attest", "type": "Multikey", "publicKeyMultibase": "z6MkAttest" },
+            { "id": "#op", "type": "Multikey", "publicKeyMultibase": "z6MkOp" },
+            { "id": "#auth", "type": "Multikey", "publicKeyMultibase": "z6MkAuth" },
+            { "id": "#msg", "type": "Multikey", "publicKeyMultibase": "z6LSMsg" },
+        ],
+        "authentication": ["#attest", "#op", "#auth"],
+        "assertionMethod": ["#attest"],
+        "keyAgreement": ["#msg"],
+        "keyRoles": {
+            "operational": ["#op"],
+            "attestation": ["#attest"],
+            "messaging": ["#msg"],
+            "authenticator": ["#auth"],
+        },
+        "keyAssurance": { "level": 2 },
+    });
+    let got = kids_from_document(did, &doc).expect("has relationships");
+    assert_eq!(got.signing_kid, format!("{did}#op"));
+    assert_eq!(got.ka_kid, format!("{did}#msg"));
+    assert_eq!(got.ka_public_multibase.as_deref(), Some("z6LSMsg"));
+    assert_eq!(got.signing_public_multibase.as_deref(), Some("z6MkOp"));
+}
+
+/// A key-role DID document, its operational / attestation / messaging keys,
+/// and the bundle a VTA hands over for it, with the attestation key first.
+fn role_separated_identity() -> (
+    &'static str,
+    serde_json::Value,
+    vta_sdk::did_secrets::DidSecretsBundle,
+    [Secret; 3],
+) {
+    use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+    use vta_sdk::keys::KeyType;
+    let did = "did:webvh:QmScid:host.example:node";
+    let attest = Secret::generate_ed25519(None, Some(&[1; 32]));
+    let op = Secret::generate_ed25519(None, Some(&[2; 32]));
+    let msg = Secret::generate_x25519(None, Some(&[3; 32])).expect("x25519");
+    let pk = |s: &Secret| s.get_public_keymultibase().unwrap();
+    let doc = serde_json::json!({
+        "id": did,
+        "verificationMethod": [
+            { "id": format!("{did}#attest"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&attest) },
+            { "id": format!("{did}#op"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&op) },
+            { "id": format!("{did}#msg"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&msg) },
+        ],
+        "authentication": [format!("{did}#op")],
+        "assertionMethod": [format!("{did}#attest")],
+        "keyAgreement": [format!("{did}#msg")],
+        "keyRoles": {
+            "operational": [format!("{did}#op")],
+            "attestation": [format!("{did}#attest")],
+            "messaging": [format!("{did}#msg")],
+        },
+        "keyAssurance": { "level": 2 },
+    });
+    let entry = |kid: &str, key_type, s: &Secret| SecretEntry {
+        key_id: format!("{did}#{kid}"),
+        key_type,
+        private_key_multibase: s.get_private_keymultibase().unwrap(),
+    };
+    let bundle = DidSecretsBundle {
+        did: did.to_string(),
+        secrets: vec![
+            entry("attest", KeyType::Ed25519, &attest),
+            entry("msg", KeyType::X25519, &msg),
+            entry("op", KeyType::Ed25519, &op),
+        ],
+    };
+    (did, doc, bundle, [attest, op, msg])
+}
+
+/// SHOULD 4: a level-2 identity's bundle is imported by role and `key_id` —
+/// the operational key, not the attestation key the bundle happens to list
+/// first.
+#[test]
+fn a_level_2_bundle_imports_the_operational_key_as_the_signing_key() {
+    let (_did, doc, bundle, [attest, op, msg]) = role_separated_identity();
+    let (signing, ka) = identity_keys_from_bundle(&bundle, Some(&doc)).expect("imports");
+    assert_eq!(signing, op.get_private_keymultibase().unwrap());
+    assert_ne!(signing, attest.get_private_keymultibase().unwrap());
+    assert_eq!(ka, msg.get_private_keymultibase().unwrap());
+}
+
+/// A bundle without the key the document lists for signing is refused, never
+/// another key taken in its place.
+#[test]
+fn a_bundle_missing_the_operational_key_is_refused() {
+    let (_did, doc, mut bundle, _) = role_separated_identity();
+    bundle.secrets.retain(|e| !e.key_id.ends_with("#op"));
+    let err = identity_keys_from_bundle(&bundle, Some(&doc)).expect_err("refused");
+    assert!(err.contains("#op"), "{err}");
+}
+
+/// SHOULD 4: the stored signing key is held to the document's key for the
+/// signing kid — the attestation key under the operational kid is refused.
+#[test]
+fn the_signing_key_must_be_the_key_the_document_lists_for_signing() {
+    let (did, doc, _bundle, [attest, op, _msg]) = role_separated_identity();
+    let resolved = kids_from_document(did, &doc).expect("kids");
+    let advertised = resolved.signing_public_multibase.as_deref();
+    assert!(
+        signing_secret_matches(
+            &op.get_private_keymultibase().unwrap(),
+            &resolved.signing_kid,
+            advertised
+        )
+        .is_ok()
+    );
+    let err = signing_secret_matches(
+        &attest.get_private_keymultibase().unwrap(),
+        &resolved.signing_kid,
+        advertised,
+    )
+    .expect_err("the attestation key never signs as the operational key");
+    assert!(err.contains("operational"), "{err}");
+}
+
+/// Key roles naming no operational key leave nothing to sign operational
+/// material with: no kids, so the stored generation is kept, rather than the
+/// attestation key being used.
+#[test]
+fn kids_from_document_refuses_key_roles_without_an_operational_key() {
+    let did = "did:webvh:QmScid:host.example:node";
+    let doc = serde_json::json!({
+        "id": did,
+        "verificationMethod": [
+            { "id": "#attest", "type": "Multikey", "publicKeyMultibase": "z6MkAttest" },
+        ],
+        "authentication": ["#attest"],
+        "keyRoles": { "attestation": ["#attest"] },
+    });
+    assert!(kids_from_document(did, &doc).is_none());
+}
+
 #[test]
 fn kids_from_document_none_without_relationships() {
     // No auth/keyAgreement → None, so the caller falls back to the network.
@@ -1016,4 +1178,656 @@ async fn the_sweep_never_strips_a_key_a_survivor_still_uses() {
             .is_some(),
         "the key the current generation is using must survive the sweep"
     );
+}
+
+/// L7: an Ed25519 OKP `publicKeyJwk` reads as the same key as its multikey;
+/// any other form is no key at all, and the signing check refuses it.
+#[test]
+fn a_signing_key_is_read_from_multibase_or_an_ed25519_jwk_and_nothing_else() {
+    use base64::Engine;
+    let secret = Secret::generate_ed25519(None, Some(&[21; 32]));
+    let multikey = secret.get_public_keymultibase().unwrap();
+    let raw = &multibase::decode(&multikey).unwrap().1[2..];
+    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    let jwk_method = serde_json::json!({
+        "id": "did:x#k", "type": "JsonWebKey2020",
+        "publicKeyJwk": { "kty": "OKP", "crv": "Ed25519", "x": x },
+    });
+    assert_eq!(
+        ed25519_multikey_of(&jwk_method).as_deref(),
+        Some(multikey.as_str())
+    );
+    for other in [
+        serde_json::json!({ "publicKeyJwk": { "kty": "OKP", "crv": "X25519", "x": x } }),
+        serde_json::json!({ "publicKeyJwk": { "kty": "EC", "crv": "P-256", "x": x, "y": x } }),
+        serde_json::json!({ "publicKeyBase58": "abc" }),
+        serde_json::json!({}),
+    ] {
+        assert_eq!(ed25519_multikey_of(&other), None, "{other}");
+    }
+    let key = secret.get_private_keymultibase().unwrap();
+    assert!(signing_secret_matches(&key, "did:x#k", Some(&multikey)).is_ok());
+    let err = signing_secret_matches(&key, "did:x#k", None).expect_err("unreadable refuses");
+    assert!(err.contains("cannot be checked"), "{err}");
+}
+
+/// L1: with no readable document, a generation that separates its keys by
+/// role and recorded no key refuses; one with a recorded key is held to it;
+/// only an unrecorded level-1 generation starts unchecked.
+#[test]
+fn an_unreadable_document_refuses_a_key_role_generation() {
+    let signing = Secret::generate_ed25519(None, Some(&[22; 32]));
+    let key = signing.get_private_keymultibase().unwrap();
+    let mut g = generation(0, &format!("{DID}#key-1"));
+    g.key_roles = true;
+    let err = check_boot_signing_key(&key, &g, false).expect_err("refused");
+    assert!(err.contains("separates its keys by role"), "{err}");
+
+    let other = Secret::generate_ed25519(None, Some(&[23; 32]));
+    g.signing_public_multibase = Some(other.get_public_keymultibase().unwrap());
+    assert!(
+        check_boot_signing_key(&key, &g, false).is_err(),
+        "held to the record"
+    );
+    g.signing_public_multibase = Some(signing.get_public_keymultibase().unwrap());
+    assert!(check_boot_signing_key(&key, &g, false).is_ok());
+
+    // Read from the document now but giving no readable key: refused.
+    g.signing_public_multibase = None;
+    g.key_roles = false;
+    assert!(check_boot_signing_key(&key, &g, true).is_err());
+    // An unrecorded level-1 generation with nothing to check against.
+    assert!(check_boot_signing_key(&key, &g, false).is_ok());
+}
+
+/// L1 / L2 / S1: an `Unchanged` reload re-checks the key this service signs
+/// with. A document that no longer lists it (another key under the kid, or
+/// another signing kid — a raise to level 2 the secret store cannot follow)
+/// suspends signing, and `identity_signing_secret` refuses; an older document
+/// that lists the key again never resumes it, a newer one does.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_one() {
+    let (current, signing, ka) = keyed_generation(0, "cur");
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    let mut current = current;
+    current.signing_public_multibase = Some(signing.get_public_keymultibase().unwrap());
+    save_current_generation(&store, &ks, &current)
+        .await
+        .unwrap();
+    let identity = identity_with(vec![current.clone()], vec![signing.clone(), ka.clone()]).await;
+    let secret_store = MockSecretStore::new(server_secrets(&signing, &ka, Vec::new()));
+    let protocols = current.protocols;
+    let mediator = current.mediator_did.clone();
+
+    let doc_with = |signing_kid: &str, public: Option<String>, version: u64| ResolvedIdentityDoc {
+        signing_kid: signing_kid.to_string(),
+        ka_kid: current.ka_kid.clone(),
+        ka_public_multibase: None,
+        signing_public_multibase: public,
+        separates_keys_by_role: false,
+        version: Some(version),
+    };
+    let reload = async |doc: &ResolvedIdentityDoc| {
+        let outcome = reload_against(
+            &identity,
+            &store,
+            &secret_store,
+            mediator.as_deref(),
+            protocols,
+            3600,
+            doc,
+        )
+        .await
+        .unwrap();
+        settle_signing(&identity, doc, outcome).await
+    };
+    let own = current.signing_public_multibase.clone();
+
+    // Listed: unchanged, signing; the version seen is recorded.
+    assert_eq!(
+        reload(&doc_with(&current.signing_kid, own.clone(), 1)).await,
+        ReloadOutcome::Unchanged
+    );
+    assert!(identity.signing_suspension().is_none());
+    assert_eq!(identity.current().doc_version, Some(1));
+
+    // Version 2 puts another key under the kid: suspended.
+    let stranger = Secret::generate_ed25519(None, Some(&[24; 32]));
+    let swapped = doc_with(
+        &current.signing_kid,
+        Some(stranger.get_public_keymultibase().unwrap()),
+        2,
+    );
+    assert_ne!(reload(&swapped).await, ReloadOutcome::Unchanged);
+    assert!(identity.signing_suspension().is_some());
+    let err = crate::server::trust_tasks::identity_signing_secret(&identity, DID)
+        .expect_err("a retired key signs nothing");
+    assert!(err.to_string().contains("suspended"), "{err}");
+    // Nor does any messaging profile carry it (L-a).
+    assert!(
+        !identity
+            .secrets()
+            .iter()
+            .any(|s| s.id == current.signing_kid),
+        "the suspended key leaves the messaging secrets"
+    );
+
+    // S1: a lagging edge serves version 1 again, listing the key: stays
+    // suspended.
+    assert!(matches!(
+        reload(&doc_with(&current.signing_kid, own.clone(), 1)).await,
+        ReloadOutcome::Refused { .. }
+    ));
+    assert!(identity.signing_suspension().is_some());
+
+    // A raise the secret store cannot follow: refused, still suspended.
+    let raised = doc_with(
+        &format!("{DID}#op"),
+        Some(stranger.get_public_keymultibase().unwrap()),
+        3,
+    );
+    assert!(matches!(
+        reload(&raised).await,
+        ReloadOutcome::Refused { .. }
+    ));
+    assert!(identity.signing_suspension().is_some());
+
+    // Version 4 lists the key again: signing resumes.
+    assert_eq!(
+        reload(&doc_with(&current.signing_kid, own, 4)).await,
+        ReloadOutcome::Unchanged
+    );
+    assert!(identity.signing_suspension().is_none());
+    assert!(crate::server::trust_tasks::identity_signing_secret(&identity, DID).is_ok());
+    assert!(
+        identity
+            .secrets()
+            .iter()
+            .any(|s| s.id == current.signing_kid)
+    );
+}
+
+/// S1: a document older than the newest seen is ignored outright; one of
+/// unknown version (resolved over the network) never resumes signing.
+#[tokio::test]
+async fn a_stale_or_unversioned_document_never_resumes_signing() {
+    let (mut current, signing, ka) = keyed_generation(0, "cur");
+    current.doc_version = Some(5);
+    let identity = identity_with(vec![current.clone()], vec![signing, ka]).await;
+    let level_1 = serde_json::json!({
+        "id": DID,
+        "authentication": [current.signing_kid],
+        "keyAgreement": [current.ka_kid],
+    });
+    let refused = screen_document(&identity, &level_1, Some(4))
+        .await
+        .expect_err("stale");
+    assert!(matches!(refused, ReloadOutcome::Refused { .. }));
+    assert!(screen_document(&identity, &level_1, Some(5)).await.is_ok());
+
+    identity.suspend_signing("test".into(), Some(5)).await;
+    assert!(!identity.resume_signing(None).await, "unknown version");
+    assert!(!identity.resume_signing(Some(4)).await, "older");
+    assert!(identity.resume_signing(Some(5)).await, "as new");
+}
+
+/// L-a: a listener's profile copied the secrets when it was built, so every
+/// change of suspension state — either way, whatever the reload's outcome —
+/// calls for a rebuild. An outcome the caller already rebuilds for does not
+/// claim it twice; of two concurrent reloads only one gets the claim; a
+/// rebuild that fails gives it back, so the next reload retries.
+#[tokio::test]
+async fn every_suspend_or_resume_claims_one_listener_rebuild() {
+    let (current, signing, ka) = keyed_generation(0, "cur");
+    let identity = identity_with(vec![current], vec![signing, ka]).await;
+    let refused = ReloadOutcome::Refused { reason: "x".into() };
+
+    assert!(
+        identity
+            .claim_listener_rebuild(Some(&ReloadOutcome::Unchanged))
+            .is_none()
+    );
+
+    identity.suspend_signing("test".into(), Some(2)).await;
+    assert!(
+        identity
+            .claim_listener_rebuild(Some(&ReloadOutcome::Established { generation: 0 }))
+            .is_none(),
+        "the caller rebuilds for this outcome anyway"
+    );
+    let claim = identity
+        .claim_listener_rebuild(None)
+        .expect("on suspend, even on an error");
+    assert!(
+        identity.claim_listener_rebuild(Some(&refused)).is_none(),
+        "a concurrent reload does not rebuild again"
+    );
+    // The rebuild failed: the next reload retries.
+    identity.release_listener_claim(claim);
+    let claim = identity
+        .claim_listener_rebuild(Some(&refused))
+        .expect("retried");
+    drop(claim);
+    identity.suspend_signing("again".into(), Some(3)).await;
+    assert!(
+        identity.claim_listener_rebuild(Some(&refused)).is_none(),
+        "still suspended is no change"
+    );
+
+    assert!(identity.resume_signing(Some(3)).await);
+    let _ = identity
+        .claim_listener_rebuild(Some(&ReloadOutcome::Unchanged))
+        .expect("on resume");
+    identity.suspend_signing("once more".into(), Some(4)).await;
+    let mark = identity.signing_state_mark();
+    assert!(
+        identity
+            .claim_listener_rebuild(Some(&ReloadOutcome::Rotated {
+                new_generation: 1,
+                retired_generation: 0,
+                expires_at: 0,
+            }))
+            .is_none()
+    );
+    // That outcome's own rebuild notes the mark: nothing is left to claim.
+    identity.note_listener_built(mark);
+    assert!(
+        identity
+            .claim_listener_rebuild(Some(&ReloadOutcome::Unchanged))
+            .is_none()
+    );
+}
+
+/// L-b: a document read positively but naming no key this service may sign
+/// with (key roles, no operational key) suspends signing — not
+/// "unresolvable". And a guessed `#key-0` that is only a verification method,
+/// not an `authentication` key, gives nothing to check against.
+#[tokio::test]
+async fn a_key_role_document_without_an_operational_key_suspends() {
+    let (current, signing, ka) = keyed_generation(0, "cur");
+    let identity = identity_with(vec![current.clone()], vec![signing.clone(), ka]).await;
+    let no_operational = serde_json::json!({
+        "id": DID,
+        "verificationMethod": [{ "id": format!("{DID}#attest"), "type": "Multikey",
+                                 "publicKeyMultibase": "z6MkAttest" }],
+        "authentication": [format!("{DID}#attest")],
+        "assertionMethod": [format!("{DID}#attest")],
+        "keyRoles": { "attestation": [format!("{DID}#attest")] },
+        "keyAssurance": { "level": 2 },
+    });
+    let refused = screen_document(&identity, &no_operational, Some(3))
+        .await
+        .expect_err("suspends");
+    assert!(matches!(refused, ReloadOutcome::Refused { .. }));
+    assert!(identity.signing_suspension().is_some());
+
+    let guessed = serde_json::json!({
+        "id": DID,
+        "verificationMethod": [{ "id": format!("{DID}#key-0"), "type": "Multikey",
+                                 "publicKeyMultibase": signing.get_public_keymultibase().unwrap() }],
+        "keyAgreement": [current.ka_kid],
+    });
+    let doc = kids_from_document(DID, &guessed).expect("key agreement only");
+    assert_eq!(doc.signing_kid, format!("{DID}#key-0"));
+    assert_eq!(
+        doc.signing_public_multibase, None,
+        "not an authentication key"
+    );
+}
+
+/// L-d: a reload fills in a signing key the stored generation did not
+/// record.
+#[test]
+fn a_newly_known_signing_key_reads_as_a_difference() {
+    let a = generation(0, &format!("{DID}#key-1"));
+    let mut b = a.clone();
+    b.signing_public_multibase = Some("z6MkKnown".into());
+    assert!(a.differs_from(&b));
+    assert!(!b.differs_from(&a), "forgetting is not a change");
+}
+
+/// The version mark carries over only for the same DID: a DID change starts
+/// it again.
+#[test]
+fn the_version_mark_is_kept_per_did() {
+    let mut previous = generation(0, &format!("{DID}#key-1"));
+    previous.doc_version = Some(7);
+
+    assert_eq!(carried_doc_version(DID, Some(&previous), Some(9)), Some(9));
+    assert_eq!(carried_doc_version(DID, Some(&previous), None), Some(7));
+    assert_eq!(carried_doc_version(DID, None, Some(3)), Some(3));
+
+    let other = "did:webvh:example:beta";
+    assert_eq!(
+        carried_doc_version(other, Some(&previous), Some(2)),
+        Some(2),
+        "another DID's mark is not inherited"
+    );
+    assert_eq!(carried_doc_version(other, Some(&previous), None), None);
+}
+
+/// A service's own did:webvh log at versions 1 and 2, and its DID.
+async fn own_log_versions() -> (String, String, String) {
+    let (did, v1, v2, _) = own_log_versions_signed().await;
+    (did, v1, v2)
+}
+
+/// [`own_log_versions`], with the key the document lists for signing.
+async fn own_log_versions_signed() -> (String, String, String, Secret) {
+    use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
+    let secret = Secret::generate_ed25519(None, None);
+    let pk = secret.get_public_keymultibase().unwrap();
+    let ka = Secret::generate_x25519(None, None)
+        .unwrap()
+        .get_public_keymultibase()
+        .unwrap();
+    let options = DidDocumentOptions {
+        key_agreement_multibase: Some(&ka),
+        ..DidDocumentOptions::default()
+    };
+    let doc = build_did_document("example.com", "svc", &pk, &options);
+    let (_scid, v1) = create_log_entry(&doc, &secret).await.unwrap();
+    let head = crate::server::own_did_entry::own_log_head(&v1, &secret).unwrap();
+    let did = head.document["id"].as_str().unwrap().to_string();
+    let mut next = head.document.clone();
+    next["alsoKnownAs"] = serde_json::json!(["https://example.com/svc"]);
+    let (v2, _) = crate::server::own_did_entry::append_own_document_entry(&v1, &secret, &next)
+        .await
+        .unwrap();
+    (did, v1, v2, secret)
+}
+
+/// S1: at boot, a hosted log that cannot be read or does not validate never
+/// falls back to the network, and a log older than the version recorded for
+/// the same DID — which may list a key since retired — is not adopted. Both
+/// refuse to start; the refusal names the override.
+#[tokio::test]
+async fn boot_refuses_an_unreadable_or_older_hosted_log() {
+    let (did, v1, v2) = own_log_versions().await;
+    let mut stored = generation(0, &format!("{did}#key-1"));
+    stored.did = did.clone();
+    stored.doc_version = Some(2);
+
+    assert!(matches!(
+        screen_boot_log(&did, &OwnLog::NotHosted, Some(&stored)),
+        Ok(None)
+    ));
+    let err = screen_boot_log(&did, &OwnLog::Unreadable("x".into()), Some(&stored))
+        .expect_err("unreadable");
+    assert!(err.contains("cannot read"), "{err}");
+    screen_boot_log(&did, &OwnLog::Hosted("not a log".into()), Some(&stored))
+        .expect_err("does not validate");
+
+    let err = screen_boot_log(&did, &OwnLog::Hosted(v1.clone()), Some(&stored))
+        .expect_err("older than the mark");
+    assert!(err.contains("identity-accept-older-log"), "{err}");
+
+    let doc = screen_boot_log(&did, &OwnLog::Hosted(v2), Some(&stored))
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.version, Some(2));
+
+    let mut other = stored.clone();
+    other.did = "did:webvh:example:beta".into();
+    let doc = screen_boot_log(&did, &OwnLog::Hosted(v1), Some(&other))
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.version, Some(1), "another DID's mark does not apply");
+}
+
+/// S1: `identity-accept-older-log` resets the mark to an older local log,
+/// deliberately, and only when the log is older.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_older_log_is_accepted_only_deliberately() {
+    let (did, v1, _v2) = own_log_versions().await;
+    let store = fjall_store().await;
+    let ks = store.keyspace(super::super::store::KS_DIDS).unwrap();
+    ks.insert_raw(
+        crate::did_ops::content_log_key(&mnemonic_from_did(&did).unwrap()),
+        v1.clone().into_bytes(),
+    )
+    .await
+    .unwrap();
+    let identity_ks = store.keyspace(KS_IDENTITY).unwrap();
+    let mut stored = generation(0, &format!("{did}#key-1"));
+    stored.did = did.clone();
+    stored.doc_version = Some(2);
+    save_current_generation(&store, &identity_ks, &stored)
+        .await
+        .unwrap();
+
+    let own_log = read_own_log(&store, &did).await;
+    screen_boot_log(&did, &own_log, Some(&stored)).expect_err("refused before");
+
+    assert_eq!(accept_older_local_log(&store, &did).await, Ok((2, 1)));
+    let current = load_generations(&identity_ks, now_epoch()).await.unwrap();
+    assert_eq!(current[0].doc_version, Some(1));
+    assert!(
+        screen_boot_log(&did, &own_log, current.first()).is_ok(),
+        "accepted"
+    );
+    accept_older_local_log(&store, &did)
+        .await
+        .expect_err("not older now: nothing to accept");
+}
+
+/// L3: whether this store hosts the service's own log — readable or not —
+/// is what keeps a network-resolved document from suspending or resuming.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_hosted_log_however_unreadable_keeps_the_network_out_of_signing() {
+    let store = fjall_store().await;
+    assert!(!hosts_own_log(&store, DID).await);
+    assert!(!hosts_own_log(&store, "did:key:z6Mk").await, "not hostable");
+
+    let mnemonic = mnemonic_from_did(DID).unwrap();
+    let ks = store.keyspace(super::super::store::KS_DIDS).unwrap();
+    ks.insert_raw(
+        crate::did_ops::content_log_key(&mnemonic),
+        b"not a log".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(hosts_own_log(&store, DID).await);
+}
+
+/// S1 (round 7): generations that cannot be read are never acted on or
+/// persisted over — boot is refused, and the undecodable record stays as it
+/// was, so the version mark it holds is not lost.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn boot_refuses_generations_it_cannot_read_and_leaves_them_untouched() {
+    let (did, v1, _v2, signing) = own_log_versions_signed().await;
+    let store = fjall_store().await;
+    store
+        .keyspace(super::super::store::KS_DIDS)
+        .unwrap()
+        .insert_raw(
+            crate::did_ops::content_log_key(&mnemonic_from_did(&did).unwrap()),
+            v1.into_bytes(),
+        )
+        .await
+        .unwrap();
+    let identity_ks = store.keyspace(KS_IDENTITY).unwrap();
+    identity_ks
+        .insert_raw(gen_key(0), b"{not a generation".to_vec())
+        .await
+        .unwrap();
+    identity_ks
+        .insert(KEY_CURRENT.as_bytes().to_vec(), &0u64)
+        .await
+        .unwrap();
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let secrets = server_secrets(&signing, &ka, Vec::new());
+    let protocols = ProtocolSet {
+        didcomm: false,
+        tsp: false,
+    };
+
+    assert!(
+        load_identity(Some(&did), None, protocols, &secrets, &store)
+            .await
+            .is_none(),
+        "refused"
+    );
+    assert_eq!(
+        identity_ks.get_raw(gen_key(0)).await.unwrap().as_deref(),
+        Some(&b"{not a generation"[..]),
+        "left untouched"
+    );
+    assert!(
+        load_generations_strict(&identity_ks, now_epoch())
+            .await
+            .is_err()
+    );
+}
+
+/// L1 (round 7): an older-log acceptance is recorded on the generation, and
+/// the next boot reports it once — durable even if the command's own alert
+/// went nowhere.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_accepted_older_log_is_reported_by_the_next_boot() {
+    let (did, v1, _v2, signing) = own_log_versions_signed().await;
+    let store = fjall_store().await;
+    store
+        .keyspace(super::super::store::KS_DIDS)
+        .unwrap()
+        .insert_raw(
+            crate::did_ops::content_log_key(&mnemonic_from_did(&did).unwrap()),
+            v1.into_bytes(),
+        )
+        .await
+        .unwrap();
+    let identity_ks = store.keyspace(KS_IDENTITY).unwrap();
+    let mut stored = generation(0, &format!("{did}#key-1"));
+    stored.did = did.clone();
+    stored.signing_kid = format!("{did}#key-0");
+    stored.doc_version = Some(2);
+    save_current_generation(&store, &identity_ks, &stored)
+        .await
+        .unwrap();
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let secrets = server_secrets(&signing, &ka, Vec::new());
+    let protocols = ProtocolSet {
+        didcomm: false,
+        tsp: false,
+    };
+
+    assert!(
+        load_identity(Some(&did), None, protocols, &secrets, &store)
+            .await
+            .is_none()
+    );
+    accept_older_local_log(&store, &did).await.unwrap();
+    let recorded = load_generations(&identity_ks, now_epoch()).await.unwrap()[0]
+        .older_log_accepted
+        .clone()
+        .expect("recorded");
+    assert_eq!(
+        (
+            recorded.from_version,
+            recorded.to_version,
+            recorded.reported
+        ),
+        (2, 1, false)
+    );
+
+    assert!(
+        load_identity(Some(&did), None, protocols, &secrets, &store)
+            .await
+            .is_some()
+    );
+    let after = load_generations(&identity_ks, now_epoch()).await.unwrap()[0]
+        .older_log_accepted
+        .clone()
+        .expect("kept as a record");
+    assert!(after.reported, "reported once");
+}
+
+/// Round 8: `identity-rotate-keys` reads the generations strictly, before
+/// anything is written. An undecodable record refuses the rotation and
+/// leaves the record, the secret store and the DID log as they were; a
+/// readable one rotates and records the appended version as the mark.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn rotate_keys_refuses_unreadable_generations_before_writing_anything() {
+    use crate::server::identity_rotate::{RotateKeys, rotate_keys};
+    let (did, v1, _v2, signing) = own_log_versions_signed().await;
+    let store = fjall_store().await;
+    let log_key = crate::did_ops::content_log_key(&mnemonic_from_did(&did).unwrap());
+    let dids_ks = store.keyspace(super::super::store::KS_DIDS).unwrap();
+    dids_ks
+        .insert_raw(log_key.clone(), v1.clone().into_bytes())
+        .await
+        .unwrap();
+    let identity_ks = store.keyspace(KS_IDENTITY).unwrap();
+    identity_ks
+        .insert_raw(gen_key(0), b"{not a generation".to_vec())
+        .await
+        .unwrap();
+    identity_ks
+        .insert(KEY_CURRENT.as_bytes().to_vec(), &0u64)
+        .await
+        .unwrap();
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let secret_store = MockSecretStore::new(server_secrets(&signing, &ka, Vec::new()));
+    let before = secret_store.snapshot();
+
+    let err = rotate_keys(
+        &store,
+        &secret_store,
+        &did,
+        RotateKeys::KeyAgreement,
+        None,
+        None,
+        3600,
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert!(err.to_string().contains("cannot be read"), "{err}");
+    assert_eq!(
+        identity_ks.get_raw(gen_key(0)).await.unwrap().as_deref(),
+        Some(&b"{not a generation"[..]),
+        "the record is untouched"
+    );
+    let after = secret_store.snapshot();
+    assert_eq!(
+        after.key_agreement_key, before.key_agreement_key,
+        "no orphaned secret"
+    );
+    assert!(after.retired.is_empty());
+    assert_eq!(
+        dids_ks.get_raw(log_key.clone()).await.unwrap(),
+        Some(v1.clone().into_bytes()),
+        "the log is untouched"
+    );
+
+    // A readable generation: the rotation goes through, and the version it
+    // appends becomes the mark.
+    let mut stored = generation(0, &format!("{did}#key-1"));
+    stored.did = did.clone();
+    stored.signing_kid = format!("{did}#key-0");
+    stored.doc_version = Some(1);
+    save_current_generation(&store, &identity_ks, &stored)
+        .await
+        .unwrap();
+    let report = rotate_keys(
+        &store,
+        &secret_store,
+        &did,
+        RotateKeys::KeyAgreement,
+        None,
+        None,
+        3600,
+    )
+    .await
+    .expect("rotated");
+    let current = load_generations(&identity_ks, now_epoch()).await.unwrap();
+    assert_eq!(current[0].id, report.new_generation);
+    assert_eq!(current[0].doc_version, Some(2));
 }

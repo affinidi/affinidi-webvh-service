@@ -228,7 +228,6 @@ pub fn open_sealed_did_secrets(
     expected_producer_pubkey: Option<&[u8; 32]>,
 ) -> Result<SealedDidSecretsResult, Box<dyn std::error::Error>> {
     use vta_sdk::didcomm_light::ed25519_pub_to_x25519_pub;
-    use vta_sdk::keys::KeyType;
     use vta_sdk::sealed_transfer::bundle::AssertionProof;
     use vta_sdk::sealed_transfer::verify::verify_did_signed_assertion_with_pubkey;
     use vta_sdk::sealed_transfer::{
@@ -322,27 +321,14 @@ pub fn open_sealed_did_secrets(
         _ => return Err("sealed bundle was not a DidSecrets payload".into()),
     };
 
-    let mut signing = None;
-    let mut ka = None;
-    // `SecretEntry` wipes its key on drop, so a wanted key is moved out of it.
-    for mut entry in did_secrets.secrets {
-        match entry.key_type {
-            KeyType::Ed25519 if signing.is_none() => {
-                signing = Some(std::mem::take(&mut entry.private_key_multibase))
-            }
-            KeyType::X25519 if ka.is_none() => {
-                ka = Some(std::mem::take(&mut entry.private_key_multibase))
-            }
-            _ => {}
-        }
-    }
+    // By role and `key_id`, not by position (VTI-KEY-081). No document here:
+    // the bundle's lead key, which boot then holds to the document.
+    let (signing, ka) = crate::server::identity::identity_keys_from_bundle(&did_secrets, None)?;
 
     Ok(SealedDidSecretsResult {
         did: did_secrets.did,
-        signing_key_multibase: signing
-            .ok_or("sealed DidSecrets bundle has no Ed25519 signing key")?,
-        key_agreement_multibase: ka
-            .ok_or("sealed DidSecrets bundle has no X25519 key agreement key")?,
+        signing_key_multibase: signing,
+        key_agreement_multibase: ka,
         producer_did: opened.producer.producer_did,
         assertion_verified,
     })

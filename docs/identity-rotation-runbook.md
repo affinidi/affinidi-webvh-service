@@ -123,6 +123,14 @@ Pass `--ka-key <multibase>` to install a specific key instead of generating one,
 and `--grace 0` to retire the old key immediately (a compromise; peers holding a
 stale document cannot reach you until their cache expires).
 
+**Not at key assurance level 2 or 3.** A DID whose document separates its keys
+by role (`keyRoles`, or `keyAssurance.level` 2 or 3) has its log signed by an
+update key its VTA holds, and its keys rotated by role through that VTA. This
+command refuses such a DID ("the VTA holds" its update key) rather than
+rewriting `authentication[0]` / `keyAgreement[0]` itself; rotate through the
+VTA (`pnm did-mgmt dids edit`) and the running service picks the change up on
+its next identity reload.
+
 ### Why the fresh fragment matters — read this before hand-rolling anything
 
 The new key is published at `#<its own multibase>`, **not** at `#key-1` again.
@@ -174,6 +182,16 @@ re-resolved — it should be delivered *and answered*, not dropped.
 | `REFUSED to rotate the service identity: … advertises key-agreement key … but the secret store holds a different private key` | The document and the secret store disagree. `identity-rotate-keys` writes both together, so you only see this if a document was published by other means. **The service is still running fine on the old identity** — this is the guard working. |
 | `identity rotated WITHOUT a grace period` | The rotation reused the verification-method fragment. See above — the overlap is gone. |
 | `service identity unchanged` | The document's kids/mediator/protocols did not actually change. |
+| `the DID document lists … as this service's signing key, but the secret store holds a different private key` | At level 2 or 3 the signing key must be the document's `operational` key. Import the VTA bundle again (`import-secrets` picks the key by role and `key_id`) and restart. At boot this stops the service; on a reload the service keeps its current identity. |
+| `SIGNING SUSPENDED: the current DID document no longer lists this service's signing key` | A reload found the document naming a signing key (or a key under the kid) the service does not hold — typically a raise to level 2 before the operational key was imported. The service signs nothing and refuses every Trust Task `unavailable`. Import the key the document lists (`import-secrets`) and restart, or publish a document listing the held key; the next reload of a document at least as new resumes signing (a document resolved over the network, with no local log, never resumes: restart). |
+| `the DID document read is version N, older than version M already seen; ignored` | A lagging edge or cache served an older version of the service's own DID. Nothing changes on it. |
+| `the local DID log is at version N, older than version M this service has already seen` (boot refused, security alert) | The service's own hosted log is older than a version it has served — restored from an older backup, a replaced data directory, or tampering. It may list a signing key since retired, so the service will not start on it. Prefer restoring the newer log (or publishing a new version). If the older log is intended, stop the service, run `identity-accept-older-log` (logged as a security alert; it resets the recorded version to the log's), make sure the key it lists is not one you retired, and start the service. |
+| `this service hosts its own DID log but cannot read it` / `…but it does not validate…` (boot refused, security alert) | The local copy of the service's own DID log is present but unreadable, corrupt, or names no key this service may sign with. The service will not fall back to a network copy. Restore the log from a backup (then see the row above if it is older), or fix the store. |
+| `the identity store's generations cannot be read (…); refusing to start rather than overwrite them` (security alert) | A generation record in the identity keyspace cannot be decoded, the current-generation pointer names no record, or the store could not be read. The service will not start on a partial reading, and writes nothing over the records (they hold the version mark); `identity-rotate-keys` refuses the same way (`the identity generations cannot be read`) before writing anything. Restore the data directory from a backup, or fix or remove the named record by hand (removing it loses its version mark: see the note below). |
+| `an operator accepted an older local DID log (identity-accept-older-log)` (security alert, once) | The first boot after `identity-accept-older-log` reports it. The acceptance stays recorded on the identity generation (when, and the versions from and to). If no operator ran it, treat the store as tampered with. |
+
+**Upgrading:** generations recorded before the version mark existed carry none, so the first boot after upgrading cannot tell whether the local DID log is older than one served before. The mark is recorded from that boot on.
+| `the DID document gives no readable Ed25519 key for …` | The signing verification method has neither `publicKeyMultibase` nor an Ed25519 OKP `publicKeyJwk`, so the key cannot be checked and is not used. |
 | `no identity generation recorded — start the service once…` | The service has never resolved its own DID. Start it once, then rotate. |
 
 ### When a running node picks up a rotation published elsewhere

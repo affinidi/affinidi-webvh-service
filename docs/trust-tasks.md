@@ -91,9 +91,12 @@ The rows of the control plane's Trust Task table (`did-hosting-control/src/contr
 | `auth/passkey/revoke/start` | 0.2 | `Authentication` | member (own passkeys); admin (anyone's) |
 | `auth/passkey/revoke/finish` | 0.2 | `Authentication` | member (own passkeys); admin (anyone's) |
 | `auth/oob/request` | 0.2 | `BoundKey(authentication, assertionMethod)` | the browser's starter key `K_b` (HTTPS only) |
-| `auth/oob/claim` | 0.2 | `BoundKey(authentication, assertionMethod)` | the wallet's lock key `K_a` (HTTPS only) |
-| `auth/oob/prove` | 0.3 | `BoundKey(authentication, assertionMethod)` | `K_a`, carrying the member's `identify` (HTTPS only) |
-| `auth/oob/respond` | 0.3 | `BoundKey(authentication, assertionMethod)` | `K_a`, carrying the member's `grant` (HTTPS only) |
+| `auth/oob/claim` | 0.2 | `BoundKey(authentication, assertionMethod)` | the wallet's lock key `K_a` (HTTPS only; key assurance level 1 only) |
+| `auth/oob/claim` | 0.4 | `BoundKey(authentication, assertionMethod)` | the wallet's lock key `K_a` (HTTPS only) |
+| `auth/oob/prove` | 0.3 | `BoundKey(authentication, assertionMethod)` | `K_a`, carrying the member's `identify` (HTTPS only; key assurance level 1 only) |
+| `auth/oob/prove` | 0.6 | `BoundKey(authentication, assertionMethod)` | `K_a`, carrying the member's `identify` (HTTPS only) |
+| `auth/oob/respond` | 0.3 | `BoundKey(authentication, assertionMethod)` | `K_a`, carrying the member's `grant` (HTTPS only; key assurance level 1 only) |
+| `auth/oob/respond` | 0.4 | `BoundKey(authentication, assertionMethod)` | `K_a`, carrying the member's `grant` (HTTPS only) |
 | `auth/oob/redeem` | 0.2 | `BoundKey(authentication, assertionMethod)` | `K_b` (HTTPS only) |
 | `auth/oob/cancel` | 0.1 | `BoundKey(authentication, assertionMethod)` | `K_a` or `K_b` (HTTPS only) |
 

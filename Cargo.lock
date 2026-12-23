@@ -3194,6 +3194,8 @@ dependencies = [
  "uuid",
  "vta-sdk",
  "vti-common",
+ "vti-oob-server",
+ "vti-trust-task-server",
  "webauthn-rs",
  "webvh-watcher",
 ]
@@ -9429,6 +9431,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "vti-oob-server"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f192f635c6d7732749307f1e9388dd1b493326e5ff2884a2a6ef87e769f3746"
+dependencies = [
+ "affinidi-time",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "multibase",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.11.1",
+ "tokio",
+ "tracing",
+ "trust-tasks-rs",
+ "url",
+ "vti-common",
+ "vti-specs-core",
+ "vti-trust-task-server",
+]
+
+[[package]]
 name = "vti-secrets"
 version = "0.66.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9532,6 +9559,29 @@ checksum = "196151b884eb0f4ca4eac840c8d89dee342f07122eb8104655f025692ea9de79"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
+]
+
+[[package]]
+name = "vti-trust-task-server"
+version = "0.39.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023465aa05a62ec02c25393b4181b27f4555dda1985e4880df75c92ba15d1f3f"
+dependencies = [
+ "affinidi-time",
+ "async-trait",
+ "axum",
+ "governor",
+ "metrics",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "tokio",
+ "tracing",
+ "trust-tasks-https",
+ "trust-tasks-rs",
+ "uuid",
+ "vta-sdk",
+ "vti-common",
 ]
 
 [[package]]

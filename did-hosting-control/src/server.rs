@@ -454,6 +454,9 @@ pub mod tasks {
     /// Self-registered accounts are warned, disabled when unused, and purged
     /// (`crate::account_lifecycle`).
     pub const ACCOUNT_LIFECYCLE: &str = "account-lifecycle";
+    /// Ended wallet sign-in requests and expired `auth/oob/*` document ids
+    /// are swept (`crate::oob`).
+    pub const AUTH_OOB_SWEEP: &str = "auth-oob-sweep";
     /// The durable outbound queue is delivered (a worker, not a tick).
     pub const OUTBOX: &str = "outbox";
     /// The periodic tasks of [`super::background_tasks`], run together.
@@ -462,13 +465,14 @@ pub mod tasks {
     /// Every storage tick ([`super::storage_tasks`]).
     pub const STORAGE: [&str; 3] = [SESSION_CLEANUP, STATS_FLUSH, DID_COUNT_RECONCILE];
     /// Every background tick ([`super::background_tasks`]).
-    pub const PERIODIC: [&str; 6] = [
+    pub const PERIODIC: [&str; 7] = [
         DOMAIN_PURGE_SWEEP,
         IDENTITY_EXPIRY,
         IDENTITY_RELOAD,
         REGISTRY_HEALTH_CHECK,
         GEOIP_RELOAD,
         ACCOUNT_LIFECYCLE,
+        AUTH_OOB_SWEEP,
     ];
 }
 
@@ -501,6 +505,13 @@ pub async fn startup(state: &AppState) -> Result<(), AppError> {
         crate::auth::session::now_epoch(),
     )
     .await?;
+    // Wallet sign-in's records: locked, emptied and opened now, or the
+    // control plane does not start.
+    state
+        .oob
+        .open_records(state)
+        .await
+        .map_err(|e| AppError::Config(format!("wallet sign-in (auth/oob): {e}")))?;
     crate::sign_in_readiness::spawn(state);
     Ok(())
 }
@@ -760,6 +771,7 @@ pub fn background_tasks(state: &AppState) -> Vec<PeriodicTask> {
         health,
         state.oob.geoip().reload_task(),
         accounts,
+        state.oob.sweep_task(),
     ]
 }
 

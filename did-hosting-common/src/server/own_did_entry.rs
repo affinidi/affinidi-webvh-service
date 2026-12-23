@@ -35,6 +35,12 @@ pub enum OwnEntryRefusal {
          witness it — the service does not request that itself"
     )]
     Witnessed,
+    #[error(
+        "the DID separates its keys by role (key assurance level 2 or 3), so its \
+         log is signed by its update key, which the VTA holds, never by this \
+         service: make the change through the VTA (`pnm did-mgmt dids edit`)"
+    )]
+    KeyRoles,
 }
 
 /// What the last entry of a verified log says about who may sign the next.
@@ -57,6 +63,7 @@ pub fn own_log_head(content: &str, signer: &Secret) -> Result<OwnLogHead, AppErr
         .ok_or_else(|| AppError::Config(OwnEntryRefusal::Empty.to_string()))?;
     let params = &last.validated_parameters;
     check_params(params, signer).map_err(|r| AppError::Config(r.to_string()))?;
+    check_roles(last.log_entry.get_state())?;
     // Either the configuration the next entry inherits or the set in force.
     let witnessed = [params.witness.as_deref(), params.active_witness.as_deref()]
         .into_iter()
@@ -66,6 +73,16 @@ pub fn own_log_head(content: &str, signer: &Secret) -> Result<OwnLogHead, AppErr
         document: last.log_entry.get_state().clone(),
         witnessed,
     })
+}
+
+/// A key-role identity's log is signed by its `update` key, which is no
+/// verification method and which the VTA holds (VTI-KEY-072); the service
+/// signs nothing of it.
+fn check_roles(document: &Value) -> Result<(), AppError> {
+    if crate::server::identity::separates_keys_by_role(document) {
+        return Err(AppError::Config(OwnEntryRefusal::KeyRoles.to_string()));
+    }
+    Ok(())
 }
 
 fn check_params(
@@ -119,6 +136,7 @@ pub async fn append_own_document_entry(
         .ok_or_else(|| AppError::Config(OwnEntryRefusal::Empty.to_string()))?;
     let params = last.validated_parameters.clone();
     check_params(&params, signer).map_err(|r| AppError::Config(r.to_string()))?;
+    check_roles(last.log_entry.get_state())?;
 
     // versionTime must strictly increase at one-second resolution and may not
     // be in the future, so an entry appended within the second of the last one
@@ -206,5 +224,24 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// SHOULD 6: a key-role identity's log is signed by the VTA's update key,
+    /// never by this service — the head and the append are both refused, and
+    /// the refusal says so.
+    #[tokio::test]
+    async fn a_key_role_identity_log_is_never_signed_by_the_service() {
+        let secret = Secret::generate_ed25519(None, None);
+        let pk = secret.get_public_keymultibase().unwrap();
+        let mut doc = build_did_document("example.com", "svc", &pk, &DidDocumentOptions::default());
+        doc["keyRoles"] = json!({ "operational": ["{DID}#key-0"] });
+        doc["keyAssurance"] = json!({ "level": 2 });
+        let (_scid, v1) = create_log_entry(&doc, &secret).await.unwrap();
+        let err = own_log_head(&v1, &secret).err().expect("refused");
+        assert!(err.to_string().contains("the VTA holds"), "{err}");
+        let err = append_own_document_entry(&v1, &secret, &doc)
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains("key assurance level 2"), "{err}");
     }
 }

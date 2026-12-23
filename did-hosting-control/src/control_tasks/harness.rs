@@ -87,6 +87,11 @@ pub(crate) async fn state() -> (AppState, tempfile::TempDir) {
     state.webauthn = Some(Arc::new(
         did_hosting_common::server::passkey::build_webauthn("http://control.test").unwrap(),
     ));
+    state
+        .oob
+        .open_records(&state)
+        .await
+        .expect("open the sign-in records");
 
     (state, dir)
 }

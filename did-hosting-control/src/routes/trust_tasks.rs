@@ -407,6 +407,7 @@ pub async fn dispatch_trust_task(
         ip: client_ip,
         headers,
         body_len: body.len(),
+        admitted: std::sync::OnceLock::new(),
     };
     match crate::messaging::dispatch_trust_task_doc(
         &state,

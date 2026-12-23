@@ -114,6 +114,32 @@ signed by its session key; wallet sign-in (`auth/oob/*`) uses keys the
 exchange itself binds. The generated catalogue is
 [trust-tasks.md](trust-tasks.md).
 
+Wallet sign-in is served by `vti-oob-server`, the implementation of the
+exchange the VTI services share; the control plane supplies the ACL as the
+eligibility rule, its identity as the step signer, and the console session
+`redeem` issues. It serves the operational exchange (`claim/0.4`,
+`prove/0.6`, `respond/0.4`, every step signed for `authentication`) and, while
+the service's own DID is at key assurance level 1, the attested one
+(`claim/0.2`, `prove/0.3`, `respond/0.3`). Once the service's DID separates
+its keys by role (level 2 or 3) it signs with its `operational` key and
+answers the attested versions `unsupportedVersion` (VTI-KEY-081, -087).
+
+At level 2 or 3 the service's signing key is the key its DID document names
+as `operational`, and the secret store must hold exactly that key: a VTA
+bundle is imported by role and `key_id`, and boot and every identity reload
+refuse a signing key that is not the private half of the document's
+operational key. A retired generation keeps only its key-agreement key, to
+decrypt; it never signs. The service also never signs its own DID log at
+level 2 or 3 — that log is signed by the update key the VTA holds, so
+`identity-rotate-keys` and the self-managed sign-in-service publish refuse,
+naming the VTA as the way to change the document.
+
+Its sign-in records are bounded: documents are accepted for five minutes
+(an `expiresAt` can shorten that, never lengthen it), an `id` is recorded only
+for a `request` or a document about one that exists, and the accepted-id
+record, open requests and open `redeem` polls each have a global ceiling that
+refuses rather than grows. A wallet session lasts at most eight hours.
+
 Signers outside the ACL (anyone can mint a `did:key`) are kept away from
 what ACL members depend on: they never fill the shared replay cache, and
 their proofs are checked under strict resolution and rate bounds.

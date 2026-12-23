@@ -200,6 +200,10 @@ mod tests {
             signing_kid: format!("{DID}#z6Mk{id}"),
             ka_kid: format!("{DID}#z6LS{id}"),
             ka_public_multibase: None,
+            signing_public_multibase: None,
+            key_roles: false,
+            doc_version: None,
+            older_log_accepted: None,
             mediator_did: mediator.map(str::to_string),
             protocols: ProtocolSet {
                 didcomm: true,

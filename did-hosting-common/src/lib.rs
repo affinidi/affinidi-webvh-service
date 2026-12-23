@@ -58,7 +58,15 @@ pub mod server;
 /// specifications (`trust-task-discovery`, `trust-task-error`) are not here:
 /// the `trust-tasks-rs` runtime carries them.
 #[cfg(feature = "server-core")]
-#[allow(clippy::all, clippy::pedantic, missing_docs, unreachable_pub)]
+// `deprecated`: the generated tables name superseded versions this
+// workspace still serves (the attested sign-in exchange, at level 1).
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    missing_docs,
+    unreachable_pub,
+    deprecated
+)]
 pub mod tasks {
     include!(concat!(env!("OUT_DIR"), "/trust_tasks_generated.rs"));
     include!(concat!(env!("OUT_DIR"), "/trust_tasks_schema_index.rs"));

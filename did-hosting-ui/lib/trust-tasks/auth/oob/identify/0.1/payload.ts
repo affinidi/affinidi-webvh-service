@@ -3,7 +3,7 @@
  * Source: https://trusttasks.org/spec/auth/oob/identify/0.1 (registry bundle)
  */
 
-import type { MatchNumber, OobKey, RequestId } from "../../../../_shared/components.js";
+import type { MatchNumber_AuthOobV0_1 as MatchNumber, OobKey, RequestId } from "../../../../_shared/components.js";
 
 
 /**

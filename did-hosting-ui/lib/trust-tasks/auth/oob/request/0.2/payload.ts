@@ -3,7 +3,7 @@
  * Source: https://trusttasks.org/spec/auth/oob/request/0.2 (registry bundle)
  */
 
-import type { Ext, Mode, Purpose, RequestId } from "../../../../_shared/components.js";
+import type { Ext, Mode, Purpose_AuthOobV0_1 as Purpose, RequestId } from "../../../../_shared/components.js";
 
 
 /**

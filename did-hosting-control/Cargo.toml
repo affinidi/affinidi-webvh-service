@@ -95,6 +95,12 @@ did-hosting-common = { version = "0.13", path = "../did-hosting-common", feature
 # the workspace `vta-sdk = "0.38"` — see the lockstep note in
 # did-hosting-common/Cargo.toml.
 vti-common = { version = "0.93", default-features = false }
+# Wallet sign-in (`auth/oob/*`): the one implementation of the family's check
+# order, record and refusals, shared with the VTC and the VTN service. This
+# crate is only its host (`crate::oob`, `OobHost`). Moves in lockstep with
+# vta-sdk / vti-common, like every other VTI crate here.
+vti-oob-server = "0.36"
+vti-trust-task-server = "0.39"
 async-trait = { workspace = true }
 # Local `.mmdb` GeoIP reader (`crate::geoip`) — never a third-party call.
 maxminddb = { workspace = true }

@@ -3,7 +3,7 @@
  * Source: https://trusttasks.org/spec/auth/oob/grant/0.3 (registry bundle)
  */
 
-import type { DigestMultibase, OobKey, Origin, RequestId, SigningScope, TaskFamily } from "../../../../_shared/components.js";
+import type { DigestMultibase, OobKey, Origin_AuthOobV0_1 as Origin, RequestId, SigningScope, TaskFamily } from "../../../../_shared/components.js";
 
 
 /**

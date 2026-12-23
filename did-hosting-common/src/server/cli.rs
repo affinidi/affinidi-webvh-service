@@ -181,6 +181,16 @@ pub enum IdentityCommand {
         #[arg(value_parser = ["list", "remove"])]
         action: String,
     },
+    /// Accept a local copy of the service's own DID log that is older than
+    /// the newest version this service has seen.
+    ///
+    /// The service refuses to start on such a log (restored from an older
+    /// backup, a replaced data directory, or tampering): it may list a key
+    /// since retired. Run this only when the older log is intended. It resets
+    /// the recorded version to the log's, and logs a security alert.
+    ///
+    /// The service must be STOPPED (the store is exclusively locked).
+    IdentityAcceptOlderLog,
     /// Stop honouring a superseded identity generation immediately.
     ///
     /// The offline kill switch, for a compromised key. Messages still addressed
@@ -204,6 +214,13 @@ impl IdentityCommand {
         let config = load()?;
         match self {
             Self::IdentityList => cli_identity::run_list_generations(config.store()).await,
+            Self::IdentityAcceptOlderLog => {
+                // Its security alert must reach a log: subcommands do not set
+                // tracing up otherwise. The reset is also recorded on the
+                // generation, and the next boot reports it.
+                super::config::init_tracing(&super::config::LogConfig::default());
+                cli_identity::run_accept_older_log(config.store(), config.server_did()).await
+            }
             Self::IdentityRetireNow { generation } => {
                 cli_identity::run_retire_generation(
                     config.store(),
@@ -575,7 +592,6 @@ async fn import_secrets<C: ServiceConfig>(
     use super::secret_store::{ServerSecrets, create_secret_store, is_plaintext_backend};
     use affinidi_tdk::secrets_resolver::secrets::Secret;
     use vta_sdk::did_secrets::DidSecretsBundle;
-    use vta_sdk::keys::KeyType;
 
     let secret_store = create_secret_store(config.secrets(), config.config_path())?;
 
@@ -595,22 +611,19 @@ async fn import_secrets<C: ServiceConfig>(
         let bundle: DidSecretsBundle = serde_json::from_slice(&bundle_json)
             .map_err(|e| format!("failed to decode VTA secrets bundle: {e}"))?;
 
-        let mut signing = None;
-        let mut ka = None;
-        for entry in &bundle.secrets {
-            match entry.key_type {
-                KeyType::Ed25519 if signing.is_none() => {
-                    signing = Some(entry.private_key_multibase.clone());
-                }
-                KeyType::X25519 if ka.is_none() => {
-                    ka = Some(entry.private_key_multibase.clone());
-                }
-                _ => {}
-            }
+        // By role and `key_id`, not by position (VTI-KEY-081): read the
+        // identity's DID document when it resolves, so a key-role identity's
+        // `operational` key is the one imported as the signing key. Offline,
+        // the bundle's lead key; boot then holds it to the document.
+        let document = resolve_bundle_document(config, &bundle.did).await;
+        if document.is_none() {
+            eprintln!(
+                "  Could not resolve {} — taking the bundle's lead keys; the service checks \
+                 them against its DID document at start",
+                bundle.did
+            );
         }
-
-        let signing = signing.ok_or("VTA bundle contains no Ed25519 signing key")?;
-        let ka = ka.ok_or("VTA bundle contains no X25519 key agreement key")?;
+        let (signing, ka) = super::identity::identity_keys_from_bundle(&bundle, document.as_ref())?;
 
         eprintln!("  VTA bundle decoded for DID: {}", bundle.did);
         eprintln!("  Found {} secret(s)", bundle.secrets.len());
@@ -1062,3 +1075,32 @@ impl VtaCommand {
 #[cfg(test)]
 #[path = "cli_tests.rs"]
 mod tests;
+
+/// The current DID document of `did`: from this service's own hosted log
+/// when it hosts `did` (so the role-based pick works offline, and first), else
+/// resolved within a few seconds.
+async fn resolve_bundle_document<C: ServiceConfig>(
+    config: &C,
+    did: &str,
+) -> Option<serde_json::Value> {
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .ok()?;
+    // The store is locked while the service runs; then only the network is
+    // asked, and the service checks the imported key against its log at start.
+    if let Ok(store) = super::store::Store::open(config.store()).await
+        && let Ok(Some(document)) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::identity::own_document(&store, did, &client),
+        )
+        .await
+    {
+        return Some(document);
+    }
+    let resolved = tokio::time::timeout(std::time::Duration::from_secs(10), client.resolve(did))
+        .await
+        .ok()?
+        .ok()?;
+    serde_json::to_value(&resolved.doc).ok()
+}

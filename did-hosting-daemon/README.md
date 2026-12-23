@@ -180,7 +180,7 @@ did-hosting-daemon reset-witness-kek-claim
 did-hosting-daemon stats-show | stats-set | stats-purge-legacy
 did-hosting-daemon fetch-metrics --key <key.json>
 did-hosting-daemon send-trust-task --key <key.json> --type <task>
-did-hosting-daemon identity-list | identity-rotate-keys | identity-scid-alias | identity-retire-now
+did-hosting-daemon identity-list | identity-rotate-keys | identity-scid-alias | identity-accept-older-log | identity-retire-now
 did-hosting-daemon tsp-relationship-list | tsp-relationship-reset | tsp-relationship-delete
 did-hosting-daemon list-dids | dump-did | load-did | remove-did | recover-did | bootstrap-did | recreate-did
 did-hosting-daemon import-secrets | export-sealed | import-sealed
