@@ -113,21 +113,60 @@ fn session_did_prefix(did: &str) -> String {
     format!("session-did:{did}:")
 }
 
-/// Per-session-key index: `session-key:{multikey}:{session_id}` →
-/// `session_id`, for every session bound to a session key.
+/// Per-session-key index:
+/// `session-key-subject:{multikey}:{subject}:{session_id}` → `session_id`,
+/// for every session bound to a session key, where `{subject}` is the
+/// session's subject DID normalised as [`same_subject`] compares it and
+/// base64url-encoded ([`subject_index_part`]).
+///
+/// The subject sits in the key so a lookup reads only the approver's own
+/// sessions: `auth/authenticate` binds the session key its caller names
+/// without proof of possession, so any member can name another's identity
+/// key as a session key, and a row count over every subject would let them
+/// push the approver past [`MAX_SESSIONS_PER_KEY`] (VTI-KEY-235).
 ///
 /// Lets [`is_session_key_of`] answer without a `session:` table scan.
 /// Written by [`stage_session`] and removed by every path that removes a
 /// `session:` row, in the same batch; the sweep ([`cleanup_expired_sessions`])
 /// removes any whose session has gone. A lookup re-reads the session row, so
 /// an index row that outlives its key's binding answers nothing.
-fn session_pubkey_key(multikey: &str, session_id: &str) -> String {
-    format!("session-key:{multikey}:{session_id}")
+fn session_pubkey_key(multikey: &str, subject: &str, session_id: &str) -> String {
+    format!(
+        "{SESSION_KEY_INDEX_PREFIX}{multikey}:{}:{session_id}",
+        subject_index_part(subject)
+    )
 }
 
-/// Prefix over `session_pubkey_key` entries for `multikey`.
-fn session_pubkey_prefix(multikey: &str) -> String {
-    format!("session-key:{multikey}:")
+/// Prefix over `session_pubkey_key` entries for `multikey` whose subject is
+/// `subject`.
+fn session_pubkey_prefix(multikey: &str, subject: &str) -> String {
+    format!(
+        "{SESSION_KEY_INDEX_PREFIX}{multikey}:{}:",
+        subject_index_part(subject)
+    )
+}
+
+/// Every `session_pubkey_key` row starts with this.
+const SESSION_KEY_INDEX_PREFIX: &str = "session-key-subject:";
+
+/// The index rows of the first shape, `session-key:{multikey}:{session_id}`,
+/// with no subject: never read, and removed by the sweep.
+const LEGACY_SESSION_KEY_INDEX_PREFIX: &str = "session-key:";
+
+/// The marker of the first index shape: never read, removed by the sweep.
+const LEGACY_SESSION_KEY_INDEX_MARKER: &str = "session-key-index:v1";
+
+/// A subject DID as the index keys it: the `did:key` form of a key-only DID
+/// (so its `did:peer:0` form keys the same), any other DID without a
+/// `did:scid` `src` — the identity [`same_subject`] compares — base64url so
+/// the `:` that ends it cannot occur inside it.
+fn subject_index_part(subject: &str) -> String {
+    use base64::Engine;
+    let normalised = match ed25519_multikey_of_did(subject) {
+        Some(multikey) => format!("did:key:{multikey}"),
+        None => crate::scid::strip_scid_src(subject).into_owned(),
+    };
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(normalised)
 }
 
 /// Set once a sweep has walked every session row and indexed each one bound
@@ -139,27 +178,32 @@ fn session_pubkey_prefix(multikey: &str) -> String {
 /// marker is set (an older release sharing the store, a restored backup) is
 /// indexed by the next sweep. A restore also clears the marker
 /// ([`invalidate_session_key_index`]), so the walk answers until then.
-const SESSION_KEY_INDEX_MARKER: &str = "session-key-index:v1";
+///
+/// `v2`: the index of rows keyed by subject; a store marked only `v1` (the
+/// shape without the subject) walks until a sweep has built `v2`.
+const SESSION_KEY_INDEX_MARKER: &str = "session-key-index:v2";
 
-/// The most `session-key:` rows [`is_session_key_of`] reads for one key. A
-/// session key is a browser's ephemeral key, bound to one session; more rows
-/// than this for one key are refused rather than read (fails closed).
+/// The most index rows [`is_session_key_of`] reads for one key and subject.
+/// A session key is a browser's ephemeral key, bound to one session, and
+/// only the subject can make sessions under its own DID; more rows than this
+/// are refused rather than read (fails closed).
 const MAX_SESSIONS_PER_KEY: usize = 64;
 
-/// Clear the marker that says the `session-key:` index is complete, so
+/// Clear the marker that says the session-key index is complete, so
 /// [`is_session_key_of`] walks the session rows until the next sweep has
 /// re-indexed them: for a restore, which writes session rows with or without
 /// their index rows.
 pub async fn invalidate_session_key_index(sessions: &KeyspaceHandle) -> Result<(), AppError> {
-    sessions.remove(SESSION_KEY_INDEX_MARKER).await
+    sessions.remove(SESSION_KEY_INDEX_MARKER).await?;
+    sessions.remove(LEGACY_SESSION_KEY_INDEX_MARKER).await
 }
 
-/// `session`'s `session-key:` index row, when it is bound to a session key.
+/// `session`'s session-key index row, when it is bound to a session key.
 fn session_pubkey_index(session: &Session) -> Option<String> {
     session
         .session_pubkey_b58btc
         .as_deref()
-        .map(|pk| session_pubkey_key(pk, &session.session_id))
+        .map(|pk| session_pubkey_key(pk, &session.did, &session.session_id))
 }
 
 /// Serialises read-modify-writes of one session row in this process.
@@ -304,8 +348,9 @@ fn same_subject(a: &str, b: &str) -> bool {
 /// with no DID document that could list it as anyone else's method, so a
 /// proof by it can claim only its own `did:key`.
 ///
-/// Reads the `session-key:` index, re-checking each session row, and refuses
-/// (`Err`) a key with more than `MAX_SESSIONS_PER_KEY` (64) rows. Until a sweep
+/// Reads the index under the approver's own subject only, re-checking each
+/// session row, and refuses (`Err`) more than `MAX_SESSIONS_PER_KEY` (64)
+/// rows — sessions only the approver can make. Until a sweep
 /// has completed since the index existed (or since a restore), walks the
 /// `session:` rows instead: never answers from an index no sweep has built.
 pub async fn is_session_key_of(
@@ -332,11 +377,11 @@ pub async fn is_session_key_of(
         return Ok(false);
     }
     let rows = sessions
-        .prefix_iter_raw(session_pubkey_prefix(multikey))
+        .prefix_iter_raw(session_pubkey_prefix(multikey, approver))
         .await?;
     if rows.len() > MAX_SESSIONS_PER_KEY {
         return Err(AppError::Internal(format!(
-            "more than {MAX_SESSIONS_PER_KEY} sessions record one session key; refusing to read them"
+            "more than {MAX_SESSIONS_PER_KEY} of the approver's sessions record one session key; refusing to read them"
         )));
     }
     for (_, value) in rows {
@@ -852,20 +897,31 @@ pub async fn cleanup_expired_sessions(
             .await?;
     }
 
-    // `session-key:` index rows whose session has gone (a row removed by a
-    // path that predates the index, or a crash between two writes).
-    let mut key_walk = sessions.walk("session-key:", CLEANUP_PAGE_ROWS);
+    // Index rows whose session has gone (a row removed by a path that
+    // predates the index, or a crash between two writes), or whose session
+    // no longer has that key or subject.
+    let mut key_walk = sessions.walk(SESSION_KEY_INDEX_PREFIX, CLEANUP_PAGE_ROWS);
     while let Some(rows) = key_walk.next_page().await? {
         for (key, value) in rows {
-            let Ok(session_id) = String::from_utf8(value) else {
-                sessions.remove(key).await?;
-                continue;
+            let current = match String::from_utf8(value) {
+                Ok(session_id) => get_session(sessions, &session_id)
+                    .await?
+                    .and_then(|s| session_pubkey_index(&s)),
+                Err(_) => None,
             };
-            if !sessions.contains_key(session_key(&session_id)).await? {
+            if current.as_deref().map(str::as_bytes) != Some(key.as_slice()) {
                 sessions.remove(key).await?;
             }
         }
     }
+    // The first index shape, without the subject: never read, so dropped.
+    let mut legacy_walk = sessions.walk(LEGACY_SESSION_KEY_INDEX_PREFIX, CLEANUP_PAGE_ROWS);
+    while let Some(rows) = legacy_walk.next_page().await? {
+        for (key, _) in rows {
+            sessions.remove(key).await?;
+        }
+    }
+    sessions.remove(LEGACY_SESSION_KEY_INDEX_MARKER).await?;
 
     // Refresh index entries no session issues any more: one whose session has
     // gone, or one a later sign-in or rotation replaced without retiring it.
@@ -2092,7 +2148,7 @@ mod settlement_tests {
     }
 }
 
-/// The `session-key:` index behind [`is_session_key_of`] (VTI-KEY-235): kept
+/// The session-key index behind [`is_session_key_of`] (VTI-KEY-235): kept
 /// with every writer and remover of a session row, answering only for the
 /// approver's own sessions, by the key in either key-only DID form, and never
 /// from an index the sweep has not finished building.
@@ -2176,7 +2232,7 @@ mod session_key_index_tests {
             .await
             .unwrap();
         assert!(
-            ks.contains_key(session_pubkey_key(KEY, "s-own"))
+            ks.contains_key(session_pubkey_key(KEY, &approver, "s-own"))
                 .await
                 .unwrap()
         );
@@ -2191,7 +2247,7 @@ mod session_key_index_tests {
         );
         delete_session(&ks, "s-own").await.unwrap();
         assert!(
-            !ks.contains_key(session_pubkey_key(KEY, "s-own"))
+            !ks.contains_key(session_pubkey_key(KEY, &approver, "s-own"))
                 .await
                 .unwrap()
         );
@@ -2222,7 +2278,7 @@ mod session_key_index_tests {
         cleanup_expired_sessions(&ks, 300).await.unwrap();
         assert!(ks.contains_key(SESSION_KEY_INDEX_MARKER).await.unwrap());
         assert!(
-            ks.contains_key(session_pubkey_key(KEY, "s-late"))
+            ks.contains_key(session_pubkey_key(KEY, &approver, "s-late"))
                 .await
                 .unwrap()
         );
@@ -2237,24 +2293,96 @@ mod session_key_index_tests {
         .unwrap();
         cleanup_expired_sessions(&ks, 300).await.unwrap();
         assert!(
-            ks.contains_key(session_pubkey_key(KEY, "s-later"))
+            ks.contains_key(session_pubkey_key(KEY, &approver, "s-later"))
                 .await
                 .unwrap()
         );
     }
 
-    /// More rows for one key than any session key has are refused, not read.
+    /// More of the approver's own sessions on one key than any session key
+    /// has are refused, not read.
     #[tokio::test]
-    async fn too_many_rows_for_one_key_are_refused() {
+    async fn the_approvers_own_sessions_past_the_cap_are_refused() {
         let (ks, _dir) = make_ks().await;
         marked(&ks).await;
+        let approver = format!("did:key:{KEY}");
         for i in 0..=MAX_SESSIONS_PER_KEY {
-            ks.insert_raw(session_pubkey_key(KEY, &format!("s-{i}")), b"x".to_vec())
+            store_session(&ks, &session(&approver, &format!("s-{i}"), Some(KEY)))
                 .await
                 .unwrap();
         }
-        let approver = format!("did:key:{KEY}");
         assert!(is_session_key_of(&ks, &approver, &approver).await.is_err());
+        // In its `did:peer:0` form too: the same subject.
+        let peer = format!("did:peer:0{KEY}");
+        assert!(is_session_key_of(&ks, &peer, &peer).await.is_err());
+    }
+
+    /// Another member's sessions naming the approver's key, however many,
+    /// are not the approver's: they neither count nor push it past the cap.
+    #[tokio::test]
+    async fn another_members_sessions_naming_the_key_do_not_block_the_approver() {
+        let (ks, _dir) = make_ks().await;
+        marked(&ks).await;
+        let approver = format!("did:key:{KEY}");
+        for i in 0..=MAX_SESSIONS_PER_KEY {
+            store_session(
+                &ks,
+                &session(
+                    "did:webvh:QmOther:example.com",
+                    &format!("s-{i}"),
+                    Some(KEY),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!is_session_key_of(&ks, &approver, &approver).await.unwrap());
+        // And a subject that extends the approver's DID is another subject.
+        store_session(
+            &ks,
+            &session("did:webvh:QmOther:example.com:more", "s-more", Some(KEY)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !is_session_key_of(&ks, "did:webvh:QmOther:example.co", &approver)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A store marked only with the first index shape's marker walks: its
+    /// rows carry no subject, so they are not the index. The next sweep
+    /// drops them, builds the keyed index and marks it.
+    #[tokio::test]
+    async fn the_first_shapes_marker_alone_means_walk() {
+        let (ks, _dir) = make_ks().await;
+        let approver = format!("did:key:{KEY}");
+        ks.insert_raw(LEGACY_SESSION_KEY_INDEX_MARKER, b"1".to_vec())
+            .await
+            .unwrap();
+        ks.insert(session_key("s-v1"), &session(&approver, "s-v1", Some(KEY)))
+            .await
+            .unwrap();
+        let legacy_row = format!("{LEGACY_SESSION_KEY_INDEX_PREFIX}{KEY}:s-v1");
+        ks.insert_raw(legacy_row.clone(), b"s-v1".to_vec())
+            .await
+            .unwrap();
+        assert!(is_session_key_of(&ks, &approver, &approver).await.unwrap());
+        cleanup_expired_sessions(&ks, 300).await.unwrap();
+        assert!(ks.contains_key(SESSION_KEY_INDEX_MARKER).await.unwrap());
+        assert!(
+            !ks.contains_key(LEGACY_SESSION_KEY_INDEX_MARKER)
+                .await
+                .unwrap()
+        );
+        assert!(!ks.contains_key(legacy_row).await.unwrap());
+        assert!(
+            ks.contains_key(session_pubkey_key(KEY, &approver, "s-v1"))
+                .await
+                .unwrap()
+        );
+        assert!(is_session_key_of(&ks, &approver, &approver).await.unwrap());
     }
 
     /// A session row written before the index existed is found by the walk
@@ -2271,19 +2399,22 @@ mod session_key_index_tests {
         )
         .await
         .unwrap();
-        ks.insert_raw(session_pubkey_key(KEY, "s-gone"), b"s-gone".to_vec())
-            .await
-            .unwrap();
+        ks.insert_raw(
+            session_pubkey_key(KEY, &approver, "s-gone"),
+            b"s-gone".to_vec(),
+        )
+        .await
+        .unwrap();
         assert!(is_session_key_of(&ks, &approver, &approver).await.unwrap());
         cleanup_expired_sessions(&ks, 300).await.unwrap();
         assert!(ks.contains_key(SESSION_KEY_INDEX_MARKER).await.unwrap());
         assert!(
-            ks.contains_key(session_pubkey_key(KEY, "s-legacy"))
+            ks.contains_key(session_pubkey_key(KEY, &approver, "s-legacy"))
                 .await
                 .unwrap()
         );
         assert!(
-            !ks.contains_key(session_pubkey_key(KEY, "s-gone"))
+            !ks.contains_key(session_pubkey_key(KEY, &approver, "s-gone"))
                 .await
                 .unwrap()
         );

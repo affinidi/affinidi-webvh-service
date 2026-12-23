@@ -212,7 +212,7 @@ pub async fn restore_store(
         }
         let ks = store.keyspace(name)?;
         counts.insert(name.clone(), restore_keyspace(store, &ks, entries).await?);
-        // Restored session rows may lack their `session-key:` index rows
+        // Restored session rows may lack their session-key index rows
         // (a backup from an earlier release): the lookup walks the rows
         // until the next sweep has indexed them.
         if name == crate::server::store::KS_SESSIONS {

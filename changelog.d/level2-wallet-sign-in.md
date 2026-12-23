@@ -15,12 +15,13 @@ level-2 VTA sends: the member's decision signed by its `operational` key for
   before the deactivation does not let it through.
 - A grant signed by the session key of one of the approver's own console
   sessions is refused in every version (VTI-KEY-235). Session keys are now
-  indexed (`session-key:`). Every session sweep re-indexes each live
+  indexed by key and by the session's subject, so a lookup reads only the
+  approver's own sessions. Every session sweep re-indexes each live
   session, so sessions written before the upgrade, by an older release
   sharing the store, or by a restored backup are indexed by the next sweep;
   until a sweep has completed (and after a restore) the lookup reads the
-  session rows instead. A key with more than 64 sessions, or a lookup that
-  runs out of time, is refused.
+  session rows instead. More than 64 of the approver's own sessions on one
+  key, or a lookup that runs out of time, is refused.
 - `redeem` does not re-check the approver's deactivation; a deactivation
   between `respond` and `redeem` is bounded by the exchange's 120-second
   decision window. A `did:webs` approver's deactivation is not tracked.
