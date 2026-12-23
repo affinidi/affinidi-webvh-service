@@ -63,7 +63,9 @@
       "typescript": "~6.0.3"
     },
     "cross-spawn": "^7.1.1",
-    "terser": "^5.51.3"
+    "terser": "^5.51.3",
+    "plist": "^5.0.1",
+    "parse5": "^8.1.1"
   },
   "engines": {
     "node": ">=24.3.0"
