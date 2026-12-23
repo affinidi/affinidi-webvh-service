@@ -382,6 +382,11 @@ impl StaleKeyRefresh for CacheRefresher {
 struct DeactivationCache {
     verdicts: Mutex<HashMap<String, (Instant, bool)>>,
     host_policy: HostPolicy,
+    /// Verdicts a test pins in place of reading a log
+    /// ([`TransportBoundVerifier::pin_deactivation_for_tests`]); consulted
+    /// only by the fresh read.
+    #[cfg(any(test, feature = "test-support"))]
+    pinned: Mutex<HashMap<String, bool>>,
 }
 
 impl DeactivationCache {
@@ -425,6 +430,22 @@ impl DeactivationCache {
             }
         }
         verdicts.insert(did.to_string(), (Instant::now(), deactivated));
+    }
+
+    /// Whether `did` is deactivated, read from its log now, whatever is
+    /// remembered: for a check made once after authentication, where a
+    /// verdict as old as the DID cache TTL is not good enough.
+    async fn is_deactivated_now(&self, did: &str) -> Result<bool, DataIntegrityError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pinned) = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(did)
+        {
+            return Ok(*pinned);
+        }
+        self.is_deactivated(did, false).await
     }
 
     async fn is_deactivated(
@@ -547,6 +568,9 @@ pub struct TransportBoundVerifier {
     /// cache, with a limiter of its own, so documents arriving unasked cannot
     /// spend the allowance a reply to this service's own send relies on.
     reply_refresher: Option<Arc<dyn StaleKeyRefresh>>,
+    /// The DID cache, for [`Self::require_not_deactivated`] to find the log
+    /// of a bare `did:scid`. `None` for a caller-supplied resolver.
+    did_cache: Option<DIDCacheClient>,
 }
 
 /// Build the proof verifier a service checks inbound Trust Task documents with,
@@ -585,6 +609,7 @@ impl TransportBoundVerifier {
             delegate: None,
             deactivation: None,
             reply_refresher: None,
+            did_cache: None,
         }
     }
 
@@ -639,10 +664,11 @@ impl TransportBoundVerifier {
                 deactivation: deactivation.clone(),
             })),
             reply_refresher: Some(Arc::new(CacheRefresher {
-                client,
+                client: client.clone(),
                 limiter: RefreshLimiter::default(),
                 deactivation: deactivation.clone(),
             })),
+            did_cache: Some(client),
             options: VerifyOptions::default(),
             delegate: None,
             deactivation: Some(deactivation),
@@ -659,6 +685,76 @@ impl TransportBoundVerifier {
     pub fn record_deactivation_verdict(&self, did: &str, deactivated: bool) {
         if let Some(deactivation) = &self.deactivation {
             deactivation.remember(did, deactivated);
+        }
+    }
+
+    /// Pin whether `did` (a `did:webvh` log DID) is deactivated, for
+    /// [`Self::require_not_deactivated`], which otherwise reads the log
+    /// itself: lets a test deactivate a signer without serving a log. A no-op
+    /// on a verifier over a caller-supplied resolver.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pin_deactivation_for_tests(&self, did: &str, deactivated: bool) {
+        if let Some(deactivation) = &self.deactivation {
+            deactivation
+                .pinned
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(did.to_string(), deactivated);
+        }
+    }
+
+    /// Refuse `did` if it is a `did:webvh` (or a `did:scid` verified by one)
+    /// whose log is deactivated, read from the log **now**, not from a
+    /// remembered verdict. For a signer a check that did not consult this
+    /// verifier has just authenticated — an approver's grant, verified by the
+    /// approval verifier over the DID cache, which serves a document cached
+    /// before a deactivation — so a deactivated identity is refused at that
+    /// door too. Costs one log read; call it once per authentication.
+    ///
+    /// A DID of any other method has no deactivation to read and passes. A
+    /// log that cannot be read, a bare `did:scid` whose log cannot be found,
+    /// or a `did:webvh` on a verifier with no DID cache (a caller-supplied
+    /// resolver) is refused: an unreadable log proves nothing (fails closed).
+    pub async fn require_not_deactivated(&self, did: &str) -> Result<(), VerifyFailure> {
+        use VerifyFailureKind::{Deactivated, Unreachable};
+        let did = canonical_did(did);
+        let bare = crate::scid::strip_scid_src(did);
+        let is_webvh_family = bare.starts_with("did:webvh:") || bare.starts_with("did:scid:");
+        if !is_webvh_family {
+            return Ok(());
+        }
+        let unreachable = |detail: String| VerifyFailure {
+            kind: Unreachable,
+            error: VerificationError::MalformedProof(format!("{UNREACHABLE}: {detail}")),
+        };
+        let Some(deactivation) = &self.deactivation else {
+            return Err(unreachable(format!(
+                "no DID log reader is configured to establish whether {did} is deactivated"
+            )));
+        };
+        let log_did = match crate::scid::webvh_log_did(did, None) {
+            Some(log) => log,
+            None => {
+                let client = self
+                    .did_cache
+                    .as_ref()
+                    .ok_or_else(|| unreachable(format!("cannot find the DID log of {did}")))?;
+                let resolved = client
+                    .resolve(did)
+                    .await
+                    .map_err(|e| unreachable(format!("cannot resolve {did}: {e}")))?;
+                let document = serde_json::to_value(&resolved.doc).ok();
+                crate::scid::webvh_log_did(did, document.as_ref())
+                    .ok_or_else(|| unreachable(format!("cannot find the DID log of {did}")))?
+            }
+        };
+        match deactivation.is_deactivated_now(&log_did).await {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(VerifyFailure {
+                kind: Deactivated,
+                error: VerificationError::MalformedProof(format!("{did} {DEACTIVATED}")),
+            }),
+            Err(e) => Err(unreachable(e.to_string())),
         }
     }
 

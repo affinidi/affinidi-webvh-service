@@ -129,8 +129,10 @@ The member's `grant` is verified as its version requires: `grant/0.3` and
 `0.4` under the member's `assertionMethod`, `grant/0.5` — what a member's VTA
 at key assurance level 2 sends — under its `authentication` (VTI-KEY-089).
 From a member that separates its keys by role, any version is accepted only
-under its `operational` key (VTI-KEY-234), and a grant signed by a key that is
-some console session's session key is refused in every version (VTI-KEY-235).
+under its `operational` key (VTI-KEY-234), and never from a DID whose log is
+deactivated, read afresh at that point. A grant signed by the session key of
+one of the approver's own console sessions is refused in every version
+(VTI-KEY-235).
 
 At level 2 or 3 the service's signing key is the key its DID document names
 as `operational`, and the secret store must hold exactly that key: a VTA

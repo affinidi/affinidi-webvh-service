@@ -16,8 +16,10 @@
 //!   version names — `assertionMethod` for `grant/0.3` and `0.4`,
 //!   `authentication` for `grant/0.5`, the operational exchange a member at
 //!   key assurance level 2 sends (VTI-KEY-089) — and from such a member only
-//!   under its `operational` key (VTI-KEY-234). A grant signed by a console
-//!   session's key is refused in every version (VTI-KEY-235).
+//!   under its `operational` key (VTI-KEY-234), and never from a DID whose
+//!   log is deactivated. A grant signed by the session key of one of the
+//!   approver's own console sessions is refused in every version
+//!   (VTI-KEY-235).
 //! - **What `redeem` issues**: an ordinary console session with `K_b` as its
 //!   session key, its bearer tokens handed back under `ext`
 //!   ([`super::http::SESSION_EXT_NAMESPACE`]).
@@ -29,7 +31,7 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 
 use did_hosting_common::server::auth::session::{
-    create_authenticated_session, is_recorded_session_key, now_epoch,
+    create_authenticated_session, is_session_key_of, now_epoch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -280,29 +282,50 @@ impl OobHost for DidHostingOob<'_> {
     /// the version, never one bound to `authenticator` (VTI-KEY-101,
     /// VTI-KEY-234).
     ///
-    /// Resolved through this service's DID cache. A deactivated `did:webvh`
-    /// does not resolve there; the member's `identify` was already held to
-    /// the full deactivation check at `prove`, and the crate binds the grant's
-    /// issuer to that identified DID.
+    /// Resolved through this service's DID cache, which serves a document
+    /// cached before a deactivation, so the proven signer is then held to a
+    /// fresh read of its DID log
+    /// ([`TransportBoundVerifier::require_not_deactivated`]): a deactivated
+    /// `did:webvh` (or `did:scid`) identity is refused at this door as at
+    /// every other. The whole check is bounded by
+    /// [`OobHost::carried_proof_timeout`], as resolving the `identify` is.
+    ///
+    /// [`TransportBoundVerifier::require_not_deactivated`]: did_hosting_common::server::trust_tasks::TransportBoundVerifier::require_not_deactivated
     async fn verify_grant(&self, received: &Value, type_uri: &str) -> Result<String, AppError> {
-        let resolver = vta_sdk::trust_task_proof::TrustTaskVmResolver::from_optional(
-            self.state.did_resolver.clone(),
-        );
-        vti_trust_task_server::verify::verify_received_approval_proof(&resolver, received, type_uri)
+        let check = async {
+            let resolver = vta_sdk::trust_task_proof::TrustTaskVmResolver::from_optional(
+                self.state.did_resolver.clone(),
+            );
+            let signer = vti_trust_task_server::verify::verify_received_approval_proof(
+                &resolver, received, type_uri,
+            )
+            .await?;
+            self.verifier()?
+                .require_not_deactivated(&signer)
+                .await
+                .map_err(|e| AppError::Unauthorized(e.to_string()))?;
+            Ok(signer)
+        };
+        tokio::time::timeout(self.carried_proof_timeout(), check)
             .await
+            .map_err(|_| {
+                AppError::Unauthorized("the approver's DID did not resolve in time".into())
+            })?
     }
 
-    /// A key that signs for someone else here: the session key of a console
-    /// session ([`is_recorded_session_key`]) — the starter key `K_b` of a
-    /// wallet sign-in, or the ephemeral key a passkey login binds. From
-    /// `grant/0.5` such a key signs for `authentication`, as the member does,
-    /// so only this record tells them apart (VTI-KEY-235). A session key is
-    /// always an Ed25519 `did:key`; any other signer is not one.
+    /// Whether `signer` is the session key of one of the approver's own
+    /// console sessions ([`is_session_key_of`]) — a key that signs for the
+    /// approver, not as the approver: from `grant/0.5` it signs for
+    /// `authentication` as the member does, so only this record tells them
+    /// apart (VTI-KEY-235).
+    ///
+    /// The crate asks this only once the grant's signer is its issuer, the
+    /// DID that identified at `prove`, so the approver is `signer` itself.
+    /// Another subject's session naming the same key does not count: a
+    /// session key is bound without proof of possession, and counting it would
+    /// let one member lock another out.
     async fn acts_for_approver(&self, signer: &str) -> Result<bool, AppError> {
-        let Some(multikey) = vti_oob_server::did_key_multikey(signer) else {
-            return Ok(false);
-        };
-        is_recorded_session_key(&self.state.sessions_ks, multikey)
+        is_session_key_of(&self.state.sessions_ks, signer, signer)
             .await
             .map_err(|e| AppError::Internal(format!("session lookup: {e}")))
     }

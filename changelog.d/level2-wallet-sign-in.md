@@ -10,8 +10,13 @@ level-2 VTA sends: the member's decision signed by its `operational` key for
   From a member whose DID separates its keys by role, any version is
   accepted only under its `operational` key, never its attestation key
   (VTI-KEY-234).
-- A grant signed by a key this service holds as a console session's session
-  key is refused in every version (VTI-KEY-235).
+- A grant from a member whose DID log is deactivated is refused: the log is
+  read afresh at `respond`, so a document the DID cache still holds from
+  before the deactivation does not let it through.
+- A grant signed by the session key of one of the approver's own console
+  sessions is refused in every version (VTI-KEY-235). Session keys are now
+  indexed (`session-key:`), the index built for existing sessions by the
+  first session sweep after the upgrade.
 - A refused `auth/oob/prove` is held to two seconds, so its timing does not
   say whether a DID is in the ACL (T15).
 - Level-1 members sign in as before, with either exchange.

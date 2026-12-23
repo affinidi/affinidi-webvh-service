@@ -1459,6 +1459,8 @@ async fn level_2_world(role: Option<Role>) -> (World, Secret) {
         .await;
     let verifier = did_hosting_common::server::trust_tasks::build_verifier(Some(&client)).unwrap();
     verifier.record_deactivation_verdict(LEVEL_2_MEMBER, false);
+    // What the grant door's fresh read of the member's log finds.
+    verifier.pin_deactivation_for_tests(LEVEL_2_MEMBER, false);
     state.trust_tasks_verifier = Some(verifier);
     state.did_resolver = Some(client);
     if let Some(role) = role {
@@ -1629,20 +1631,85 @@ async fn a_level_2_identity_the_acl_does_not_list_is_refused() {
     w.assert_no_session(&rid).await;
 }
 
-/// A key this service records as a console session's key never signs a
-/// member's decision, in any grant version (VTI-KEY-235): from `grant/0.5`
-/// the proof purpose no longer tells them apart.
+/// Every line a test's code logs, while the guard is held: the host writes
+/// each audited step as one `audit=true` line.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl Captured {
+    fn audit_lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains("audit=true"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// A member whose DID log is deactivated between `prove` and `respond` is
+/// refused at `respond`, though the DID cache still serves its document from
+/// before the deactivation: the grant door reads the log afresh. The refusal
+/// is audited once.
 #[tokio::test]
-async fn a_grant_by_a_session_key_is_refused() {
-    for ex in [Exchange::Grant05, Exchange::Operational] {
+async fn a_member_deactivated_before_respond_is_refused() {
+    let (w, _attest) = level_2_world(Some(Role::Admin)).await;
+    let (rid, step2) = w.proved(Exchange::Grant05).await;
+    w.state
+        .trust_tasks_verifier
+        .as_ref()
+        .unwrap()
+        .pin_deactivation_for_tests(LEVEL_2_MEMBER, true);
+    let log = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(log.clone())
+        .finish();
+    let (status, body) = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        w.respond(Exchange::Grant05, &rid, &step2).await
+    };
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(code(&body), "notAuthorized", "{body}");
+    let audited = log.audit_lines();
+    assert_eq!(audited.len(), 1, "audited exactly once: {audited:?}");
+    w.assert_no_session(&rid).await;
+}
+
+/// The session key of one of the approver's own console sessions never signs
+/// the approver's decision, in any grant version (VTI-KEY-235): from
+/// `grant/0.5` the proof purpose no longer tells them apart. The key is
+/// matched in its `did:peer:0` form too.
+#[tokio::test]
+async fn a_grant_by_a_session_key_of_the_approver_is_refused() {
+    for (ex, subject_form) in [
+        (Exchange::Grant05, "did:key:"),
+        (Exchange::Operational, "did:key:"),
+        (Exchange::Grant05, "did:peer:0"),
+    ] {
         let w = world(true).await;
-        // The member's `did:key` is also the session key of someone's console
-        // session.
         let multikey = w.member.did.strip_prefix("did:key:").unwrap().to_string();
         did_hosting_common::server::auth::session::create_authenticated_session(
             &w.state.sessions_ks,
             w.state.jwt_keys.as_ref().unwrap(),
-            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            &format!("{subject_form}{multikey}"),
             &Role::Admin,
             900,
             3600,
@@ -1653,8 +1720,38 @@ async fn a_grant_by_a_session_key_is_refused() {
         .unwrap();
         let (rid, step2) = w.proved(ex).await;
         let (status, body) = w.respond(ex, &rid, &step2).await;
-        assert_ne!(status, 200, "{ex:?}: {body}");
-        assert_eq!(code(&body), "notAuthorized", "{ex:?}: {body}");
+        assert_ne!(status, 200, "{ex:?} {subject_form}: {body}");
+        assert_eq!(
+            code(&body),
+            "notAuthorized",
+            "{ex:?} {subject_form}: {body}"
+        );
         w.assert_no_session(&rid).await;
     }
+}
+
+/// Another member's session naming the approver's identity key as its
+/// session key does not lock the approver out: `auth/authenticate` binds the
+/// key its caller names without proof of possession, so only the approver's
+/// own sessions count (VTI-KEY-235 is about keys acting for *the approver*).
+#[tokio::test]
+async fn another_members_session_naming_the_key_does_not_block_the_approver() {
+    let w = world(true).await;
+    let other = harness::member(&w.state, 41, Role::Admin).await;
+    let multikey = w.member.did.strip_prefix("did:key:").unwrap().to_string();
+    did_hosting_common::server::auth::session::create_authenticated_session(
+        &w.state.sessions_ks,
+        w.state.jwt_keys.as_ref().unwrap(),
+        &other.did,
+        &Role::Admin,
+        900,
+        3600,
+        Some(multikey),
+        None,
+    )
+    .await
+    .unwrap();
+    let (status, h, body) = w.sign_in(Exchange::Grant05).await;
+    assert_eq!(status, 200, "{body}");
+    w.assert_console_session(&h, &body).await;
 }
