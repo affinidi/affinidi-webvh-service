@@ -96,8 +96,9 @@ pub struct ImportTargets<'a> {
     pub queue_sync: bool,
 }
 
-/// The keys a did:webvh log's last entry authorises for the next one — its
-/// active `updateKeys` — and the hashes of the keys pre-rotation commits to
+/// The keys a did:webvh log's last entry authorises for the next one — the
+/// `updateKeys` it declares, or the ones it inherits when it commits no
+/// `nextKeyHashes` — and the hashes of the keys pre-rotation commits to
 /// (`nextKeyHashes`). A service holding either at key assurance level 2 or 3
 /// holds an `update` key (VTI-KEY-114).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -118,19 +119,42 @@ impl UpdateKeyMaterial {
             .last()
             .ok_or_else(|| "the DID log is empty".to_string())?;
         let params = &last.validated_parameters;
-        Ok(Self {
-            update_keys: params
-                .update_keys
-                .as_deref()
-                .unwrap_or(&params.active_update_keys)
+        let next_key_hashes: Vec<String> = params
+            .next_key_hashes
+            .as_deref()
+            .map(|h| h.iter().map(|k| k.as_str().to_string()).collect())
+            .unwrap_or_default();
+        // The keys the last entry declares itself, read off the entry as
+        // written: the validated parameters do not say whether a value was
+        // declared or inherited.
+        let declared: Option<Vec<String>> = log
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .and_then(|entry| entry.get("parameters")?.get("updateKeys").cloned())
+            .and_then(|keys| {
+                keys.as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|k| k.as_str().map(str::to_string))
+                        .collect()
+                })
+            });
+        let update_keys = match declared {
+            Some(keys) => keys,
+            // Inherited keys are powerless once the head commits
+            // `nextKeyHashes`: the next entry must reveal a committed key and
+            // is signed by it (did:webvh pre-rotation). This is the raise the
+            // VTA emits from a level-1 head without pre-rotation.
+            None if !next_key_hashes.is_empty() => Vec::new(),
+            None => params
+                .active_update_keys
                 .iter()
                 .map(|k| k.as_str().to_string())
                 .collect(),
-            next_key_hashes: params
-                .next_key_hashes
-                .as_deref()
-                .map(|h| h.iter().map(|k| k.as_str().to_string()).collect())
-                .unwrap_or_default(),
+        };
+        Ok(Self {
+            update_keys,
+            next_key_hashes,
         })
     }
 

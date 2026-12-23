@@ -23,7 +23,8 @@
 //!   decryption only, so signing keys are not kept), under the kids the
 //!   current document gives them, with an expiry: the generation they
 //!   belonged to is reconciled in place at the next start, so no generation
-//!   expires them, and the identity sweep drops them once the expiry passes.
+//!   names them. The service loads them as decrypt-only keys until the
+//!   expiry, then the identity sweep drops them.
 //!   A new key may not reuse a retired key-agreement kid with other
 //!   material.
 //! - **Not keys of the identity.** The JWT signing key and the VTA
@@ -101,7 +102,7 @@ pub fn plan_bundle_import(
         && existing.is_some_and(|held| holds_identity(&bundle.did, ctx.document, held, bundle));
 
     let operating_keys = operating_keys_from_bundle(bundle, ctx.document)?;
-    refuse_update_keys(bundle, ctx, &operating_keys)?;
+    refuse_update_keys(bundle, ctx, &operating_keys, &mut notes)?;
 
     let (signing, ka) = match identity_keys_from_bundle(bundle, ctx.document) {
         Ok(pair) => pair,
@@ -221,6 +222,7 @@ fn refuse_update_keys(
     bundle: &vta_sdk::did_secrets::DidSecretsBundle,
     ctx: &ImportContext<'_>,
     operating_keys: &[OperatingKey],
+    notes: &mut Vec<String>,
 ) -> Result<(), String> {
     let key_roles = ctx.document.is_some_and(separates_keys_by_role);
     let update = match &ctx.hosted_log {
@@ -236,7 +238,14 @@ fn refuse_update_keys(
         }
         // Level 1, log unread: the document's roles were checked; the
         // update keys are checked again by `identity-import-log`.
-        Err(_) => return Ok(()),
+        Err(reason) => {
+            notes.push(format!(
+                "Not checked against the hosted log's updateKeys / nextKeyHashes: it cannot be \
+                 read ({reason}). `identity-import-log` checks the held keys against the new \
+                 log before publishing it."
+            ));
+            return Ok(());
+        }
     };
     let level1_signing = (!key_roles)
         .then(|| {
@@ -411,20 +420,23 @@ fn non_identity_secrets(
         (None, Some(held)) if !flags.rotate_jwt_key && !held.jwt_signing_key.is_empty() => {
             notes.push(
                 "Keeping the existing JWT signing key (pass --rotate-jwt-key if it may be \
-                 compromised)."
+                 compromised, or --jwt-key to set one)."
                     .into(),
             );
             held.jwt_signing_key.clone()
         }
         (None, _) => {
-            notes.push("Generated a JWT signing key.".into());
+            notes.push("Generated a JWT signing key (pass --jwt-key to supply one).".into());
             super::vta_setup::generate_ed25519_multibase()
         }
     };
     let credential = match (&flags.vta_credential, held) {
         (Some(given), _) => Some(given.clone()),
         (None, Some(held)) if held.vta_credential.is_some() => {
-            notes.push("Keeping the existing VTA credential.".into());
+            notes.push(
+                "Keeping the existing VTA credential (`import-secrets --vta-credential` replaces it)."
+                    .into(),
+            );
             held.vta_credential.clone()
         }
         (None, _) => None,

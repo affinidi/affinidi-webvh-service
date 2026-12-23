@@ -465,6 +465,13 @@ fn a_bundle_carrying_an_update_key_is_refused() {
         hosted_log: Err("no log".into()),
         ..ctx(Some(&l1))
     };
-    plan_bundle_import(&l1_bundle, &unread_l1, None, &ImportFlags::default())
+    let plan = plan_bundle_import(&l1_bundle, &unread_l1, None, &ImportFlags::default())
         .expect("level 1, log unread");
+    assert!(
+        plan.notes
+            .iter()
+            .any(|n| n.contains("Not checked") && n.contains("no log")),
+        "the skipped check is said: {:?}",
+        plan.notes
+    );
 }

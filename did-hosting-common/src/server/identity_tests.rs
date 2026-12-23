@@ -105,6 +105,7 @@ async fn identity_with(
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
+        retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -1844,6 +1845,16 @@ async fn rotate_keys_refuses_unreadable_generations_before_writing_anything() {
 /// A level-1 own log, the keys it lists, and the keys a raise to level 2
 /// gives the service: a hybrid operational pair (ML-DSA-65 listed first,
 /// then Ed25519) and a hybrid messaging pair (X25519, ML-KEM-1024).
+/// A did:webvh state's log, as `did.jsonl`.
+fn to_jsonl(state: &didwebvh_rs::DIDWebVHState) -> String {
+    state
+        .log_entries()
+        .iter()
+        .map(|e| serde_json::to_string(&e.log_entry).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 struct RaiseFixture {
     did: String,
     v1: String,
@@ -1857,8 +1868,14 @@ struct RaiseFixture {
     msg_pq: Secret,
     /// The attestation key, which stays at the VTA: in the document only.
     attest: Secret,
-    /// The update key the raise moves the log to, which stays at the VTA.
+    /// The update key the raise commits to (`nextKeyHashes`), which stays at
+    /// the VTA.
     vta_update: Secret,
+    /// For a head already under pre-rotation (did-host templates use
+    /// `preRotationCount: 2`): the committed key the raise reveals and signs
+    /// with, which also stays at the VTA. `None`: a head without
+    /// pre-rotation, whose raise is signed by its active update key.
+    revealed: Option<Secret>,
 }
 
 impl RaiseFixture {
@@ -1896,7 +1913,87 @@ impl RaiseFixture {
             msg_pq: Secret::generate_ml_kem_1024(None, None),
             attest: Secret::generate_ed25519(None, None),
             vta_update: Secret::generate_ed25519(None, None),
+            revealed: None,
         }
+    }
+
+    /// A VTA-provisioned identity whose level-1 log is already under
+    /// pre-rotation, as the did-host templates mint it: the genesis entry
+    /// lists the VTA's update key and commits two more (`nextKeyHashes`), and
+    /// the service's signing key `#key-0` is a key of its own.
+    async fn pre_rotated() -> Self {
+        use crate::did::{DidDocumentOptions, build_did_document};
+        use didwebvh_rs::Multibase;
+        let update = Secret::generate_ed25519(None, None);
+        let revealed = Secret::generate_ed25519(None, None);
+        let spare = Secret::generate_ed25519(None, None);
+        let old_signing = Secret::generate_ed25519(None, None);
+        let old_ka = Secret::generate_x25519(None, None).unwrap();
+        let ka_pub = old_ka.get_public_keymultibase().unwrap();
+        let doc = build_did_document(
+            "example.com",
+            "svc",
+            &old_signing.get_public_keymultibase().unwrap(),
+            &DidDocumentOptions {
+                key_agreement_multibase: Some(&ka_pub),
+                ..DidDocumentOptions::default()
+            },
+        );
+        let hash = |s: &Secret| {
+            Multibase::new(
+                Secret::base58_hash_string(&s.get_public_keymultibase().unwrap()).unwrap(),
+            )
+        };
+        let mut signer = update.clone();
+        let pk = signer.get_public_keymultibase().unwrap();
+        signer.id = format!("did:key:{pk}#{pk}");
+        let mut state = didwebvh_rs::DIDWebVHState::default();
+        state
+            .create_log_entry(
+                None,
+                &doc,
+                &didwebvh_rs::parameters::Parameters {
+                    update_keys: Some(std::sync::Arc::new(vec![Multibase::new(pk)])),
+                    next_key_hashes: Some(std::sync::Arc::new(vec![hash(&revealed), hash(&spare)])),
+                    portable: Some(false),
+                    ..Default::default()
+                },
+                &signer,
+            )
+            .await
+            .unwrap();
+        let v1 = to_jsonl(&state);
+        let did = state.log_entries().last().unwrap().get_state()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        Self {
+            did,
+            v1,
+            update,
+            old_signing,
+            old_ka,
+            op_ed: Secret::generate_ed25519(None, None),
+            op_pq: Secret::generate_ml_dsa_65(None, None),
+            msg_x: Secret::generate_x25519(None, None).unwrap(),
+            msg_pq: Secret::generate_ml_kem_1024(None, None),
+            attest: Secret::generate_ed25519(None, None),
+            vta_update: Secret::generate_ed25519(None, None),
+            revealed: Some(revealed),
+        }
+    }
+
+    /// The level-1 document.
+    fn v1_doc(&self) -> serde_json::Value {
+        use didwebvh_rs::log_entry::LogEntryMethods;
+        crate::server::identity_rotate::load_validated_state(&self.v1)
+            .unwrap()
+            .log_entries()
+            .last()
+            .unwrap()
+            .log_entry
+            .get_state()
+            .clone()
     }
 
     fn kid(&self, frag: &str) -> String {
@@ -1939,32 +2036,57 @@ impl RaiseFixture {
 
     /// Append `doc` to `log`, moving `updateKeys` to the VTA's key.
     async fn raise(&self, log: &str, doc: &serde_json::Value) -> String {
+        self.raise_with(log, doc, true).await
+    }
+
+    /// Append `doc` to `log` as the VTA's raise entry does
+    /// (`key_role_append.rs`, `Signing::Raise`): it always commits the next
+    /// update key (`nextKeyHashes`). From a head without pre-rotation it is
+    /// signed by the head's update key and restates no `updateKeys`; from a
+    /// head under pre-rotation it reveals a committed key, lists it as its
+    /// `updateKeys`, and is signed by it. `commit: false` leaves the
+    /// commitment out: an entry whose inherited update key stays in force.
+    async fn raise_with(&self, log: &str, doc: &serde_json::Value, commit: bool) -> String {
+        use didwebvh_rs::Multibase;
         let mut state = crate::server::identity_rotate::load_validated_state(log).unwrap();
-        let mut signer = self.update.clone();
-        let pk = signer.get_public_keymultibase().unwrap();
-        signer.id = format!("did:key:{pk}#{pk}");
+        let did_key = |s: &Secret| {
+            let mut s = s.clone();
+            let pk = s.get_public_keymultibase().unwrap();
+            s.id = format!("did:key:{pk}#{pk}");
+            s
+        };
+        let commitment = commit.then(|| {
+            std::sync::Arc::new(vec![Multibase::new(
+                Secret::base58_hash_string(&self.vta_update.get_public_keymultibase().unwrap())
+                    .unwrap(),
+            )])
+        });
+        let (signer, params) = match &self.revealed {
+            None => (
+                did_key(&self.update),
+                didwebvh_rs::parameters::Parameters {
+                    next_key_hashes: commitment,
+                    ..Default::default()
+                },
+            ),
+            Some(revealed) => (
+                did_key(revealed),
+                didwebvh_rs::parameters::Parameters {
+                    update_keys: Some(std::sync::Arc::new(vec![Multibase::new(
+                        revealed.get_public_keymultibase().unwrap(),
+                    )])),
+                    next_key_hashes: commitment,
+                    ..Default::default()
+                },
+            ),
+        };
         // versionTime strictly increases at one-second resolution.
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         state
-            .create_log_entry(
-                None,
-                doc,
-                &didwebvh_rs::parameters::Parameters {
-                    update_keys: Some(std::sync::Arc::new(vec![didwebvh_rs::Multibase::new(
-                        self.vta_update.get_public_keymultibase().unwrap(),
-                    )])),
-                    ..Default::default()
-                },
-                &signer,
-            )
+            .create_log_entry(None, doc, &params, &signer)
             .await
             .unwrap();
-        state
-            .log_entries()
-            .iter()
-            .map(|e| serde_json::to_string(&e.log_entry).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n")
+        to_jsonl(&state)
     }
 
     async fn append(&self, log: &str, doc: &serde_json::Value) -> String {
@@ -2004,11 +2126,7 @@ impl RaiseFixture {
     /// document names, the raise's keys are held by kid.
     fn imported_secrets(&self) -> ServerSecrets {
         let mut secrets = self.level1_secrets();
-        let v1_doc = resolve_identity_doc_from_log(&self.did, &self.v1).map(|_| {
-            crate::server::own_did_entry::own_log_head(&self.v1, &self.update)
-                .unwrap()
-                .document
-        });
+        let v1_doc = resolve_identity_doc_from_log(&self.did, &self.v1).map(|_| self.v1_doc());
         secrets.operating_keys = operating_keys_from_bundle(&self.bundle(), v1_doc.as_ref())
             .expect("the bundle imports")
             .into();
@@ -2923,4 +3041,125 @@ async fn identity_import_log_refuses_a_deactivating_log() {
     .await
     .expect_err("deactivated");
     assert!(matches!(err, ImportLogError::Deactivated(_)), "{err}");
+}
+
+/// The raise the VTA emits imports from either level-1 head: one without
+/// pre-rotation (signed by the held level-1 update key, which the raise
+/// leaves inherited but powerless by committing `nextKeyHashes`), and one
+/// already under pre-rotation, as the did-host templates mint it. An update
+/// key still in force — an entry that commits nothing — refuses.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn identity_import_log_accepts_the_vta_raise_from_either_head() {
+    use crate::server::identity_import_log::{ImportLogError, import_own_log};
+
+    for fx in [RaiseFixture::new().await, RaiseFixture::pre_rotated().await] {
+        let shape = if fx.revealed.is_some() {
+            "pre-rotated"
+        } else {
+            "plain"
+        };
+        let raised = fx.raised_log().await;
+        let store = fx.hosted_store(&fx.v1).await;
+        let imported = import_own_log(
+            &store,
+            &MockSecretStore::new(fx.imported_secrets()),
+            &fx.did,
+            &raised,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert_eq!(imported.signing_kid, fx.kid("op-ed"), "{shape}");
+    }
+
+    // A level-2 entry from the plain head that commits nothing: the held
+    // level-1 update key still authorises the next entry.
+    let fx = RaiseFixture::new().await;
+    let in_force = fx.raise_with(&fx.v1, &fx.level2_doc(), false).await;
+    let store = fx.hosted_store(&fx.v1).await;
+    let err = import_own_log(
+        &store,
+        &MockSecretStore::new(fx.imported_secrets()),
+        &fx.did,
+        &in_force,
+        None,
+        Default::default(),
+    )
+    .await
+    .expect_err("an update key in force");
+    assert!(
+        matches!(&err, ImportLogError::HoldsVtaKey { what, .. } if what.contains("update")),
+        "{err}"
+    );
+}
+
+/// A key-agreement key an offline import retired is loaded beside the
+/// current generation and decrypts until its expiry — never handed out to
+/// sign — then leaves the resolver and the live set; and the sweep drops
+/// the expired entry from the secret store, under the rotation lock.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_import_retired_key_decrypts_until_its_expiry() {
+    let fx = RaiseFixture::new().await;
+    let store = fx.hosted_store(&fx.v1).await;
+    let old_ka = Secret::generate_x25519(None, None).unwrap();
+    let old_kid = fx.kid("old-ka");
+    let now = now_epoch();
+    let mut secrets = fx.level1_secrets();
+    secrets.retired.push(RetiredKeys {
+        ka_kid: old_kid.clone(),
+        key_agreement_key: old_ka.get_private_keymultibase().unwrap(),
+        signing_kid: fx.kid("old-sig"),
+        signing_key: String::new(),
+        operating_keys: Default::default(),
+        expires_at: Some(now + 100),
+    });
+    let identity = load_identity(
+        Some(&fx.did),
+        None,
+        ProtocolSet {
+            didcomm: true,
+            tsp: false,
+        },
+        &secrets,
+        &store,
+    )
+    .await
+    .expect("boots");
+
+    let held = identity
+        .secrets_resolver
+        .get_secret(&old_kid)
+        .await
+        .expect("decrypts during the grace period");
+    assert_eq!(
+        held.get_public_keymultibase().unwrap(),
+        old_ka.get_public_keymultibase().unwrap()
+    );
+    assert!(identity.secrets().iter().any(|s| s.id == old_kid));
+    assert!(
+        identity.secret(&old_kid).is_none(),
+        "never handed out to sign"
+    );
+
+    assert_eq!(drop_expired_held_over(&identity, now + 50).await, 0);
+    assert_eq!(drop_expired_held_over(&identity, now + 100).await, 1);
+    assert!(
+        identity
+            .secrets_resolver
+            .get_secret(&old_kid)
+            .await
+            .is_none(),
+        "no longer decrypts after its expiry"
+    );
+    assert!(!identity.secrets().iter().any(|s| s.id == old_kid));
+
+    // The secret store's expired entry goes with the next sweep.
+    let mut expired = secrets.clone();
+    expired.retired[0].expires_at = Some(1);
+    let secret_store = MockSecretStore::new(expired);
+    run_sweep_once(&identity, &store, &secret_store).await;
+    assert!(secret_store.snapshot().retired.is_empty());
 }

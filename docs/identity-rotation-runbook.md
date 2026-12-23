@@ -418,7 +418,9 @@ Both forms of step 2 list every key they store, by role, type and kid.
   ahead of its document is checked again in step 3, against the roles of
   the new log.
 - **Replaced key-agreement keys are retired.** They are kept in the retired
-  set until the rotation grace period passes, then swept. Replaced signing
+  set until the rotation grace period passes. Until then they decrypt, as
+  decrypt-only keys loaded beside the current generation. Then they are
+  swept. Replaced signing
   keys are not kept, because retired keys only decrypt. A key the bundle
   gives under a retired key-agreement kid with other material is refused,
   because a kid names one key.
@@ -505,10 +507,16 @@ It loads every messaging key, the ML-KEM-1024 one included, for decryption.
 messaging lands in the service. A peer that encrypts only to the ML-KEM key
 reaches no transport the service speaks.
 
-**No overlap for the old messaging key.** `identity-import-log` runs against a
-stopped service, and boot adopts the new document in place, with no grace
-period. A peer whose cached document still names the level-1 X25519 key cannot
-reach the service until it re-resolves (at most the DID cache TTL).
+**A short overlap for the old messaging key.** `identity-import-log` runs
+against a stopped service, and boot adopts the new document in place. The
+level-1 X25519 key that step 2 replaced is kept in the retired set until
+`[identity] rotation_grace_period` after step 2 ran. Until then the service
+loads it as a decrypt-only key, so peers whose cached document still names it
+can reach the service. It never signs and is in no DID document. After that
+time it stops decrypting, and the identity sweep drops it. A peer that has not
+re-resolved by then (at most the DID cache TTL) cannot reach the service until
+it does. Run steps 2 to 4 within the grace period, or raise it for the
+raise.
 
 ### Failure signatures
 

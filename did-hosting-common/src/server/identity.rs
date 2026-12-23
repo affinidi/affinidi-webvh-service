@@ -262,6 +262,13 @@ struct LiveSet {
     /// rotation carries into `RetiredKeys::operating_keys`, since a CLI that
     /// wrote the new keys has already overwritten them in the secret store.
     current_extra: Vec<super::secret_store::OperatingKey>,
+
+    /// Decrypt-only keys held over from an import ([`held_over_secrets`]):
+    /// key-agreement keys an offline import replaced, with the Unix second
+    /// they stop being honoured. Their secrets are in [`Self::secrets`];
+    /// none is ever handed out to sign ([`ServiceIdentity::secret`]), and
+    /// none is in any DID document.
+    held_over: Vec<(String, u64)>,
 }
 
 impl LiveSet {
@@ -272,7 +279,29 @@ impl LiveSet {
             secrets,
             extra_kids: Default::default(),
             current_extra: Vec::new(),
+            held_over: Vec::new(),
         }
+    }
+
+    /// Append to `into` the held-over secrets of this live set whose kid
+    /// `into` does not already answer to: what a rebuild of the live set
+    /// carries forward, so the resolver and the live set keep agreeing.
+    fn carry_held_over(&self, into: &mut Vec<Secret>) -> Vec<(String, u64)> {
+        let mut kept = Vec::new();
+        for (kid, expires_at) in &self.held_over {
+            if into.iter().any(|s| &s.id == kid) {
+                continue;
+            }
+            if let Some(secret) = self.secrets.iter().find(|s| &s.id == kid) {
+                into.push(secret.clone());
+                kept.push((kid.clone(), *expires_at));
+            }
+        }
+        kept
+    }
+
+    fn is_held_over(&self, kid: &str) -> bool {
+        self.held_over.iter().any(|(k, _)| k == kid)
     }
 }
 
@@ -332,6 +361,10 @@ pub struct ServiceIdentity {
     /// against, not a mark taken before a reload, so a failed rebuild is
     /// retried by the next reload.
     listener_built: std::sync::atomic::AtomicU64,
+
+    /// When [`sweep_expired_retired_keys`] last read the secret store (Unix
+    /// second, 0 for never): it reads at most once an hour.
+    retired_sweep_at: std::sync::atomic::AtomicU64,
 }
 
 /// A claim on the listener rebuild a change of suspension state calls for
@@ -521,13 +554,12 @@ impl ServiceIdentity {
     /// The live secret with key id `kid`, if any — one copy rather than
     /// every live key, for a caller that signs with a single key.
     pub fn secret(&self, kid: &str) -> Option<Secret> {
-        self.live
-            .read()
-            .expect("identity lock")
-            .secrets
-            .iter()
-            .find(|s| s.id == kid)
-            .cloned()
+        let live = self.live.read().expect("identity lock");
+        // A held-over key only decrypts: never handed out to sign.
+        if live.is_held_over(kid) {
+            return None;
+        }
+        live.secrets.iter().find(|s| s.id == kid).cloned()
     }
 
     /// The union of every live generation's protocols.
@@ -596,6 +628,7 @@ impl ServiceIdentity {
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
+            retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -666,6 +699,7 @@ impl ServiceIdentity {
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
+            retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -690,6 +724,7 @@ impl ServiceIdentity {
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
+            retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -1726,6 +1761,75 @@ fn retired_entry<'a>(
         .find(|r| r.ka_kid == generation.ka_kid)
 }
 
+/// The key-agreement keys an offline import retired ([`RetiredKeys::expires_at`]
+/// set, still in the future): the generation they belonged to was
+/// reconciled in place at start, so no retired generation names them, yet
+/// peers with a cached document still encrypt to them. Loaded beside the
+/// current generation as decrypt-only keys until `expires_at`; only
+/// key-agreement keys (X25519, ML-KEM) are, never a signing key.
+fn held_over_secrets(secrets: &ServerSecrets, now: u64) -> Vec<(Secret, u64)> {
+    let mut out = Vec::new();
+    for retired in &secrets.retired {
+        let Some(expires_at) = retired.expires_at.filter(|at| *at > now) else {
+            continue;
+        };
+        if !retired.key_agreement_key.is_empty()
+            && let Ok(secret) =
+                Secret::from_multibase(&retired.key_agreement_key, Some(&retired.ka_kid))
+            && secret
+                .get_public_keymultibase()
+                .is_ok_and(|pk| pk.starts_with("z6LS"))
+        {
+            out.push((secret, expires_at));
+        }
+        for key in retired
+            .operating_keys
+            .iter()
+            .filter(|k| k.is_key_agreement())
+        {
+            if let Ok(secret) = key.to_secret() {
+                out.push((secret, expires_at));
+            }
+        }
+    }
+    out
+}
+
+/// Drop the held-over decrypt-only keys whose time has passed from the live
+/// set and the resolver, unless a live generation answers to the kid.
+/// Returns how many were dropped.
+async fn drop_expired_held_over(identity: &ServiceIdentity, now: u64) -> usize {
+    let doomed: Vec<String> = {
+        let mut live = identity.live.write().expect("identity lock");
+        let answered: std::collections::HashSet<String> = live
+            .generations
+            .iter()
+            .flat_map(|g| {
+                std::iter::once(g.ka_kid.clone())
+                    .chain(std::iter::once(g.signing_kid.clone()))
+                    .chain(live.extra_kids.get(&g.id).into_iter().flatten().cloned())
+            })
+            .collect();
+        let doomed: Vec<String> = live
+            .held_over
+            .iter()
+            .filter(|(_, at)| *at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        live.held_over.retain(|(_, at)| *at > now);
+        let gone: Vec<String> = doomed
+            .into_iter()
+            .filter(|k| !answered.contains(k))
+            .collect();
+        live.secrets.retain(|s| !gone.contains(&s.id));
+        gone
+    };
+    for kid in &doomed {
+        identity.secrets_resolver.remove_secret(kid).await;
+    }
+    doomed.len()
+}
+
 /// The key-agreement keys `generation` holds beyond its `ka_kid`: the
 /// current generation's from [`ServerSecrets::operating_keys`], a retired
 /// one's from its [`RetiredKeys::operating_keys`].
@@ -2004,6 +2108,15 @@ pub async fn load_identity(
         .into_iter()
         .cloned()
         .collect();
+    let mut held_over = Vec::new();
+    for (secret, expires_at) in held_over_secrets(secrets, now_epoch()) {
+        if all_secrets.iter().any(|s| s.id == secret.id) {
+            continue;
+        }
+        held_over.push((secret.id.clone(), expires_at));
+        secrets_resolver.insert(secret.clone()).await;
+        all_secrets.push(secret);
+    }
 
     info!(
         did = did,
@@ -2024,11 +2137,13 @@ pub async fn load_identity(
             secrets: all_secrets,
             extra_kids,
             current_extra,
+            held_over,
         }),
         rotation: tokio::sync::Mutex::new(()),
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
+        retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
     }))
 }
 
@@ -2659,6 +2774,8 @@ async fn reload_against(
             extra_kids.insert(retiring.id, kids.clone());
         }
         extra_kids.insert(candidate.id, new_extra_kids);
+        let held_over = live.carry_held_over(&mut all);
+        live.held_over = held_over;
         live.generations = generations;
         live.secrets = all;
         live.extra_kids = extra_kids;
@@ -2749,6 +2866,9 @@ async fn establish_generation(
     }
 
     let mut live = identity.live.write().expect("identity lock");
+    let mut new_secrets = new_secrets;
+    let held_over = live.carry_held_over(&mut new_secrets);
+    live.held_over = held_over;
     live.generations = vec![generation.clone()];
     live.secrets = new_secrets;
     live.extra_kids = [(generation.id, extra_kids_for(generation, &secrets))]
@@ -2828,6 +2948,7 @@ async fn drop_generation_secrets(identity: &ServiceIdentity, generation: &Identi
                         .map(String::as_str),
                 )
             })
+            .chain(live.held_over.iter().map(|(k, _)| k.as_str()))
             .collect();
         kids.retain(|k| !surviving.contains(k.as_str()));
         kids.sort();
@@ -2871,8 +2992,9 @@ pub const DEFAULT_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// there 5 minutes against a 1-hour window is ample.
 pub const DEFAULT_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Retire every generation whose grace period has elapsed, returning how many
-/// were reaped.
+/// Retire every generation whose grace period has elapsed, and drop every
+/// held-over decrypt-only key whose time has passed, returning how many
+/// generations and keys left the live set (non-zero: rebuild the listener).
 ///
 /// Purely local: no DID resolution, no network. That is why it can run on a
 /// tight interval — see [`DEFAULT_RELOAD_INTERVAL`] for the part that cannot.
@@ -2888,6 +3010,11 @@ pub async fn run_sweep_once(
     store: &Store,
     secret_store: &dyn SecretStore,
 ) -> u64 {
+    // The secret store has no compare-and-swap: every read-modify-write of
+    // it here (expiring generations, dropping expired retired keys) runs
+    // under the rotation lock, as rotations do, so neither overwrites the
+    // other.
+    let _guard = identity.rotation.lock().await;
     let now = now_epoch();
     let live = identity.generations();
 
@@ -2922,10 +3049,11 @@ pub async fn run_sweep_once(
         .map(|g| g.id)
         .collect();
 
-    sweep_expired_retired_keys(secret_store, &live, now).await;
+    let held_over_dropped = drop_expired_held_over(identity, now).await as u64;
+    sweep_expired_retired_keys(identity, secret_store, &live, now).await;
 
     if doomed_ids.is_empty() {
-        return 0;
+        return held_over_dropped;
     }
 
     // Safety net: expiring a generation removes its `ka_kid`'s key material from
@@ -2974,7 +3102,7 @@ pub async fn run_sweep_once(
         reaped += 1;
     }
 
-    reaped
+    reaped + held_over_dropped
 }
 
 /// Drop retired key material that carries its own expiry
@@ -2982,18 +3110,23 @@ pub async fn run_sweep_once(
 /// expiry passes and no live generation names its kid. Entries without an
 /// expiry go with their generation ([`expire_generation`]).
 async fn sweep_expired_retired_keys(
+    identity: &ServiceIdentity,
     secret_store: &dyn SecretStore,
     live: &[IdentityGeneration],
     now: u64,
 ) {
     // At most once an hour: the secret store may be a paid remote service,
-    // and these entries are kept for a grace period, not to the second.
-    static LAST_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let last = LAST_RUN.load(std::sync::atomic::Ordering::Relaxed);
+    // and these entries are kept for a grace period, not to the second. The
+    // keys themselves stop decrypting on time ([`drop_expired_held_over`]).
+    let last = identity
+        .retired_sweep_at
+        .load(std::sync::atomic::Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < 3600 {
         return;
     }
-    LAST_RUN.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+    identity
+        .retired_sweep_at
+        .store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     let Ok(Some(mut secrets)) = secret_store.get().await else {
         return;
     };
@@ -3057,7 +3190,7 @@ pub async fn retire_generation_now(
 }
 
 /// Drop a generation: from the secrets resolver, the live set, the store, and
-/// the secret store.
+/// the secret store. The caller holds the rotation lock.
 async fn expire_generation(
     identity: &ServiceIdentity,
     store: &Store,

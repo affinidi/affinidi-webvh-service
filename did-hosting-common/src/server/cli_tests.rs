@@ -78,3 +78,80 @@ fn each_service_names_its_own_artifacts_and_next_step() {
         super::super::vta_setup::OfflineOpenNextStep::ImportSecrets { .. }
     ));
 }
+
+/// A secret store whose reads fail.
+struct Unreadable;
+
+impl super::super::secret_store::SecretStore for Unreadable {
+    fn get(
+        &self,
+    ) -> super::super::secret_store::BoxFuture<
+        '_,
+        Result<Option<super::super::secret_store::ServerSecrets>, super::super::error::AppError>,
+    > {
+        Box::pin(async { Err(super::super::error::AppError::Internal("corrupt".into())) })
+    }
+    fn set(
+        &self,
+        _: &super::super::secret_store::ServerSecrets,
+    ) -> super::super::secret_store::BoxFuture<'_, Result<(), super::super::error::AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn get_bootstrap_seed(
+        &self,
+    ) -> super::super::secret_store::BoxFuture<
+        '_,
+        Result<Option<super::super::vta_setup::BootstrapSeed>, super::super::error::AppError>,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+    fn set_bootstrap_seed(
+        &self,
+        _: &[u8; 32],
+        _: super::super::vta_setup::SealedSuite,
+    ) -> super::super::secret_store::BoxFuture<'_, Result<(), super::super::error::AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn clear_bootstrap_seed(
+        &self,
+    ) -> super::super::secret_store::BoxFuture<'_, Result<(), super::super::error::AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// An unreadable secret store refuses an import — `--force` overwrites only
+/// secrets it can read — and only `--discard-unreadable` replaces it.
+#[tokio::test]
+async fn unreadable_secrets_need_discard_unreadable_not_force() {
+    let err = read_existing_secrets(&Unreadable, false)
+        .await
+        .expect_err("refused without --discard-unreadable");
+    assert!(err.to_string().contains("--discard-unreadable"), "{err}");
+    assert!(
+        read_existing_secrets(&Unreadable, true)
+            .await
+            .unwrap()
+            .is_none(),
+        "replaced, keeping nothing"
+    );
+
+    // `--force` does not reach the read at all: the flags are parsed apart.
+    let probe = Probe::try_parse_from([
+        "probe",
+        "import-secrets",
+        "--signing-key",
+        "z",
+        "--ka-key",
+        "z",
+        "--force",
+    ])
+    .unwrap();
+    match probe.cmd {
+        Probed::Keys(KeysCommand::ImportSecrets {
+            force,
+            discard_unreadable,
+            ..
+        }) => assert!(force && !discard_unreadable),
+        _ => panic!("parsed as import-secrets"),
+    }
+}
