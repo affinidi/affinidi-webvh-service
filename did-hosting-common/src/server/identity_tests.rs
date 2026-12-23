@@ -1977,6 +1977,7 @@ impl RaiseFixture {
         secrets
     }
 
+    #[cfg(feature = "store-fjall")]
     async fn hosted_store(&self, log: &str) -> Store {
         let store = fjall_store().await;
         store
