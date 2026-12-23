@@ -106,6 +106,38 @@ async fn session_delegate_accepts_its_key_for_its_principal() {
         .expect("delegated proof verifies");
 }
 
+/// GUARD: a proof set is refused whole, by every check, even when each member
+/// would verify alone. Every check here looks at one proof, so a set could
+/// otherwise pass on the strength of the member that was looked at.
+#[tokio::test]
+async fn a_proof_set_is_refused_by_every_check() {
+    for purpose in [OPERATIONAL_PROOF_PURPOSE, APPROVAL_PROOF_PURPOSE] {
+        let options = SignOptions::new().with_proof_purpose(purpose);
+        let (first, signer_did) = sign_with(base_body(), options.clone()).await;
+        let mut body = serde_json::to_value(&first).unwrap();
+        body["issuer"] = json!(signer_did);
+        body.as_object_mut().unwrap().remove("proof");
+        let (alone, _) = sign_with(body, options).await;
+        verifier().verify(&alone).await.expect("one proof verifies");
+
+        let proof = alone.proof.clone().unwrap().into_vec().remove(0);
+        for members in [vec![proof.clone()], vec![proof.clone(), proof]] {
+            let mut set = alone.clone();
+            set.proof = Some(ProofOrSet::Set(members));
+            for refused in [
+                verifier().verify(&set).await,
+                verifier().verify_operational(&set).await,
+                verifier().verify_approval(&set).await,
+            ] {
+                assert!(
+                    matches!(refused, Err(VerificationError::MalformedProof(ref m)) if m.contains("proof set")),
+                    "{refused:?}"
+                );
+            }
+        }
+    }
+}
+
 /// GUARD: a delegate is scoped to one principal — the same key acting for a
 /// different issuer is refused.
 #[tokio::test]

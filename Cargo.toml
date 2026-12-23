@@ -31,16 +31,17 @@ rust-version = "1.95.0"
 # whichever vta-sdk/vti-common pair the block below pins, and move it in the
 # same commit. A plain `cargo update` that floats vti-common on its own is how
 # a second affinidi-tdk copy gets added; see the vta-sdk note.
-# 0.55, not 0.56: the VTI crates are on the 0.55 generation (data-integrity
-# 0.11, did-resolver-cache-sdk 0.11, messaging-sdk 0.55), and so is the test
-# mediator 0.63; 0.56 would put a second affinidi-tdk copy in the graph. A
-# requirement whose types reach our public API stays inside one breaking
-# generation.
+# 0.61 is the messaging-sdk 0.59 / trust-tasks-rs 0.48 generation, and the test
+# mediator 0.71 is on it too; any other would put a second affinidi-tdk copy in
+# the graph. A requirement whose types reach our public API stays inside one
+# breaking generation.
 affinidi-tdk = "0.61"
 # `tsp` feature: routes inbound TSP frames on the shared mediator socket
 # to the `TspHandler`. Without it the handler is stored but never invoked
 # (the crate compiles TSP support out).
-affinidi-messaging-didcomm-service = { version = "0.47.0", features = ["tsp"] }
+# 0.47.1 (and messaging-sdk 0.59.3): the first to send a message for the
+# service's own mediator to it directly, not in a forward it refuses.
+affinidi-messaging-didcomm-service = { version = "0.47.1", features = ["tsp"] }
 affinidi-tdk-common = "0.11"
 # 0.17.2 / 0.7.2: the TDK release that reads ML-DSA keys from an RFC 9964 AKP
 # JWK (and DIDComm JWS ML-DSA).
@@ -48,7 +49,7 @@ affinidi-messaging-didcomm = "0.17.3"
 affinidi-secrets-resolver = "0.7.5"
 # ML-DSA (FIPS 204) verification for the ML-DSA-44/65/87 JWS a SIOPv2
 # `id_token` may carry (`server::didcomm_unpack`). The same 0.5 line
-# affinidi-tdk 0.55 and vta-sdk 0.110 are built on; the `ml-dsa` feature is
+# affinidi-tdk 0.61 and vta-sdk 0.117 are built on; the `ml-dsa` feature is
 # named here rather than left to whichever dependency happens to turn it on.
 # 0.5.2 decodes an AKP `publicKeyJwk` (RFC 9964) to its ML-DSA key.
 affinidi-crypto = { version = "0.5.2", default-features = false, features = ["ed25519", "ml-dsa"] }
@@ -259,14 +260,13 @@ affinidi-did-webs = "0.17.0"
 # VTA SDK — 0.117, with vti-common 0.93, vti-secrets 0.66, vti-oob-server
 # 0.36 and vti-trust-task-server 0.39 (did-hosting-control), trust-tasks-rs
 # 0.48, affinidi-tdk 0.61, affinidi-messaging-sdk 0.59, -didcomm-service 0.47
-# and the test mediator 0.70: the line `vti-oob-server` 0.36 is built on.
+# and the test mediator 0.71: the line `vti-oob-server` 0.36 is built on.
 # Wallet sign-in is served through `vti-oob-server` (the one implementation
 # of `auth/oob/*` the VTI services share), so this set moves when it does.
 # trust-tasks-rs 0.48 made a document's `proof` a `ProofOrSet`; this service
-# accepts a single proof only. One duplicate remains, dev-only: the test
-# mediator 0.70.3 still pins vta-sdk ^0.116, so `cargo tree -d -e dev` shows
-# vta-sdk 0.116 (and its vti-specs) behind `affinidi-messaging-mediator`
-# alone, until the mediator moves.
+# accepts a single proof only. The test mediator 0.71 is on vta-sdk 0.117
+# too, so `cargo tree -d` lists no affinidi-*, trust-tasks-*, vta-* or vti-*
+# duplicate, dev dependencies included.
 #
 # History: 0.110 on crates.io, bumped in lockstep with vti-common 0.86
 # (which re-pins onto vta-sdk ^0.110), vti-secrets 0.59 (on vti-common ^0.86)
@@ -754,7 +754,7 @@ affinidi-tsp = { version = "0.7.5", features = ["messaging-core"] }
 # already resolves (transitively via vta-sdk / -didcomm-service), pinned here so
 # a crate can name it. Moves with that family; `tsp` feature exposes the store
 # surface.
-affinidi-messaging-sdk = { version = "0.59.0", features = ["tsp"] }
+affinidi-messaging-sdk = { version = "0.59.3", features = ["tsp"] }
 # Pinned to the same major.minor `trust-tasks-proof`'s `affinidi` feature
 # resolves, so the lock keeps a single copy (avoids the crypto-stack diamond).
 # Used directly by `did-hosting-common`'s `TransportBoundVerifier` for the

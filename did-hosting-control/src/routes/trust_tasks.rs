@@ -347,22 +347,19 @@ pub async fn dispatch_trust_task(
         .and_then(|a| a.session_pubkey_b58btc.as_deref())
         .filter(|_| crate::messaging::session_key_may_sign(&doc.type_uri.to_string()))
         .map(|pk| format!("did:key:{pk}#{pk}"));
-    if let (Some(auth), Some(proof)) = (
-        auth.as_ref(),
-        doc.proof
-            .as_ref()
-            .and_then(trust_tasks_rs::ProofOrSet::as_single),
-    ) {
-        let own_key = did_hosting_common::scid::same_reference(
-            did_hosting_common::server::trust_tasks::verifier::controller_did(
-                &proof.verification_method,
-            ),
-            &auth.did,
-        );
-        let session_key = session_key_vm.as_deref() == Some(proof.verification_method.as_str());
-        if !own_key && !session_key {
+    if let (Some(auth), Some(proof)) = (auth.as_ref(), doc.proof.as_ref()) {
+        // A proof set is never bound: this service verifies one proof per
+        // document, so a set is refused here rather than skipping the check.
+        let vm = proof.as_single().map(|p| p.verification_method.as_str());
+        let bound = vm.is_some_and(|vm| {
+            did_hosting_common::scid::same_reference(
+                did_hosting_common::server::trust_tasks::verifier::controller_did(vm),
+                &auth.did,
+            ) || session_key_vm.as_deref() == Some(vm)
+        });
+        if !bound {
             tracing::warn!(
-                actual_vm = %proof.verification_method,
+                actual_vm = ?vm,
                 auth_did = %auth.did,
                 session_key_vm = ?session_key_vm,
                 type_uri = %doc.type_uri,

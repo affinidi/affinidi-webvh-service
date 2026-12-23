@@ -782,6 +782,32 @@ async fn refresh_with_the_wrong_key_is_refused() {
         "{body}"
     );
 
+    // Nor does leaving the proof out, or sending the bound key's own proof in
+    // a proof set, alone or beside another.
+    let own = sign(
+        refresh_doc(&refresh_token, &session_key.did),
+        &session_key,
+        "authentication",
+    )
+    .await;
+    let mut unsigned = own.clone();
+    unsigned.as_object_mut().unwrap().remove("proof");
+    let other = sign(unsigned.clone(), &wrong_key, "authentication").await;
+    let mut refused = vec![unsigned];
+    for members in [
+        json!([own["proof"]]),
+        json!([own["proof"], other["proof"]]),
+        json!([other["proof"], own["proof"]]),
+    ] {
+        let mut set = own.clone();
+        set["proof"] = members;
+        refused.push(set);
+    }
+    for d in refused {
+        let (status, body) = post(&h, &d).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+    }
+
     // The bound key itself still works, and the token was not burned by the
     // refusals above.
     let d = sign(

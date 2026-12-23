@@ -42,7 +42,9 @@ use serde::Serialize;
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask, VerificationError};
 
-use super::verifier::{TransportBoundVerifier, VerifyFailure, VerifyFailureKind, controller_did};
+use super::verifier::{
+    TransportBoundVerifier, VerifyFailure, VerifyFailureKind, controller_did, single_proof,
+};
 use crate::scid::same_reference;
 use crate::server::didcomm_unpack::{FRESHNESS_WINDOW_SECS, FUTURE_SKEW_SECS};
 
@@ -270,7 +272,7 @@ pub fn precheck_sender_bound<P>(
     my_vid: &str,
     now: SystemTime,
 ) -> Result<(), BoundError> {
-    if doc.proof.is_none() {
+    if single_proof(doc).map_err(BoundError::Proof)?.is_none() {
         return Err(BoundError::MissingProof);
     }
     let issuer = issuer_of(doc)?;
@@ -421,11 +423,7 @@ where
         .strip_prefix("did:key:")
         .filter(|mk| crate::server::auth::session::is_ed25519_multikey(mk))
         .ok_or(BoundKeyError::KeyUnsupported)?;
-    let proof = doc
-        .proof
-        .as_ref()
-        .and_then(trust_tasks_rs::ProofOrSet::as_single)
-        .ok_or(BoundKeyError::MissingProof)?;
+    let proof = single_proof(doc)?.ok_or(BoundKeyError::MissingProof)?;
     if proof.verification_method != format!("{issuer}#{multikey}") {
         return Err(BoundKeyError::NotIssuerKey);
     }
@@ -764,7 +762,7 @@ mod tests {
     async fn documents_are_signed_for_authentication() {
         let (_, doc) = signed_by(1, ME).await;
         assert_eq!(
-            doc.proof.unwrap().into_vec()[0].proof_purpose,
+            doc.proof.unwrap().as_single().unwrap().proof_purpose,
             "authentication"
         );
     }
@@ -782,9 +780,11 @@ mod tests {
         doc.issuer = Some(secret.id.split('#').next().unwrap().to_string());
         let mut signed = sign_document(&doc, &secret).await.unwrap();
         signed.issuer = Some(did.to_string());
-        let mut proof = signed.proof.take().unwrap().into_vec().remove(0);
-        proof.verification_method = format!("{did}#key-1");
-        signed.proof = Some(proof.into());
+        let mut proof = signed.proof.take().unwrap();
+        for p in proof.iter_mut() {
+            p.verification_method = format!("{did}#key-1");
+        }
+        signed.proof = Some(proof);
         let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
             .await
             .unwrap();
