@@ -299,6 +299,7 @@ fn bound_key_rows_are_wallet_sign_in_and_nothing_else() {
         IDENTIFY_V0_2_TYPE,
         GRANT_TYPE,
         GRANT_V0_4_TYPE,
+        GRANT_V0_5_TYPE,
     ] {
         assert_eq!(
             super::super::proof_rule(carried),

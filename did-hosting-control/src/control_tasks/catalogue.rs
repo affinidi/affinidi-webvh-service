@@ -214,6 +214,10 @@ const STANDING: &[(&str, &str)] = &[
         "auth/oob/respond/0.4",
         "`K_a`, carrying the member's `grant` (HTTPS only)",
     ),
+    (
+        "auth/oob/respond/0.5",
+        "`K_a`, carrying the member's operational `grant/0.5` (HTTPS only)",
+    ),
     ("auth/oob/redeem/0.2", "`K_b` (HTTPS only)"),
     ("auth/oob/cancel/0.1", "`K_a` or `K_b` (HTTPS only)"),
     // ACL and discovery.

@@ -52,8 +52,9 @@
 //!    reply of this service is. A `redeem` whose reply cannot be signed ends
 //!    the session it created.
 //!
-//! TODO(VTI): the 2-second floor on a refused `prove` (T15) belongs in
-//! `vti-oob-server` and is being added there; this host does not add its own.
+//! A refused `prove` is held to `vti_oob_server`'s two-second floor
+//! (`OobHost::prove_refusal_floor`, T15), the VTC's value; over HTTPS the
+//! wait holds only the caller's own connection.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -391,6 +392,9 @@ pub struct OobRuntime {
     /// regardless of the limiters' refill.
     #[cfg(test)]
     spent_for_tests: [std::sync::atomic::AtomicBool; 2],
+    /// Tests: every step the host audited, as `(stage, reason)`.
+    #[cfg(test)]
+    pub(crate) audited_for_tests: Mutex<Vec<(String, String)>>,
 }
 
 /// One reading of the service's own key assurance level.
@@ -441,6 +445,8 @@ impl OobRuntime {
             pinned_level: Mutex::new(None),
             #[cfg(test)]
             spent_for_tests: Default::default(),
+            #[cfg(test)]
+            audited_for_tests: Mutex::new(Vec::new()),
         }
     }
 

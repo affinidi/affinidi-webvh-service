@@ -118,11 +118,21 @@ Wallet sign-in is served by `vti-oob-server`, the implementation of the
 exchange the VTI services share; the control plane supplies the ACL as the
 eligibility rule, its identity as the step signer, and the console session
 `redeem` issues. It serves the operational exchange (`claim/0.4`,
-`prove/0.6`, `respond/0.4`, every step signed for `authentication`) and, while
+`prove/0.6`, `respond/0.4` or `respond/0.5`, every step signed for
+`authentication`) and, while
 the service's own DID is at key assurance level 1, the attested one
 (`claim/0.2`, `prove/0.3`, `respond/0.3`). Once the service's DID separates
 its keys by role (level 2 or 3) it signs with its `operational` key and
 answers the attested versions `unsupportedVersion` (VTI-KEY-081, -087).
+
+The member's `grant` is verified as its version requires: `grant/0.3` and
+`0.4` under the member's `assertionMethod`, `grant/0.5` — what a member's VTA
+at key assurance level 2 sends — under its `authentication` (VTI-KEY-089).
+From a member that separates its keys by role, any version is accepted only
+under its `operational` key (VTI-KEY-234), and never from a DID whose log is
+deactivated, read afresh at that point. A grant signed by the session key of
+one of the approver's own console sessions is refused in every version
+(VTI-KEY-235).
 
 At level 2 or 3 the service's signing key is the key its DID document names
 as `operational`, and the secret store must hold exactly that key: a VTA
