@@ -172,7 +172,31 @@ pub fn run_offline_open_cli(
         std::fs::write(did_log_out, log)?;
     }
 
+    // A key-role integration's full key set, as the `import-secrets
+    // --vta-bundle` value (base64url of a secrets bundle), so its
+    // post-quantum keys are not lost to the pair above.
+    let vta_bundle = (!result.operating_keys.is_empty()).then(|| {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        let bundle = vta_sdk::did_secrets::DidSecretsBundle {
+            did: result.did.clone(),
+            secrets: result
+                .operating_keys
+                .iter()
+                .map(|k| vta_sdk::did_secrets::SecretEntry {
+                    key_id: k.kid.clone(),
+                    key_type: k.key_type.clone(),
+                    private_key_multibase: k.private.clone(),
+                })
+                .collect(),
+        };
+        let json = zeroize::Zeroizing::new(
+            serde_json::to_vec(&bundle).expect("a secrets bundle serialises"),
+        );
+        zeroize::Zeroizing::new(B64.encode(json.as_slice()))
+    });
     let secrets_payload = serde_json::json!({
+        "vta_bundle": vta_bundle.as_deref().map(String::as_str),
         "did": result.did,
         "signing_key_multibase": result.signing_key_multibase,
         "key_agreement_multibase": result.key_agreement_multibase,
@@ -211,6 +235,14 @@ pub fn run_offline_open_cli(
         did_log_out.display()
     );
     match next {
+        OfflineOpenNextStep::ImportSecrets { binary } if vta_bundle.is_some() => {
+            eprintln!("    2. Persist the keys via `{binary} import-secrets --vta-bundle");
+            eprintln!(
+                "       <vta_bundle>`, using the value from {}: it",
+                secrets_out.display()
+            );
+            eprintln!("       carries every key of this key-role identity.");
+        }
         OfflineOpenNextStep::ImportSecrets { binary } => {
             eprintln!("    2. Persist the keys via `{binary} import-secrets --signing-key");
             eprintln!("       <signing_key_multibase> --ka-key <key_agreement_multibase>`,");

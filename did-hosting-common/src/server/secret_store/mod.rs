@@ -92,6 +92,173 @@ pub struct ServerSecrets {
     /// byte-identical for deployments that have never rotated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired: Vec<RetiredKeys>,
+    /// Every operational and messaging key of the service's identity, each
+    /// under the verification-method id its DID document gives it: what a
+    /// key assurance level 2 identity holds beyond the pair above (its
+    /// hybrid post-quantum keys, its pre-raise keys kept for the overlap).
+    ///
+    /// The signing key and the key-agreement key are found here **by kid**
+    /// — the kid the current DID document names for each
+    /// ([`Self::signing_key_for`], [`Self::key_agreement_key_for`]) — and
+    /// fall back to `signing_key` / `key_agreement_key`, which a store
+    /// written before this field (or by a level-1 setup) holds alone. So a
+    /// raise to level 2 changes which key the service signs with by
+    /// publishing the document, once the keys are here; and every
+    /// key-agreement key here is loaded, so messaging decrypts with any of
+    /// them.
+    ///
+    /// Empty is the level-1 steady state; `skip_serializing_if` keeps the
+    /// wire format byte-identical for such a store.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_known_operating_keys"
+    )]
+    pub operating_keys: Vec<OperatingKey>,
+}
+
+/// The role a held key serves for the service's identity (VTI-KEY-072). Only
+/// the two a service process may hold (VTI-KEY-114): its `attestation` and
+/// `update` keys stay in the VTA, and are never stored here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum OperatingKeyRole {
+    /// Authenticates the service: Trust Tasks, sessions (`authentication`).
+    Operational,
+    /// Key agreement for encrypted transports (`keyAgreement`).
+    Messaging,
+}
+
+impl OperatingKeyRole {
+    /// The role a key of `key_type` serves when nothing names its role (a
+    /// level-1 document, or a key the current document does not list yet).
+    pub fn of_key_type(key_type: &vta_sdk::keys::KeyType) -> Self {
+        if is_key_agreement_type(key_type) {
+            Self::Messaging
+        } else {
+            Self::Operational
+        }
+    }
+}
+
+/// Whether `key_type` is a key-agreement algorithm (X25519, ML-KEM-1024,
+/// the `MLKEM768-X25519` TSP key).
+pub fn is_key_agreement_type(key_type: &vta_sdk::keys::KeyType) -> bool {
+    use vta_sdk::keys::KeyType;
+    matches!(
+        key_type,
+        KeyType::X25519 | KeyType::MlKem1024 | KeyType::MlKem768X25519
+    )
+}
+
+/// One key of the service's identity, held under the verification-method id
+/// its DID document gives it ([`ServerSecrets::operating_keys`]).
+///
+/// The private key is wiped from memory when dropped, clones included, and
+/// `Debug` never prints it.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct OperatingKey {
+    /// The absolute verification-method id (`did:…#fragment`).
+    #[zeroize(skip)]
+    pub kid: String,
+    /// The role it serves.
+    #[zeroize(skip)]
+    pub role: OperatingKeyRole,
+    /// The algorithm, as the VTA's `keyType` vocabulary spells it: carried
+    /// from the bundle, never inferred from the key.
+    #[zeroize(skip)]
+    pub key_type: vta_sdk::keys::KeyType,
+    /// The private key as the VTA's secrets bundle carries it: multibase,
+    /// except the `MLKEM768-X25519` seed (base64url, no multicodec).
+    pub private: String,
+}
+
+impl std::fmt::Debug for OperatingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatingKey")
+            .field("kid", &self.kid)
+            .field("role", &self.role)
+            .field("key_type", &self.key_type)
+            .field("private", &"<redacted>")
+            .finish()
+    }
+}
+
+impl OperatingKey {
+    /// Whether this is a key-agreement key.
+    pub fn is_key_agreement(&self) -> bool {
+        is_key_agreement_type(&self.key_type)
+    }
+
+    /// The key as a resolver secret under its kid, decoded by its declared
+    /// key type (`vta_sdk::did_key::secret_from_entry`, the one decoder every
+    /// VTA-bundle consumer shares). An entry whose bytes are not the key
+    /// type it declares is refused.
+    pub fn to_secret(&self) -> Result<affinidi_tdk::secrets_resolver::secrets::Secret, String> {
+        let entry = vta_sdk::did_secrets::SecretEntry {
+            key_id: self.kid.clone(),
+            key_type: self.key_type.clone(),
+            private_key_multibase: self.private.clone(),
+        };
+        vta_sdk::did_key::secret_from_entry(&entry).map_err(|e| format!("{}: {e}", self.kid))
+    }
+}
+
+/// Reads [`ServerSecrets::operating_keys`], skipping — with a warning naming
+/// the kid, never the key — an entry whose key type or role this build does
+/// not know, so a store a newer release wrote still loads. Such a key is
+/// not written back.
+fn deserialize_known_operating_keys<'de, D>(deserializer: D) -> Result<Vec<OperatingKey>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|value| {
+            let kid = value
+                .get("kid")
+                .and_then(|k| k.as_str())
+                .unwrap_or("<no kid>")
+                .to_string();
+            let parsed = serde_json::from_value::<OperatingKey>(value);
+            match parsed {
+                Ok(key) => Some(key),
+                Err(e) => {
+                    tracing::warn!(
+                        kid = %kid,
+                        "skipping a stored key this build cannot read: {e}"
+                    );
+                    None
+                }
+            }
+        })
+        .collect())
+}
+
+impl ServerSecrets {
+    /// The private key (multibase) the service signs with under `kid`: the
+    /// held Ed25519 key with that kid, else the legacy `signing_key`. Either
+    /// is then held to the key the DID document lists under `kid`
+    /// (`identity::signing_secret_matches`), so a fallback that is not that
+    /// key refuses rather than signs. Only Ed25519 signs Trust Tasks.
+    pub fn signing_key_for(&self, kid: &str) -> &str {
+        self.operating_keys
+            .iter()
+            .find(|k| k.kid == kid && k.key_type == vta_sdk::keys::KeyType::Ed25519)
+            .map_or(self.signing_key.as_str(), |k| k.private.as_str())
+    }
+
+    /// The private key (multibase) the service decrypts with under `kid`:
+    /// the held X25519 key with that kid, else the legacy
+    /// `key_agreement_key`.
+    pub fn key_agreement_key_for(&self, kid: &str) -> &str {
+        self.operating_keys
+            .iter()
+            .find(|k| k.kid == kid && k.key_type == vta_sdk::keys::KeyType::X25519)
+            .map_or(self.key_agreement_key.as_str(), |k| k.private.as_str())
+    }
 }
 
 /// Key material for one retired identity generation, tagged with the key IDs
@@ -117,6 +284,15 @@ pub struct RetiredKeys {
     pub signing_kid: String,
     /// Ed25519 private key for DID signing (multibase-encoded).
     pub signing_key: String,
+    /// The generation's other key-agreement keys (its ML-KEM keys, say),
+    /// under their own kids: decrypted with until the generation expires,
+    /// like `key_agreement_key`. Empty for a generation that held none.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_known_operating_keys"
+    )]
+    pub operating_keys: Vec<OperatingKey>,
 }
 
 impl std::fmt::Debug for RetiredKeys {
@@ -126,6 +302,7 @@ impl std::fmt::Debug for RetiredKeys {
             .field("key_agreement_key", &"<redacted>")
             .field("signing_kid", &self.signing_kid)
             .field("signing_key", &"<redacted>")
+            .field("operating_keys", &self.operating_keys)
             .finish()
     }
 }
@@ -143,6 +320,7 @@ impl std::fmt::Debug for ServerSecrets {
                 &self.vta_credential.as_ref().map(|_| "<redacted>"),
             )
             .field("retired", &self.retired)
+            .field("operating_keys", &self.operating_keys)
             .finish()
     }
 }

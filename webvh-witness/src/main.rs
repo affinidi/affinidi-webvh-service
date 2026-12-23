@@ -694,9 +694,23 @@ async fn run_export_sealed(
         &request,
         &out,
         &producer_did,
-        &producer_did,
-        secrets.signing_key.clone(),
-        secrets.key_agreement_key.clone(),
+        // A witness identity is level 1, its keys under the conventional
+        // `#key-0` / `#key-1` its setup mints.
+        vta_sdk::did_secrets::DidSecretsBundle {
+            did: producer_did.clone(),
+            secrets: vec![
+                vta_sdk::did_secrets::SecretEntry {
+                    key_id: format!("{producer_did}#key-0"),
+                    key_type: vta_sdk::keys::KeyType::Ed25519,
+                    private_key_multibase: secrets.signing_key.clone(),
+                },
+                vta_sdk::did_secrets::SecretEntry {
+                    key_id: format!("{producer_did}#key-1"),
+                    key_type: vta_sdk::keys::KeyType::X25519,
+                    private_key_multibase: secrets.key_agreement_key.clone(),
+                },
+            ],
+        },
         did_hosting_common::server::vta_setup::ExportAssertionMode::DidSigned {
             signing_key_multibase: secrets.signing_key.clone(),
             verification_method: format!("{producer_did}#key-0"),
@@ -807,6 +821,7 @@ async fn run_import_sealed(
         jwt_signing_key: resolved_jwt,
         vta_credential: None,
         retired: Vec::new(),
+        operating_keys: Vec::new(),
     };
 
     secret_store.set(&server_secrets).await?;

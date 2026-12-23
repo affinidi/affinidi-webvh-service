@@ -5,6 +5,7 @@
 #![cfg_attr(not(feature = "store-fjall"), allow(unused_imports, dead_code))]
 use super::*;
 use crate::server::config::StoreConfig;
+use crate::server::secret_store::OperatingKeyRole;
 use std::sync::Mutex as StdMutex;
 
 const DID: &str = "did:webvh:example:alpha";
@@ -99,10 +100,7 @@ async fn identity_with(
         did_resolver,
         secrets_resolver: Arc::new(secrets_resolver),
         scid_floors: None,
-        live: RwLock::new(LiveSet {
-            generations,
-            secrets,
-        }),
+        live: RwLock::new(LiveSet::plain(generations, secrets)),
         rotation: tokio::sync::Mutex::new(()),
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
@@ -119,6 +117,7 @@ fn server_secrets(signing: &Secret, ka: &Secret, retired: Vec<RetiredKeys>) -> S
             .unwrap(),
         vta_credential: None,
         retired,
+        operating_keys: Vec::new(),
     }
 }
 
@@ -418,6 +417,7 @@ async fn a_retired_generation_reads_its_key_material_from_the_retired_set() {
             key_agreement_key: old_ka.get_private_keymultibase().unwrap(),
             signing_kid: old_gen.signing_kid.clone(),
             signing_key: old_signing.get_private_keymultibase().unwrap(),
+            operating_keys: Vec::new(),
         }],
     );
 
@@ -476,6 +476,7 @@ async fn the_sweep_reaps_an_expired_generation_and_stops_honouring_its_key() {
         key_agreement_key: old_ka.get_private_keymultibase().unwrap(),
         signing_kid: old_gen.signing_kid.clone(),
         signing_key: old_signing.get_private_keymultibase().unwrap(),
+        operating_keys: Vec::new(),
     };
     let secret_store =
         MockSecretStore::new(server_secrets(&new_signing, &new_ka, vec![retired_entry]));
@@ -747,6 +748,7 @@ async fn retire_now_drops_the_key_immediately() {
             key_agreement_key: old_ka.get_private_keymultibase().unwrap(),
             signing_kid: old_gen.signing_kid.clone(),
             signing_key: old_signing.get_private_keymultibase().unwrap(),
+            operating_keys: Vec::new(),
         }],
     ));
     ks.insert(gen_key(old_gen.id), &old_gen).await.unwrap();
@@ -1830,4 +1832,490 @@ async fn rotate_keys_refuses_unreadable_generations_before_writing_anything() {
     let current = load_generations(&identity_ks, now_epoch()).await.unwrap();
     assert_eq!(current[0].id, report.new_generation);
     assert_eq!(current[0].doc_version, Some(2));
+}
+
+// ---------------------------------------------------------------------------
+// Role keys held, and `identity-import-log`
+// ---------------------------------------------------------------------------
+
+/// A level-1 own log, the keys it lists, and the keys a raise to level 2
+/// gives the service: a hybrid operational pair (ML-DSA-65 listed first,
+/// then Ed25519) and a hybrid messaging pair (X25519, ML-KEM-1024).
+struct RaiseFixture {
+    did: String,
+    v1: String,
+    /// The log signer (the level-1 update key).
+    update: Secret,
+    old_signing: Secret,
+    old_ka: Secret,
+    op_ed: Secret,
+    op_pq: Secret,
+    msg_x: Secret,
+    msg_pq: Secret,
+    /// The attestation key, which stays at the VTA: in the document only.
+    attest: Secret,
+}
+
+impl RaiseFixture {
+    async fn new() -> Self {
+        use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
+        let update = Secret::generate_ed25519(None, None);
+        let old_ka = Secret::generate_x25519(None, None).unwrap();
+        let ka_pub = old_ka.get_public_keymultibase().unwrap();
+        let options = DidDocumentOptions {
+            key_agreement_multibase: Some(&ka_pub),
+            ..DidDocumentOptions::default()
+        };
+        let doc = build_did_document(
+            "example.com",
+            "svc",
+            &update.get_public_keymultibase().unwrap(),
+            &options,
+        );
+        let (_scid, v1) = create_log_entry(&doc, &update).await.unwrap();
+        let did = crate::server::own_did_entry::own_log_head(&v1, &update)
+            .unwrap()
+            .document["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        Self {
+            did,
+            v1,
+            old_signing: update.clone(),
+            update,
+            old_ka,
+            op_ed: Secret::generate_ed25519(None, None),
+            op_pq: Secret::generate_ml_dsa_65(None, None),
+            msg_x: Secret::generate_x25519(None, None).unwrap(),
+            msg_pq: Secret::generate_ml_kem_1024(None, None),
+            attest: Secret::generate_ed25519(None, None),
+        }
+    }
+
+    fn kid(&self, frag: &str) -> String {
+        format!("{}#{frag}", self.did)
+    }
+
+    /// The level-2 document the raise publishes.
+    fn level2_doc(&self) -> serde_json::Value {
+        let did = &self.did;
+        let pk = |s: &Secret| s.get_public_keymultibase().unwrap();
+        let vm = |frag: &str, s: &Secret| {
+            serde_json::json!({ "id": self.kid(frag), "type": "Multikey",
+                                "controller": did, "publicKeyMultibase": pk(s) })
+        };
+        serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [
+                vm("op-pq", &self.op_pq), vm("op-ed", &self.op_ed),
+                vm("msg-x", &self.msg_x), vm("msg-pq", &self.msg_pq),
+                vm("attest", &self.attest),
+            ],
+            "authentication": [self.kid("op-pq"), self.kid("op-ed")],
+            "assertionMethod": [self.kid("attest")],
+            "keyAgreement": [self.kid("msg-x"), self.kid("msg-pq")],
+            "keyRoles": {
+                "attestation": [self.kid("attest")],
+                "operational": [self.kid("op-pq"), self.kid("op-ed")],
+                "messaging": [self.kid("msg-x"), self.kid("msg-pq")],
+            },
+            "keyAssurance": { "level": 2 },
+        })
+    }
+
+    /// The level-1 log extended by the raise.
+    async fn raised_log(&self) -> String {
+        self.append(&self.v1, &self.level2_doc()).await
+    }
+
+    async fn append(&self, log: &str, doc: &serde_json::Value) -> String {
+        crate::server::own_did_entry::append_own_document_entry(log, &self.update, doc)
+            .await
+            .unwrap()
+            .0
+    }
+
+    /// The bundle the VTA releases for the raised identity.
+    fn bundle(&self) -> vta_sdk::did_secrets::DidSecretsBundle {
+        use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+        use vta_sdk::keys::KeyType;
+        let entry = |frag: &str, key_type, s: &Secret| SecretEntry {
+            key_id: self.kid(frag),
+            key_type,
+            private_key_multibase: s.get_private_keymultibase().unwrap(),
+        };
+        DidSecretsBundle {
+            did: self.did.clone(),
+            secrets: vec![
+                entry("op-pq", KeyType::MlDsa65, &self.op_pq),
+                entry("op-ed", KeyType::Ed25519, &self.op_ed),
+                entry("msg-x", KeyType::X25519, &self.msg_x),
+                entry("msg-pq", KeyType::MlKem1024, &self.msg_pq),
+            ],
+        }
+    }
+
+    /// The secret store before the raise: the level-1 keys only.
+    fn level1_secrets(&self) -> ServerSecrets {
+        server_secrets(&self.old_signing, &self.old_ka, Vec::new())
+    }
+
+    /// The secret store after `import-secrets --vta-bundle`, run while the
+    /// hosted document is still the level-1 one: the legacy pair is what that
+    /// document names, the raise's keys are held by kid.
+    fn imported_secrets(&self) -> ServerSecrets {
+        let mut secrets = self.level1_secrets();
+        let v1_doc = resolve_identity_doc_from_log(&self.did, &self.v1).map(|_| {
+            crate::server::own_did_entry::own_log_head(&self.v1, &self.update)
+                .unwrap()
+                .document
+        });
+        secrets.operating_keys = operating_keys_from_bundle(&self.bundle(), v1_doc.as_ref())
+            .expect("the bundle imports");
+        secrets
+    }
+
+    async fn hosted_store(&self, log: &str) -> Store {
+        let store = fjall_store().await;
+        store
+            .keyspace(super::super::store::KS_DIDS)
+            .unwrap()
+            .insert_raw(
+                crate::did_ops::content_log_key(&mnemonic_from_did(&self.did).unwrap()),
+                log.as_bytes().to_vec(),
+            )
+            .await
+            .unwrap();
+        store
+    }
+}
+
+/// A secret store written before `operating_keys` existed still loads, with
+/// none; one written by this build round-trips every key; and a key a later
+/// build adds a type for is skipped rather than failing the whole load.
+#[tokio::test]
+async fn old_secret_stores_load_and_role_keys_round_trip() {
+    let fx = RaiseFixture::new().await;
+    let legacy = serde_json::json!({
+        "signing_key": fx.old_signing.get_private_keymultibase().unwrap(),
+        "key_agreement_key": fx.old_ka.get_private_keymultibase().unwrap(),
+        "jwt_signing_key": "zJwt",
+        "retired": [{ "ka_kid": "a", "key_agreement_key": "b",
+                      "signing_kid": "c", "signing_key": "d" }],
+    });
+    let loaded: ServerSecrets = serde_json::from_value(legacy).expect("an old store loads");
+    assert!(loaded.operating_keys.is_empty());
+    assert!(loaded.retired[0].operating_keys.is_empty());
+
+    let secrets = fx.imported_secrets();
+    assert_eq!(secrets.operating_keys.len(), 4, "every key of the bundle");
+    let json = serde_json::to_value(&secrets).unwrap();
+    let back: ServerSecrets = serde_json::from_value(json.clone()).unwrap();
+    let kids = |s: &ServerSecrets| {
+        s.operating_keys
+            .iter()
+            .map(|k| (k.kid.clone(), k.role, k.private.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kids(&back), kids(&secrets));
+    for key in &back.operating_keys {
+        key.to_secret().expect("each key still decodes");
+    }
+
+    let mut unknown = json;
+    unknown["operating_keys"].as_array_mut().unwrap().push(
+        serde_json::json!({ "kid": "x#future", "role": "operational",
+                                  "key_type": "slh-dsa-future", "private": "z" }),
+    );
+    let tolerant: ServerSecrets = serde_json::from_value(unknown).unwrap();
+    assert_eq!(
+        tolerant.operating_keys.len(),
+        4,
+        "the unknown key is skipped"
+    );
+
+    // Debug never prints private material.
+    let debug = format!("{secrets:?}");
+    for key in &secrets.operating_keys {
+        assert!(!debug.contains(&key.private), "{debug}");
+    }
+}
+
+/// Roles come from the document when it binds the key, and a bundle carrying
+/// a key the document binds to `attestation` is refused: it never leaves the
+/// VTA.
+#[test]
+fn a_bundle_key_bound_to_attestation_is_refused() {
+    let (_did, doc, bundle, _) = role_separated_identity();
+    let err = operating_keys_from_bundle(&bundle, Some(&doc)).expect_err("refused");
+    assert!(err.contains("#attest"), "{err}");
+
+    let mut held = bundle.clone();
+    held.secrets.retain(|e| !e.key_id.ends_with("#attest"));
+    let keys = operating_keys_from_bundle(&held, Some(&doc)).unwrap();
+    let role = |frag: &str| {
+        keys.iter()
+            .find(|k| k.kid.ends_with(frag))
+            .map(|k| k.role)
+            .unwrap()
+    };
+    assert_eq!(role("#op"), OperatingKeyRole::Operational);
+    assert_eq!(role("#msg"), OperatingKeyRole::Messaging);
+}
+
+/// A key-role document with an ML-DSA key listed first signs with its
+/// Ed25519 operational key: Trust Task proofs stay `eddsa-jcs-2022`.
+#[tokio::test]
+async fn a_hybrid_operational_set_signs_with_its_ed25519_key() {
+    let fx = RaiseFixture::new().await;
+    let resolved = kids_from_document(&fx.did, &fx.level2_doc()).unwrap();
+    assert_eq!(resolved.signing_kid, fx.kid("op-ed"));
+    assert_eq!(resolved.ka_kid, fx.kid("msg-x"));
+    assert_eq!(
+        resolved.signing_public_multibase.as_deref(),
+        Some(fx.op_ed.get_public_keymultibase().unwrap().as_str())
+    );
+    let (signing, ka) = identity_keys_from_bundle(&fx.bundle(), Some(&fx.level2_doc())).unwrap();
+    assert_eq!(signing, fx.op_ed.get_private_keymultibase().unwrap());
+    assert_eq!(ka, fx.msg_x.get_private_keymultibase().unwrap());
+}
+
+/// `secrets_for` loads every key-agreement key the generation holds — the
+/// current one's ML-KEM key, and a retired one's extras — and the signing key
+/// by the kid the document names.
+#[tokio::test]
+async fn secrets_for_returns_every_key_agreement_key() {
+    let fx = RaiseFixture::new().await;
+    let secrets = fx.imported_secrets();
+    let mut current = generation(1, &fx.kid("msg-x"));
+    current.did = fx.did.clone();
+    current.signing_kid = fx.kid("op-ed");
+    let loaded = secrets_for(&current, &secrets);
+    let ids: Vec<&str> = loaded.iter().map(|s| s.id.as_str()).collect();
+    for kid in ["op-ed", "msg-x", "msg-pq"] {
+        assert!(ids.contains(&fx.kid(kid).as_str()), "{kid}: {ids:?}");
+    }
+    assert!(
+        !ids.contains(&fx.kid("op-pq").as_str()),
+        "an ML-DSA key is not a key-agreement key: {ids:?}"
+    );
+    let signer = loaded.iter().find(|s| s.id == fx.kid("op-ed")).unwrap();
+    assert_eq!(
+        signer.get_public_keymultibase().unwrap(),
+        fx.op_ed.get_public_keymultibase().unwrap()
+    );
+
+    // Retired: its key-agreement key and every extra it carried, never a
+    // signing key.
+    let mut retired = current.clone();
+    retired.retired_at = Some(1);
+    retired.expires_at = Some(u64::MAX);
+    let mut with_retired = fx.level1_secrets();
+    with_retired.retired.push(RetiredKeys {
+        ka_kid: fx.kid("msg-x"),
+        key_agreement_key: fx.msg_x.get_private_keymultibase().unwrap(),
+        signing_kid: fx.kid("op-ed"),
+        signing_key: fx.op_ed.get_private_keymultibase().unwrap(),
+        operating_keys: secrets.operating_keys.clone(),
+    });
+    let ids: Vec<String> = secrets_for(&retired, &with_retired)
+        .into_iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert_eq!(ids, vec![fx.kid("msg-x"), fx.kid("msg-pq")]);
+}
+
+/// `identity-import-log` stores an extension of the held log whose keys the
+/// secret store holds; the service then boots on the new document, signing
+/// with its Ed25519 operational key and decrypting with every messaging key.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn identity_import_log_accepts_an_extension_and_level_2_signing_works() {
+    use crate::server::identity_import_log::import_own_log;
+    let fx = RaiseFixture::new().await;
+    let raised = fx.raised_log().await;
+    let store = fx.hosted_store(&fx.v1).await;
+    let secret_store = MockSecretStore::new(fx.imported_secrets());
+
+    let imported = import_own_log(&store, &secret_store, &fx.did, &raised, None)
+        .await
+        .expect("an extension is imported");
+    assert_eq!((imported.previous_version, imported.version), (1, 2));
+    assert_eq!(imported.signing_kid, fx.kid("op-ed"));
+    assert!(imported.key_roles);
+    let held = store
+        .keyspace(super::super::store::KS_DIDS)
+        .unwrap()
+        .get_raw(crate::did_ops::content_log_key(
+            &mnemonic_from_did(&fx.did).unwrap(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(String::from_utf8(held).unwrap(), raised);
+
+    // Boot on it.
+    let identity = load_identity(
+        Some(&fx.did),
+        None,
+        ProtocolSet {
+            didcomm: true,
+            tsp: false,
+        },
+        &secret_store.snapshot(),
+        &store,
+    )
+    .await
+    .expect("boots");
+    assert_eq!(identity.signing_suspension(), None);
+    let current = identity.current();
+    assert_eq!(current.signing_kid, fx.kid("op-ed"));
+    assert!(current.key_roles);
+    let signer = identity.secret(&fx.kid("op-ed")).expect("signs");
+    assert_eq!(
+        signer.get_public_keymultibase().unwrap(),
+        fx.op_ed.get_public_keymultibase().unwrap()
+    );
+    assert!(identity.secret(&fx.kid("msg-pq")).is_some(), "ML-KEM held");
+
+    // Importing the same log again: nothing newer.
+    let err = import_own_log(&store, &secret_store, &fx.did, &raised, None)
+        .await
+        .expect_err("not newer");
+    assert!(matches!(
+        err,
+        crate::server::identity_import_log::ImportLogError::NotNewer {
+            version: 2,
+            held: 2
+        }
+    ));
+}
+
+/// `identity-import-log` refuses, writing nothing: a log no newer than the
+/// one held, a fork of it, another DID's log, and a log naming an operational
+/// key the secret store does not hold (whose refusal says to import the keys
+/// first).
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn identity_import_log_refuses_older_forked_foreign_and_unheld() {
+    use crate::server::identity_import_log::{ImportLogError, import_own_log};
+    let fx = RaiseFixture::new().await;
+    let raised = fx.raised_log().await;
+    let secret_store = MockSecretStore::new(fx.imported_secrets());
+
+    // Older: the store holds the raised log; the file is its first version.
+    let store = fx.hosted_store(&raised).await;
+    let err = import_own_log(&store, &secret_store, &fx.did, &fx.v1, None)
+        .await
+        .expect_err("older");
+    assert!(
+        matches!(
+            err,
+            ImportLogError::NotNewer {
+                version: 1,
+                held: 2
+            }
+        ),
+        "{err}"
+    );
+
+    // A fork: the store holds v1 → v2a; the file is v1 → v2b → v3b.
+    let mut aka = crate::server::own_did_entry::own_log_head(&fx.v1, &fx.update)
+        .unwrap()
+        .document;
+    aka["alsoKnownAs"] = serde_json::json!(["https://example.com/a"]);
+    let v2a = fx.append(&fx.v1, &aka).await;
+    aka["alsoKnownAs"] = serde_json::json!(["https://example.com/b"]);
+    let v2b = fx.append(&fx.v1, &aka).await;
+    let v3b = fx.append(&v2b, &fx.level2_doc()).await;
+    let store = fx.hosted_store(&v2a).await;
+    let err = import_own_log(&store, &secret_store, &fx.did, &v3b, None)
+        .await
+        .expect_err("a fork");
+    assert!(matches!(err, ImportLogError::Fork(_)), "{err}");
+
+    // Another DID's log.
+    let other = RaiseFixture::new().await;
+    let other_log = other.raised_log().await;
+    let store = fx.hosted_store(&fx.v1).await;
+    let err = import_own_log(&store, &secret_store, &fx.did, &other_log, None)
+        .await
+        .expect_err("another DID");
+    assert!(matches!(err, ImportLogError::OtherDid { .. }), "{err}");
+
+    // Keys not held: only the level-1 keys are in the secret store.
+    let level1_only = MockSecretStore::new(fx.level1_secrets());
+    let err = import_own_log(&store, &level1_only, &fx.did, &raised, None)
+        .await
+        .expect_err("operational key not held");
+    match &err {
+        ImportLogError::KeyNotHeld { kid, .. } => assert_eq!(kid, &fx.kid("op-ed")),
+        other => panic!("{other}"),
+    }
+    let log_key = crate::did_ops::content_log_key(&mnemonic_from_did(&fx.did).unwrap());
+    assert_eq!(
+        store
+            .keyspace(super::super::store::KS_DIDS)
+            .unwrap()
+            .get_raw(log_key)
+            .await
+            .unwrap(),
+        Some(fx.v1.clone().into_bytes()),
+        "nothing written"
+    );
+
+    // Nothing hosted: nothing to extend.
+    let empty = fjall_store().await;
+    let err = import_own_log(&empty, &secret_store, &fx.did, &raised, None)
+        .await
+        .expect_err("not hosted");
+    assert!(matches!(err, ImportLogError::NotHosted(_)), "{err}");
+}
+
+/// A key-role provisioning bundle (online `role_keys`, offline
+/// `TemplateBootstrapKeyRoles`) installs every key under its role; a key of
+/// a role the bundle may not carry is refused.
+#[tokio::test]
+async fn role_key_material_installs_every_key() {
+    use vta_sdk::keys::KeyType;
+    use vta_sdk::sealed_transfer::template_bootstrap::{
+        RoleKeyMaterial, RoleKeyPair, SealedPrivateKey,
+    };
+    let fx = RaiseFixture::new().await;
+    let pair = |role: &str, frag: &str, key_type, s: &Secret| RoleKeyPair {
+        role: role.into(),
+        key_type,
+        key_id: fx.kid(frag),
+        public_key_multibase: s.get_public_keymultibase().unwrap(),
+        private_key_multibase: SealedPrivateKey::new(s.get_private_keymultibase().unwrap()),
+    };
+    let mut material = RoleKeyMaterial {
+        did: fx.did.clone(),
+        assurance_level: 2,
+        keys: vec![
+            pair("operational", "op-ed", KeyType::Ed25519, &fx.op_ed),
+            pair("operational", "op-pq", KeyType::MlDsa65, &fx.op_pq),
+            pair("messaging", "msg-x", KeyType::X25519, &fx.msg_x),
+            pair("messaging", "msg-pq", KeyType::MlKem1024, &fx.msg_pq),
+        ],
+    };
+    let keys = operating_keys_from_role_keys(&material).expect("installs");
+    let got: Vec<(String, OperatingKeyRole)> =
+        keys.iter().map(|k| (k.kid.clone(), k.role)).collect();
+    assert_eq!(
+        got,
+        vec![
+            (fx.kid("op-ed"), OperatingKeyRole::Operational),
+            (fx.kid("op-pq"), OperatingKeyRole::Operational),
+            (fx.kid("msg-x"), OperatingKeyRole::Messaging),
+            (fx.kid("msg-pq"), OperatingKeyRole::Messaging),
+        ]
+    );
+
+    material
+        .keys
+        .push(pair("attestation", "attest", KeyType::Ed25519, &fx.attest));
+    operating_keys_from_role_keys(&material).expect_err("an attestation key is refused");
 }

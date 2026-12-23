@@ -136,6 +136,7 @@ pub async fn apply_recipe(
         control_did,
         signing_priv,
         ka_priv,
+        operating_keys,
         vta_did_persisted,
         vta_url,
         vta_credential_b64,
@@ -145,6 +146,7 @@ pub async fn apply_recipe(
             o.integration_did,
             o.integration_signing_key_mb,
             o.integration_ka_key_mb,
+            o.integration_operating_keys,
             Some(o.vta_did),
             o.vta_url,
             Some(o.vta_credential_b64),
@@ -154,6 +156,7 @@ pub async fn apply_recipe(
             o.did,
             o.signing_key_multibase,
             o.key_agreement_multibase,
+            o.operating_keys,
             Some(o.vta_did),
             o.vta_url,
             None,
@@ -268,6 +271,7 @@ pub async fn apply_recipe(
         jwt_signing_key,
         vta_credential: vta_credential_b64,
         retired: Vec::new(),
+        operating_keys,
     };
     let secret_store = create_secret_store(&config)?;
     secret_store.set(&server_secrets).await?;

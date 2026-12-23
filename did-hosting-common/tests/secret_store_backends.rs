@@ -46,6 +46,7 @@ fn sample_secrets() -> ServerSecrets {
         jwt_signing_key: "z6MkJwtSigningKeyMultibasePlaceholder".into(),
         vta_credential: Some("dGVzdC1jcmVkZW50aWFs".into()),
         retired: Vec::new(),
+        operating_keys: Vec::new(),
     }
 }
 

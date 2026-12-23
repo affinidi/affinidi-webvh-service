@@ -78,3 +78,46 @@ fn each_service_names_its_own_artifacts_and_next_step() {
         super::super::vta_setup::OfflineOpenNextStep::ImportSecrets { .. }
     ));
 }
+
+/// A raise staged ahead of its document: `import-secrets` keeps the held
+/// pair only when it is the pair the current document lists, never a pair
+/// the document does not name.
+#[test]
+fn a_staged_raise_keeps_only_the_pair_the_document_lists() {
+    use super::super::secret_store::ServerSecrets;
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    let did = "did:webvh:QmScid:host.example:node";
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let doc = serde_json::json!({
+        "id": did,
+        "verificationMethod": [
+            { "id": format!("{did}#key-0"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": signing.get_public_keymultibase().unwrap() },
+            { "id": format!("{did}#key-1"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": ka.get_public_keymultibase().unwrap() },
+        ],
+        "authentication": [format!("{did}#key-0")],
+        "assertionMethod": [format!("{did}#key-0")],
+        "keyAgreement": [format!("{did}#key-1")],
+    });
+    let held = |s: &Secret, k: &Secret| ServerSecrets {
+        signing_key: s.get_private_keymultibase().unwrap(),
+        key_agreement_key: k.get_private_keymultibase().unwrap(),
+        jwt_signing_key: String::new(),
+        vta_credential: None,
+        retired: Vec::new(),
+        operating_keys: Vec::new(),
+    };
+    let (s, k) =
+        staged_raise_pair(did, Some(&doc), &Some(held(&signing, &ka))).expect("the listed pair");
+    assert_eq!(s, signing.get_private_keymultibase().unwrap());
+    assert_eq!(k, ka.get_private_keymultibase().unwrap());
+
+    let other = Secret::generate_ed25519(None, None);
+    assert!(staged_raise_pair(did, Some(&doc), &Some(held(&other, &ka))).is_none());
+    let other_ka = Secret::generate_x25519(None, None).unwrap();
+    assert!(staged_raise_pair(did, Some(&doc), &Some(held(&signing, &other_ka))).is_none());
+    assert!(staged_raise_pair(did, None, &Some(held(&signing, &ka))).is_none());
+    assert!(staged_raise_pair(did, Some(&doc), &None).is_none());
+}

@@ -42,6 +42,10 @@ pub struct OnlineProvisionOutcome {
     pub integration_signing_key_mb: String,
     /// Multibase-encoded X25519 key-agreement key for the integration DID.
     pub integration_ka_key_mb: String,
+    /// Every key of a key-role integration (level 2), by role and kid — its
+    /// post-quantum keys included — for `ServerSecrets::operating_keys`.
+    /// Empty for a level-1 integration, whose pair above is all it holds.
+    pub integration_operating_keys: Vec<crate::server::secret_store::OperatingKey>,
     /// `did.jsonl` content for the integration DID. Present when the
     /// template emitted a `WebvhLog` output (every webvh template does
     /// today).
@@ -242,6 +246,12 @@ pub(super) fn reply_to_outcome(
         .ok_or("provision reply missing integration key material")?;
     let integration_signing_key_mb = integration_keys.signing_key.private_key_multibase.clone();
     let integration_ka_key_mb = integration_keys.ka_key.private_key_multibase.clone();
+    // A key-role integration's full set: the pair above is only its Ed25519
+    // `operational` and X25519 `messaging` keys.
+    let integration_operating_keys = match result.integration_role_keys() {
+        Some(role_keys) => crate::server::identity::operating_keys_from_role_keys(role_keys)?,
+        None => Vec::new(),
+    };
 
     let did_log_entry = result.webvh_log().map(str::to_string);
 
@@ -266,6 +276,7 @@ pub(super) fn reply_to_outcome(
         integration_did,
         integration_signing_key_mb,
         integration_ka_key_mb,
+        integration_operating_keys,
         did_log_entry,
         admin_did,
         admin_signing_key_mb,

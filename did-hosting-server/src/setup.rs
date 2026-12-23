@@ -247,6 +247,7 @@ pub async fn run_wizard(
         jwt_signing_key,
         vta_credential: Some(outcome.vta_credential_b64),
         retired: Vec::new(),
+        operating_keys: outcome.integration_operating_keys,
     };
 
     let secret_store = create_secret_store(&config)?;
@@ -847,6 +848,7 @@ pub async fn run_setup_offline_complete(
         jwt_signing_key,
         vta_credential: None, // offline flow has no reusable VTA credential
         retired: Vec::new(),
+        operating_keys: result.operating_keys,
     };
 
     let secret_store = create_secret_store(&config)?;

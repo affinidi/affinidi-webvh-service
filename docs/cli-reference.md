@@ -29,6 +29,7 @@ Commands:
   identity-rotate-keys       Rotate the service's own key-agreement key
   identity-scid-alias        List or remove the did:scid alias of the service's own DID
   identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
+  identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -322,6 +323,31 @@ Usage: did-hosting-server identity-accept-older-log [OPTIONS]
 Options:
   -c, --config <CONFIG>
           Path to the configuration file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-server identity-import-log`
+
+```text
+Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`).
+
+The file must be a valid did:webvh log for this service's DID that extends the log this store holds (every earlier entry identical), at a version newer than any this service has seen. The secret store must already hold the keys the new document names (`import-secrets --vta-bundle … --force` first): publishing a document naming an operational key it does not hold would suspend signing. Written where `bootstrap-did` published the first version; edges pick it up from the control plane as after any publish. See docs/identity-rotation-runbook.md.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-server identity-import-log [OPTIONS] --did-log <DID_LOG>
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --did-log <DID_LOG>
+          The signed DID log (`did.jsonl`), every entry from the first
+
+      --did-witness <DID_WITNESS>
+          Its witness proofs (`did-witness.json`), when the log names witnesses
 
   -h, --help
           Print help (see a summary with '-h')
@@ -805,6 +831,7 @@ Commands:
   identity-rotate-keys       Rotate the service's own key-agreement key
   identity-scid-alias        List or remove the did:scid alias of the service's own DID
   identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
+  identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -1269,6 +1296,31 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+### `did-hosting-control identity-import-log`
+
+```text
+Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`).
+
+The file must be a valid did:webvh log for this service's DID that extends the log this store holds (every earlier entry identical), at a version newer than any this service has seen. The secret store must already hold the keys the new document names (`import-secrets --vta-bundle … --force` first): publishing a document naming an operational key it does not hold would suspend signing. Written where `bootstrap-did` published the first version; edges pick it up from the control plane as after any publish. See docs/identity-rotation-runbook.md.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-control identity-import-log [OPTIONS] --did-log <DID_LOG>
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --did-log <DID_LOG>
+          The signed DID log (`did.jsonl`), every entry from the first
+
+      --did-witness <DID_WITNESS>
+          Its witness proofs (`did-witness.json`), when the log names witnesses
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ### `did-hosting-control identity-retire-now`
 
 ```text
@@ -1588,6 +1640,7 @@ Commands:
   identity-rotate-keys       Rotate the service's own key-agreement key
   identity-scid-alias        List or remove the did:scid alias of the service's own DID
   identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
+  identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -2105,6 +2158,31 @@ Usage: did-hosting-daemon identity-accept-older-log [OPTIONS]
 Options:
   -c, --config <CONFIG>
           Path to the configuration file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-daemon identity-import-log`
+
+```text
+Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`).
+
+The file must be a valid did:webvh log for this service's DID that extends the log this store holds (every earlier entry identical), at a version newer than any this service has seen. The secret store must already hold the keys the new document names (`import-secrets --vta-bundle … --force` first): publishing a document naming an operational key it does not hold would suspend signing. Written where `bootstrap-did` published the first version; edges pick it up from the control plane as after any publish. See docs/identity-rotation-runbook.md.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-daemon identity-import-log [OPTIONS] --did-log <DID_LOG>
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --did-log <DID_LOG>
+          The signed DID log (`did.jsonl`), every entry from the first
+
+      --did-witness <DID_WITNESS>
+          Its witness proofs (`did-witness.json`), when the log names witnesses
 
   -h, --help
           Print help (see a summary with '-h')

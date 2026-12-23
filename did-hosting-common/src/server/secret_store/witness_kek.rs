@@ -221,6 +221,7 @@ mod tests {
                 jwt_signing_key: "z6Mk".into(),
                 vta_credential: None,
                 retired: Vec::new(),
+                operating_keys: Vec::new(),
             })
             .await
             .unwrap();

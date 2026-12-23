@@ -208,6 +208,10 @@ pub struct OfflineBootstrapResult {
     pub signing_key_multibase: String,
     /// Multibase-encoded X25519 private key agreement key for the integration DID.
     pub key_agreement_multibase: String,
+    /// Every key of a key-role integration (level 2), by role and kid — its
+    /// post-quantum keys included — for `ServerSecrets::operating_keys`.
+    /// Empty for a level-1 integration.
+    pub operating_keys: Vec<crate::server::secret_store::OperatingKey>,
     /// Rendered DID document (published verbatim on the webvh host).
     pub did_document: serde_json::Value,
     /// JSONL DID log when the template emitted a `WebvhLog` output. Most
@@ -538,6 +542,10 @@ pub fn open_offline_bootstrap_response(
 
     let payload = match opened.payload {
         SealedPayloadV1::TemplateBootstrap(boxed) => *boxed,
+        // A key-role integration (level 2): its keys by role.
+        SealedPayloadV1::TemplateBootstrapKeyRoles(boxed) => {
+            return key_roles_result(*boxed);
+        }
         _ => return Err("sealed response was not a TemplateBootstrap payload".into()),
     };
 
@@ -596,11 +604,67 @@ pub fn open_offline_bootstrap_response(
         did: integration_key_material.did,
         signing_key_multibase: integration_key_material.signing_key.private_key_multibase,
         key_agreement_multibase: integration_key_material.ka_key.private_key_multibase,
+        operating_keys: Vec::new(),
         did_document: payload.config.did_document,
         log_entry,
         authorization_vc: payload.authorization,
         vta_did: payload.config.vta_trust.vta_did,
         vta_url: payload.config.vta_url,
+        admin_did,
+        admin_signing_key_multibase,
+    })
+}
+
+/// [`open_offline_bootstrap_response`] for a `TemplateBootstrapKeyRoles`
+/// payload: the integration's role keys, refused unless they are what a
+/// provisioning bundle may carry (`operational` and `messaging` only,
+/// VTI-VTA-033) and are for the DID the rendered document names. The pair is
+/// its Ed25519 `operational` and X25519 `messaging` keys; every key is in
+/// `operating_keys`.
+fn key_roles_result(
+    payload: vta_sdk::sealed_transfer::TemplateBootstrapKeyRolesPayload,
+) -> Result<OfflineBootstrapResult, Box<dyn std::error::Error>> {
+    use vta_sdk::sealed_transfer::template_bootstrap::TemplateOutput;
+    let integration = &payload.integration;
+    integration.check_deliverable()?;
+    let document_did = payload
+        .config
+        .did_document
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or("sealed payload missing config.did_document.id")?;
+    if document_did != integration.did {
+        return Err(format!(
+            "the bundle's role keys are for {}, and its DID document is {document_did}",
+            integration.did
+        )
+        .into());
+    }
+    let pair = integration
+        .as_pair()
+        .ok_or("the bundle carries no Ed25519 operational / X25519 messaging pair")?;
+    let operating_keys = crate::server::identity::operating_keys_from_role_keys(integration)?;
+    let (admin_did, admin_signing_key_multibase) = match payload.secrets.values().next() {
+        Some(mat) => (
+            Some(mat.did.clone()),
+            Some(mat.signing_key.private_key_multibase.clone()),
+        ),
+        None => (None, None),
+    };
+    let log_entry = payload.config.outputs.iter().find_map(|o| match o {
+        TemplateOutput::WebvhLog { did, log } if did == &integration.did => Some(log.clone()),
+        _ => None,
+    });
+    Ok(OfflineBootstrapResult {
+        did: integration.did.clone(),
+        signing_key_multibase: pair.signing_key.private_key_multibase.clone(),
+        key_agreement_multibase: pair.ka_key.private_key_multibase.clone(),
+        operating_keys,
+        did_document: payload.config.did_document.clone(),
+        log_entry,
+        authorization_vc: payload.authorization.clone(),
+        vta_did: payload.config.vta_trust.vta_did.clone(),
+        vta_url: payload.config.vta_url.clone(),
         admin_did,
         admin_signing_key_multibase,
     })

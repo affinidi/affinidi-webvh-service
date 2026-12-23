@@ -56,31 +56,32 @@ pub struct SealedExportInfo {
     pub bundle_id_hex: String,
 }
 
-/// Seal an existing DID + its signing and key-agreement private keys as
-/// a `DidSecrets` payload directed at the receiver described in
+/// Seal a DID's secrets — `secrets`, every key under the kid its DID
+/// document gives it (`cli::exportable_bundle` builds it from the secret
+/// store) — as a `DidSecrets` payload directed at the receiver described in
 /// `request_path`.
 ///
 /// `producer_did` goes into the `ProducerAssertion::producer_did` field —
 /// typically the exporting service's own DID (e.g. `config.server_did`).
-/// `did` is the DID the exported keys belong to (usually the same).
-/// `signing_key_multibase` / `ka_key_multibase` are the private multibase
-/// strings from the local secret store. Key IDs are derived as
-/// `<did>#key-0` / `<did>#key-1` to match the upstream webvh templates.
+///
+/// Sealed under the suite the request asks for (`BootstrapRequest::recipient`:
+/// v1 X25519, v2 X-Wing, v3 ML-KEM-1024), never a weaker one. A bundle
+/// carrying a post-quantum key is refused for a v1 request: sealing it under
+/// the classical suite alone would leave the key exactly as exposed as the
+/// classical keys it exists to back up.
 pub async fn export_sealed_did_secrets(
     request_path: &Path,
     out_path: &Path,
     producer_did: &str,
-    did: &str,
-    signing_key_multibase: String,
-    ka_key_multibase: String,
+    secrets: vta_sdk::did_secrets::DidSecretsBundle,
     assertion: ExportAssertionMode,
 ) -> Result<SealedExportInfo, Box<dyn std::error::Error>> {
-    use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
     use vta_sdk::keys::KeyType;
     use vta_sdk::sealed_transfer::bundle::{AssertionProof, DidSignedAssertion, ProducerAssertion};
-    use vta_sdk::sealed_transfer::verify::DID_SIGNED_DOMAIN_TAG;
+    use vta_sdk::sealed_transfer::verify::did_signed_message_for;
     use vta_sdk::sealed_transfer::{
-        BootstrapRequest, InMemoryNonceStore, SealedPayloadV1, armor, bundle_digest, seal_payload,
+        BootstrapRequest, InMemoryNonceStore, Recipient, SealedPayloadV1, armor, bundle_digest,
+        seal_payload_to,
     };
 
     let req_json = std::fs::read_to_string(request_path)
@@ -90,22 +91,32 @@ pub async fn export_sealed_did_secrets(
 
     let recipient_x25519 = request.decode_client_x25519_pub()?;
     let bundle_id = request.decode_nonce()?;
+    let recipient = request.recipient()?;
 
-    let secrets = DidSecretsBundle {
-        did: did.to_string(),
-        secrets: vec![
-            SecretEntry {
-                key_id: format!("{did}#key-0"),
-                key_type: KeyType::Ed25519,
-                private_key_multibase: signing_key_multibase,
-            },
-            SecretEntry {
-                key_id: format!("{did}#key-1"),
-                key_type: KeyType::X25519,
-                private_key_multibase: ka_key_multibase,
-            },
-        ],
-    };
+    if matches!(recipient, Recipient::X25519(_))
+        && let Some(pq) = secrets.secrets.iter().find(|e| {
+            matches!(
+                e.key_type,
+                KeyType::MlDsa44
+                    | KeyType::MlDsa65
+                    | KeyType::MlDsa87
+                    | KeyType::MlKem1024
+                    | KeyType::MlKem768X25519
+            )
+        })
+    {
+        return Err(format!(
+            "{} holds post-quantum keys ({} is {:?}), and {} asks for classical (v1) sealing: \
+             refusing to seal post-quantum keys under X25519 alone. Ask the receiver for a \
+             post-quantum (v2) request",
+            secrets.did,
+            pq.key_id,
+            pq.key_type,
+            request_path.display()
+        )
+        .into());
+    }
+
     let payload = SealedPayloadV1::DidSecrets(Box::new(secrets));
 
     let proof = match &assertion {
@@ -130,15 +141,9 @@ pub async fn export_sealed_did_secrets(
                 .map_err(|_| "signing key is not a 32-byte Ed25519 seed")?;
             let sk = SigningKey::from_bytes(&seed_bytes);
 
-            // Domain-tagged message — matches the producer side of the
-            // VTA's `build_did_signed_assertion` and what
-            // `verify_did_signed_assertion_with_pubkey` checks.
-            let mut msg = Vec::with_capacity(
-                DID_SIGNED_DOMAIN_TAG.len() + recipient_x25519.len() + bundle_id.len(),
-            );
-            msg.extend_from_slice(DID_SIGNED_DOMAIN_TAG);
-            msg.extend_from_slice(&recipient_x25519);
-            msg.extend_from_slice(&bundle_id);
+            // Domain-tagged message for the suite sealed under — what the
+            // receiver's `verify_producer_assertion*_with_pubkey` checks.
+            let msg = did_signed_message_for(&recipient, &recipient_x25519, &bundle_id);
             let sig = sk.sign(&msg);
 
             AssertionProof::DidSigned(DidSignedAssertion {
@@ -160,14 +165,7 @@ pub async fn export_sealed_did_secrets(
     // receiver's nonce is a fresh 16-byte value anyway).
     let nonce_store = InMemoryNonceStore::new();
 
-    let sealed = seal_payload(
-        &recipient_x25519,
-        bundle_id,
-        producer,
-        &payload,
-        &nonce_store,
-    )
-    .await?;
+    let sealed = seal_payload_to(&recipient, bundle_id, producer, &payload, &nonce_store).await?;
     let digest = bundle_digest(&sealed);
     let armored = armor::encode(&sealed);
 
@@ -188,11 +186,19 @@ pub async fn export_sealed_did_secrets(
 /// of [`export_sealed_did_secrets`]. Carries just the DID + key material
 /// the exporter included (no DID document, no VTA trust bundle — those
 /// live in a `TemplateBootstrap` bundle, not a `DidSecrets` one).
-#[derive(Debug, Clone)]
+// `Debug` is manual: the private keys are never printed.
+#[derive(Clone)]
 pub struct SealedDidSecretsResult {
     pub did: String,
     pub signing_key_multibase: String,
     pub key_agreement_multibase: String,
+    /// Every key the bundle carries, under its kid
+    /// (`identity::operating_keys_from_bundle`): what `import-sealed` stores
+    /// as the service's operating keys.
+    pub operating_keys: Vec<crate::server::secret_store::OperatingKey>,
+    /// The bundle as opened, every key under the kid the exporter gave it:
+    /// what `import-sealed` reads against the identity's DID document.
+    pub bundle: vta_sdk::did_secrets::DidSecretsBundle,
     /// The producer DID the sealer claimed. With `PinnedOnly` assertions
     /// this is informational only; with `DidSigned` + a caller-supplied
     /// pubkey it has been cryptographically verified and `assertion_verified`
@@ -203,6 +209,20 @@ pub struct SealedDidSecretsResult {
     /// assertion was `PinnedOnly` (digest-only trust) or when no
     /// expected pubkey was supplied and the assertion was informational.
     pub assertion_verified: bool,
+}
+
+impl std::fmt::Debug for SealedDidSecretsResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedDidSecretsResult")
+            .field("did", &self.did)
+            .field("signing_key_multibase", &"<redacted>")
+            .field("key_agreement_multibase", &"<redacted>")
+            .field("operating_keys", &self.operating_keys)
+            .field("bundle", &self.bundle)
+            .field("producer_did", &self.producer_did)
+            .field("assertion_verified", &self.assertion_verified)
+            .finish()
+    }
 }
 
 /// Open a sealed migration bundle produced by
@@ -228,10 +248,13 @@ pub fn open_sealed_did_secrets(
     expected_producer_pubkey: Option<&[u8; 32]>,
 ) -> Result<SealedDidSecretsResult, Box<dyn std::error::Error>> {
     use vta_sdk::didcomm_light::ed25519_pub_to_x25519_pub;
-    use vta_sdk::sealed_transfer::bundle::AssertionProof;
-    use vta_sdk::sealed_transfer::verify::verify_did_signed_assertion_with_pubkey;
+    use vta_sdk::sealed_transfer::verify::{
+        VerifiedAssertion, verify_producer_assertion_v2_with_pubkey,
+        verify_producer_assertion_with_pubkey,
+    };
     use vta_sdk::sealed_transfer::{
-        SealedPayloadV1, armor, ed25519_seed_to_x25519_secret, open_bundle,
+        PinnedOnlyPolicy, RequestedSuite, SealedPayloadV1, armor, derive_xwing_keypair,
+        open_requested_bundle,
     };
 
     let seed_bytes = zeroize::Zeroizing::new(std::fs::read(seed_path).map_err(|e| {
@@ -241,22 +264,15 @@ pub fn open_sealed_did_secrets(
         )
     })?);
     // A `vta-request` seed file (seed plus the suite its request asked for)
-    // or a bare 32-byte one. The exporter seals v1 to the request's X25519
-    // key, and `open_bundle` below opens v1 only.
+    // or a bare 32-byte one (a v1 request). The bundle is opened under the
+    // suite the request asked for, and no other: a v2 request never accepts
+    // these private keys sealed under the classical suite alone.
     let seed = decode_seed_file(&seed_bytes)
         .map_err(|e| format!("ephemeral seed at {}: {e}", seed_path.display()))?;
-    // A request that asked for post-quantum sealing must never accept these
-    // private keys sealed under the classical suite alone.
-    if seed.suite == Some(SealedSuite::V2XWing) {
-        return Err(format!(
-            "the request behind {} asked for post-quantum (v2) sealing, and \
-             post-quantum DID-secrets export is not supported yet: this \
-             bundle is sealed under v1 only, so it is refused",
-            seed_path.display()
-        )
-        .into());
-    }
-    let recipient_secret = ed25519_seed_to_x25519_secret(&seed.seed);
+    let suite = match seed.suite {
+        Some(SealedSuite::V2XWing) => RequestedSuite::V2,
+        Some(SealedSuite::V1X25519) | None => RequestedSuite::V1,
+    };
 
     let bundles = armor::decode(bundle_armor)?;
     let bundle = match bundles.as_slice() {
@@ -270,35 +286,49 @@ pub fn open_sealed_did_secrets(
         }
     };
 
-    let opened = open_bundle(&recipient_secret, bundle, Some(expect_digest))?;
+    let opened = open_requested_bundle(
+        &seed.seed,
+        suite,
+        bundle,
+        Some(expect_digest),
+        PinnedOnlyPolicy::RequireOobDigest,
+    )?;
 
     // If the caller pinned the producer's Ed25519 pubkey, demand a
-    // DidSigned assertion and verify the signature. Otherwise the
-    // OOB digest stays the only anchor (matches the original behaviour).
+    // DidSigned assertion and verify the signature, under the suite's domain
+    // tag. Otherwise the OOB digest stays the only anchor.
     let mut assertion_verified = false;
     if let Some(expected_pubkey) = expected_producer_pubkey {
-        match &opened.producer.proof {
-            AssertionProof::DidSigned(assertion) => {
-                // Derive client_x25519_pub from our own seed (what the
-                // producer signed over). Ed25519 pub → X25519 pub is the
-                // Montgomery-form conversion of the verifying key.
-                use ed25519_dalek::SigningKey;
-                let client_ed_pub = SigningKey::from_bytes(&seed.seed)
-                    .verifying_key()
-                    .to_bytes();
-                let client_x_pub = ed25519_pub_to_x25519_pub(&client_ed_pub)
-                    .map_err(|e| format!("derive client X25519 pubkey: {e}"))?;
-                verify_did_signed_assertion_with_pubkey(
-                    assertion,
-                    &opened.producer.producer_did,
-                    expected_pubkey,
+        // The client X25519 key the producer signed over: the Montgomery
+        // form of our seed's Ed25519 verifying key.
+        use ed25519_dalek::SigningKey;
+        let client_ed_pub = SigningKey::from_bytes(&seed.seed)
+            .verifying_key()
+            .to_bytes();
+        let client_x_pub = ed25519_pub_to_x25519_pub(&client_ed_pub)
+            .map_err(|e| format!("derive client X25519 pubkey: {e}"))?;
+        let verified = match suite {
+            RequestedSuite::V2 => {
+                let (_, kem_key) = derive_xwing_keypair(&seed.seed);
+                verify_producer_assertion_v2_with_pubkey(
+                    &opened.producer,
                     &client_x_pub,
+                    &kem_key,
                     &opened.bundle_id,
+                    Some(expected_pubkey),
                 )
-                .map_err(|e| format!("DidSigned verification failed: {e}"))?;
-                assertion_verified = true;
             }
-            AssertionProof::PinnedOnly => {
+            _ => verify_producer_assertion_with_pubkey(
+                &opened.producer,
+                &client_x_pub,
+                &opened.bundle_id,
+                Some(expected_pubkey),
+            ),
+        }
+        .map_err(|e| format!("DidSigned verification failed: {e}"))?;
+        match verified {
+            VerifiedAssertion::DidSignedVerified(_) => assertion_verified = true,
+            VerifiedAssertion::PinnedOnlyAcknowledged(_) => {
                 return Err(
                     "expected DidSigned producer assertion but bundle carries PinnedOnly — \
                      either drop the expected pubkey to accept PinnedOnly, or ask the \
@@ -306,7 +336,7 @@ pub fn open_sealed_did_secrets(
                         .into(),
                 );
             }
-            AssertionProof::Attested(_) => {
+            VerifiedAssertion::AttestedNeedsNitroCheck(_) => {
                 return Err(
                     "expected DidSigned producer assertion but bundle carries Attested (Nitro); \
                      not supported in this flow"
@@ -324,11 +354,14 @@ pub fn open_sealed_did_secrets(
     // By role and `key_id`, not by position (VTI-KEY-081). No document here:
     // the bundle's lead key, which boot then holds to the document.
     let (signing, ka) = crate::server::identity::identity_keys_from_bundle(&did_secrets, None)?;
+    let operating_keys = crate::server::identity::operating_keys_from_bundle(&did_secrets, None)?;
 
     Ok(SealedDidSecretsResult {
-        did: did_secrets.did,
+        did: did_secrets.did.clone(),
         signing_key_multibase: signing,
         key_agreement_multibase: ka,
+        operating_keys,
+        bundle: did_secrets,
         producer_did: opened.producer.producer_did,
         assertion_verified,
     })
