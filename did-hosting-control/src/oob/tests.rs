@@ -129,38 +129,78 @@ enum Exchange {
     Attested,
     /// `claim/0.4`, `prove/0.6` (`identify/0.2`), `respond/0.4` (`grant/0.4`).
     Operational,
+    /// `claim/0.4`, `prove/0.6` (`identify/0.2`), `respond/0.5` (`grant/0.5`,
+    /// signed for `authentication`): what a member's VTA at key assurance
+    /// level 2 sends (VTI-KEY-089).
+    Grant05,
 }
 
 impl Exchange {
     fn claim(self) -> &'static str {
         match self {
             Self::Attested => CLAIM_TYPE,
-            Self::Operational => CLAIM_V0_4_TYPE,
+            Self::Operational | Self::Grant05 => CLAIM_V0_4_TYPE,
         }
     }
     fn prove(self) -> &'static str {
         match self {
             Self::Attested => PROVE_TYPE,
-            Self::Operational => PROVE_V0_6_TYPE,
+            Self::Operational | Self::Grant05 => PROVE_V0_6_TYPE,
         }
     }
     fn identify(self) -> &'static str {
         match self {
             Self::Attested => IDENTIFY_TYPE,
-            Self::Operational => IDENTIFY_V0_2_TYPE,
+            Self::Operational | Self::Grant05 => IDENTIFY_V0_2_TYPE,
         }
     }
     fn respond(self) -> &'static str {
         match self {
             Self::Attested => RESPOND_TYPE,
             Self::Operational => RESPOND_V0_4_TYPE,
+            Self::Grant05 => RESPOND_V0_5_TYPE,
+        }
+    }
+    fn grant(self) -> &'static str {
+        match self {
+            Self::Attested => GRANT_TYPE,
+            Self::Operational => GRANT_V0_4_TYPE,
+            Self::Grant05 => GRANT_V0_5_TYPE,
+        }
+    }
+    /// The purpose the member signs the grant for (VTI-KEY-089).
+    fn grant_purpose(self) -> &'static str {
+        match self {
+            Self::Attested | Self::Operational => "assertionMethod",
+            Self::Grant05 => "authentication",
         }
     }
     /// The purpose every step's reply to the wallet is signed for.
     fn step_purpose(self) -> &'static str {
         match self {
             Self::Attested => "assertionMethod",
-            Self::Operational => "authentication",
+            Self::Operational | Self::Grant05 => "authentication",
+        }
+    }
+}
+
+/// How the member's grant is signed in a test: by default with the member's
+/// own key for the purpose its version names.
+#[derive(Clone, Copy)]
+struct GrantAs<'a> {
+    /// `None`: the member's own key.
+    secret: Option<&'a Secret>,
+    purpose: &'static str,
+    /// An `expiresAt` (epoch seconds) already past.
+    expired_at: Option<u64>,
+}
+
+impl GrantAs<'_> {
+    fn member(ex: Exchange) -> Self {
+        Self {
+            secret: None,
+            purpose: ex.grant_purpose(),
+            expired_at: None,
         }
     }
 }
@@ -253,6 +293,18 @@ impl World {
     }
 
     async fn respond(&self, ex: Exchange, rid: &str, step2: &Value) -> (u16, Value) {
+        self.respond_with(ex, rid, step2, GrantAs::member(ex)).await
+    }
+
+    /// `respond` carrying a grant of `ex`'s version, signed as `grant_as`
+    /// says.
+    async fn respond_with(
+        &self,
+        ex: Exchange,
+        rid: &str,
+        step2: &Value,
+        grant_as: GrantAs<'_>,
+    ) -> (u16, Value) {
         let mut grant = json!({
             "requestId": rid,
             "decision": "approve",
@@ -262,14 +314,23 @@ impl World {
             "contextDigest": context_digest(step2).unwrap(),
             "sessionEndsAt": rfc3339(now_epoch() + 1800),
         });
-        let grant_type = match ex {
-            Exchange::Attested => GRANT_TYPE,
-            Exchange::Operational => {
-                grant["purpose"] = json!("login");
-                GRANT_V0_4_TYPE
-            }
-        };
-        let grant = doc(&self.member, grant_type, grant, "assertionMethod", None).await;
+        if ex != Exchange::Attested {
+            grant["purpose"] = json!("login");
+        }
+        let mut unsigned = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": ex.grant(),
+            "issuer": self.member.did,
+            "recipient": harness::CONTROL,
+            "issuedAt": rfc3339(now_epoch()),
+            "payload": grant,
+        });
+        if let Some(expired) = grant_as.expired_at {
+            unsigned["issuedAt"] = json!(rfc3339(expired - 30));
+            unsigned["expiresAt"] = json!(rfc3339(expired));
+        }
+        let signer = grant_as.secret.unwrap_or(&self.member.secret);
+        let grant = sign(unsigned, signer, grant_as.purpose).await;
         let respond = doc(
             &self.approver,
             ex.respond(),
@@ -1331,4 +1392,269 @@ async fn a_refused_poll_spends_none_of_its_requests_ids() {
     drop(held);
     let (status, body) = w.claim(Exchange::Operational, &rid).await;
     assert_eq!(status, 200, "the request still has its ids: {body}");
+}
+
+// ---- a member at key assurance level 2: grant/0.5 ---------------------------
+
+/// A member DID at key assurance level 2: its operational key under
+/// `authentication`, its attestation key under `assertionMethod`, each bound
+/// to its role.
+const LEVEL_2_MEMBER: &str = "did:webvh:QmLevel2Member:member.example";
+
+struct Level2Member {
+    /// Signs as `#op`.
+    op: Key,
+    /// The attestation key's secret, as `#attest`.
+    attest: Secret,
+}
+
+fn level_2_member() -> (Value, Level2Member) {
+    let did = LEVEL_2_MEMBER;
+    let mut op = Secret::generate_ed25519(None, Some(&[51; 32]));
+    op.id = format!("{did}#op");
+    let mut attest = Secret::generate_ed25519(None, Some(&[52; 32]));
+    attest.id = format!("{did}#attest");
+    let pk = |s: &Secret| s.get_public_keymultibase().unwrap();
+    let document = json!({
+        "id": did,
+        "verificationMethod": [
+            { "id": format!("{did}#op"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&op) },
+            { "id": format!("{did}#attest"), "type": "Multikey", "controller": did,
+              "publicKeyMultibase": pk(&attest) },
+        ],
+        "authentication": [format!("{did}#op")],
+        "assertionMethod": [format!("{did}#attest")],
+        "keyRoles": {
+            "operational": [format!("{did}#op")],
+            "attestation": [format!("{did}#attest")],
+        },
+        "keyAssurance": { "level": 2 },
+    });
+    (
+        document,
+        Level2Member {
+            op: Key {
+                did: did.to_string(),
+                secret: op,
+            },
+            attest,
+        },
+    )
+}
+
+/// A control plane (at level 2) whose DID cache holds the level-2 member's
+/// document, with that member in the ACL as `role` — or not at all.
+async fn level_2_world(role: Option<Role>) -> (World, Secret) {
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    vti_oob_server::set_redeem_hold_for_tests(Duration::from_millis(50));
+    let (mut state, dir) = harness::state().await;
+    state.oob.pin_level_for_tests(false);
+    let (document, member) = level_2_member();
+    let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    client
+        .add_did_document(LEVEL_2_MEMBER, serde_json::from_value(document).unwrap())
+        .await;
+    let verifier = did_hosting_common::server::trust_tasks::build_verifier(Some(&client)).unwrap();
+    verifier.record_deactivation_verdict(LEVEL_2_MEMBER, false);
+    state.trust_tasks_verifier = Some(verifier);
+    state.did_resolver = Some(client);
+    if let Some(role) = role {
+        did_hosting_common::server::acl::store_acl_entry(
+            &state.acl_ks,
+            &did_hosting_common::server::acl::AclEntry {
+                did: LEVEL_2_MEMBER.into(),
+                role,
+                label: None,
+                created_at: 1_700_000_000,
+                max_total_size: None,
+                max_did_count: None,
+                domains: did_hosting_common::server::domain::DomainScope::All,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    (
+        World {
+            state,
+            _dir: dir,
+            starter: key(2),
+            approver: key(3),
+            member: member.op,
+        },
+        member.attest,
+    )
+}
+
+impl World {
+    /// `request`, `claim` and `prove` with `ex`, returning the request and
+    /// step 2.
+    async fn proved(&self, ex: Exchange) -> (String, Value) {
+        let rid = self.request().await;
+        let (status, step1) = self.claim(ex, &rid).await;
+        assert_eq!(status, 200, "{ex:?} claim: {step1}");
+        let (status, step2) = self.prove_as(ex, &rid, &self.member).await;
+        assert_eq!(status, 200, "{ex:?} prove: {step2}");
+        (rid, step2)
+    }
+
+    /// A refused `respond` changes nothing a `redeem` could turn into a
+    /// session.
+    async fn assert_no_session(&self, rid: &str) {
+        let (_, _, body) = self.redeem(rid).await;
+        assert!(body["payload"].get("ext").is_none(), "{body}");
+        assert!(body["payload"].get("subject").is_none(), "{body}");
+    }
+}
+
+/// A member whose VTA is at key assurance level 2 signs in end to end with
+/// the operational exchange: `claim/0.4`, `prove/0.6` carrying `identify/0.2`,
+/// and `respond/0.5` carrying a `grant/0.5` its operational key signed for
+/// `authentication` (VTI-KEY-089, VTI-KEY-234).
+#[tokio::test]
+async fn a_level_2_member_signs_in_with_grant_0_5() {
+    let (w, _attest) = level_2_world(Some(Role::Admin)).await;
+    let (status, h, body) = w.sign_in(Exchange::Grant05).await;
+    assert_eq!(status, 200, "{body}");
+    w.assert_console_session(&h, &body).await;
+}
+
+/// `grant/0.5` from a level-1 member (a `did:key`, whose one key is under
+/// every relationship) signs in too, as does the level-1 exchange it replaces.
+#[tokio::test]
+async fn a_level_1_member_signs_in_with_either_grant() {
+    for ex in [Exchange::Attested, Exchange::Operational, Exchange::Grant05] {
+        let w = world(true).await;
+        let (status, h, body) = w.sign_in(ex).await;
+        assert_eq!(status, 200, "{ex:?}: {body}");
+        w.assert_console_session(&h, &body).await;
+    }
+}
+
+/// A `grant/0.5` signed by the level-2 member's attestation key is refused:
+/// that key is not under `authentication` (VTI-KEY-022), nor bound to
+/// `operational` (VTI-KEY-234).
+#[tokio::test]
+async fn a_grant_0_5_by_the_attestation_key_is_refused() {
+    let (w, attest) = level_2_world(Some(Role::Admin)).await;
+    let (rid, step2) = w.proved(Exchange::Grant05).await;
+    let grant_as = GrantAs {
+        secret: Some(&attest),
+        ..GrantAs::member(Exchange::Grant05)
+    };
+    let (status, body) = w
+        .respond_with(Exchange::Grant05, &rid, &step2, grant_as)
+        .await;
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(code(&body), "notAuthorized", "{body}");
+    w.assert_no_session(&rid).await;
+}
+
+/// A `grant/0.5` made for `assertionMethod` is refused: its version names
+/// `authentication` (VTI-KEY-089) — even by the key that is under
+/// `assertionMethod`.
+#[tokio::test]
+async fn a_grant_0_5_signed_for_assertion_method_is_refused() {
+    let (w, attest) = level_2_world(Some(Role::Admin)).await;
+    let (rid, step2) = w.proved(Exchange::Grant05).await;
+    let grant_as = GrantAs {
+        secret: Some(&attest),
+        purpose: "assertionMethod",
+        expired_at: None,
+    };
+    let (status, body) = w
+        .respond_with(Exchange::Grant05, &rid, &step2, grant_as)
+        .await;
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(code(&body), "notAuthorized", "{body}");
+    w.assert_no_session(&rid).await;
+}
+
+/// From a member that separates its keys by role, even a level-1 grant
+/// version is accepted only under its operational key (VTI-KEY-234): a
+/// `grant/0.4` by its attestation key, though listed under
+/// `assertionMethod`, is refused.
+#[tokio::test]
+async fn a_level_2_members_attested_grant_is_refused() {
+    let (w, attest) = level_2_world(Some(Role::Admin)).await;
+    let (rid, step2) = w.proved(Exchange::Operational).await;
+    let grant_as = GrantAs {
+        secret: Some(&attest),
+        ..GrantAs::member(Exchange::Operational)
+    };
+    let (status, body) = w
+        .respond_with(Exchange::Operational, &rid, &step2, grant_as)
+        .await;
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(code(&body), "notAuthorized", "{body}");
+    w.assert_no_session(&rid).await;
+}
+
+/// An expired `grant/0.5` is refused.
+#[tokio::test]
+async fn an_expired_grant_0_5_is_refused() {
+    let (w, _attest) = level_2_world(Some(Role::Admin)).await;
+    let (rid, step2) = w.proved(Exchange::Grant05).await;
+    let grant_as = GrantAs {
+        expired_at: Some(now_epoch() - 5),
+        ..GrantAs::member(Exchange::Grant05)
+    };
+    let (status, body) = w
+        .respond_with(Exchange::Grant05, &rid, &step2, grant_as)
+        .await;
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(code(&body), "notAuthorized", "{body}");
+    w.assert_no_session(&rid).await;
+}
+
+/// A level-2 identity the ACL does not list is refused at `prove`, before its
+/// DID is resolved, and the refusal is held to the two-second floor (T15).
+#[tokio::test]
+async fn a_level_2_identity_the_acl_does_not_list_is_refused() {
+    let (w, _attest) = level_2_world(None).await;
+    let rid = w.request().await;
+    let (status, _) = w.claim(Exchange::Grant05, &rid).await;
+    assert_eq!(status, 200);
+    let started = std::time::Instant::now();
+    let (status, body) = w.prove_as(Exchange::Grant05, &rid, &w.member).await;
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(code(&body), "notAuthorized", "{body}");
+    assert!(
+        started.elapsed() >= vti_oob_server::DEFAULT_PROVE_REFUSAL_FLOOR,
+        "a refused prove is held to the floor"
+    );
+    w.assert_no_session(&rid).await;
+}
+
+/// A key this service records as a console session's key never signs a
+/// member's decision, in any grant version (VTI-KEY-235): from `grant/0.5`
+/// the proof purpose no longer tells them apart.
+#[tokio::test]
+async fn a_grant_by_a_session_key_is_refused() {
+    for ex in [Exchange::Grant05, Exchange::Operational] {
+        let w = world(true).await;
+        // The member's `did:key` is also the session key of someone's console
+        // session.
+        let multikey = w.member.did.strip_prefix("did:key:").unwrap().to_string();
+        did_hosting_common::server::auth::session::create_authenticated_session(
+            &w.state.sessions_ks,
+            w.state.jwt_keys.as_ref().unwrap(),
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            &Role::Admin,
+            900,
+            3600,
+            Some(multikey),
+            None,
+        )
+        .await
+        .unwrap();
+        let (rid, step2) = w.proved(ex).await;
+        let (status, body) = w.respond(ex, &rid, &step2).await;
+        assert_ne!(status, 200, "{ex:?}: {body}");
+        assert_eq!(code(&body), "notAuthorized", "{ex:?}: {body}");
+        w.assert_no_session(&rid).await;
+    }
 }

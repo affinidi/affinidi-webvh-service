@@ -13,12 +13,12 @@
 "auth/challenge" = "0.1"
 "auth/oob/cancel" = "0.1"
 "auth/oob/claim" = ["0.2", "0.4"]
-"auth/oob/grant" = ["0.3", "0.4"]
+"auth/oob/grant" = ["0.3", "0.4", "0.5"]
 "auth/oob/identify" = ["0.1", "0.2"]
 "auth/oob/prove" = ["0.3", "0.6"]
 "auth/oob/redeem" = "0.2"
 "auth/oob/request" = "0.2"
-"auth/oob/respond" = ["0.3", "0.4"]
+"auth/oob/respond" = ["0.3", "0.4", "0.5"]
 "auth/passkey/admin-list" = "0.1"
 "auth/passkey/enroll/finish" = "0.2"
 "auth/passkey/enroll/invite" = "0.3"

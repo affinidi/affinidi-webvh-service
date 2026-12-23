@@ -9,10 +9,15 @@
 //!   attested exchange (`claim/0.2`, `prove/0.3`, `respond/0.3`), signed for
 //!   `assertionMethod`, are served only at level 1 (VTI-KEY-087,
 //!   [`super::OobRuntime::serves_attested_steps`]).
-//! - **Carried proofs**: the shared
-//!   [`did_hosting_common::server::trust_tasks::TransportBoundVerifier`] —
-//!   `identify` under the member's `authentication` relationship, a grant under
-//!   its `assertionMethod` relationship, never by a session delegate.
+//! - **Carried proofs**: `identify` under the member's `authentication`
+//!   relationship, by the shared
+//!   [`did_hosting_common::server::trust_tasks::TransportBoundVerifier`]; a
+//!   grant by the approval verifier the VTC uses, under the relationship its
+//!   version names — `assertionMethod` for `grant/0.3` and `0.4`,
+//!   `authentication` for `grant/0.5`, the operational exchange a member at
+//!   key assurance level 2 sends (VTI-KEY-089) — and from such a member only
+//!   under its `operational` key (VTI-KEY-234). A grant signed by a console
+//!   session's key is refused in every version (VTI-KEY-235).
 //! - **What `redeem` issues**: an ordinary console session with `K_b` as its
 //!   session key, its bearer tokens handed back under `ext`
 //!   ([`super::http::SESSION_EXT_NAMESPACE`]).
@@ -23,7 +28,9 @@
 use std::net::IpAddr;
 use std::sync::Mutex;
 
-use did_hosting_common::server::auth::session::{create_authenticated_session, now_epoch};
+use did_hosting_common::server::auth::session::{
+    create_authenticated_session, is_recorded_session_key, now_epoch,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{CryptoSuite, SignOptions, sign_trust_task};
@@ -263,20 +270,41 @@ impl OobHost for DidHostingOob<'_> {
             .ok_or_else(|| AppError::Unauthorized("the document names no issuer".into()))
     }
 
-    async fn verify_assertion(
-        &self,
-        received: &Value,
-        _type_uri: &str,
-    ) -> Result<String, AppError> {
-        let doc = parse(received)?;
-        // Under the approver's own `assertionMethod` relationship, never by a
-        // session delegate.
-        self.verifier()?
-            .verify_approval(&doc)
+    /// The approval verifier the VTC uses
+    /// ([`vti_trust_task_server::verify::verify_received_approval_proof`]),
+    /// over the grant **as received**: the relationship its version names —
+    /// `assertionMethod` for `grant/0.3` and `0.4`, `authentication` for
+    /// `grant/0.5` (VTI-KEY-089) — by a key the member lists there
+    /// (VTI-KEY-022); and from a member that separates its keys by role (key
+    /// assurance level 2 or 3), only a method bound to `operational`, whatever
+    /// the version, never one bound to `authenticator` (VTI-KEY-101,
+    /// VTI-KEY-234).
+    ///
+    /// Resolved through this service's DID cache. A deactivated `did:webvh`
+    /// does not resolve there; the member's `identify` was already held to
+    /// the full deactivation check at `prove`, and the crate binds the grant's
+    /// issuer to that identified DID.
+    async fn verify_grant(&self, received: &Value, type_uri: &str) -> Result<String, AppError> {
+        let resolver = vta_sdk::trust_task_proof::TrustTaskVmResolver::from_optional(
+            self.state.did_resolver.clone(),
+        );
+        vti_trust_task_server::verify::verify_received_approval_proof(&resolver, received, type_uri)
             .await
-            .map_err(|e| AppError::Unauthorized(e.to_string()))?;
-        doc.issuer
-            .ok_or_else(|| AppError::Unauthorized("the document names no issuer".into()))
+    }
+
+    /// A key that signs for someone else here: the session key of a console
+    /// session ([`is_recorded_session_key`]) — the starter key `K_b` of a
+    /// wallet sign-in, or the ephemeral key a passkey login binds. From
+    /// `grant/0.5` such a key signs for `authentication`, as the member does,
+    /// so only this record tells them apart (VTI-KEY-235). A session key is
+    /// always an Ed25519 `did:key`; any other signer is not one.
+    async fn acts_for_approver(&self, signer: &str) -> Result<bool, AppError> {
+        let Some(multikey) = vti_oob_server::did_key_multikey(signer) else {
+            return Ok(false);
+        };
+        is_recorded_session_key(&self.state.sessions_ks, multikey)
+            .await
+            .map_err(|e| AppError::Internal(format!("session lookup: {e}")))
     }
 
     /// A short window: `issuedAt` required, at most
@@ -289,6 +317,12 @@ impl OobHost for DidHostingOob<'_> {
             .with_max_age(OOB_DOCUMENT_MAX_AGE)
             .with_expiry_horizon(OOB_DOCUMENT_MAX_AGE)
     }
+
+    // `prove_refusal_floor` is the crate's default, as the VTC's is: every
+    // refused `prove` is held to two seconds, so its timing does not say
+    // whether a DID is in the ACL (T15, VTI-OPS-035). Sign-in is served over
+    // HTTPS only, where the wait holds the caller's own connection and no
+    // shared pool (`vti_common::inbound_slot`).
 
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {
         &self.records.accepted

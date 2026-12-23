@@ -66,13 +66,19 @@ digest = "sha256:f0d6375bff90a183851bc7b702f2f4112487ce8beb695b6be53c7e2722cd623
 slug = "auth/oob/grant"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.3"
-digest = "sha256:2b42976a728fee0f84824d749ee15ae65854777ced09dfad858059181f4a9e6e"
+digest = "sha256:81f5b4fe64030fe327f4ead08c729c7bb9d77683dba95332eb555bf852d7b185"
 
 [[task]]
 slug = "auth/oob/grant"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.4"
 digest = "sha256:d4ec04b399cc7c130a35158e138f943171a31f4e7dbf407158f4e3e5f5d5cb05"
+
+[[task]]
+slug = "auth/oob/grant"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.5"
+digest = "sha256:458dd30edb8081e63552e8970313b862d57125066008a917fb17b44cd808748b"
 
 [[task]]
 slug = "auth/oob/identify"
@@ -114,13 +120,19 @@ digest = "sha256:157bd78ed5d81485cca0a514db79e247d5cebf71f8e9f277d5179460fa3bc1c
 slug = "auth/oob/respond"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/respond/0.3"
-digest = "sha256:c42014166dc5cf15f7889262b0460643847d907786b34230fa10aa865f7c247a"
+digest = "sha256:d303f81d8e8ed40be20fd5eb219014e6b9ac3a2765b9a264d33af6883b38f25c"
 
 [[task]]
 slug = "auth/oob/respond"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/auth/oob/respond/0.4"
 digest = "sha256:ba0f0e68f6f4b24f178cfc0daeda0fb9ed4d69b4b12c1c23bcbc74d7a06b6a42"
+
+[[task]]
+slug = "auth/oob/respond"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/auth/oob/respond/0.5"
+digest = "sha256:1393dca48639f8b0348ccfe9e6b045f7acdcda3c2e505600eddbb7834e0eba57"
 
 [[task]]
 slug = "auth/passkey/admin-list"

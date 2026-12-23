@@ -205,7 +205,7 @@ maxminddb = { version = "0.32", default-features = false }
 # does not depend on what vta-sdk enables. 0.11 is the affinidi-tdk 0.55
 # generation; 0.11.1 is the first on `affinidi-did-webs` ^0.17 (below), so
 # the resolver and this workspace share one did:webs copy.
-affinidi-did-resolver-cache-sdk = { version = "0.11.4", features = ["did-webs"] }
+affinidi-did-resolver-cache-sdk = { version = "0.11.5", features = ["did-webs"] }
 
 # HTTP client
 reqwest = { version = "0.13", features = ["json"] }
@@ -364,7 +364,7 @@ affinidi-did-webs = "0.17.0"
 # (`session::TspPingSession`, `atm.tsp().send/unpack`) that the TSP
 # transport binding rides on. Pulls `affinidi-tdk/tsp` +
 # `affinidi-messaging-sdk/tsp`.
-vta-sdk = { version = "0.117", features = [
+vta-sdk = { version = "0.118", features = [
   "session",
   "provision-integration",
   "provision-client",

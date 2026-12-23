@@ -52,8 +52,9 @@
 //!    reply of this service is. A `redeem` whose reply cannot be signed ends
 //!    the session it created.
 //!
-//! TODO(VTI): the 2-second floor on a refused `prove` (T15) belongs in
-//! `vti-oob-server` and is being added there; this host does not add its own.
+//! A refused `prove` is held to `vti_oob_server`'s two-second floor
+//! (`OobHost::prove_refusal_floor`, T15), the VTC's value; over HTTPS the
+//! wait holds only the caller's own connection.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};

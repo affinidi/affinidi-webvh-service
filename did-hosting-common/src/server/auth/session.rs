@@ -216,6 +216,36 @@ pub fn is_ed25519_multikey(multikey: &str) -> bool {
     )
 }
 
+/// Whether `multikey` is the session key of any session this service still
+/// records — a key that signs for its session's subject, not as an identity
+/// of its own.
+///
+/// For VTI-KEY-235: such a key's proof is never accepted as an approver's own
+/// decision (a sign-in grant). Any recorded row counts, live or not yet swept.
+/// Once its row is gone the key is unknown here, which is safe: a session key
+/// is an ephemeral `did:key` with no DID document that could list it as
+/// anyone else's method, so a proof by it can claim only its own `did:key`.
+///
+/// Walks the `session:` rows a page at a time: asked only for a `did:key`
+/// signer of a carried grant, once per sign-in.
+pub async fn is_recorded_session_key(
+    sessions: &KeyspaceHandle,
+    multikey: &str,
+) -> Result<bool, AppError> {
+    let mut walk = sessions.walk("session:", CLEANUP_PAGE_ROWS);
+    while let Some(entries) = walk.next_page().await? {
+        for (_, value) in entries {
+            let Ok(session) = serde_json::from_slice::<Session>(&value) else {
+                continue;
+            };
+            if session.session_pubkey_b58btc.as_deref() == Some(multikey) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Load a session by session_id.
 pub async fn get_session(
     sessions: &KeyspaceHandle,

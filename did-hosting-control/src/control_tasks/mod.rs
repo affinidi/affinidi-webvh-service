@@ -320,7 +320,9 @@ control_tasks! {
     // type. A row per version `vti_oob_server::URIS` serves: the attested
     // exchange (`claim/0.2`, `prove/0.3`, `respond/0.3`, answered only at key
     // assurance level 1, VTI-KEY-087) and the operational one (`claim/0.4`,
-    // `prove/0.6`, `respond/0.4`). Any other version is refused
+    // `prove/0.6`, `respond/0.4`, and `respond/0.5`, whose `grant/0.5` a
+    // member at key assurance level 2 signs for `authentication`,
+    // VTI-KEY-089). Any other version is refused
     // `unsupportedType` (`messaging::proof_rule`), which is what a wallet falls
     // back on.
     @bound_key(crate::oob::http) {
@@ -331,6 +333,7 @@ control_tasks! {
         tt_oob::prove::v0_6 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
         tt_oob::respond::v0_3 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
         tt_oob::respond::v0_4 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::respond::v0_5 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
         tt_oob::redeem::v0_2 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
         tt_oob::cancel::v0_1 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
     }

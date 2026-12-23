@@ -194,6 +194,7 @@ dependencies = [
  "affinidi-did-resolver-traits",
  "affinidi-did-web",
  "affinidi-did-webs",
+ "affinidi-encoding",
  "affinidi-task-utils",
  "ahash",
  "base64 0.23.1",
@@ -9317,10 +9318,11 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vta-sdk"
-version = "0.117.0"
+version = "0.118.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00939128ab2d05ba2bb74dfeba51c508befc08e1615db230f0a68dd13b165807"
+checksum = "978c426f76da3992bb4cec457d6ef8ab20081621b6e24c6a4199eacbee033e6d"
 dependencies = [
+ "aes-gcm",
  "affinidi-crypto",
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -9387,9 +9389,9 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.93.0"
+version = "0.94.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cb42f08d43b3c1049285e3dd357ae5b975f86b8a046f695398c7d9b93d02a4"
+checksum = "295fb24f23200f903a398be85b636279d46daa95ae228f7b34fe945801360080"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -9432,9 +9434,9 @@ dependencies = [
 
 [[package]]
 name = "vti-oob-server"
-version = "0.36.0"
+version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f192f635c6d7732749307f1e9388dd1b493326e5ff2884a2a6ef87e769f3746"
+checksum = "26138bf8fd8aed6d419a655ab4f1fa224f4ad34008054bd33d16cb097f6f087c"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -9457,9 +9459,9 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.66.0"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cd017df4c327de21999e1c0420646391dcc581a43eeff12de4e1faea765c5a6"
+checksum = "041bce083aaa678b9eb0ad8bb5194d106cb94018a5d23baedfc80a6b6cabc199"
 dependencies = [
  "aes-gcm",
  "argon2 0.6.0",
@@ -9488,9 +9490,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.36.0"
+version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9a599730cf6b1ce4740537cabbcfd9cd7eb92983d918630a6c81424630b612a"
+checksum = "b031e1958c3aca3f7063f0323af81db71611806de1e602b32a2d0ea647870120"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -9503,9 +9505,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-core"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88d63466ba3858d6320f9d456a3391e807b823277f64040ebd21e98f745698d1"
+checksum = "25d2e81ab971e79feb9514976ef25e304843e400cabee3ad7cf9423e4c9b0d77"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -9543,9 +9545,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtc"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9651cb8a4a675a7da2aaa0f3ad24ff35ac4b26fcebb4a4cdbf889dab0744e4c"
+checksum = "13c5de3e6ad3e33fa35d247223ada68db16fe28b6facebdfb88df61f97fcf0c2"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -9563,9 +9565,9 @@ dependencies = [
 
 [[package]]
 name = "vti-trust-task-server"
-version = "0.39.0"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "023465aa05a62ec02c25393b4181b27f4555dda1985e4880df75c92ba15d1f3f"
+checksum = "49a9d8bc0499b378eb3a7b5ea1c4fb044ddc49435375f4f853ae2074fc0461b9"
 dependencies = [
  "affinidi-time",
  "async-trait",
