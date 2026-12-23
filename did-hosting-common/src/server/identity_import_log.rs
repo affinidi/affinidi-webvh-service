@@ -103,6 +103,10 @@ pub struct ImportTargets<'a> {
 /// holds an `update` key (VTI-KEY-114).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateKeyMaterial {
+    /// The public keys any entry of the log marks `revoked`
+    /// ([`crate::server::identity::revoked_keys_in_log`]): keys an import
+    /// never holds over.
+    pub revoked_keys: Vec<String>,
     pub update_keys: Vec<String>,
     pub next_key_hashes: Vec<String>,
 }
@@ -139,34 +143,45 @@ impl UpdateKeyMaterial {
                         .collect()
                 })
             });
-        let update_keys = match declared {
-            Some(keys) => keys,
-            // Inherited keys are powerless once the head commits
-            // `nextKeyHashes`: the next entry must reveal a committed key and
-            // is signed by it (did:webvh pre-rotation). This is the raise the
-            // VTA emits from a level-1 head without pre-rotation.
-            None if !next_key_hashes.is_empty() => Vec::new(),
-            None => params
+        // As didwebvh-rs verifies the next entry: without a commitment, the
+        // keys in force (`active_update_keys`, which an empty or absent
+        // `updateKeys` inherits) sign it; with one, the next entry must reveal
+        // a committed key, and only keys this entry declares are listed.
+        // This is the raise the VTA emits from a level-1 head without
+        // pre-rotation: inherited keys, powerless under its commitment.
+        let update_keys = if next_key_hashes.is_empty() {
+            params
                 .active_update_keys
                 .iter()
                 .map(|k| k.as_str().to_string())
-                .collect(),
+                .collect()
+        } else {
+            declared.unwrap_or_default()
         };
         Ok(Self {
             update_keys,
             next_key_hashes,
+            revoked_keys: crate::server::identity::revoked_keys_in_log(log).unwrap_or_default(),
         })
     }
 
-    /// Whether `public` is one of the active update keys.
+    /// Whether `public` is one of the active update keys, in any encoding
+    /// didwebvh-rs accepts for it (a post-quantum key's `u` and `z` forms).
     pub fn lists(&self, public: &str) -> bool {
-        self.update_keys.iter().any(|k| k == public)
+        self.update_keys
+            .iter()
+            .any(|k| crate::server::identity::same_multikey(k, public))
     }
 
-    /// Whether a next-key hash commits to `public`.
+    /// Whether a next-key hash commits to `public`, under any encoding
+    /// didwebvh-rs hashes for it (a post-quantum key's `u` and `z` forms).
     pub fn commits_to(&self, public: &str) -> bool {
-        affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(public)
-            .is_ok_and(|hash| self.next_key_hashes.contains(&hash))
+        crate::server::identity::multikey_forms(public)
+            .iter()
+            .filter_map(|form| {
+                affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(form).ok()
+            })
+            .any(|hash| self.next_key_hashes.contains(&hash))
     }
 
     /// Whether the key with public multikey `public` is one of these: an
@@ -193,6 +208,10 @@ pub struct ImportedLog {
     /// Whether the new version was recorded to be queued to the servers at
     /// the next start ([`ImportTargets::queue_sync`]).
     pub sync_queued: bool,
+    /// How many retired keys were dropped from the secret store because the
+    /// new log marks them `revoked`: a revoked key never decrypts, grace
+    /// period or not.
+    pub revoked_dropped: usize,
 }
 
 /// Why [`import_own_log`] refused. Nothing was written.
@@ -435,6 +454,20 @@ pub async fn import_own_log(
     }
     check_no_vta_keys(server_did, &document, new_log, &secrets)?;
 
+    // A key the new log marks revoked, in any entry, is never held over:
+    // dropped from the retired set before anything else is written. Written
+    // first so a failure after it leaves the revoked keys gone, never kept.
+    let revoked = crate::server::identity::revoked_keys_in_log(new_log).unwrap_or_default();
+    let mut stripped_secrets = secrets.clone();
+    let revoked_dropped =
+        crate::server::identity::strip_revoked_retired(&mut stripped_secrets, &revoked);
+    if revoked_dropped > 0 {
+        secret_store
+            .set(&stripped_secrets)
+            .await
+            .map_err(|e| ImportLogError::Store(format!("the secret store: {e}")))?;
+    }
+
     // Where `bootstrap-did` put the first version: the log under the slot,
     // its witness proofs beside it (or none, when the new log names no
     // witnesses), the record's counters, and the high-water marks.
@@ -502,6 +535,7 @@ pub async fn import_own_log(
         ka_kid: doc.ka_kid,
         key_roles: separates_keys_by_role(&document),
         sync_queued: targets.queue_sync,
+        revoked_dropped,
     })
 }
 

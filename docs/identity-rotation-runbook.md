@@ -512,7 +512,10 @@ against a stopped service, and boot adopts the new document in place. The
 level-1 X25519 key that step 2 replaced is kept in the retired set until
 `[identity] rotation_grace_period` after step 2 ran. Until then the service
 loads it as a decrypt-only key, so peers whose cached document still names it
-can reach the service. It never signs and is in no DID document. After that
+can reach the service. It never signs and is in no DID document. A key the
+DID log marks `revoked` (in any entry) gets no overlap: it is dropped from the
+retired set by the import, never loaded at boot, and a reload onto a document
+that revokes the outgoing key retires it at once. After that
 time it stops decrypting, and the identity sweep drops it. A peer that has not
 re-resolved by then (at most the DID cache TTL) cannot reach the service until
 it does. Run steps 2 to 4 within the grace period, or raise it for the

@@ -129,6 +129,16 @@ pub fn plan_bundle_import(
         affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(key, None)
             .map_err(|e| format!("invalid {what} key in the bundle: {e}"))?;
     }
+    // What the current document and the hosted log mark revoked: never
+    // stored, held over or kept retired.
+    let mut revoked = ctx
+        .document
+        .map(crate::server::identity::revoked_keys)
+        .unwrap_or_default();
+    if let Ok(hosted) = &ctx.hosted_log {
+        revoked.extend(hosted.revoked_keys.iter().cloned());
+    }
+    refuse_revoked_bundle_keys(&revoked, &signing, &ka, &operating_keys)?;
 
     let mut retired = existing.map(|e| e.retired.clone()).unwrap_or_default();
     refuse_retired_kid_reuse(&retired, &operating_keys)?;
@@ -150,17 +160,61 @@ pub fn plan_bundle_import(
         flags,
         &mut notes,
     )?;
-    Ok(ImportPlan {
-        secrets: ServerSecrets {
-            signing_key: signing,
-            key_agreement_key: ka,
-            jwt_signing_key,
-            vta_credential,
-            retired,
-            operating_keys: operating_keys.into(),
-        },
-        notes,
-    })
+    let mut secrets = ServerSecrets {
+        signing_key: signing,
+        key_agreement_key: ka,
+        jwt_signing_key,
+        vta_credential,
+        retired,
+        operating_keys: operating_keys.into(),
+    };
+    // A revoked key never decrypts, grace period or not: not held over.
+    let stripped = crate::server::identity::strip_revoked_retired(&mut secrets, &revoked);
+    if stripped > 0 {
+        notes.push(format!(
+            "{stripped} retired key(s) the DID document marks revoked are dropped, not kept \
+             for the grace period: a revoked key never decrypts."
+        ));
+    }
+    Ok(ImportPlan { secrets, notes })
+}
+
+/// Refuse a bundle carrying a key the DID document or its hosted log marks
+/// `revoked`: a revoked key is never used, so never stored to be.
+fn refuse_revoked_bundle_keys(
+    revoked: &[String],
+    signing: &str,
+    ka: &str,
+    operating_keys: &[OperatingKey],
+) -> Result<(), String> {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    if revoked.is_empty() {
+        return Ok(());
+    }
+    let public_of = |private: &str| {
+        Secret::from_multibase(private, None)
+            .ok()
+            .and_then(|s| s.get_public_keymultibase().ok())
+    };
+    let mut named = vec![("the signing key".to_string(), public_of(signing))];
+    named.push(("the key-agreement key".to_string(), public_of(ka)));
+    for key in operating_keys {
+        named.push((
+            key.kid.clone(),
+            key.to_secret()
+                .ok()
+                .and_then(|s| s.get_public_keymultibase().ok()),
+        ));
+    }
+    for (what, public) in named {
+        if public.is_some_and(|p| crate::server::identity::is_revoked(revoked, &p)) {
+            return Err(format!(
+                "the bundle carries {what}, which the DID document marks revoked; a revoked \
+                 key is never used"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `held` are provably keys of the identity `did`: either the

@@ -301,6 +301,12 @@ pub async fn run_import_log(
     if imported.key_roles {
         eprintln!("    key assurance  : level 2 or 3 (keys separated by role)");
     }
+    if imported.revoked_dropped > 0 {
+        eprintln!(
+            "    revoked        : {} retired key(s) the log marks revoked were dropped",
+            imported.revoked_dropped
+        );
+    }
     eprintln!();
     eprintln!("  Start the service: it reads the new document at boot.");
     if imported.sync_queued {

@@ -136,6 +136,7 @@ fn ctx_with(
         hosted_log: Ok(UpdateKeyMaterial {
             update_keys,
             next_key_hashes,
+            revoked_keys: Vec::new(),
         }),
         ..ctx(document)
     }
@@ -474,4 +475,86 @@ fn a_bundle_carrying_an_update_key_is_refused() {
         "the skipped check is said: {:?}",
         plan.notes
     );
+}
+
+/// MUST-1: a re-key whose current document marks the replaced key-agreement
+/// key `revoked` does not hold it over — a revoked key never decrypts — and
+/// a bundle carrying a revoked key is refused.
+#[test]
+fn a_revoked_key_agreement_key_is_never_held_over() {
+    let l2 = Level2::new();
+    let public = l2.old_ka.get_public_keymultibase().unwrap();
+    let revoke = |doc: &mut serde_json::Value, public: &str| {
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": format!("{DID}#key-1"), "type": "Multikey", "controller": DID,
+                "publicKeyMultibase": public, "revoked": "2026-12-23T00:00:00Z",
+            }));
+    };
+    let plain = l2.doc();
+    let mut revoked = l2.doc();
+    revoke(&mut revoked, &public);
+    let mut existing = l2.existing();
+    // Ties the held secrets to the identity: the bundle carries it too.
+    existing.operating_keys.push(OperatingKey {
+        kid: kid("msg"),
+        role: super::super::secret_store::OperatingKeyRole::Messaging,
+        key_type: KeyType::X25519,
+        private: sk(&l2.msg),
+    });
+    let kept = |doc: &serde_json::Value| {
+        plan_bundle_import(
+            &l2.bundle(),
+            &ctx(Some(doc)),
+            Some(&existing),
+            &ImportFlags::default(),
+        )
+        .expect("imports")
+        .secrets
+        .retired
+        .iter()
+        .any(|r| r.key_agreement_key == l2.old_ka.get_private_keymultibase().unwrap())
+    };
+    assert!(kept(&plain), "an unrevoked replaced key is held over");
+    assert!(!kept(&revoked), "a revoked one is not");
+
+    let mut bundle_key_revoked = l2.doc();
+    revoke(
+        &mut bundle_key_revoked,
+        &l2.msg.get_public_keymultibase().unwrap(),
+    );
+    let err = plan_bundle_import(
+        &l2.bundle(),
+        &ctx(Some(&bundle_key_revoked)),
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .err()
+    .expect("refused");
+    assert!(err.contains("revoked"), "{err}");
+}
+
+/// LOW: a held post-quantum key is found in the update keys and the
+/// commitment under either of its encodings (`u` / `z`).
+#[test]
+fn update_keys_match_every_encoding_of_a_post_quantum_key() {
+    use crate::server::identity::multikey_forms;
+    let key = Secret::generate_ml_dsa_65(None, None);
+    let public = key.get_public_keymultibase().unwrap();
+    let forms = multikey_forms(&public);
+    assert_eq!(forms.len(), 2, "{forms:?}");
+    for listed in &forms {
+        let hash = Secret::base58_hash_string(listed).unwrap();
+        let material = UpdateKeyMaterial {
+            update_keys: vec![listed.clone()],
+            next_key_hashes: vec![hash],
+            revoked_keys: Vec::new(),
+        };
+        for held in &forms {
+            assert!(material.lists(held), "{listed} lists {held}");
+            assert!(material.commits_to(held), "{listed} commits to {held}");
+        }
+    }
 }
