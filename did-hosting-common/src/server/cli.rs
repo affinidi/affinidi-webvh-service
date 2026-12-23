@@ -201,10 +201,13 @@ pub enum IdentityCommand {
     /// already hold the keys the new document names (`import-secrets
     /// --vta-bundle … --force` first): publishing a document naming an
     /// operational key it does not hold would suspend signing. Written where
-    /// `bootstrap-did` published the first version; edges pick it up from the
-    /// control plane as after any publish. See docs/identity-rotation-runbook.md.
+    /// `bootstrap-did` published the first version. A control plane (or
+    /// daemon) queues it to its servers when it next starts; a server serves
+    /// it itself. See docs/identity-rotation-runbook.md.
     ///
-    /// The service must be STOPPED (the store is exclusively locked).
+    /// The service must be STOPPED: a local store is locked while it runs; on
+    /// a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every
+    /// process using it first.
     IdentityImportLog {
         /// The signed DID log (`did.jsonl`), every entry from the first.
         #[arg(long)]
@@ -234,6 +237,18 @@ impl IdentityCommand {
     /// Run the command as `service`, against the configuration `load`
     /// returns.
     pub async fn run<C: ServiceConfig>(self, service: Service, load: Loader<'_, C>) -> CliResult {
+        self.run_with(service, load, None).await
+    }
+
+    /// [`Self::run`], with the store's high-water marks for
+    /// `identity-import-log` (a server's or a daemon's; a control plane keeps
+    /// none).
+    pub async fn run_with<C: ServiceConfig>(
+        self,
+        service: Service,
+        load: Loader<'_, C>,
+        history: Option<&dyn super::identity_import_log::OwnLogHistory>,
+    ) -> CliResult {
         use super::cli_identity;
         let config = load()?;
         match self {
@@ -241,6 +256,12 @@ impl IdentityCommand {
                 did_log,
                 did_witness,
             } => {
+                let targets = super::identity_import_log::ImportTargets {
+                    history,
+                    // The control plane (alone or in a daemon) tells the
+                    // servers; a standalone server serves its own DID.
+                    queue_sync: matches!(service, Service::Control | Service::Daemon),
+                };
                 cli_identity::run_import_log(
                     service.binary(),
                     config.store(),
@@ -249,6 +270,7 @@ impl IdentityCommand {
                     config.server_did(),
                     &did_log,
                     did_witness.as_deref(),
+                    targets,
                 )
                 .await
             }
@@ -464,12 +486,23 @@ pub enum KeysCommand {
         /// X25519 key agreement key (multibase-encoded, required with --signing-key)
         #[arg(long)]
         ka_key: Option<String>,
-        /// Ed25519 JWT signing key (multibase-encoded, generated if omitted)
-        #[arg(long)]
+        /// Ed25519 JWT signing key (multibase-encoded). Without it, a bundle
+        /// for the held identity keeps the held JWT key, and anything else
+        /// gets a fresh one
+        #[arg(long, conflicts_with = "rotate_jwt_key")]
         jwt_key: Option<String>,
-        /// VTA credential bundle (base64url-encoded, optional)
+        /// Replace the held JWT signing key with a fresh one (signs every
+        /// console session out)
+        #[arg(long)]
+        rotate_jwt_key: bool,
+        /// VTA credential bundle (base64url-encoded). Without it, a bundle
+        /// for the held identity keeps the held credential
         #[arg(long)]
         vta_credential: Option<String>,
+        /// The bundle is for another DID than `server_did`: the service is
+        /// taking a new identity (set `server_did` to it first)
+        #[arg(long)]
+        new_identity: bool,
         /// Overwrite existing secrets without prompting
         #[arg(long)]
         force: bool,
@@ -512,14 +545,25 @@ pub enum KeysCommand {
         #[arg(long, default_value = "bootstrap-seed.bin")]
         seed: PathBuf,
         /// Optional Ed25519 public key of the producer (multibase-
-        /// encoded, matches `#key-0` in the producer's DID document).
-        /// When supplied, the bundle's `DidSigned` assertion is
-        /// verified against it; omit to fall back to digest-only trust.
+        /// encoded): the key `export-sealed` prints as the producer's
+        /// signing key (its kid is named there too). When supplied, the
+        /// bundle's `DidSigned` assertion is verified against it; omit to
+        /// fall back to digest-only trust.
         #[arg(long)]
         producer_pubkey: Option<String>,
-        /// Ed25519 JWT signing key (multibase-encoded, generated if omitted)
-        #[arg(long)]
+        /// Ed25519 JWT signing key (multibase-encoded). Without it, a bundle
+        /// for the held identity keeps the held JWT key, and anything else
+        /// gets a fresh one.
+        #[arg(long, conflicts_with = "rotate_jwt_key")]
         jwt_key: Option<String>,
+        /// Replace the held JWT signing key with a fresh one (signs every
+        /// console session out).
+        #[arg(long)]
+        rotate_jwt_key: bool,
+        /// The bundle is for another DID than `server_did`: the service is
+        /// taking a new identity (set `server_did` to it first).
+        #[arg(long)]
+        new_identity: bool,
         /// Overwrite existing secrets without prompting.
         #[arg(long)]
         force: bool,
@@ -536,19 +580,18 @@ impl KeysCommand {
                 signing_key,
                 ka_key,
                 jwt_key,
+                rotate_jwt_key,
                 vta_credential,
+                new_identity,
                 force,
             } => {
-                import_secrets(
-                    &config,
-                    vta_bundle,
-                    signing_key,
-                    ka_key,
+                let flags = super::key_import::ImportFlags {
                     jwt_key,
+                    rotate_jwt_key,
                     vta_credential,
-                    force,
-                )
-                .await
+                    new_identity,
+                };
+                import_secrets(&config, vta_bundle, signing_key, ka_key, flags, force).await
             }
             Self::ExportSealed {
                 request,
@@ -561,15 +604,23 @@ impl KeysCommand {
                 seed,
                 producer_pubkey,
                 jwt_key,
+                rotate_jwt_key,
+                new_identity,
                 force,
             } => {
+                let flags = super::key_import::ImportFlags {
+                    jwt_key,
+                    rotate_jwt_key,
+                    vta_credential: None,
+                    new_identity,
+                };
                 import_sealed(
                     &config,
                     &bundle,
                     &expect_digest,
                     &seed,
                     producer_pubkey.as_deref(),
-                    jwt_key,
+                    flags,
                     force,
                 )
                 .await
@@ -578,127 +629,67 @@ impl KeysCommand {
     }
 }
 
-/// The JWT signing key to store: `jwt_key` checked, or a fresh one.
-fn jwt_signing_key(jwt_key: Option<String>) -> Result<String, Box<dyn std::error::Error>> {
-    use affinidi_tdk::secrets_resolver::secrets::Secret;
-    match jwt_key {
-        Some(key) => {
-            Secret::from_multibase(&key, None)
-                .map_err(|e| format!("invalid JWT signing key: {e}"))?;
-            Ok(key)
-        }
-        None => {
-            eprintln!("  Generated JWT signing key.");
-            Ok(super::vta_setup::generate_ed25519_multibase())
-        }
-    }
-}
-
-/// The retired key material already held, to carry into a replacement.
-///
-/// `retired` holds the keys of identity generations that are superseded but
-/// still inside their grace period — the ones peers with a cached DID document
-/// are still encrypting to. Blanking it would silently destroy that overlap:
-/// the generation records would survive, their key material would not, and the
-/// service would come back unable to decrypt traffic still addressed to the
-/// old key. The entries are keyed by kid and self-describing, so keeping them is
-/// harmless even when the imported keys are for a wholly different identity.
-async fn retired_keys(
-    secret_store: &dyn super::secret_store::SecretStore,
-) -> Vec<super::secret_store::RetiredKeys> {
-    let retired = match secret_store.get().await {
-        Ok(Some(mut existing)) => std::mem::take(&mut existing.retired),
-        _ => Vec::new(),
-    };
-    if !retired.is_empty() {
-        eprintln!(
-            "  Preserving {} retired key(s) — superseded generations still inside their grace period.",
-            retired.len()
-        );
-    }
-    retired
-}
-
-/// The keys `import-secrets --vta-bundle` and `import-sealed` store from a
-/// VTA secrets bundle: the signing and key-agreement pair, read by role and
-/// `key_id` against the identity's DID document (VTI-KEY-081), and every
-/// operational and messaging key by kid
-/// ([`super::secret_store::ServerSecrets::operating_keys`]).
-///
-/// A bundle for a raise staged ahead of its document (the keys of a version
-/// not yet published here, without the keys the current document lists)
-/// keeps the held pair the current document lists: see [`staged_raise_pair`].
-async fn keys_from_vta_bundle<C: ServiceConfig>(
+/// What an import knows of the identity `did`: its current DID document
+/// (from this service's hosted log, else resolved) and the update-key
+/// material of its hosted log, when this store holds it.
+async fn import_context_for<C: ServiceConfig>(
     config: &C,
-    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
-    existing: &Option<super::secret_store::ServerSecrets>,
-) -> Result<(String, String, Vec<super::secret_store::OperatingKey>), Box<dyn std::error::Error>> {
-    // Offline, the bundle's lead keys; boot then holds them to the document.
-    let document = resolve_bundle_document(config, &bundle.did).await;
+    did: &str,
+) -> (
+    Option<serde_json::Value>,
+    super::identity_import_log::UpdateKeyMaterial,
+) {
+    let document = resolve_bundle_document(config, did).await;
     if document.is_none() {
         eprintln!(
-            "  Could not resolve {} — taking the bundle's lead keys; the service checks \
-             them against its DID document at start",
-            bundle.did
+            "  Could not resolve {did} — taking the bundle's lead keys; the service checks \
+             them against its DID document at start"
         );
     }
-    // Every operational and messaging key, by kid: a level-2 identity's
-    // post-quantum keys, and the keys of a raise its current document does
-    // not list yet (`identity-import-log` publishes it next).
-    let operating_keys = super::identity::operating_keys_from_bundle(bundle, document.as_ref())?;
-    let (signing, ka) = match super::identity::identity_keys_from_bundle(bundle, document.as_ref())
+    let mut update_keys = super::identity_import_log::UpdateKeyMaterial::default();
+    if let Ok(store) = super::store::Store::open(config.store()).await
+        && let Some(mnemonic) = super::identity::mnemonic_from_did(did)
+        && let Ok(ks) = store.keyspace(super::store::KS_DIDS)
+        && let Ok(Some(bytes)) = ks.get_raw(crate::did_ops::content_log_key(&mnemonic)).await
     {
-        Ok(pair) => pair,
-        // A raise staged ahead of its document. Boot picks a key by the kid
-        // its document names, so nothing changes until `identity-import-log`
-        // publishes the version that names the bundle's keys.
-        Err(e) => match staged_raise_pair(&bundle.did, document.as_ref(), existing) {
-            Some(pair) => {
-                eprintln!(
-                    "  The bundle does not hold the keys {}'s current DID document lists ({e}).",
-                    bundle.did
-                );
-                eprintln!(
-                    "  Keeping the current keys, and storing the bundle's beside them: publish \
-                     the document that names them with `identity-import-log`."
-                );
-                pair
-            }
-            None => return Err(e.into()),
-        },
-    };
-
-    eprintln!("  VTA bundle decoded for DID: {}", bundle.did);
-    eprintln!("  Found {} secret(s)", bundle.secrets.len());
-    for key in &operating_keys {
-        eprintln!("    {:?} {:?}  {}", key.role, key.key_type, key.kid);
+        update_keys =
+            super::identity_import_log::UpdateKeyMaterial::of_log(&String::from_utf8_lossy(&bytes));
     }
-    Ok((signing, ka, operating_keys))
+    (document, update_keys)
 }
 
-/// The JWT signing key and VTA credential a replacement of the identity's
-/// keys stores: the ones given, else the ones already held — they are not
-/// keys of the identity — else a fresh JWT key and no credential.
-fn kept_non_identity_secrets(
-    jwt_key: Option<String>,
-    vta_credential: Option<String>,
-    existing: &Option<super::secret_store::ServerSecrets>,
-) -> Result<(String, Option<String>), Box<dyn std::error::Error>> {
-    let jwt = match (jwt_key, existing) {
-        (None, Some(held)) if !held.jwt_signing_key.is_empty() => {
-            eprintln!("  Keeping the existing JWT signing key.");
-            held.jwt_signing_key.clone()
+/// The secrets held now. Unreadable ones refuse the import, unless
+/// `--force` says to replace them anyway (then nothing is carried over).
+async fn read_existing_secrets(
+    secret_store: &dyn super::secret_store::SecretStore,
+    force: bool,
+) -> Result<Option<super::secret_store::ServerSecrets>, Box<dyn std::error::Error>> {
+    match secret_store.get().await {
+        Ok(existing) => Ok(existing),
+        Err(e) if force => {
+            eprintln!(
+                "  WARNING: the held secrets cannot be read ({e}); --force replaces them, and \
+                 nothing they hold (retired keys, JWT key, VTA credential) is kept."
+            );
+            Ok(None)
         }
-        (jwt_key, _) => jwt_signing_key(jwt_key)?,
-    };
-    let credential = match (vta_credential, existing) {
-        (None, Some(held)) if held.vta_credential.is_some() => {
-            eprintln!("  Keeping the existing VTA credential.");
-            held.vta_credential.clone()
-        }
-        (given, _) => given,
-    };
-    Ok((jwt, credential))
+        Err(e) => Err(format!("the held secrets cannot be read: {e}").into()),
+    }
+}
+
+/// Store an import's plan, and say what it did.
+async fn store_import_plan(
+    secret_store: &dyn super::secret_store::SecretStore,
+    plan: super::key_import::ImportPlan,
+) -> CliResult {
+    for note in &plan.notes {
+        eprintln!("  {note}");
+    }
+    for key in plan.secrets.operating_keys.iter() {
+        eprintln!("    {:?} {:?}  {}", key.role, key.key_type, key.kid);
+    }
+    secret_store.set(&plan.secrets).await?;
+    Ok(())
 }
 
 async fn import_secrets<C: ServiceConfig>(
@@ -706,60 +697,50 @@ async fn import_secrets<C: ServiceConfig>(
     vta_bundle: Option<String>,
     signing_key: Option<String>,
     ka_key: Option<String>,
-    jwt_key: Option<String>,
-    vta_credential: Option<String>,
+    flags: super::key_import::ImportFlags,
     force: bool,
 ) -> CliResult {
-    use super::secret_store::{ServerSecrets, create_secret_store, is_plaintext_backend};
-    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    use super::key_import::{ImportContext, plan_bundle_import, plan_pair_import};
+    use super::secret_store::{create_secret_store, is_plaintext_backend};
     use vta_sdk::did_secrets::DidSecretsBundle;
 
     let secret_store = create_secret_store(config.secrets(), config.config_path())?;
-    let existing = secret_store.get().await.ok().flatten();
+    let existing = read_existing_secrets(secret_store.as_ref(), force).await?;
 
     if !force && existing.is_some() {
         return Err("secrets already exist — use --force to overwrite".into());
     }
 
-    let (resolved_signing, resolved_ka, operating_keys) = if let Some(ref bundle_str) = vta_bundle {
+    let plan = if let Some(ref bundle_str) = vta_bundle {
         // vta-sdk 0.5 dropped DidSecretsBundle::decode — operators still
         // paste a base64url blob, so deserialize inline:
         // base64url → JSON → bundle.
         use base64::Engine;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-        let bundle_json = BASE64
-            .decode(bundle_str.as_bytes())
-            .map_err(|e| format!("failed to decode VTA secrets bundle base64: {e}"))?;
+        let bundle_json = zeroize::Zeroizing::new(
+            BASE64
+                .decode(bundle_str.as_bytes())
+                .map_err(|e| format!("failed to decode VTA secrets bundle base64: {e}"))?,
+        );
         let bundle: DidSecretsBundle = serde_json::from_slice(&bundle_json)
             .map_err(|e| format!("failed to decode VTA secrets bundle: {e}"))?;
-
-        keys_from_vta_bundle(config, &bundle, &existing).await?
+        eprintln!("  VTA bundle decoded for DID: {}", bundle.did);
+        eprintln!("  Found {} secret(s)", bundle.secrets.len());
+        let (document, update_keys) = import_context_for(config, &bundle.did).await;
+        let ctx = ImportContext {
+            server_did: config.server_did(),
+            document: document.as_ref(),
+            update_keys,
+        };
+        plan_bundle_import(&bundle, &ctx, existing.as_ref(), &flags)?
     } else if let Some(signing) = signing_key {
         let ka = ka_key.ok_or("--ka-key is required when using --signing-key")?;
-        (signing, ka, Vec::new())
+        plan_pair_import(signing, ka, existing.as_ref(), &flags)?
     } else {
         return Err("provide either --vta-bundle or --signing-key + --ka-key".into());
     };
 
-    // Validate keys by attempting to parse them
-    Secret::from_multibase(&resolved_signing, None)
-        .map_err(|e| format!("invalid signing key: {e}"))?;
-    Secret::from_multibase(&resolved_ka, None)
-        .map_err(|e| format!("invalid key agreement key: {e}"))?;
-
-    // Replacing the identity's keys keeps what is not a key of the identity.
-    let (jwt_signing_key, vta_credential) =
-        kept_non_identity_secrets(jwt_key, vta_credential, &existing)?;
-    let server_secrets = ServerSecrets {
-        signing_key: resolved_signing,
-        key_agreement_key: resolved_ka,
-        jwt_signing_key,
-        vta_credential,
-        retired: retired_keys(secret_store.as_ref()).await,
-        operating_keys,
-    };
-
-    secret_store.set(&server_secrets).await?;
+    store_import_plan(secret_store.as_ref(), plan).await?;
 
     eprintln!();
     eprintln!("  Secrets imported successfully!");
@@ -770,35 +751,6 @@ async fn import_secrets<C: ServiceConfig>(
     }
 
     Ok(())
-}
-
-/// The signing and key-agreement keys already held, when they are the keys
-/// `document` (the identity's current DID document) lists for `did`: what
-/// `import-secrets` keeps when a bundle carries only the keys of a later,
-/// not yet published, version. `None` when nothing is held, the document is
-/// unknown, or the held keys are not the document's — the bundle's refusal
-/// stands.
-fn staged_raise_pair(
-    did: &str,
-    document: Option<&serde_json::Value>,
-    existing: &Option<super::secret_store::ServerSecrets>,
-) -> Option<(String, String)> {
-    use affinidi_tdk::secrets_resolver::secrets::Secret;
-    let (document, held) = (document?, existing.as_ref()?);
-    let doc = super::identity::kids_from_document(did, document)?;
-    let signing = held.signing_key_for(&doc.signing_kid);
-    super::identity::signing_secret_matches(
-        signing,
-        &doc.signing_kid,
-        doc.signing_public_multibase.as_deref(),
-    )
-    .ok()?;
-    let ka = held.key_agreement_key_for(&doc.ka_kid);
-    let advertised = doc.ka_public_multibase.as_deref()?;
-    let derived = Secret::from_multibase(ka, None)
-        .and_then(|s| s.get_public_keymultibase())
-        .ok()?;
-    (derived == advertised).then(|| (signing.to_string(), ka.to_string()))
 }
 
 async fn export_sealed<C: ServiceConfig>(
@@ -955,15 +907,15 @@ async fn import_sealed<C: ServiceConfig>(
     expect_digest: &str,
     seed: &Path,
     producer_pubkey: Option<&str>,
-    jwt_key: Option<String>,
+    flags: super::key_import::ImportFlags,
     force: bool,
 ) -> CliResult {
-    use super::secret_store::{ServerSecrets, create_secret_store};
+    use super::key_import::{ImportContext, plan_bundle_import};
+    use super::secret_store::create_secret_store;
     use super::vta_setup::open_sealed_did_secrets;
-    use affinidi_tdk::secrets_resolver::secrets::Secret;
 
     let secret_store = create_secret_store(config.secrets(), config.config_path())?;
-    let existing = secret_store.get().await.ok().flatten();
+    let existing = read_existing_secrets(secret_store.as_ref(), force).await?;
 
     if !force && existing.is_some() {
         return Err("secrets already exist — use --force to overwrite".into());
@@ -983,26 +935,14 @@ async fn import_sealed<C: ServiceConfig>(
 
     // By role and kid against the identity's DID document, as
     // `import-secrets --vta-bundle` reads a bundle.
-    let (signing, ka, operating_keys) =
-        keys_from_vta_bundle(config, &result.bundle, &existing).await?;
-
-    // Sanity-check the keys parse before writing anything.
-    Secret::from_multibase(&signing, None)
-        .map_err(|e| format!("invalid signing key in bundle: {e}"))?;
-    Secret::from_multibase(&ka, None)
-        .map_err(|e| format!("invalid key-agreement key in bundle: {e}"))?;
-
-    let (jwt_signing_key, vta_credential) = kept_non_identity_secrets(jwt_key, None, &existing)?;
-    let server_secrets = ServerSecrets {
-        signing_key: signing,
-        key_agreement_key: ka,
-        jwt_signing_key,
-        vta_credential,
-        retired: retired_keys(secret_store.as_ref()).await,
-        operating_keys,
+    let (document, update_keys) = import_context_for(config, &result.bundle.did).await;
+    let ctx = ImportContext {
+        server_did: config.server_did(),
+        document: document.as_ref(),
+        update_keys,
     };
-
-    secret_store.set(&server_secrets).await?;
+    let plan = plan_bundle_import(&result.bundle, &ctx, existing.as_ref(), &flags)?;
+    store_import_plan(secret_store.as_ref(), plan).await?;
 
     eprintln!();
     eprintln!("  Sealed bundle opened and imported.");

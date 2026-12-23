@@ -821,7 +821,7 @@ async fn run_import_sealed(
         jwt_signing_key: resolved_jwt,
         vta_credential: None,
         retired: Vec::new(),
-        operating_keys: Vec::new(),
+        operating_keys: Default::default(),
     };
 
     secret_store.set(&server_secrets).await?;

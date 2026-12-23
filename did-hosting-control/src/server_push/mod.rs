@@ -29,5 +29,5 @@ pub use resync::{
     sync_all_dids_to_server,
 };
 pub(crate) use staging::{DidChange, stage_did_sync, sync_update_body};
-pub use staging::{notify_servers_delete, notify_servers_did};
+pub use staging::{notify_servers_delete, notify_servers_did, push_own_log_if_pending};
 pub use watchers::{is_configured_watcher, watcher_dids_for, watchers_named};

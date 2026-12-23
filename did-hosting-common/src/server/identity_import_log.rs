@@ -15,20 +15,134 @@
 //! key the document no longer lists is retired, VTI-KEY-081), so the log is
 //! refused until `import-secrets` has stored the identity's new keys.
 //!
+//! **Edges.** On a control plane or a daemon the import also records that
+//! the new version is still to be sent: the next start queues it to every
+//! registered server and watcher (`did-hosting-control`'s
+//! `push_own_log_if_pending`), in the same transaction that clears the
+//! record. A standalone server serves its own DID itself.
+//!
+//! **History.** A store that keeps high-water marks (a server's, a
+//! daemon's) holds the new log to the history it has served and records the
+//! mark in the same write ([`OwnLogHistory`]), so a later sync or restore
+//! carrying the older log is refused like any rollback.
+//!
 //! Like `identity-scid-alias`, this opens the store directly, so the service
-//! must be **stopped**. It reads the new log on its next start, as boot
-//! reads its own log.
+//! must be **stopped**. A local store is locked while the service runs; a
+//! remote one (Redis, DynamoDB, Firestore, Cosmos DB) is not, so stop every
+//! process using it first. The service reads the new log on its next start,
+//! as boot reads its own log.
 
 use didwebvh_rs::log_entry::LogEntryMethods;
 
 use crate::did_ops::{DidRecord, content_log_key, content_witness_key, did_key};
 use crate::server::auth::session::now_epoch;
 use crate::server::identity::{
-    kids_from_document, load_generations_strict, mnemonic_from_did, separates_keys_by_role,
+    kids_from_document_checked, load_generations_strict, mnemonic_from_did, separates_keys_by_role,
     signing_secret_matches, version_number,
 };
-use crate::server::secret_store::SecretStore;
-use crate::server::store::{KS_DIDS, KS_IDENTITY, Store};
+use crate::server::secret_store::{BoxFuture, SecretStore, ServerSecrets};
+use crate::server::store::{KS_DIDS, KS_IDENTITY, KeyspaceHandle, Store, WriteBatch};
+
+/// The key, in the identity keyspace, recording that the service's own log
+/// changed offline and is still to be queued to the servers: its value is
+/// the slot (mnemonic). Written by [`import_own_log`]; consumed by the
+/// control plane at start.
+pub const OWN_LOG_SYNC_PENDING_KEY: &str = "own_log_sync_pending";
+
+/// Record, in `batch`, that the service's own log in `mnemonic`'s slot is
+/// still to be queued to the servers ([`OWN_LOG_SYNC_PENDING_KEY`]).
+pub fn stage_own_log_sync(batch: &mut WriteBatch, identity_ks: &KeyspaceHandle, mnemonic: &str) {
+    batch.insert_raw(
+        identity_ks,
+        OWN_LOG_SYNC_PENDING_KEY,
+        mnemonic.as_bytes().to_vec(),
+    );
+}
+
+/// The history a store has served for each DID it holds — a server's (or a
+/// daemon's) high-water marks — applied to the service's own log as to any
+/// replacement of a hosted log. Implemented by `did-hosting-server`, which
+/// owns the marks; a control plane keeps none.
+pub trait OwnLogHistory: Send + Sync {
+    /// Whether `log` (verified) extends every history served for `did_id`
+    /// in `mnemonic`'s slot. Returns the identity the mark is kept under.
+    fn verify<'a>(
+        &'a self,
+        dids_ks: &'a KeyspaceHandle,
+        mnemonic: &'a str,
+        did_id: &'a str,
+        log: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>>;
+
+    /// Record the marks for `log` in `batch`, beside the log itself.
+    fn stage(
+        &self,
+        batch: &mut WriteBatch,
+        dids_ks: &KeyspaceHandle,
+        identity: &str,
+        mnemonic: &str,
+        did_id: &str,
+        log: &str,
+    ) -> Result<(), String>;
+}
+
+/// Where an import goes beyond the log itself.
+#[derive(Clone, Copy, Default)]
+pub struct ImportTargets<'a> {
+    /// The store's high-water marks, when it keeps them.
+    pub history: Option<&'a dyn OwnLogHistory>,
+    /// Record that the new version is still to be queued to the servers (a
+    /// control plane or a daemon).
+    pub queue_sync: bool,
+}
+
+/// The keys a did:webvh log's last entry authorises for the next one — its
+/// active `updateKeys` — and the hashes of the keys pre-rotation commits to
+/// (`nextKeyHashes`). A service holding either at key assurance level 2 or 3
+/// holds an `update` key (VTI-KEY-114).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateKeyMaterial {
+    pub update_keys: Vec<String>,
+    pub next_key_hashes: Vec<String>,
+}
+
+impl UpdateKeyMaterial {
+    /// The update-key material of `log`'s last entry, from its validated
+    /// parameters. Empty for a log that does not validate.
+    pub fn of_log(log: &str) -> Self {
+        let Ok(state) = crate::server::identity_rotate::load_validated_state(log) else {
+            return Self::default();
+        };
+        let Some(last) = state.log_entries().last() else {
+            return Self::default();
+        };
+        let params = &last.validated_parameters;
+        Self {
+            update_keys: params
+                .update_keys
+                .as_deref()
+                .unwrap_or(&params.active_update_keys)
+                .iter()
+                .map(|k| k.as_str().to_string())
+                .collect(),
+            next_key_hashes: params
+                .next_key_hashes
+                .as_deref()
+                .map(|h| h.iter().map(|k| k.as_str().to_string()).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether the key with public multikey `public` is one of these: an
+    /// update key, or committed to by a next-key hash.
+    pub fn names(&self, public: &str) -> bool {
+        if self.update_keys.iter().any(|k| k == public) {
+            return true;
+        }
+        affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(public)
+            .is_ok_and(|hash| self.next_key_hashes.contains(&hash))
+    }
+}
 
 /// What [`import_own_log`] stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +158,9 @@ pub struct ImportedLog {
     pub ka_kid: String,
     /// Whether the new document separates keys by role (level 2 or 3).
     pub key_roles: bool,
+    /// Whether the new version was recorded to be queued to the servers at
+    /// the next start ([`ImportTargets::queue_sync`]).
+    pub sync_queued: bool,
 }
 
 /// Why [`import_own_log`] refused. Nothing was written.
@@ -53,8 +170,8 @@ pub enum ImportLogError {
     /// The service has no DID this store could host.
     #[error("{0}")]
     NoIdentity(String),
-    /// This store holds no log for the service's DID: there is nothing to
-    /// extend (`bootstrap-did` or setup publishes the first one).
+    /// This store holds no log (or no record) for the service's DID: there
+    /// is nothing to extend (`bootstrap-did` or setup publishes the first one).
     #[error(
         "this store holds no DID log for {0}; there is nothing to extend (setup or \
          `bootstrap-did` publishes the first version)"
@@ -81,6 +198,27 @@ pub enum ImportLogError {
     /// The new document names no key this service may sign with.
     #[error("the new DID document names no key this service may sign with: {0}")]
     NoSigningKey(String),
+    /// The new log deactivates the DID.
+    #[error(
+        "the DID log deactivates {0}; a deactivated DID is not imported as this service's \
+         identity"
+    )]
+    Deactivated(String),
+    /// The store's high-water marks refuse the log: a rollback or a fork of
+    /// a history this store has served.
+    #[error(
+        "this store has served a history of the DID that the log does not extend; refusing a \
+         rollback or fork: {0}"
+    )]
+    HistoryRewrite(String),
+    /// The new document names a key this service holds in a role whose keys
+    /// never leave the VTA (VTI-KEY-114, VTI-VTA-033).
+    #[error(
+        "the secret store holds {kid}, which the new DID log makes {what}: a service never \
+         holds such a key (VTI-KEY-114). Ask the VTA for the identity's operational and \
+         messaging keys only, and import those"
+    )]
+    HoldsVtaKey { kid: String, what: &'static str },
     /// The secret store does not hold a key the new document names.
     #[error(
         "the secret store does not hold {kid}, which the new DID document names as this \
@@ -105,6 +243,7 @@ pub async fn import_own_log(
     server_did: &str,
     new_log: &str,
     witness: Option<&str>,
+    targets: ImportTargets<'_>,
 ) -> Result<ImportedLog, ImportLogError> {
     let mnemonic = mnemonic_from_did(server_did).ok_or_else(|| {
         ImportLogError::NoIdentity(format!(
@@ -114,12 +253,22 @@ pub async fn import_own_log(
     let dids_ks = store
         .keyspace(KS_DIDS)
         .map_err(|e| ImportLogError::Unreadable(format!("the DID keyspace: {e}")))?;
+    let identity_ks = store
+        .keyspace(KS_IDENTITY)
+        .map_err(|e| ImportLogError::Unreadable(format!("the identity keyspace: {e}")))?;
     let held = match dids_ks.get_raw(content_log_key(&mnemonic)).await {
         Ok(Some(bytes)) => String::from_utf8(bytes)
             .map_err(|_| ImportLogError::Unreadable("the held DID log is not UTF-8".into()))?,
         Ok(None) => return Err(ImportLogError::NotHosted(server_did.to_string())),
         Err(e) => return Err(ImportLogError::Unreadable(format!("the held DID log: {e}"))),
     };
+    // The record `bootstrap-did` wrote beside the log: without it the slot is
+    // not a published DID this store serves.
+    let record: DidRecord = dids_ks
+        .get(did_key(&mnemonic))
+        .await
+        .map_err(|e| ImportLogError::Unreadable(format!("the DID record: {e}")))?
+        .ok_or_else(|| ImportLogError::NotHosted(server_did.to_string()))?;
 
     // A valid log, witnessed if it names witnesses.
     crate::did_ops::verify_did_log_and_witness_proofs(new_log, witness)
@@ -142,6 +291,9 @@ pub async fn import_own_log(
             found,
         });
     }
+    if last.validated_parameters.deactivated == Some(true) {
+        return Err(ImportLogError::Deactivated(server_did.to_string()));
+    }
 
     // Newer than the log held and than the version mark the service keeps
     // for this DID (boot and every reload refuse an older one).
@@ -161,20 +313,13 @@ pub async fn import_own_log(
                     .into(),
             )
         })?;
-    let mark = match store.keyspace(KS_IDENTITY) {
-        Ok(ks) => load_generations_strict(&ks, now_epoch())
-            .await
-            .map_err(|e| ImportLogError::Unreadable(format!("the identity generations: {e}")))?
-            .into_iter()
-            .next()
-            .filter(|g| g.did == server_did)
-            .and_then(|g| g.doc_version),
-        Err(e) => {
-            return Err(ImportLogError::Unreadable(format!(
-                "the identity keyspace: {e}"
-            )));
-        }
-    };
+    let mark = load_generations_strict(&identity_ks, now_epoch())
+        .await
+        .map_err(|e| ImportLogError::Unreadable(format!("the identity generations: {e}")))?
+        .into_iter()
+        .next()
+        .filter(|g| g.did == server_did)
+        .and_then(|g| g.doc_version);
     let newest_seen = mark.unwrap_or(0).max(held_version);
     if version <= newest_seen {
         return Err(ImportLogError::NotNewer {
@@ -186,10 +331,28 @@ pub async fn import_own_log(
     // Every entry held, unchanged: an extension, never a fork.
     crate::did_ops::verify_log_extends(Some(&held), new_log)
         .map_err(|e| ImportLogError::Fork(e.to_string()))?;
+    // And every history this store has served for the DID, where it keeps
+    // them (a server's or a daemon's high-water marks).
+    let history_identity = match targets.history {
+        Some(history) => Some(
+            history
+                .verify(&dids_ks, &mnemonic, server_did, new_log)
+                .await
+                .map_err(ImportLogError::HistoryRewrite)?,
+        ),
+        None => None,
+    };
 
     // The keys the new document names must already be held.
-    let doc = kids_from_document(server_did, &document)
-        .ok_or_else(|| ImportLogError::NoSigningKey("key roles with no operational key".into()))?;
+    let doc = match kids_from_document_checked(server_did, &document) {
+        Ok(Some(doc)) => doc,
+        Ok(None) => {
+            return Err(ImportLogError::NoSigningKey(
+                "the document lists neither authentication nor keyAgreement".into(),
+            ));
+        }
+        Err(reason) => return Err(ImportLogError::NoSigningKey(reason)),
+    };
     let secrets = secret_store
         .get()
         .await
@@ -209,71 +372,86 @@ pub async fn import_own_log(
         purpose: "signing (operational)",
         reason,
     })?;
-    if let Some(advertised) = doc.ka_public_multibase.as_deref() {
-        let held_ka = affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(
-            secrets.key_agreement_key_for(&doc.ka_kid),
-            Some(&doc.ka_kid),
-        )
-        .and_then(|s| s.get_public_keymultibase());
-        match held_ka {
-            Ok(derived) if derived == advertised => {}
-            Ok(_) => {
-                return Err(ImportLogError::KeyNotHeld {
-                    kid: doc.ka_kid.clone(),
-                    purpose: "key-agreement (messaging)",
-                    reason: "the key held under it is a different key".into(),
-                });
-            }
-            Err(e) => {
-                return Err(ImportLogError::KeyNotHeld {
-                    kid: doc.ka_kid.clone(),
-                    purpose: "key-agreement (messaging)",
-                    reason: format!("the held key cannot be read: {e}"),
-                });
-            }
-        }
+    let ka_public =
+        doc.ka_public_multibase
+            .as_deref()
+            .ok_or_else(|| ImportLogError::KeyNotHeld {
+                kid: doc.ka_kid.clone(),
+                purpose: "key-agreement (messaging)",
+                reason: "the document gives no public key for it under keyAgreement, so the held \
+                     key cannot be checked"
+                    .into(),
+            })?;
+    check_held_public(
+        &doc.ka_kid,
+        "key-agreement (messaging)",
+        ka_public,
+        held_public(&secrets, &doc.ka_kid),
+    )?;
+    // Every key the document names as `messaging`, ML-KEM included: inbound
+    // messages are decrypted by kid, so each one the document publishes must
+    // be one this service holds.
+    for kid in crate::server::identity::role_members(server_did, &document, "messaging") {
+        let advertised =
+            crate::server::identity::method_public_multibase(server_did, &document, &kid)
+                .ok_or_else(|| ImportLogError::KeyNotHeld {
+                    kid: kid.clone(),
+                    purpose: "messaging",
+                    reason: "the document gives no publicKeyMultibase for it".into(),
+                })?;
+        check_held_public(&kid, "messaging", &advertised, held_public(&secrets, &kid))?;
     }
+    check_no_vta_keys(server_did, &document, new_log, &secrets, &doc)?;
 
     // Where `bootstrap-did` put the first version: the log under the slot,
-    // its witness proofs beside it, and the record's counters.
-    let record: Option<DidRecord> = dids_ks
-        .get(did_key(&mnemonic))
-        .await
-        .map_err(|e| ImportLogError::Store(e.to_string()))?;
+    // its witness proofs beside it (or none, when the new log names no
+    // witnesses), the record's counters, and the high-water marks.
     let mut batch = store.batch();
-    if let Some(mut record) = record {
-        let previous = record.clone();
-        record.version_count = state.log_entries().len() as u64;
-        record.content_size = new_log.len() as u64;
-        record.updated_at = now_epoch();
-        if let Some(services) = crate::did_ops::extract_service_types(new_log) {
-            record.services = Some(services);
-        }
-        batch
-            .insert(&dids_ks, did_key(&mnemonic), &record)
-            .map_err(|e| ImportLogError::Store(e.to_string()))?;
-        // The service is stopped (see above): nothing else writes the counters.
-        super::did_index::stage_record_change(
-            &mut batch,
-            &dids_ks,
-            None,
-            Some(&previous),
-            Some(&record),
-        )
-        .await
-        .map_err(|e| ImportLogError::Store(e.to_string()))?;
+    let previous = record.clone();
+    let mut record = record;
+    record.version_count = state.log_entries().len() as u64;
+    record.content_size = new_log.len() as u64;
+    record.updated_at = now_epoch();
+    if let Some(services) = crate::did_ops::extract_service_types(new_log) {
+        record.services = Some(services);
     }
+    batch
+        .insert(&dids_ks, did_key(&mnemonic), &record)
+        .map_err(|e| ImportLogError::Store(e.to_string()))?;
+    // The service is stopped (see above): nothing else writes the counters.
+    super::did_index::stage_record_change(
+        &mut batch,
+        &dids_ks,
+        None,
+        Some(&previous),
+        Some(&record),
+    )
+    .await
+    .map_err(|e| ImportLogError::Store(e.to_string()))?;
     batch.insert_raw(
         &dids_ks,
         content_log_key(&mnemonic),
         new_log.as_bytes().to_vec(),
     );
-    if let Some(witness) = witness.filter(|w| !w.trim().is_empty()) {
-        batch.insert_raw(
+    match witness.filter(|w| !w.trim().is_empty()) {
+        Some(witness) => batch.insert_raw(
             &dids_ks,
             content_witness_key(&mnemonic),
             witness.as_bytes().to_vec(),
-        );
+        ),
+        // Proofs for the old log would be served beside a log they do not
+        // witness.
+        None => batch.remove(&dids_ks, content_witness_key(&mnemonic)),
+    }
+    if let (Some(history), Some(identity)) = (targets.history, history_identity.as_deref()) {
+        history
+            .stage(
+                &mut batch, &dids_ks, identity, &mnemonic, server_did, new_log,
+            )
+            .map_err(ImportLogError::Store)?;
+    }
+    if targets.queue_sync {
+        stage_own_log_sync(&mut batch, &identity_ks, &mnemonic);
     }
     batch
         .commit()
@@ -291,7 +469,111 @@ pub async fn import_own_log(
         signing_kid: doc.signing_kid,
         ka_kid: doc.ka_kid,
         key_roles: separates_keys_by_role(&document),
+        sync_queued: targets.queue_sync,
     })
+}
+
+/// The public multikey of the key the secret store holds under `kid`: an
+/// operating key by kid, else the legacy key-agreement key (the fallback
+/// `key_agreement_key_for` reads). `Err` when what is held cannot be read.
+fn held_public(secrets: &ServerSecrets, kid: &str) -> Result<String, String> {
+    match secrets.operating_keys.iter().find(|k| k.kid == kid) {
+        Some(key) => key
+            .to_secret()
+            .and_then(|s| s.get_public_keymultibase().map_err(|e| e.to_string())),
+        None => affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(
+            secrets.key_agreement_key_for(kid),
+            Some(kid),
+        )
+        .and_then(|s| s.get_public_keymultibase())
+        .map_err(|e| e.to_string()),
+    }
+}
+
+/// Refuse unless the held key under `kid` is the one the document publishes.
+fn check_held_public(
+    kid: &str,
+    purpose: &'static str,
+    advertised: &str,
+    held: Result<String, String>,
+) -> Result<(), ImportLogError> {
+    match held {
+        Ok(derived) if derived == advertised => Ok(()),
+        Ok(_) => Err(ImportLogError::KeyNotHeld {
+            kid: kid.to_string(),
+            purpose,
+            reason: "the key held under it is a different key".into(),
+        }),
+        Err(e) => Err(ImportLogError::KeyNotHeld {
+            kid: kid.to_string(),
+            purpose,
+            reason: format!("the held key cannot be read: {e}"),
+        }),
+    }
+}
+
+/// VTI-KEY-114: no key this service holds — an operating key, or the key it
+/// signs or decrypts with — is one the new log makes an `attestation` or
+/// `update` key: bound to either role, an active `updateKeys` entry, or
+/// committed to by `nextKeyHashes`. Checked at key assurance level 2 or 3,
+/// where the VTA holds those keys; at level 1 the service's own signing key
+/// is its update key by design.
+fn check_no_vta_keys(
+    did: &str,
+    document: &serde_json::Value,
+    log: &str,
+    secrets: &ServerSecrets,
+    doc: &crate::server::identity::ResolvedIdentityDoc,
+) -> Result<(), ImportLogError> {
+    use crate::server::identity::{method_public_multibase, role_members};
+    if !separates_keys_by_role(document) {
+        return Ok(());
+    }
+    let update = UpdateKeyMaterial::of_log(log);
+    let mut bound: Vec<(String, &'static str)> = Vec::new();
+    for (role, what) in [
+        ("attestation", "an attestation key"),
+        ("update", "an update key"),
+    ] {
+        for kid in role_members(did, document, role) {
+            if let Some(public) = method_public_multibase(did, document, &kid) {
+                bound.push((public, what));
+            }
+            bound.push((kid, what));
+        }
+    }
+    let mut held: Vec<(String, String)> = Vec::new();
+    for key in secrets.operating_keys.iter() {
+        if let Ok(public) = key
+            .to_secret()
+            .and_then(|s| s.get_public_keymultibase().map_err(|e| e.to_string()))
+        {
+            held.push((key.kid.clone(), public));
+        }
+    }
+    for (kid, private) in [
+        (&doc.signing_kid, secrets.signing_key_for(&doc.signing_kid)),
+        (&doc.ka_kid, secrets.key_agreement_key_for(&doc.ka_kid)),
+    ] {
+        if let Ok(public) =
+            affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(private, None)
+                .and_then(|s| s.get_public_keymultibase())
+        {
+            held.push((kid.clone(), public));
+        }
+    }
+    for (kid, public) in held {
+        if let Some((_, what)) = bound.iter().find(|(b, _)| *b == public || *b == kid) {
+            return Err(ImportLogError::HoldsVtaKey { kid, what });
+        }
+        if update.names(&public) {
+            return Err(ImportLogError::HoldsVtaKey {
+                kid,
+                what: "an update key (its updateKeys or nextKeyHashes)",
+            });
+        }
+    }
+    Ok(())
 }
 
 // Tests: `identity_tests.rs` (`identity_import_log_*`), beside the own-log

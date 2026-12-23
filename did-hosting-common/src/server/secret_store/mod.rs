@@ -109,12 +109,8 @@ pub struct ServerSecrets {
     ///
     /// Empty is the level-1 steady state; `skip_serializing_if` keeps the
     /// wire format byte-identical for such a store.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_known_operating_keys"
-    )]
-    pub operating_keys: Vec<OperatingKey>,
+    #[serde(default, skip_serializing_if = "OperatingKeys::is_empty")]
+    pub operating_keys: OperatingKeys,
 }
 
 /// The role a held key serves for the service's identity (VTI-KEY-072). Only
@@ -205,36 +201,144 @@ impl OperatingKey {
     }
 }
 
-/// Reads [`ServerSecrets::operating_keys`], skipping — with a warning naming
-/// the kid, never the key — an entry whose key type or role this build does
-/// not know, so a store a newer release wrote still loads. Such a key is
-/// not written back.
-fn deserialize_known_operating_keys<'de, D>(deserializer: D) -> Result<Vec<OperatingKey>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(raw
-        .into_iter()
-        .filter_map(|value| {
-            let kid = value
-                .get("kid")
-                .and_then(|k| k.as_str())
-                .unwrap_or("<no kid>")
-                .to_string();
-            let parsed = serde_json::from_value::<OperatingKey>(value);
-            match parsed {
-                Ok(key) => Some(key),
+/// The keys of [`ServerSecrets::operating_keys`] (and
+/// [`RetiredKeys::operating_keys`]): the ones this build can read, as a
+/// `Vec<OperatingKey>` (through `Deref`), and — kept verbatim — any entry it
+/// cannot (a key type or role a newer release added).
+///
+/// An unreadable entry is never used, and never dropped either: writing the
+/// secrets back (a rotation, an expiry sweep, an import that keeps the held
+/// keys) writes it back as it was, after the readable ones, so a downgrade
+/// followed by an upgrade loses no key. Every copy is wiped when dropped,
+/// and `Debug` names only how many there are.
+#[derive(Clone, Default, Zeroize, ZeroizeOnDrop)]
+pub struct OperatingKeys {
+    keys: Vec<OperatingKey>,
+    unreadable: Vec<Zeroizing<String>>,
+}
+
+impl OperatingKeys {
+    /// Whether nothing is held, readable or not.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.unreadable.is_empty()
+    }
+
+    /// How many stored entries this build could not read.
+    pub fn unreadable_count(&self) -> usize {
+        self.unreadable.len()
+    }
+
+    /// Keep `other`'s unreadable entries too (those not already kept).
+    pub fn keep_unreadable_of(&mut self, other: &OperatingKeys) {
+        for raw in &other.unreadable {
+            if !self.unreadable.iter().any(|r| **r == **raw) {
+                self.unreadable.push(raw.clone());
+            }
+        }
+    }
+}
+
+impl From<Vec<OperatingKey>> for OperatingKeys {
+    fn from(keys: Vec<OperatingKey>) -> Self {
+        Self {
+            keys,
+            unreadable: Vec::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for OperatingKeys {
+    type Target = Vec<OperatingKey>;
+    fn deref(&self) -> &Self::Target {
+        &self.keys
+    }
+}
+
+impl std::ops::DerefMut for OperatingKeys {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.keys
+    }
+}
+
+impl<'a> IntoIterator for &'a OperatingKeys {
+    type Item = &'a OperatingKey;
+    type IntoIter = std::slice::Iter<'a, OperatingKey>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.keys.iter()
+    }
+}
+
+impl std::fmt::Debug for OperatingKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut list = f.debug_list();
+        list.entries(self.keys.iter());
+        if !self.unreadable.is_empty() {
+            list.entry(&format_args!("<{} unreadable>", self.unreadable.len()));
+        }
+        list.finish()
+    }
+}
+
+/// Overwrite every string a JSON value holds before it is dropped:
+/// `serde_json::Value` does not zeroize, and these values carry private keys.
+fn wipe_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(wipe_json),
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(wipe_json);
+        }
+        _ => {}
+    }
+}
+
+impl Serialize for OperatingKeys {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq};
+        let mut seq = serializer.serialize_seq(Some(self.keys.len() + self.unreadable.len()))?;
+        for key in &self.keys {
+            seq.serialize_element(key)?;
+        }
+        for raw in &self.unreadable {
+            let mut value: serde_json::Value =
+                serde_json::from_str(raw).map_err(|e| S::Error::custom(e.to_string()))?;
+            let written = seq.serialize_element(&value);
+            wipe_json(&mut value);
+            written?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for OperatingKeys {
+    /// Reads every entry it can; an entry whose key type or role this build
+    /// does not know is kept verbatim (with a warning naming the kid, never
+    /// the key), not used.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+        let mut out = Self::default();
+        for mut value in raw {
+            match OperatingKey::deserialize(&value) {
+                Ok(key) => out.keys.push(key),
                 Err(e) => {
+                    let kid = value
+                        .get("kid")
+                        .and_then(|k| k.as_str())
+                        .unwrap_or("<no kid>")
+                        .to_string();
                     tracing::warn!(
                         kid = %kid,
-                        "skipping a stored key this build cannot read: {e}"
+                        "a stored key this build cannot read is kept, unused: {e}"
                     );
-                    None
+                    out.unreadable.push(Zeroizing::new(
+                        serde_json::to_string(&value).map_err(serde::de::Error::custom)?,
+                    ));
                 }
             }
-        })
-        .collect())
+            wipe_json(&mut value);
+        }
+        Ok(out)
+    }
 }
 
 impl ServerSecrets {
@@ -287,12 +391,8 @@ pub struct RetiredKeys {
     /// The generation's other key-agreement keys (its ML-KEM keys, say),
     /// under their own kids: decrypted with until the generation expires,
     /// like `key_agreement_key`. Empty for a generation that held none.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_known_operating_keys"
-    )]
-    pub operating_keys: Vec<OperatingKey>,
+    #[serde(default, skip_serializing_if = "OperatingKeys::is_empty")]
+    pub operating_keys: OperatingKeys,
 }
 
 impl std::fmt::Debug for RetiredKeys {

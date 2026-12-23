@@ -1,0 +1,400 @@
+//! What `import-secrets --vta-bundle` and `import-sealed` store from a VTA
+//! secrets bundle, decided without I/O so every rule is tested on its own.
+//!
+//! - **Whose keys.** A bundle for another DID than the configured
+//!   `server_did` is refused unless the operator says the service is taking
+//!   a new identity (`--new-identity`).
+//! - **Which keys** (VTI-VTA-033, VTI-KEY-114). Only operational and
+//!   messaging keys are stored. A key the identity's document binds to
+//!   `attestation` or `update`, or — at key assurance level 2 or 3 — one its
+//!   log authorises as an update key, refuses the whole bundle. A bundle
+//!   staged ahead of its document cannot be checked against roles the local
+//!   document does not show yet; `identity-import-log` checks the held keys
+//!   against the new log before publishing it.
+//! - **The pair.** The signing and key-agreement keys, by role and kid
+//!   against the document (VTI-KEY-081); for a raise staged ahead of its
+//!   document, the held pair the current document lists.
+//! - **What is replaced is retired, not dropped.** The identity's previous
+//!   keys go into `retired` under the kids the current document gives them,
+//!   so no key material is lost by a re-import; `retired` holds keys only
+//!   for decryption, and only while a generation that names them is live.
+//!   A new key may not reuse a retired key's kid with other material.
+//! - **Not keys of the identity.** The JWT signing key and the VTA
+//!   credential are kept when the bundle is the held identity's — unless
+//!   `--rotate-jwt-key` — and otherwise replaced (a fresh JWT key, no
+//!   credential), as before.
+
+use super::identity::{
+    identity_keys_from_bundle, kids_from_document, operating_keys_from_bundle,
+    separates_keys_by_role, signing_secret_matches,
+};
+use super::identity_import_log::UpdateKeyMaterial;
+use super::secret_store::{OperatingKey, OperatingKeys, RetiredKeys, ServerSecrets};
+
+/// What the operator asked of an import.
+#[derive(Debug, Default, Clone)]
+pub struct ImportFlags {
+    /// The JWT signing key to store (`--jwt-key`).
+    pub jwt_key: Option<String>,
+    /// Replace the held JWT signing key with a fresh one
+    /// (`--rotate-jwt-key`).
+    pub rotate_jwt_key: bool,
+    /// The VTA credential to store (`--vta-credential`).
+    pub vta_credential: Option<String>,
+    /// The bundle is a new identity for this service (`--new-identity`).
+    pub new_identity: bool,
+}
+
+/// What is known about the identity the bundle is imported into.
+#[derive(Debug, Default, Clone)]
+pub struct ImportContext<'a> {
+    /// The configured `server_did`, if any.
+    pub server_did: Option<&'a str>,
+    /// The identity's current DID document, when it resolves.
+    pub document: Option<&'a serde_json::Value>,
+    /// The update-key material of the identity's hosted log, when held.
+    pub update_keys: UpdateKeyMaterial,
+}
+
+/// The secrets to store, and what to tell the operator about them.
+pub struct ImportPlan {
+    pub secrets: ServerSecrets,
+    pub notes: Vec<String>,
+}
+
+/// Plan the import of `bundle` over `existing` (the secrets held now).
+pub fn plan_bundle_import(
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+    ctx: &ImportContext<'_>,
+    existing: Option<&ServerSecrets>,
+    flags: &ImportFlags,
+) -> Result<ImportPlan, String> {
+    let mut notes = Vec::new();
+    if let Some(server_did) = ctx.server_did
+        && server_did != bundle.did
+        && !flags.new_identity
+    {
+        return Err(format!(
+            "the bundle is for {}, and this service's DID (server_did) is {server_did}. If the \
+             service is taking that identity, set server_did to it and run again with \
+             --new-identity",
+            bundle.did
+        ));
+    }
+    let same_identity = !flags.new_identity
+        && ctx.server_did == Some(bundle.did.as_str())
+        && existing.is_some_and(|held| holds_identity(&bundle.did, ctx.document, held, bundle));
+
+    let operating_keys = operating_keys_from_bundle(bundle, ctx.document)?;
+    refuse_update_keys(bundle, ctx, &operating_keys)?;
+
+    let (signing, ka) = match identity_keys_from_bundle(bundle, ctx.document) {
+        Ok(pair) => pair,
+        Err(e) => match same_identity
+            .then(|| staged_raise_pair(&bundle.did, ctx.document, existing))
+            .flatten()
+        {
+            Some(pair) => {
+                notes.push(format!(
+                    "The bundle does not hold the keys {}'s current DID document lists ({e}).",
+                    bundle.did
+                ));
+                notes.push(
+                    "Keeping the current keys, and storing the bundle's beside them: publish the \
+                     document that names them with `identity-import-log`."
+                        .into(),
+                );
+                pair
+            }
+            None => return Err(e),
+        },
+    };
+    for (what, key) in [("signing", &signing), ("key-agreement", &ka)] {
+        affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(key, None)
+            .map_err(|e| format!("invalid {what} key in the bundle: {e}"))?;
+    }
+
+    let mut retired = existing.map(|e| e.retired.clone()).unwrap_or_default();
+    refuse_retired_kid_reuse(&retired, &operating_keys)?;
+    if same_identity && let Some(held) = existing {
+        retire_replaced(
+            &bundle.did,
+            ctx.document,
+            held,
+            &signing,
+            &ka,
+            &operating_keys,
+            &mut retired,
+            &mut notes,
+        );
+    }
+
+    let (jwt_signing_key, vta_credential) = non_identity_secrets(
+        same_identity.then_some(existing).flatten(),
+        flags,
+        &mut notes,
+    )?;
+    Ok(ImportPlan {
+        secrets: ServerSecrets {
+            signing_key: signing,
+            key_agreement_key: ka,
+            jwt_signing_key,
+            vta_credential,
+            retired,
+            operating_keys: operating_keys.into(),
+        },
+        notes,
+    })
+}
+
+/// Whether `held` are keys of the identity `did`: the pair its current
+/// document lists, an operating key under one of its kids, or a key the
+/// bundle carries too. Anything else — the keys of an identity the service
+/// is leaving — is not.
+fn holds_identity(
+    did: &str,
+    document: Option<&serde_json::Value>,
+    held: &ServerSecrets,
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+) -> bool {
+    let prefix = format!("{did}#");
+    staged_raise_pair(did, document, Some(held)).is_some()
+        || held
+            .operating_keys
+            .iter()
+            .any(|k| k.kid.starts_with(&prefix))
+        || bundle.secrets.iter().any(|e| {
+            e.private_key_multibase == held.signing_key
+                || e.private_key_multibase == held.key_agreement_key
+        })
+}
+
+/// Plan the import of a bare signing / key-agreement pair (`--signing-key`,
+/// `--ka-key`): nothing ties it to the held identity, so the JWT key is
+/// fresh unless given and the credential is the one given, as before.
+pub fn plan_pair_import(
+    signing: String,
+    ka: String,
+    existing: Option<&ServerSecrets>,
+    flags: &ImportFlags,
+) -> Result<ImportPlan, String> {
+    for (what, key) in [("signing", &signing), ("key agreement", &ka)] {
+        affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(key, None)
+            .map_err(|e| format!("invalid {what} key: {e}"))?;
+    }
+    let mut notes = Vec::new();
+    let (jwt_signing_key, vta_credential) = non_identity_secrets(None, flags, &mut notes)?;
+    Ok(ImportPlan {
+        secrets: ServerSecrets {
+            signing_key: signing,
+            key_agreement_key: ka,
+            jwt_signing_key,
+            vta_credential,
+            retired: existing.map(|e| e.retired.clone()).unwrap_or_default(),
+            operating_keys: OperatingKeys::default(),
+        },
+        notes,
+    })
+}
+
+/// VTI-VTA-033 at level 2 or 3: no key of the bundle is one the identity's
+/// hosted log authorises as an update key (or commits to by a next-key
+/// hash). At level 1 the service's own signing key is its update key by
+/// design, so nothing is refused there.
+fn refuse_update_keys(
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+    ctx: &ImportContext<'_>,
+    operating_keys: &[OperatingKey],
+) -> Result<(), String> {
+    if !ctx.document.is_some_and(separates_keys_by_role) {
+        return Ok(());
+    }
+    for key in operating_keys {
+        let Ok(public) = key
+            .to_secret()
+            .and_then(|s| s.get_public_keymultibase().map_err(|e| e.to_string()))
+        else {
+            continue;
+        };
+        if ctx.update_keys.names(&public) {
+            return Err(format!(
+                "the secrets bundle carries {}, which {}'s DID log authorises as an update key; \
+                 update keys never leave the VTA (VTI-VTA-033). Nothing was stored",
+                key.kid, bundle.did
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A new key-agreement key may not take a retired key-agreement key's kid
+/// with other material: inbound decryption picks a key by kid, so two keys
+/// under one kid would answer for each other.
+fn refuse_retired_kid_reuse(
+    retired: &[RetiredKeys],
+    operating_keys: &[OperatingKey],
+) -> Result<(), String> {
+    for key in operating_keys.iter().filter(|k| k.is_key_agreement()) {
+        for r in retired {
+            let clash = (r.ka_kid == key.kid && r.key_agreement_key != key.private)
+                || r.operating_keys
+                    .iter()
+                    .any(|o| o.is_key_agreement() && o.kid == key.kid && o.private != key.private);
+            if clash {
+                return Err(format!(
+                    "the bundle's key {} reuses the kid of a retired key-agreement key with \
+                     other key material; refusing it (a kid names one key)",
+                    key.kid
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// File the held identity's keys the import replaces into `retired`, under
+/// the kids its current document gives them.
+#[allow(clippy::too_many_arguments)]
+fn retire_replaced(
+    did: &str,
+    document: Option<&serde_json::Value>,
+    held: &ServerSecrets,
+    signing: &str,
+    ka: &str,
+    new_keys: &[OperatingKey],
+    retired: &mut Vec<RetiredKeys>,
+    notes: &mut Vec<String>,
+) {
+    // The kids the held pair is published under: the current document's,
+    // when it is the held pair the document lists; else the level-1 kids.
+    let (signing_kid, ka_kid) = document
+        .filter(|_| staged_raise_pair(did, document, Some(held)).is_some())
+        .and_then(|d| kids_from_document(did, d))
+        .map(|k| (k.signing_kid, k.ka_kid))
+        .unwrap_or_else(|| (format!("{did}#key-0"), format!("{did}#key-1")));
+    // A kid names one key: a held key whose kid the import gives to other
+    // material is replaced, not kept beside it.
+    let reused = |kid: &str| new_keys.iter().any(|n| n.kid == kid);
+    let mut lost = held.operating_keys.clone();
+    let mut replaced_in_place = 0;
+    lost.retain(|k| {
+        if new_keys
+            .iter()
+            .any(|n| n.kid == k.kid && n.private == k.private)
+        {
+            return false;
+        }
+        if reused(&k.kid) {
+            replaced_in_place += 1;
+            return false;
+        }
+        true
+    });
+    let pair_changed = held.signing_key != signing || held.key_agreement_key != ka;
+    let pair_kept = pair_changed && !reused(&ka_kid);
+    if pair_changed && !pair_kept {
+        replaced_in_place += 1;
+    }
+    if replaced_in_place > 0 {
+        notes.push(format!(
+            "{replaced_in_place} held key(s) are replaced under the same kid and not kept: a \
+             kid names one key."
+        ));
+    }
+    if lost.is_empty() && !pair_kept {
+        return;
+    }
+    notes.push(format!(
+        "Keeping the replaced keys of {did} in the retired set (under {ka_kid}); they are never \
+         used to sign."
+    ));
+    match retired.iter_mut().find(|r| r.ka_kid == ka_kid) {
+        Some(entry) => {
+            if pair_kept && entry.key_agreement_key != held.key_agreement_key_for(&ka_kid) {
+                notes.push(format!(
+                    "The retired set already holds another key under {ka_kid}; the replaced \
+                     pair is not kept beside it (a kid names one key)."
+                ));
+            }
+            for key in lost.iter() {
+                if !entry.operating_keys.iter().any(|o| o.kid == key.kid) {
+                    entry.operating_keys.push(key.clone());
+                }
+            }
+            entry.operating_keys.keep_unreadable_of(&lost);
+        }
+        None => retired.push(RetiredKeys {
+            key_agreement_key: held.key_agreement_key_for(&ka_kid).to_string(),
+            signing_key: held.signing_key_for(&signing_kid).to_string(),
+            ka_kid,
+            signing_kid,
+            operating_keys: lost,
+        }),
+    }
+}
+
+/// The JWT signing key and VTA credential to store. `held` is the held
+/// secrets of the same identity, or `None` when the import is not the held
+/// identity's (then a fresh JWT key and only a given credential).
+fn non_identity_secrets(
+    held: Option<&ServerSecrets>,
+    flags: &ImportFlags,
+    notes: &mut Vec<String>,
+) -> Result<(String, Option<String>), String> {
+    let jwt = match (&flags.jwt_key, held) {
+        (Some(key), _) => {
+            affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(key, None)
+                .map_err(|e| format!("invalid JWT signing key: {e}"))?;
+            key.clone()
+        }
+        (None, Some(held)) if !flags.rotate_jwt_key && !held.jwt_signing_key.is_empty() => {
+            notes.push("Keeping the existing JWT signing key.".into());
+            held.jwt_signing_key.clone()
+        }
+        (None, _) => {
+            notes.push("Generated a JWT signing key.".into());
+            super::vta_setup::generate_ed25519_multibase()
+        }
+    };
+    let credential = match (&flags.vta_credential, held) {
+        (Some(given), _) => Some(given.clone()),
+        (None, Some(held)) if held.vta_credential.is_some() => {
+            notes.push("Keeping the existing VTA credential.".into());
+            held.vta_credential.clone()
+        }
+        (None, _) => None,
+    };
+    Ok((jwt, credential))
+}
+
+/// The signing and key-agreement keys already held, when they are the keys
+/// `document` (the identity's current DID document) lists for `did`: what an
+/// import keeps when a bundle carries only the keys of a later, not yet
+/// published, version. `None` when nothing is held, the document is unknown,
+/// or the held keys are not the document's — the bundle's refusal stands.
+pub fn staged_raise_pair(
+    did: &str,
+    document: Option<&serde_json::Value>,
+    existing: Option<&ServerSecrets>,
+) -> Option<(String, String)> {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    let (document, held) = (document?, existing?);
+    let doc = kids_from_document(did, document)?;
+    let signing = held.signing_key_for(&doc.signing_kid);
+    signing_secret_matches(
+        signing,
+        &doc.signing_kid,
+        doc.signing_public_multibase.as_deref(),
+    )
+    .ok()?;
+    let ka = held.key_agreement_key_for(&doc.ka_kid);
+    let advertised = doc.ka_public_multibase.as_deref()?;
+    let derived = Secret::from_multibase(ka, None)
+        .and_then(|s| s.get_public_keymultibase())
+        .ok()?;
+    (derived == advertised).then(|| (signing.to_string(), ka.to_string()))
+}
+
+#[cfg(test)]
+#[path = "key_import_tests.rs"]
+mod tests;

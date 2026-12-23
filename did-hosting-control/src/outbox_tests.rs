@@ -598,3 +598,52 @@ async fn a_did_mutation_queues_its_sync_in_the_same_commit() {
     let p = prepare(&state, &entry).await.unwrap().unwrap();
     assert_eq!(p.msg_type, MSG_SYNC_DELETE);
 }
+
+/// A log `identity-import-log` stored offline is queued to the servers at
+/// the next start, in the transaction that clears its pending record; a
+/// start with nothing pending queues nothing.
+#[tokio::test]
+async fn an_imported_own_log_is_queued_to_the_servers_at_start() {
+    use did_hosting_common::server::identity_import_log::{
+        OWN_LOG_SYNC_PENDING_KEY, stage_own_log_sync,
+    };
+    use did_hosting_common::server::store::KS_IDENTITY;
+    let (state, _dir) = state().await;
+    let edge = "did:example:edge-own";
+    register_edge(&state, edge).await;
+    put_slot(&state, "svc", "did:webvh:Q1:h:svc", 2).await;
+
+    assert!(
+        !crate::server_push::push_own_log_if_pending(&state)
+            .await
+            .unwrap()
+    );
+    assert!(head(&state.store, edge).await.unwrap().is_none());
+
+    let identity_ks = state.store.keyspace(KS_IDENTITY).unwrap();
+    let mut batch = state.store.batch();
+    stage_own_log_sync(&mut batch, &identity_ks, "svc");
+    batch.commit().await.unwrap();
+
+    assert!(
+        crate::server_push::push_own_log_if_pending(&state)
+            .await
+            .unwrap()
+    );
+    let (_, entry) = head(&state.store, edge)
+        .await
+        .unwrap()
+        .expect("queued at start");
+    assert_eq!(entry.subject, Some(did("svc")));
+    assert_eq!(
+        identity_ks.get_raw(OWN_LOG_SYNC_PENDING_KEY).await.unwrap(),
+        None,
+        "cleared with the queueing"
+    );
+    assert!(
+        !crate::server_push::push_own_log_if_pending(&state)
+            .await
+            .unwrap(),
+        "queued once"
+    );
+}

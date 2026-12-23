@@ -493,7 +493,7 @@ pub async fn rotate_keys(
             key_agreement_key: secrets.key_agreement_key.clone(),
             signing_kid: retired_signing_kid.clone(),
             signing_key: secrets.signing_key.clone(),
-            operating_keys: Vec::new(),
+            operating_keys: Default::default(),
         });
     }
     // `replace` rather than assignment, so the outgoing copy is wiped here

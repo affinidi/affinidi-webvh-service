@@ -604,7 +604,7 @@ pub fn open_offline_bootstrap_response(
         did: integration_key_material.did,
         signing_key_multibase: integration_key_material.signing_key.private_key_multibase,
         key_agreement_multibase: integration_key_material.ka_key.private_key_multibase,
-        operating_keys: Vec::new(),
+        operating_keys: Default::default(),
         did_document: payload.config.did_document,
         log_entry,
         authorization_vc: payload.authorization,

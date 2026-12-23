@@ -246,7 +246,7 @@ pub async fn run_wizard(
         jwt_signing_key,
         vta_credential: Some(outcome.vta_credential_b64.clone()),
         retired: Vec::new(),
-        operating_keys: Vec::new(),
+        operating_keys: Default::default(),
     };
 
     let secret_store = create_secret_store(&config)?;
@@ -883,7 +883,7 @@ pub async fn run_setup_offline_complete(
         jwt_signing_key,
         vta_credential: None,
         retired: Vec::new(),
-        operating_keys: Vec::new(),
+        operating_keys: Default::default(),
     };
 
     let secret_store = create_secret_store(&config)?;

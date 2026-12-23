@@ -245,3 +245,62 @@ pub fn notify_servers_delete(state: &AppState, mnemonic: String) {
         }
     });
 }
+
+/// Queue the service's own DID log to the servers when `identity-import-log`
+/// replaced it offline: the import records the slot
+/// ([`did_hosting_common::server::identity_import_log::OWN_LOG_SYNC_PENDING_KEY`])
+/// in the batch that stores the log, and this — run at start — stages the
+/// sync and clears the record in one transaction, under the slot's lock. A
+/// start that fails before the commit leaves the record, and the next one
+/// queues it. Returns whether a sync was queued.
+pub async fn push_own_log_if_pending(state: &AppState) -> Result<bool, String> {
+    use did_hosting_common::server::identity_import_log::OWN_LOG_SYNC_PENDING_KEY;
+    use did_hosting_common::server::store::KS_IDENTITY;
+
+    let identity_ks = state
+        .store
+        .keyspace(KS_IDENTITY)
+        .map_err(|e| format!("the identity keyspace: {e}"))?;
+    let Some(raw) = identity_ks
+        .get_raw(OWN_LOG_SYNC_PENDING_KEY)
+        .await
+        .map_err(|e| format!("the pending own-log sync: {e}"))?
+    else {
+        return Ok(false);
+    };
+    let mnemonic = String::from_utf8(raw).map_err(|_| "the pending own-log sync is not UTF-8")?;
+    let _guard = state.path_locks.guard(&mnemonic).await;
+    let log = match state
+        .dids_ks
+        .get_raw(did_ops::content_log_key(&mnemonic))
+        .await
+        .map_err(|e| format!("the own DID log in {mnemonic}: {e}"))?
+    {
+        Some(bytes) => String::from_utf8(bytes)
+            .map_err(|_| format!("the own DID log in {mnemonic}: not UTF-8"))?,
+        None => {
+            warn!(mnemonic = %mnemonic, "own DID log sync pending, but the slot holds no log; clearing it");
+            identity_ks
+                .remove(OWN_LOG_SYNC_PENDING_KEY)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+    };
+    let mut batch = state.store.batch();
+    let staged = stage_did_sync(
+        state,
+        &mut batch,
+        &mnemonic,
+        DidChange::Published { log: &log },
+    )
+    .await;
+    batch.remove(&identity_ks, OWN_LOG_SYNC_PENDING_KEY);
+    batch
+        .commit()
+        .await
+        .map_err(|e| format!("queueing the own DID log sync: {e}"))?;
+    staged.finish(state).await;
+    tracing::info!(mnemonic = %mnemonic, "queued the imported own DID log to the servers");
+    Ok(true)
+}

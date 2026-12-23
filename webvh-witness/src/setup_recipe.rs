@@ -240,7 +240,7 @@ pub async fn apply_recipe(
         jwt_signing_key,
         vta_credential: vta_credential_b64,
         retired: Vec::new(),
-        operating_keys: Vec::new(),
+        operating_keys: Default::default(),
     };
     let secret_store = create_secret_store(&config)?;
     secret_store.set(&server_secrets).await?;

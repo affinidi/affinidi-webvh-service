@@ -333,9 +333,9 @@ Options:
 ```text
 Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`).
 
-The file must be a valid did:webvh log for this service's DID that extends the log this store holds (every earlier entry identical), at a version newer than any this service has seen. The secret store must already hold the keys the new document names (`import-secrets --vta-bundle … --force` first): publishing a document naming an operational key it does not hold would suspend signing. Written where `bootstrap-did` published the first version; edges pick it up from the control plane as after any publish. See docs/identity-rotation-runbook.md.
+The file must be a valid did:webvh log for this service's DID that extends the log this store holds (every earlier entry identical), at a version newer than any this service has seen. The secret store must already hold the keys the new document names (`import-secrets --vta-bundle … --force` first): publishing a document naming an operational key it does not hold would suspend signing. Written where `bootstrap-did` published the first version. A control plane (or daemon) queues it to its servers when it next starts; a server serves it itself. See docs/identity-rotation-runbook.md.
 
-The service must be STOPPED (the store is exclusively locked).
+The service must be STOPPED: a local store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first.
 
 Usage: did-hosting-server identity-import-log [OPTIONS] --did-log <DID_LOG>
 
@@ -623,10 +623,16 @@ Options:
           X25519 key agreement key (multibase-encoded, required with --signing-key)
 
       --jwt-key <JWT_KEY>
-          Ed25519 JWT signing key (multibase-encoded, generated if omitted)
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
 
       --vta-credential <VTA_CREDENTIAL>
-          VTA credential bundle (base64url-encoded, optional)
+          VTA credential bundle (base64url-encoded). Without it, a bundle for the held identity keeps the held credential
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
           Overwrite existing secrets without prompting
@@ -686,10 +692,16 @@ Options:
           [default: bootstrap-seed.bin]
 
       --producer-pubkey <PRODUCER_PUBKEY>
-          Optional Ed25519 public key of the producer (multibase- encoded, matches `#key-0` in the producer's DID document). When supplied, the bundle's `DidSigned` assertion is verified against it; omit to fall back to digest-only trust
+          Optional Ed25519 public key of the producer (multibase- encoded): the key `export-sealed` prints as the producer's signing key (its kid is named there too). When supplied, the bundle's `DidSigned` assertion is verified against it; omit to fall back to digest-only trust
 
       --jwt-key <JWT_KEY>
-          Ed25519 JWT signing key (multibase-encoded, generated if omitted)
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
           Overwrite existing secrets without prompting
@@ -1301,9 +1313,9 @@ Options:
 ```text
 Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`).
 
-The file must be a valid did:webvh log for this service's DID that extends the log this store holds (every earlier entry identical), at a version newer than any this service has seen. The secret store must already hold the keys the new document names (`import-secrets --vta-bundle … --force` first): publishing a document naming an operational key it does not hold would suspend signing. Written where `bootstrap-did` published the first version; edges pick it up from the control plane as after any publish. See docs/identity-rotation-runbook.md.
+The file must be a valid did:webvh log for this service's DID that extends the log this store holds (every earlier entry identical), at a version newer than any this service has seen. The secret store must already hold the keys the new document names (`import-secrets --vta-bundle … --force` first): publishing a document naming an operational key it does not hold would suspend signing. Written where `bootstrap-did` published the first version. A control plane (or daemon) queues it to its servers when it next starts; a server serves it itself. See docs/identity-rotation-runbook.md.
 
-The service must be STOPPED (the store is exclusively locked).
+The service must be STOPPED: a local store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first.
 
 Usage: did-hosting-control identity-import-log [OPTIONS] --did-log <DID_LOG>
 
@@ -1429,10 +1441,16 @@ Options:
           X25519 key agreement key (multibase-encoded, required with --signing-key)
 
       --jwt-key <JWT_KEY>
-          Ed25519 JWT signing key (multibase-encoded, generated if omitted)
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
 
       --vta-credential <VTA_CREDENTIAL>
-          VTA credential bundle (base64url-encoded, optional)
+          VTA credential bundle (base64url-encoded). Without it, a bundle for the held identity keeps the held credential
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
           Overwrite existing secrets without prompting
@@ -1492,10 +1510,16 @@ Options:
           [default: bootstrap-seed.bin]
 
       --producer-pubkey <PRODUCER_PUBKEY>
-          Optional Ed25519 public key of the producer (multibase- encoded, matches `#key-0` in the producer's DID document). When supplied, the bundle's `DidSigned` assertion is verified against it; omit to fall back to digest-only trust
+          Optional Ed25519 public key of the producer (multibase- encoded): the key `export-sealed` prints as the producer's signing key (its kid is named there too). When supplied, the bundle's `DidSigned` assertion is verified against it; omit to fall back to digest-only trust
 
       --jwt-key <JWT_KEY>
-          Ed25519 JWT signing key (multibase-encoded, generated if omitted)
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
           Overwrite existing secrets without prompting
@@ -2168,9 +2192,9 @@ Options:
 ```text
 Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`).
 
-The file must be a valid did:webvh log for this service's DID that extends the log this store holds (every earlier entry identical), at a version newer than any this service has seen. The secret store must already hold the keys the new document names (`import-secrets --vta-bundle … --force` first): publishing a document naming an operational key it does not hold would suspend signing. Written where `bootstrap-did` published the first version; edges pick it up from the control plane as after any publish. See docs/identity-rotation-runbook.md.
+The file must be a valid did:webvh log for this service's DID that extends the log this store holds (every earlier entry identical), at a version newer than any this service has seen. The secret store must already hold the keys the new document names (`import-secrets --vta-bundle … --force` first): publishing a document naming an operational key it does not hold would suspend signing. Written where `bootstrap-did` published the first version. A control plane (or daemon) queues it to its servers when it next starts; a server serves it itself. See docs/identity-rotation-runbook.md.
 
-The service must be STOPPED (the store is exclusively locked).
+The service must be STOPPED: a local store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first.
 
 Usage: did-hosting-daemon identity-import-log [OPTIONS] --did-log <DID_LOG>
 
@@ -2458,10 +2482,16 @@ Options:
           X25519 key agreement key (multibase-encoded, required with --signing-key)
 
       --jwt-key <JWT_KEY>
-          Ed25519 JWT signing key (multibase-encoded, generated if omitted)
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
 
       --vta-credential <VTA_CREDENTIAL>
-          VTA credential bundle (base64url-encoded, optional)
+          VTA credential bundle (base64url-encoded). Without it, a bundle for the held identity keeps the held credential
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
           Overwrite existing secrets without prompting
@@ -2521,10 +2551,16 @@ Options:
           [default: bootstrap-seed.bin]
 
       --producer-pubkey <PRODUCER_PUBKEY>
-          Optional Ed25519 public key of the producer (multibase- encoded, matches `#key-0` in the producer's DID document). When supplied, the bundle's `DidSigned` assertion is verified against it; omit to fall back to digest-only trust
+          Optional Ed25519 public key of the producer (multibase- encoded): the key `export-sealed` prints as the producer's signing key (its kid is named there too). When supplied, the bundle's `DidSigned` assertion is verified against it; omit to fall back to digest-only trust
 
       --jwt-key <JWT_KEY>
-          Ed25519 JWT signing key (multibase-encoded, generated if omitted)
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
           Overwrite existing secrets without prompting

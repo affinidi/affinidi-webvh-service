@@ -317,7 +317,15 @@ async fn main() {
         ),
         Some(Command::Admin(cmd)) => cli::exit_on_error("Error", cmd.run(load()).await),
         Some(Command::Stats(cmd)) => cli::exit_on_error("Error", cmd.run(load()).await),
-        Some(Command::Identity(cmd)) => cli::exit_on_error("Error", cmd.run(SERVICE, load()).await),
+        Some(Command::Identity(cmd)) => cli::exit_on_error(
+            "Error",
+            cmd.run_with(
+                SERVICE,
+                load(),
+                Some(&did_hosting_server::control_register::EdgeHistory),
+            )
+            .await,
+        ),
         Some(Command::Tsp(cmd)) => cli::exit_on_error("Error", cmd.run(load()).await),
         Some(Command::Did(cmd)) => {
             cli::exit_on_error("Error", cmd.run(SERVICE.binary(), load()).await)

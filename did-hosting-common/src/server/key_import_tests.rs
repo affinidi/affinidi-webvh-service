@@ -1,0 +1,367 @@
+//! Tests for [`super`].
+
+use super::*;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
+use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+use vta_sdk::keys::KeyType;
+
+const DID: &str = "did:webvh:QmScid:host.example:node";
+
+fn kid(frag: &str) -> String {
+    format!("{DID}#{frag}")
+}
+
+fn pk(s: &Secret) -> String {
+    s.get_public_keymultibase().unwrap()
+}
+
+fn sk(s: &Secret) -> String {
+    s.get_private_keymultibase().unwrap()
+}
+
+fn vm(frag: &str, s: &Secret) -> serde_json::Value {
+    serde_json::json!({ "id": kid(frag), "type": "Multikey", "controller": DID,
+                        "publicKeyMultibase": pk(s) })
+}
+
+/// A level-1 document naming `signing` as `#key-0` and `ka` as `#key-1`.
+fn level1_doc(signing: &Secret, ka: &Secret) -> serde_json::Value {
+    serde_json::json!({
+        "id": DID,
+        "verificationMethod": [vm("key-0", signing), vm("key-1", ka)],
+        "authentication": [kid("key-0")],
+        "assertionMethod": [kid("key-0")],
+        "keyAgreement": [kid("key-1")],
+    })
+}
+
+/// A level-2 document: `op` operational, `msg` messaging, `attest`
+/// attestation.
+fn level2_doc(op: &Secret, msg: &Secret, attest: &Secret) -> serde_json::Value {
+    serde_json::json!({
+        "id": DID,
+        "verificationMethod": [vm("op", op), vm("msg", msg), vm("attest", attest)],
+        "authentication": [kid("op")],
+        "assertionMethod": [kid("attest")],
+        "keyAgreement": [kid("msg")],
+        "keyRoles": {
+            "operational": [kid("op")],
+            "messaging": [kid("msg")],
+            "attestation": [kid("attest")],
+        },
+        "keyAssurance": { "level": 2 },
+    })
+}
+
+fn bundle(did: &str, keys: &[(&str, KeyType, &Secret)]) -> DidSecretsBundle {
+    DidSecretsBundle {
+        did: did.to_string(),
+        secrets: keys
+            .iter()
+            .map(|(frag, key_type, s)| SecretEntry {
+                key_id: format!("{did}#{frag}"),
+                key_type: key_type.clone(),
+                private_key_multibase: sk(s),
+            })
+            .collect(),
+    }
+}
+
+fn held(signing: &Secret, ka: &Secret) -> ServerSecrets {
+    ServerSecrets {
+        signing_key: sk(signing),
+        key_agreement_key: sk(ka),
+        jwt_signing_key: super::super::vta_setup::generate_ed25519_multibase(),
+        vta_credential: Some("credential".into()),
+        retired: Vec::new(),
+        operating_keys: Default::default(),
+    }
+}
+
+struct Level2 {
+    old_signing: Secret,
+    old_ka: Secret,
+    op: Secret,
+    msg: Secret,
+    attest: Secret,
+}
+
+impl Level2 {
+    fn new() -> Self {
+        Self {
+            old_signing: Secret::generate_ed25519(None, None),
+            old_ka: Secret::generate_x25519(None, None).unwrap(),
+            op: Secret::generate_ed25519(None, None),
+            msg: Secret::generate_x25519(None, None).unwrap(),
+            attest: Secret::generate_ed25519(None, None),
+        }
+    }
+    fn doc(&self) -> serde_json::Value {
+        level2_doc(&self.op, &self.msg, &self.attest)
+    }
+    fn bundle(&self) -> DidSecretsBundle {
+        bundle(
+            DID,
+            &[
+                ("op", KeyType::Ed25519, &self.op),
+                ("msg", KeyType::X25519, &self.msg),
+            ],
+        )
+    }
+    fn existing(&self) -> ServerSecrets {
+        held(&self.old_signing, &self.old_ka)
+    }
+}
+
+fn ctx(document: Option<&serde_json::Value>) -> ImportContext<'_> {
+    ImportContext {
+        server_did: Some(DID),
+        document,
+        update_keys: Default::default(),
+    }
+}
+
+/// A raise staged ahead of its document: the held pair is kept only when it
+/// is the pair the current document lists, never a pair the document does
+/// not name.
+#[test]
+fn a_staged_raise_keeps_only_the_pair_the_document_lists() {
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let doc = level1_doc(&signing, &ka);
+    let (s, k) =
+        staged_raise_pair(DID, Some(&doc), Some(&held(&signing, &ka))).expect("the listed pair");
+    assert_eq!(s, sk(&signing));
+    assert_eq!(k, sk(&ka));
+
+    let other = Secret::generate_ed25519(None, None);
+    assert!(staged_raise_pair(DID, Some(&doc), Some(&held(&other, &ka))).is_none());
+    let other_ka = Secret::generate_x25519(None, None).unwrap();
+    assert!(staged_raise_pair(DID, Some(&doc), Some(&held(&signing, &other_ka))).is_none());
+    assert!(staged_raise_pair(DID, None, Some(&held(&signing, &ka))).is_none());
+    assert!(staged_raise_pair(DID, Some(&doc), None).is_none());
+}
+
+/// A bundle for another DID than `server_did` is refused unless the
+/// operator says the service is taking a new identity; then nothing of the
+/// old identity's JWT key or credential is kept.
+#[test]
+fn another_identitys_bundle_needs_new_identity_and_keeps_nothing() {
+    let fx = Level2::new();
+    let other = "did:webvh:QmOther:host.example:node";
+    let theirs = bundle(
+        other,
+        &[
+            ("op", KeyType::Ed25519, &fx.op),
+            ("msg", KeyType::X25519, &fx.msg),
+        ],
+    );
+    let existing = fx.existing();
+    let err = plan_bundle_import(
+        &theirs,
+        &ctx(None),
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .err()
+    .expect("refused");
+    assert!(err.contains("--new-identity"), "{err}");
+
+    let flags = ImportFlags {
+        new_identity: true,
+        ..Default::default()
+    };
+    // `server_did` already moved to the new DID: the held secrets are the
+    // old identity's, and nothing of them is kept.
+    let moved = ImportContext {
+        server_did: Some(other),
+        document: None,
+        update_keys: Default::default(),
+    };
+    let plan = plan_bundle_import(&theirs, &moved, Some(&existing), &flags).unwrap();
+    assert_ne!(plan.secrets.jwt_signing_key, existing.jwt_signing_key);
+    assert_eq!(plan.secrets.vta_credential, None);
+    let plan = plan_bundle_import(&theirs, &ctx(None), Some(&existing), &flags).unwrap();
+    assert_ne!(plan.secrets.jwt_signing_key, existing.jwt_signing_key);
+    assert_eq!(plan.secrets.vta_credential, None);
+}
+
+/// `--force` over the held identity keeps its JWT key and VTA credential;
+/// `--rotate-jwt-key` replaces the JWT key, and `--jwt-key` sets it.
+#[test]
+fn a_reimport_of_the_held_identity_keeps_or_rotates_the_jwt_key() {
+    let fx = Level2::new();
+    // The raise staged ahead of its document: the hosted document still
+    // lists the held pair.
+    let doc = level1_doc(&fx.old_signing, &fx.old_ka);
+    let existing = fx.existing();
+    let plan = plan_bundle_import(
+        &fx.bundle(),
+        &ctx(Some(&doc)),
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.secrets.jwt_signing_key, existing.jwt_signing_key);
+    assert_eq!(plan.secrets.vta_credential.as_deref(), Some("credential"));
+    assert_eq!(plan.secrets.signing_key, sk(&fx.old_signing));
+    assert_eq!(plan.secrets.operating_keys.len(), 2);
+    assert!(plan.secrets.retired.is_empty(), "nothing replaced");
+
+    // Keys the service cannot tie to the held identity: a fresh JWT key.
+    let unknown = fx.doc();
+    let plan = plan_bundle_import(
+        &fx.bundle(),
+        &ctx(Some(&unknown)),
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .unwrap();
+    assert_ne!(plan.secrets.jwt_signing_key, existing.jwt_signing_key);
+    assert_eq!(plan.secrets.vta_credential, None);
+
+    let rotate = ImportFlags {
+        rotate_jwt_key: true,
+        ..Default::default()
+    };
+    let plan =
+        plan_bundle_import(&fx.bundle(), &ctx(Some(&doc)), Some(&existing), &rotate).unwrap();
+    assert_ne!(plan.secrets.jwt_signing_key, existing.jwt_signing_key);
+    assert_eq!(plan.secrets.vta_credential.as_deref(), Some("credential"));
+
+    let given = super::super::vta_setup::generate_ed25519_multibase();
+    let set = ImportFlags {
+        jwt_key: Some(given.clone()),
+        ..Default::default()
+    };
+    let plan = plan_bundle_import(&fx.bundle(), &ctx(Some(&doc)), Some(&existing), &set).unwrap();
+    assert_eq!(plan.secrets.jwt_signing_key, given);
+
+    // A bare pair is not tied to the held identity: a fresh JWT key.
+    let plan = plan_pair_import(
+        sk(&fx.op),
+        sk(&fx.msg),
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .unwrap();
+    assert_ne!(plan.secrets.jwt_signing_key, existing.jwt_signing_key);
+    assert_eq!(plan.secrets.vta_credential, None);
+}
+
+/// A re-key files the replaced keys — the pair and any extra operating key
+/// the new bundle does not carry — into `retired` instead of dropping them.
+#[test]
+fn a_rekey_retires_the_replaced_keys() {
+    let fx = Level2::new();
+    let doc = fx.doc();
+    let mut existing = fx.existing();
+    let gone = Secret::generate_ed25519(None, None);
+    existing.operating_keys.push(OperatingKey {
+        kid: kid("gone"),
+        role: super::super::secret_store::OperatingKeyRole::Operational,
+        key_type: KeyType::Ed25519,
+        private: sk(&gone),
+    });
+    let plan = plan_bundle_import(
+        &fx.bundle(),
+        &ctx(Some(&doc)),
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.secrets.retired.len(), 1);
+    let retired = &plan.secrets.retired[0];
+    // The held pair is not the document's (it already names the new keys),
+    // so it is filed under the level-1 kids.
+    assert_eq!(retired.ka_kid, kid("key-1"));
+    assert_eq!(retired.key_agreement_key, sk(&fx.old_ka));
+    assert_eq!(retired.signing_key, sk(&fx.old_signing));
+    assert_eq!(
+        retired
+            .operating_keys
+            .iter()
+            .map(|k| k.kid.as_str())
+            .collect::<Vec<_>>(),
+        vec![kid("gone").as_str()]
+    );
+
+    // Importing the same bundle again retires nothing more.
+    let again = plan_bundle_import(
+        &fx.bundle(),
+        &ctx(Some(&doc)),
+        Some(&plan.secrets),
+        &ImportFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(again.secrets.retired.len(), 1);
+}
+
+/// A new key may not reuse a retired kid with other material.
+#[test]
+fn a_key_reusing_a_retired_kid_is_refused() {
+    let fx = Level2::new();
+    let doc = fx.doc();
+    let mut existing = fx.existing();
+    existing.retired.push(RetiredKeys {
+        ka_kid: kid("msg"),
+        key_agreement_key: sk(&Secret::generate_x25519(None, None).unwrap()),
+        signing_kid: kid("key-0"),
+        signing_key: sk(&fx.old_signing),
+        operating_keys: Default::default(),
+    });
+    let err = plan_bundle_import(
+        &fx.bundle(),
+        &ctx(Some(&doc)),
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .err()
+    .expect("refused");
+    assert!(err.contains(&kid("msg")), "{err}");
+}
+
+/// VTI-VTA-033: at level 2 a bundle carrying a key the hosted log
+/// authorises as an update key is refused, whether or not the document binds
+/// it to a role; at level 1 the signing key is the update key by design.
+#[test]
+fn a_bundle_carrying_an_update_key_is_refused_at_level_2() {
+    let fx = Level2::new();
+    let doc = fx.doc();
+    let update = Secret::generate_ed25519(None, None);
+    let with_update = bundle(
+        DID,
+        &[
+            ("op", KeyType::Ed25519, &fx.op),
+            ("msg", KeyType::X25519, &fx.msg),
+            ("upd", KeyType::Ed25519, &update),
+        ],
+    );
+    let mut context = ctx(Some(&doc));
+    context.update_keys.update_keys = vec![pk(&update)];
+    let err = plan_bundle_import(&with_update, &context, None, &ImportFlags::default())
+        .err()
+        .expect("refused");
+    assert!(err.contains("VTI-VTA-033"), "{err}");
+
+    // Committed to by a next-key hash: refused too.
+    let mut context = ctx(Some(&doc));
+    context.update_keys.next_key_hashes = vec![Secret::base58_hash_string(&pk(&update)).unwrap()];
+    plan_bundle_import(&with_update, &context, None, &ImportFlags::default())
+        .err()
+        .expect("refused by hash");
+
+    // Level 1: the signing key is the update key.
+    let l1 = level1_doc(&fx.old_signing, &fx.old_ka);
+    let l1_bundle = bundle(
+        DID,
+        &[
+            ("key-0", KeyType::Ed25519, &fx.old_signing),
+            ("key-1", KeyType::X25519, &fx.old_ka),
+        ],
+    );
+    let mut context = ctx(Some(&l1));
+    context.update_keys.update_keys = vec![pk(&fx.old_signing)];
+    plan_bundle_import(&l1_bundle, &context, None, &ImportFlags::default())
+        .expect("level 1 imports");
+}

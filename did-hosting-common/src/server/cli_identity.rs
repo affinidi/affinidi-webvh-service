@@ -237,6 +237,7 @@ pub async fn run_identity_scid_alias(
 
 /// `identity-import-log` — store a later version of the service's own DID
 /// log, offline. See [`crate::server::identity_import_log`].
+#[allow(clippy::too_many_arguments)]
 pub async fn run_import_log(
     binary: &str,
     store_config: &StoreConfig,
@@ -245,6 +246,7 @@ pub async fn run_import_log(
     server_did: Option<&str>,
     did_log: &std::path::Path,
     did_witness: Option<&std::path::Path>,
+    targets: crate::server::identity_import_log::ImportTargets<'_>,
 ) -> CliResult {
     use crate::server::identity_import_log::{ImportLogError, import_own_log};
 
@@ -263,6 +265,7 @@ pub async fn run_import_log(
         server_did,
         &log,
         witness.as_deref(),
+        targets,
     )
     .await
     {
@@ -292,8 +295,15 @@ pub async fn run_import_log(
         eprintln!("    key assurance  : level 2 or 3 (keys separated by role)");
     }
     eprintln!();
-    eprintln!("  Start the service: it reads the new document at boot. Edges pick the new");
-    eprintln!("  version up from the control plane, as after any publish.");
+    eprintln!("  Start the service: it reads the new document at boot.");
+    if imported.sync_queued {
+        eprintln!("  At that start it queues the new version to every registered server and");
+        eprintln!("  watcher, which serve it once their sync is applied.");
+    } else {
+        eprintln!("  This server serves the new version itself. If the DID is also hosted by");
+        eprintln!("  a control plane, import the log there too, so it is not rolled back by");
+        eprintln!("  the next sync (this store now refuses the older version).");
+    }
     eprintln!();
     Ok(())
 }

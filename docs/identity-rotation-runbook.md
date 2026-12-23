@@ -380,7 +380,9 @@ pnm did-mgmt dids upgrade --did <server_did> --previous-keys keep \
 #    Save the signed log it returns (every entry, from the first) as did.jsonl,
 #    and its witness proofs as did-witness.json if the log names witnesses.
 
-# Service STOPPED from here (the store is exclusively locked).
+# Service STOPPED from here. A local store is exclusively locked while the
+# service runs; a remote one (Redis, DynamoDB, Firestore, Cosmos DB) is not,
+# so stop every process using it first.
 
 # 2. Store every key of the raised identity. Either sealed (preferred): with
 #    a request and seed from `pnm bootstrap request` on this host,
@@ -397,12 +399,29 @@ $BIN --config config.toml identity-import-log --did-log did.jsonl \
 # 4. Start the service.
 ```
 
-Both forms of step 2 list every key they store, by role, type and kid. Both
-keep the JWT signing key and the VTA credential already held. A post-quantum
-key is sealed only to a post-quantum (v2) request. The local document is still
-the level-1 one at this point, so the bundle need not hold the keys that
-document lists. In that case `import-secrets` keeps the held pair and stores
-the bundle's keys next to it:
+Both forms of step 2 list every key they store, by role, type and kid.
+
+- **Whose keys.** A bundle for another DID than `server_did` is refused.
+  Pass `--new-identity` only when the service is taking that identity (set
+  `server_did` to it first).
+- **The JWT key and the VTA credential.** When the bundle is the held
+  identity's, both are kept. `--rotate-jwt-key` replaces the JWT key (which
+  signs every console session out), and `--jwt-key` sets it. A bundle the
+  service cannot tie to the held keys gets a fresh JWT key and no credential.
+- **Which keys.** Only operational and messaging keys are stored. A key the
+  document binds to `attestation` or `update`, or one the hosted level-2 log
+  authorises as an update key (`updateKeys`, `nextKeyHashes`), refuses the
+  whole bundle (VTI-VTA-033). A bundle staged ahead of its document is checked
+  again in step 3, against the roles of the new log.
+- **Nothing is dropped.** Keys the import replaces move to the retired set,
+  which only ever decrypts and is swept when no live generation names them.
+  A key the bundle gives under a retired key-agreement kid with other
+  material is refused, because a kid names one key.
+
+A post-quantum key is sealed only to a post-quantum (v2) request. The local
+document is still the level-1 one at this point, so the bundle need not hold
+the keys that document lists. In that case the import keeps the held pair
+and stores the bundle's keys next to it:
 
 ```
   The bundle does not hold the keys <did>'s current DID document lists (…).
@@ -413,15 +432,35 @@ the bundle's keys next to it:
     Messaging MlKem1024  <did>#…
 ```
 
-Step 3 checks four things:
+Step 3 checks these things:
 
-- the file is a valid log for `server_did`;
+- the file is a valid log for `server_did`, witnessed if it names witnesses,
+  and its last entry does not deactivate the DID;
 - it extends the log this store holds, with every earlier entry identical;
 - it is newer than any version this service has seen;
-- the secret store holds the keys the new document names.
+- on a server or daemon, it extends every history this store has served for
+  the DID (its high-water marks);
+- the secret store holds the keys the new document names: the operational
+  Ed25519 key, the key-agreement key (whose public key the document must
+  give), and every key listed under `keyRoles.messaging`, ML-KEM included;
+- no key the secret store holds is one the new log makes an `attestation` or
+  `update` key (VTI-KEY-114).
 
-Only then does it write the log where `bootstrap-did` put the first version.
-Edges pick up the new version from the control plane, as after any publish.
+Only then does it write the log, the slot's record and, on a server or
+daemon, the high-water mark, in one write, where `bootstrap-did` put the
+first version. Witness proofs of the old log are removed when the new log
+has none. A later sync or backup restore carrying the older log is then
+refused, as any rollback is.
+
+Who serves the new version:
+
+- **Control plane or daemon.** The import records that the version is still
+  to be sent. At the next start the control plane queues it to every
+  registered server and watcher, in the same write that clears the record. A
+  start that fails before that write queues it next time.
+- **Standalone server.** It serves its own DID itself. If a control plane
+  also hosts the DID, import the log there too. Otherwise the control plane
+  holds the older version, and this server now refuses it.
 
 ```
   Imported the DID log for <did>.
@@ -429,6 +468,10 @@ Edges pick up the new version from the control plane, as after any publish.
     signs with     : <did>#<ed25519 operational key>
     decrypts with  : <did>#<x25519 messaging key>
     key assurance  : level 2 or 3 (keys separated by role)
+
+  Start the service: it reads the new document at boot.
+  At that start it queues the new version to every registered server and
+  watcher, which serve it once their sync is applied.
 ```
 
 **Verify:**
@@ -459,13 +502,17 @@ reach the service until it re-resolves (at most the DID cache TTL).
 | Output | Means |
 |---|---|
 | `the secret store does not hold <kid>, which the new DID document names as this service's signing (operational) key … Run, with the service stopped: $BIN import-secrets --vta-bundle <bundle> --force` | Step 2 was skipped, or the bundle came from another context or identity. Run step 2 (either form), then step 3 again. Nothing was written. |
-| `… names as this service's key-agreement (messaging) key …` | As above, for the messaging key. |
+| `… names as this service's key-agreement (messaging) key …` or `… as this service's messaging key …` | As above, for a messaging key (the ML-KEM one included). If the reason is `the document gives no public key for it`, the document cannot be checked. Ask the VTA for a document that publishes it. |
+| `the secret store holds <kid>, which the new DID log makes an attestation key` (or `an update key`) | The secret store holds a key that must stay at the VTA (VTI-KEY-114). Re-import only the operational and messaging keys (step 2 with a bundle of those), then run step 3 again. Nothing was written. |
+| `the DID log deactivates <did>` | The file deactivates the DID. A deactivated DID is not imported as the service's identity. |
+| `this store has served a history of the DID that the log does not extend …` (server or daemon) | The store has served a later or different history of the DID than this file extends. Do not force it. Find out which log is authentic. |
 | `the DID log is at version N, not newer than version M this service already holds or has seen` | This version is already imported, or the file is an older copy. Nothing to do, or get the newer log from the VTA. |
 | `did.jsonl is not an extension of the hosted log (… or the shared history differs); refusing a rollback or fork` | The file's earlier entries differ from the log this store holds. Either the VTA signed from another copy of the log, or the file is not this service's history. Do not force it. Find out which log is authentic. |
 | `the DID log is for <did>, not this service's DID <server_did>` | The file is another DID's log. Check `server_did` in `config.toml` and the `--did` you raised. |
-| `this store holds no DID log for <did>` | This store does not host the service's own log, so there is nothing to extend. Run the command on the node that hosts it (control plane or daemon). |
+| `this store holds no DID log for <did>` | This store does not host the service's own log (or its record), so there is nothing to extend. Run the command on the node that hosts it (control plane or daemon). |
 | `the DID log does not verify: …` | The file is truncated or altered, or a witness proof is missing or wrong. Get the log again, with its `did-witness.json` if it names witnesses. |
-| `the secrets bundle carries <kid>, which the DID document binds to a role whose keys never leave the VTA` | The bundle holds an `attestation` or `update` key. Those keys must stay at the VTA (VTI-VTA-033). Nothing was stored. Ask the VTA for a bundle of the service's own context. |
+| `the secrets bundle carries <kid>, which the DID document binds to a role whose keys never leave the VTA` or `… which <did>'s DID log authorises as an update key` | The bundle holds an `attestation` or `update` key. Those keys must stay at the VTA (VTI-VTA-033). Nothing was stored. Ask the VTA for a bundle of the service's own context. |
+| `the bundle is for <did>, and this service's DID (server_did) is …` | The bundle is another identity's. If the service is taking that identity, set `server_did` to it and pass `--new-identity`. |
 | `refusing to seal post-quantum keys under X25519 alone` (`export-sealed`) | After the raise, the service holds post-quantum keys. Ask the receiver for a post-quantum (v2) bootstrap request. |
 
 ---

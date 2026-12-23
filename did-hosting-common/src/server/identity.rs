@@ -838,9 +838,27 @@ pub fn version_number(version_id: &str) -> Option<u64> {
 /// [`resolve_identity_doc`]'s extraction. Returns `None` when the document has
 /// neither relationship, so the caller falls back to the network path.
 pub fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<ResolvedIdentityDoc> {
+    match kids_from_document_checked(did, current) {
+        Ok(resolved) => resolved,
+        Err(reason) => {
+            warn!(did = did, "own DID document: {reason}");
+            None
+        }
+    }
+}
+
+/// [`kids_from_document`], with the reason a document that names keys is
+/// refused (`vta_sdk::node_keys::NodeKeyIds::from_document`'s own refusal —
+/// a key-role document with no operational key, or one only an attestation
+/// key fills), for a caller that reports it. `Ok(None)`: the document lists
+/// neither relationship.
+pub fn kids_from_document_checked(
+    did: &str,
+    current: &serde_json::Value,
+) -> Result<Option<ResolvedIdentityDoc>, String> {
     use vta_sdk::node_keys::{NodeKeyError, NodeKeyIds};
     if current.get("authentication").is_none() && current.get("keyAgreement").is_none() {
-        return None;
+        return Ok(None);
     }
     // By relationship and role (VTI-KEY-150): at key assurance level 2 or 3
     // the key that signs this service's Trust Tasks is its `operational` key
@@ -856,50 +874,42 @@ pub fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<Reso
     let (signing_kid, ka_kid) = match NodeKeyIds::from_document(did, current) {
         Ok(ids) => (
             ed25519_operational_kid(did, current).unwrap_or(ids.authentication),
-            ids.key_agreement,
+            x25519_messaging_kid(did, current).or(ids.key_agreement),
         ),
         // A document that lists only key agreement still names that key.
         Err(NodeKeyError::NoSigningKey(_)) => (format!("{did}#key-0"), None),
         // Key roles with no operational key: nothing here may sign operational
         // material, and an attestation key never does (VTI-KEY-081). Refused
         // rather than guessed, so the caller keeps its stored generation.
-        Err(e) => {
-            warn!(did = did, "own DID document: {e}");
-            return None;
-        }
+        Err(e) => return Err(e.to_string()),
     };
     let ka_kid = ka_kid.unwrap_or_else(|| format!("{did}#key-1"));
     let method_of = |kid: &str| method_of(did, current, kid);
-    let ka_public_multibase = method_of(&ka_kid)
-        .and_then(|vm| vm.get("publicKeyMultibase"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    // The key-agreement key counts only if the document lists it for
+    // `keyAgreement`: a messaging key the document does not publish for key
+    // agreement gives nothing to check against.
+    let ka_public_multibase = if relationship_lists(did, current, "keyAgreement", &ka_kid) {
+        method_public_multibase(did, current, &ka_kid)
+    } else {
+        None
+    };
     // The signing key counts only if the document lists it for
     // `authentication`: a guessed `#key-0` that is merely a verification
     // method gives nothing to check against, and so refuses.
-    let authenticates = current
-        .get("authentication")
-        .and_then(|a| a.as_array())
-        .is_some_and(|a| {
-            a.iter().any(|k| {
-                k.as_str()
-                    .or_else(|| k.get("id").and_then(|i| i.as_str()))
-                    .is_some_and(|id| id == signing_kid || absolute_kid(did, id) == signing_kid)
-            })
-        });
+    let authenticates = relationship_lists(did, current, "authentication", &signing_kid);
     let signing_public_multibase = if authenticates {
         method_of(&signing_kid).and_then(ed25519_multikey_of)
     } else {
         None
     };
-    Some(ResolvedIdentityDoc {
+    Ok(Some(ResolvedIdentityDoc {
         ka_public_multibase,
         signing_public_multibase,
         separates_keys_by_role: separates_keys_by_role(current),
         version: None,
         signing_kid,
         ka_kid,
-    })
+    }))
 }
 
 /// The first Ed25519 key a key-role document binds to `operational`, when it
@@ -920,9 +930,54 @@ fn ed25519_operational_kid(did: &str, document: &serde_json::Value) -> Option<St
     })
 }
 
+/// The first X25519 key a key-role document binds to `messaging`, when it
+/// binds more than one algorithm there (an X25519 key and its ML-KEM
+/// sibling): the key DIDComm and TSP agree keys with. `None` otherwise.
+fn x25519_messaging_kid(did: &str, document: &serde_json::Value) -> Option<String> {
+    let messaging = role_members(did, document, "messaging");
+    if messaging.len() < 2 {
+        return None;
+    }
+    messaging.into_iter().find(|kid| {
+        method_public_multibase(did, document, kid).is_some_and(|mk| mk.starts_with("z6LS"))
+    })
+}
+
+/// Whether `document` lists `kid` under the verification relationship
+/// `relationship` (by reference or embedded).
+fn relationship_lists(
+    did: &str,
+    document: &serde_json::Value,
+    relationship: &str,
+    kid: &str,
+) -> bool {
+    document
+        .get(relationship)
+        .and_then(|a| a.as_array())
+        .is_some_and(|a| {
+            a.iter().any(|k| {
+                k.as_str()
+                    .or_else(|| k.get("id").and_then(|i| i.as_str()))
+                    .is_some_and(|id| id == kid || absolute_kid(did, id) == kid)
+            })
+        })
+}
+
+/// The `publicKeyMultibase` `document` gives the verification method `kid`.
+pub(crate) fn method_public_multibase(
+    did: &str,
+    document: &serde_json::Value,
+    kid: &str,
+) -> Option<String> {
+    method_of(did, document, kid)
+        .and_then(|vm| vm.get("publicKeyMultibase"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
 /// The absolute ids of the keys `document` binds to the key role `role`
 /// (`keyRoles.<role>`), in document order. Empty without key roles.
-fn role_members(did: &str, document: &serde_json::Value, role: &str) -> Vec<String> {
+pub(crate) fn role_members(did: &str, document: &serde_json::Value, role: &str) -> Vec<String> {
     document
         .get("keyRoles")
         .and_then(|r| r.get(role))
@@ -2732,9 +2787,9 @@ fn retired_keys_for(
         signing_key: find(&generation.signing_kid)?,
         // The current generation's other key-agreement keys go with it.
         operating_keys: if live.generations.first().map(|g| g.id) == Some(generation.id) {
-            live.current_extra.clone()
+            live.current_extra.clone().into()
         } else {
-            Vec::new()
+            Default::default()
         },
     })
 }
@@ -2774,6 +2829,7 @@ async fn drop_generation_secrets(identity: &ServiceIdentity, generation: &Identi
             })
             .collect();
         kids.retain(|k| !surviving.contains(k.as_str()));
+        kids.sort();
         kids.dedup();
         kids
     };
