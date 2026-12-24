@@ -113,6 +113,11 @@ pub async fn set_identity_scid_alias(
             listed.signing_public_multibase.as_deref(),
         )
         .map_err(AppError::Config)?;
+        // Never sign with a key the log, or any log seen before, revokes.
+        let revoked =
+            crate::server::revocation::RevokedSet::load(store, Some(&current), Some(&content))
+                .await?;
+        crate::server::revocation::refuse_secret_if_revoked("signing key", &signer, &revoked)?;
     }
 
     let (new_log, alias, version_count) = append_scid_alias_entry(&content, &signer, list).await?;

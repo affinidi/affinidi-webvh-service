@@ -155,3 +155,60 @@ async fn unreadable_secrets_need_discard_unreadable_not_force() {
         _ => panic!("parsed as import-secrets"),
     }
 }
+
+/// `export-sealed` never exports a revoked key: a revoked other key is left
+/// out of the bundle, and a revoked signing or key-agreement key refuses the
+/// export.
+#[test]
+fn exportable_bundle_never_carries_a_revoked_key() {
+    use super::super::revocation::RevokedSet;
+    use super::super::secret_store::{OperatingKey, OperatingKeyRole, ServerSecrets};
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    let did = "did:webvh:scid:example.com";
+    let private = |s: &Secret| s.get_private_keymultibase().unwrap();
+    let public = |s: &Secret| s.get_public_keymultibase().unwrap();
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let revoked_extra = Secret::generate_x25519(None, None).unwrap();
+    let kept_extra = Secret::generate_x25519(None, None).unwrap();
+    let op = |s: &Secret, kid: &str| OperatingKey {
+        kid: format!("{did}#{kid}"),
+        role: OperatingKeyRole::Messaging,
+        key_type: vta_sdk::keys::KeyType::X25519,
+        private: private(s),
+    };
+    let secrets = ServerSecrets {
+        signing_key: private(&signing),
+        key_agreement_key: private(&ka),
+        jwt_signing_key: private(&Secret::generate_ed25519(None, None)),
+        vta_credential: None,
+        retired: Vec::new(),
+        operating_keys: vec![op(&revoked_extra, "old"), op(&kept_extra, "new")].into(),
+    };
+    let (s_kid, ka_kid) = (format!("{did}#key-0"), format!("{did}#key-1"));
+
+    let bundle = exportable_bundle(
+        did,
+        &secrets,
+        &s_kid,
+        &ka_kid,
+        &RevokedSet::from_keys([public(&revoked_extra)]),
+    )
+    .expect("exports");
+    let kids: Vec<&str> = bundle.secrets.iter().map(|e| e.key_id.as_str()).collect();
+    assert!(kids.iter().any(|k| k.ends_with("#new")), "{kids:?}");
+    assert!(!kids.iter().any(|k| k.ends_with("#old")), "{kids:?}");
+
+    for revoked in [public(&signing), public(&ka)] {
+        assert!(
+            exportable_bundle(
+                did,
+                &secrets,
+                &s_kid,
+                &ka_kid,
+                &RevokedSet::from_keys([revoked])
+            )
+            .is_err()
+        );
+    }
+}

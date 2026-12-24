@@ -465,6 +465,48 @@ watcher = true
         );
     }
 
+    /// Restoring an older backup never makes the identity forget a revocation
+    /// remembered since: revocations are one row per key, and a restore adds
+    /// rows without deleting any.
+    #[tokio::test]
+    async fn restoring_an_older_backup_keeps_a_later_revocation() {
+        use did_hosting_common::server::revocation::{self, RevokedSet};
+        let dir = tempfile::tempdir().unwrap();
+        let (main_dir, witness_dir) = (dir.path().join("main"), dir.path().join("witness"));
+        let text = config_text(&main_dir, &witness_dir);
+        let config_file = dir.path().join("config.toml");
+        let config = DaemonConfig::from_toml(&text, config_file.clone()).unwrap();
+        {
+            let (main, _witness) = open_stores(&config).await.unwrap();
+            let ks = main.keyspace(KS_IDENTITY).unwrap();
+            revocation::remember(&ks, &RevokedSet::from_keys(["z6LSolder"]))
+                .await
+                .unwrap();
+            main.persist().await.unwrap();
+        }
+        let backup = build_backup(config_file.clone(), text.clone())
+            .await
+            .unwrap();
+        {
+            let (main, _witness) = open_stores(&config).await.unwrap();
+            let ks = main.keyspace(KS_IDENTITY).unwrap();
+            revocation::remember(&ks, &RevokedSet::from_keys(["z6LSlater"]))
+                .await
+                .unwrap();
+            main.persist().await.unwrap();
+        }
+        restore_backup(&backup, config_file).await.unwrap();
+        let (main, _witness) = open_stores(&config).await.unwrap();
+        let set = revocation::remembered(&main.keyspace(KS_IDENTITY).unwrap())
+            .await
+            .unwrap();
+        assert!(set.contains("z6LSolder"), "{set:?}");
+        assert!(
+            set.contains("z6LSlater"),
+            "the later revocation survives: {set:?}"
+        );
+    }
+
     /// A backup of another binary, or holding a keyspace this binary does not
     /// restore, is refused before anything is written.
     #[tokio::test]

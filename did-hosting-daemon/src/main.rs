@@ -508,6 +508,16 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
         &main_store,
     )
     .await;
+    // Revoked keys out of the secret store now, not at the first reload.
+    did_hosting_common::server::identity::enforce_revocations_at_boot(
+        identity.as_deref(),
+        &main_store,
+        did_hosting_common::server::secret_store::create_secret_store(
+            &config.secrets,
+            &config.config_path,
+        ),
+    )
+    .await;
 
     // ── Phase 2: Build service routers ────────────────────────────────
 

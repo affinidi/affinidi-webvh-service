@@ -690,6 +690,21 @@ async fn run_export_sealed(
         .await?
         .ok_or("no secrets found — run setup first")?;
 
+    // A revoked key is never exported, nor signs the producer assertion; a
+    // remembered set that cannot be read refuses.
+    {
+        use did_hosting_common::server::revocation;
+        let store = store::Store::open_with(&config.store, &config.fjall).await?;
+        let revoked =
+            revocation::RevokedSet::load_for(&store, Some(producer_did.as_str()), None).await?;
+        revocation::refuse_private_if_revoked("signing key", &secrets.signing_key, &revoked)?;
+        revocation::refuse_private_if_revoked(
+            "key-agreement key",
+            &secrets.key_agreement_key,
+            &revoked,
+        )?;
+    }
+
     let info = did_hosting_common::server::vta_setup::export_sealed_did_secrets(
         &request,
         &out,
@@ -802,6 +817,24 @@ async fn run_import_sealed(
         .map_err(|e| format!("invalid signing key in bundle: {e}"))?;
     Secret::from_multibase(&result.key_agreement_multibase, None)
         .map_err(|e| format!("invalid key-agreement key in bundle: {e}"))?;
+    // A key this witness has seen revoked is never stored again; a
+    // remembered set that cannot be read refuses.
+    {
+        use did_hosting_common::server::revocation;
+        let store = store::Store::open_with(&config.store, &config.fjall).await?;
+        let revoked =
+            revocation::RevokedSet::load_for(&store, config.server_did.as_deref(), None).await?;
+        revocation::refuse_private_if_revoked(
+            "signing key",
+            &result.signing_key_multibase,
+            &revoked,
+        )?;
+        revocation::refuse_private_if_revoked(
+            "key-agreement key",
+            &result.key_agreement_multibase,
+            &revoked,
+        )?;
+    }
 
     let resolved_jwt = match jwt_key {
         Some(key) => {

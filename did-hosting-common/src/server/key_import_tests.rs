@@ -124,7 +124,7 @@ fn ctx(document: Option<&serde_json::Value>) -> ImportContext<'_> {
         hosted_log: Ok(Default::default()),
         now: NOW,
         retain_secs: RETAIN,
-        revoked_seen: Vec::new(),
+        revoked_seen: Default::default(),
     }
 }
 
@@ -264,6 +264,7 @@ fn a_reimport_of_the_held_identity_keeps_or_rotates_the_jwt_key() {
         sk(&fx.msg),
         Some(&existing),
         &ImportFlags::default(),
+        &Default::default(),
     )
     .unwrap();
     assert_ne!(plan.secrets.jwt_signing_key, existing.jwt_signing_key);
@@ -541,7 +542,7 @@ fn a_revoked_key_agreement_key_is_never_held_over() {
 /// commitment under either of its encodings (`u` / `z`).
 #[test]
 fn update_keys_match_every_encoding_of_a_post_quantum_key() {
-    use crate::server::identity::multikey_forms;
+    use crate::server::revocation::multikey_forms;
     let key = Secret::generate_ml_dsa_65(None, None);
     let public = key.get_public_keymultibase().unwrap();
     let forms = multikey_forms(&public);
@@ -558,4 +559,21 @@ fn update_keys_match_every_encoding_of_a_post_quantum_key() {
             assert!(material.commits_to(held), "{listed} commits to {held}");
         }
     }
+}
+
+/// MUST-2: a bare pair the service knows revoked is refused, like a bundle.
+#[test]
+fn a_pair_import_refuses_a_revoked_key() {
+    use crate::server::revocation::RevokedSet;
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let revoked = RevokedSet::from_keys([ka.get_public_keymultibase().unwrap()]);
+    let refused = plan_pair_import(
+        signing.get_private_keymultibase().unwrap(),
+        ka.get_private_keymultibase().unwrap(),
+        None,
+        &ImportFlags::default(),
+        &revoked,
+    );
+    assert!(matches!(refused, Err(e) if e.contains("revoked")));
 }

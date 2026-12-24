@@ -155,6 +155,13 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         &store,
     )
     .await;
+    // Revoked keys out of the secret store now, not at the first reload.
+    identity::enforce_revocations_at_boot(
+        identity.as_deref(),
+        &store,
+        crate::secret_store::create_secret_store(&config),
+    )
+    .await;
 
     // Bind TCP listener on the main thread for early port validation
     let std_listener = if config.features.http_listener {

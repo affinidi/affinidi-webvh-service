@@ -54,6 +54,7 @@ pub mod probes;
 pub mod problem_report;
 pub mod rate_limit;
 pub mod replay;
+pub mod revocation;
 pub mod scid_floors;
 pub mod secret_store;
 #[cfg(feature = "setup-wizard")]

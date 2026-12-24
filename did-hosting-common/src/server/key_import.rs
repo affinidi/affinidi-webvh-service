@@ -38,6 +38,7 @@ use super::identity::{
 };
 use super::identity_import_log::UpdateKeyMaterial;
 use super::secret_store::{OperatingKey, OperatingKeys, RetiredKeys, ServerSecrets};
+use crate::server::revocation::{self, RevokedSet};
 
 /// What the operator asked of an import.
 #[derive(Debug, Default, Clone)]
@@ -71,9 +72,10 @@ pub struct ImportContext<'a> {
     /// rotation_grace_period`).
     pub retain_secs: u64,
     /// The public keys the service has seen marked revoked
-    /// ([`crate::server::identity::remember_revoked`]): never stored, held
+    /// ([`crate::server::revocation::remembered`]): never stored, held
     /// over or kept retired, though the document has since dropped them.
-    pub revoked_seen: Vec<String>,
+    /// The caller refuses the import when they cannot be read.
+    pub revoked_seen: RevokedSet,
 }
 
 /// The secrets to store, and what to tell the operator about them.
@@ -135,14 +137,11 @@ pub fn plan_bundle_import(
     }
     // What the current document and the hosted log mark revoked: never
     // stored, held over or kept retired.
-    let mut revoked = ctx
-        .document
-        .map(crate::server::identity::revoked_keys)
-        .unwrap_or_default();
+    let mut revoked = RevokedSet::stated(ctx.document, None);
     if let Ok(hosted) = &ctx.hosted_log {
-        revoked.extend(hosted.revoked_keys.iter().cloned());
+        revoked.add(&hosted.revoked_keys);
     }
-    revoked.extend(ctx.revoked_seen.iter().cloned());
+    revoked.union(&ctx.revoked_seen);
     refuse_revoked_bundle_keys(&revoked, &signing, &ka, &operating_keys)?;
 
     let mut retired = existing.map(|e| e.retired.clone()).unwrap_or_default();
@@ -177,10 +176,10 @@ pub fn plan_bundle_import(
         operating_keys: operating_keys.into(),
     };
     // A revoked key never decrypts, grace period or not: not held over.
-    let stripped = crate::server::identity::strip_revoked_retired(&mut secrets, &revoked);
+    let stripped = revocation::purge(&mut secrets, &revoked).stripped;
     if stripped > 0 {
         notes.push(format!(
-            "{stripped} retired key(s) the DID document marks revoked are dropped, not kept \
+            "{stripped} held key(s) the DID document marks revoked are dropped, not kept \
              for the grace period: a revoked key never decrypts."
         ));
     }
@@ -190,7 +189,7 @@ pub fn plan_bundle_import(
 /// Refuse a bundle carrying a key the DID document or its hosted log marks
 /// `revoked`: a revoked key is never used, so never stored to be.
 fn refuse_revoked_bundle_keys(
-    revoked: &[String],
+    revoked: &RevokedSet,
     signing: &str,
     ka: &str,
     operating_keys: &[OperatingKey],
@@ -215,7 +214,7 @@ fn refuse_revoked_bundle_keys(
         ));
     }
     for (what, public) in named {
-        if public.is_some_and(|p| crate::server::identity::is_revoked(revoked, &p)) {
+        if public.is_some_and(|p| revoked.contains(&p)) {
             return Err(format!(
                 "the bundle carries {what}, which the DID document marks revoked; a revoked \
                  key is never used"
@@ -250,29 +249,40 @@ fn holds_identity(
 /// Plan the import of a bare signing / key-agreement pair (`--signing-key`,
 /// `--ka-key`): nothing ties it to the held identity, so the JWT key is
 /// fresh unless given and the credential is the one given, as before.
+///
+/// A key in `revoked` (everything the service knows revoked) is refused, and
+/// none is carried over from the retired set.
 pub fn plan_pair_import(
     signing: String,
     ka: String,
     existing: Option<&ServerSecrets>,
     flags: &ImportFlags,
+    revoked: &RevokedSet,
 ) -> Result<ImportPlan, String> {
-    for (what, key) in [("signing", &signing), ("key agreement", &ka)] {
+    for (what, key) in [("signing", &signing), ("key-agreement", &ka)] {
         affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(key, None)
             .map_err(|e| format!("invalid {what} key: {e}"))?;
+        revocation::refuse_private_if_revoked(&format!("{what} key"), key, revoked)
+            .map_err(|e| e.to_string())?;
     }
     let mut notes = Vec::new();
     let (jwt_signing_key, vta_credential) = non_identity_secrets(None, flags, &mut notes)?;
-    Ok(ImportPlan {
-        secrets: ServerSecrets {
-            signing_key: signing,
-            key_agreement_key: ka,
-            jwt_signing_key,
-            vta_credential,
-            retired: existing.map(|e| e.retired.clone()).unwrap_or_default(),
-            operating_keys: OperatingKeys::default(),
-        },
-        notes,
-    })
+    let mut secrets = ServerSecrets {
+        signing_key: signing,
+        key_agreement_key: ka,
+        jwt_signing_key,
+        vta_credential,
+        retired: existing.map(|e| e.retired.clone()).unwrap_or_default(),
+        operating_keys: OperatingKeys::default(),
+    };
+    let stripped = revocation::purge(&mut secrets, revoked).stripped;
+    if stripped > 0 {
+        notes.push(format!(
+            "{stripped} held key(s) the DID document marks revoked are dropped: a revoked key \
+             never decrypts."
+        ));
+    }
+    Ok(ImportPlan { secrets, notes })
 }
 
 /// VTI-VTA-033: no key of the bundle is one the identity's hosted log

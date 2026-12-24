@@ -104,7 +104,7 @@ pub struct ImportTargets<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateKeyMaterial {
     /// The public keys any entry of the log marks `revoked`
-    /// ([`crate::server::identity::revoked_keys_in_log`]): keys an import
+    /// ([`crate::server::revocation::revoked_keys_in_log`]): keys an import
     /// never holds over.
     pub revoked_keys: Vec<String>,
     pub update_keys: Vec<String>,
@@ -161,7 +161,7 @@ impl UpdateKeyMaterial {
         Ok(Self {
             update_keys,
             next_key_hashes,
-            revoked_keys: crate::server::identity::revoked_keys_in_log(log).unwrap_or_default(),
+            revoked_keys: crate::server::revocation::revoked_keys_in_log(log).unwrap_or_default(),
         })
     }
 
@@ -170,13 +170,13 @@ impl UpdateKeyMaterial {
     pub fn lists(&self, public: &str) -> bool {
         self.update_keys
             .iter()
-            .any(|k| crate::server::identity::same_multikey(k, public))
+            .any(|k| crate::server::revocation::same_multikey(k, public))
     }
 
     /// Whether a next-key hash commits to `public`, under any encoding
     /// didwebvh-rs hashes for it (a post-quantum key's `u` and `z` forms).
     pub fn commits_to(&self, public: &str) -> bool {
-        crate::server::identity::multikey_forms(public)
+        crate::server::revocation::multikey_forms(public)
             .iter()
             .filter_map(|form| {
                 affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(form).ok()
@@ -455,15 +455,16 @@ pub async fn import_own_log(
     check_no_vta_keys(server_did, &document, new_log, &secrets)?;
 
     // A key the new log marks revoked, in any entry, or any seen revoked
-    // before, is never held over: remembered, then dropped from the retired
-    // set before anything else is written, so a failure after it leaves the
-    // revoked keys gone, never kept.
-    let revoked = crate::server::identity::remember_revoked(
-        &identity_ks,
-        &crate::server::identity::revoked_keys_in_log(new_log).unwrap_or_default(),
-    )
-    .await
-    .map_err(|e| ImportLogError::Store(format!("the revoked keys seen: {e}")))?;
+    // before, is never held over: remembered, then purged from the secret
+    // store before anything else is written, so a failure after it leaves
+    // the revoked keys gone, never kept.
+    use crate::server::revocation::{self, RevokedSet};
+    revocation::remember(&identity_ks, &RevokedSet::stated(None, Some(new_log)))
+        .await
+        .map_err(|e| ImportLogError::Store(format!("the revoked keys seen: {e}")))?;
+    let revoked = RevokedSet::load(store, Some(&document), Some(new_log))
+        .await
+        .map_err(|e| ImportLogError::Unreadable(format!("the revoked keys seen: {e}")))?;
     // Nor is a document followed that names a revoked key as the one to
     // sign or decrypt with.
     for (kid, purpose, public) in [
@@ -478,7 +479,7 @@ pub async fn import_own_log(
             doc.ka_public_multibase.as_deref(),
         ),
     ] {
-        if public.is_some_and(|p| crate::server::identity::is_revoked(&revoked, p)) {
+        if public.is_some_and(|p| revoked.contains(p)) {
             return Err(ImportLogError::KeyNotHeld {
                 kid: kid.clone(),
                 purpose,
@@ -486,12 +487,13 @@ pub async fn import_own_log(
             });
         }
     }
-    let mut stripped_secrets = secrets.clone();
-    let revoked_dropped =
-        crate::server::identity::strip_revoked_retired(&mut stripped_secrets, &revoked);
+    let mut purged = secrets.clone();
+    let report = revocation::purge(&mut purged, &revoked);
+    revocation::alert_current(&report);
+    let revoked_dropped = report.stripped;
     if revoked_dropped > 0 {
         secret_store
-            .set(&stripped_secrets)
+            .set(&purged)
             .await
             .map_err(|e| ImportLogError::Store(format!("the secret store: {e}")))?;
     }

@@ -29,6 +29,7 @@
 //! irreducible unit. Losing any one of them mid-way is what the ordering below is
 //! chosen to survive.
 
+use crate::server::revocation::{self, RevokedSet};
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use didwebvh_rs::{DIDWebVHState, log_entry::LogEntryMethods};
 use serde_json::{Value, json};
@@ -283,6 +284,11 @@ pub async fn rotate_keys(
     let params = last.validated_parameters.clone();
     let log_version = crate::server::identity::version_number(last.log_entry.get_version_id());
 
+    // Everything known revoked: remembered, the document, every log entry. A
+    // remembered set that cannot be read refuses the rotation.
+    let revoked = RevokedSet::load(store, Some(&current_doc), Some(&content)).await?;
+    revocation::remember(&store.keyspace(KS_IDENTITY)?, &revoked).await?;
+
     // --- the generation records, read strictly, before anything is written
     //
     // A record that cannot be decoded is an error, never skipped: persisting
@@ -362,8 +368,12 @@ pub async fn rotate_keys(
 
     let (new_ka_kid, new_ka_multibase, new_ka_private) = if which.rotates_ka() {
         let new_ka = match new_ka_key {
-            Some(multibase) => Secret::from_multibase(multibase, None)
-                .map_err(|e| AppError::Config(format!("invalid --ka-key: {e}")))?,
+            Some(multibase) => {
+                let secret = Secret::from_multibase(multibase, None)
+                    .map_err(|e| AppError::Config(format!("invalid --ka-key: {e}")))?;
+                revocation::refuse_secret_if_revoked("--ka-key", &secret, &revoked)?;
+                secret
+            }
             None => Secret::generate_x25519(None, None)
                 .map_err(|e| AppError::Config(format!("failed to generate an X25519 key: {e}")))?,
         };
@@ -404,14 +414,19 @@ pub async fn rotate_keys(
     .map_err(AppError::Config)?;
     let signing = Secret::from_multibase(&secrets.signing_key, None)
         .map_err(|e| AppError::Config(format!("failed to decode signing_key: {e}")))?;
+    revocation::refuse_secret_if_revoked("signing key", &signing, &revoked)?;
     let signing_multibase = signing
         .get_public_keymultibase()
         .map_err(|e| AppError::Config(format!("failed to derive the signing public key: {e}")))?;
 
     let (new_signing_kid, new_signing_private) = if which.rotates_signing() {
         let new_signing = match new_signing_key {
-            Some(multibase) => Secret::from_multibase(multibase, None)
-                .map_err(|e| AppError::Config(format!("invalid --signing-key: {e}")))?,
+            Some(multibase) => {
+                let secret = Secret::from_multibase(multibase, None)
+                    .map_err(|e| AppError::Config(format!("invalid --signing-key: {e}")))?;
+                revocation::refuse_secret_if_revoked("--signing-key", &secret, &revoked)?;
+                secret
+            }
             None => Secret::generate_ed25519(None, None),
         };
         let multibase = new_signing.get_public_keymultibase().map_err(|e| {
@@ -515,6 +530,9 @@ pub async fn rotate_keys(
     if let Some(private) = new_signing_private {
         zeroize::Zeroize::zeroize(&mut std::mem::replace(&mut secrets.signing_key, private));
     }
+    // No revoked key is written back: not the outgoing key (no grace for a
+    // revoked key), nor one an earlier import kept.
+    revocation::alert_current(&revocation::purge(&mut secrets, &revoked));
     secret_store.set(&secrets).await?;
 
     // 2. Generation records (read above).

@@ -5,6 +5,7 @@
 #![cfg_attr(not(feature = "store-fjall"), allow(unused_imports, dead_code))]
 use super::*;
 use crate::server::config::StoreConfig;
+use crate::server::revocation;
 use crate::server::secret_store::OperatingKeyRole;
 use std::sync::Mutex as StdMutex;
 
@@ -23,11 +24,13 @@ async fn fjall_store() -> Store {
 
 /// In-memory `SecretStore`. Mirrors the real backends' whole-blob `set`
 /// semantics, which is what the retired-key handling has to survive.
-struct MockSecretStore(StdMutex<Option<ServerSecrets>>);
+/// A clone shares the same secrets, so a boxed copy's writes are seen.
+#[derive(Clone)]
+struct MockSecretStore(Arc<StdMutex<Option<ServerSecrets>>>);
 
 impl MockSecretStore {
     fn new(secrets: ServerSecrets) -> Self {
-        Self(StdMutex::new(Some(secrets)))
+        Self(Arc::new(StdMutex::new(Some(secrets))))
     }
     fn snapshot(&self) -> ServerSecrets {
         self.0.lock().unwrap().clone().expect("secrets present")
@@ -3464,11 +3467,12 @@ async fn a_revocation_a_later_entry_dropped_still_denies_the_grace_period() {
             .any(|r| r.ka_kid == old_kid);
         assert_eq!(decrypts, !revoke, "revoked: {revoke}");
         assert_eq!(kept, !revoke, "revoked: {revoke}");
-        let remembered = revoked_seen(&store.keyspace(KS_IDENTITY).unwrap())
-            .await
-            .unwrap();
+        let remembered =
+            crate::server::revocation::remembered(&store.keyspace(KS_IDENTITY).unwrap())
+                .await
+                .unwrap();
         assert_eq!(
-            is_revoked(&remembered, &fx.old_ka.get_public_keymultibase().unwrap()),
+            remembered.contains(&fx.old_ka.get_public_keymultibase().unwrap()),
             revoke
         );
     }
@@ -3492,9 +3496,12 @@ async fn a_remembered_revocation_holds_without_a_hosted_log() {
             .unwrap();
         ks.insert(gen_key(old.id), &old).await.unwrap();
         if remembered {
-            remember_revoked(&ks, &[old_ka.get_public_keymultibase().unwrap()])
-                .await
-                .unwrap();
+            crate::server::revocation::remember(
+                &ks,
+                &RevokedSet::from_keys([old_ka.get_public_keymultibase().unwrap()]),
+            )
+            .await
+            .unwrap();
         }
         let secrets = server_secrets(
             &signing,
@@ -3725,4 +3732,238 @@ async fn identity_import_log_refuses_a_revoked_current_key() {
         matches!(&err, ImportLogError::KeyNotHeld { reason, .. } if reason.contains("revoked")),
         "{err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Sixth pass: revocation through one module, at every door
+// ---------------------------------------------------------------------------
+
+/// A level-1 identity at generation 1, with generation 0 retired in its
+/// grace period, and an extra key-agreement key among the operating keys.
+#[cfg(feature = "store-fjall")]
+struct RevokedFixture {
+    store: Store,
+    current: IdentityGeneration,
+    old: IdentityGeneration,
+    old_ka: Secret,
+    extra: Secret,
+    secret_store: MockSecretStore,
+    identity: Arc<ServiceIdentity>,
+}
+
+#[cfg(feature = "store-fjall")]
+impl RevokedFixture {
+    async fn new() -> Self {
+        let store = fjall_store().await;
+        let ks = store.keyspace(KS_IDENTITY).unwrap();
+        let (mut current, signing, ka) = keyed_generation(1, "cur");
+        current.signing_public_multibase = Some(signing.get_public_keymultibase().unwrap());
+        let (mut old, old_signing, old_ka) = keyed_generation(0, "old");
+        old.retired_at = Some(now_epoch());
+        old.expires_at = Some(now_epoch() + 3600);
+        old.ka_public_multibase = Some(old_ka.get_public_keymultibase().unwrap());
+        save_current_generation(&store, &ks, &current)
+            .await
+            .unwrap();
+        ks.insert(gen_key(old.id), &old).await.unwrap();
+        let extra = Secret::generate_x25519(Some(&format!("{DID}#extra")), None).unwrap();
+        let mut secrets = server_secrets(
+            &signing,
+            &ka,
+            vec![RetiredKeys {
+                ka_kid: old.ka_kid.clone(),
+                key_agreement_key: old_ka.get_private_keymultibase().unwrap(),
+                signing_kid: old.signing_kid.clone(),
+                signing_key: old_signing.get_private_keymultibase().unwrap(),
+                operating_keys: Default::default(),
+                expires_at: None,
+            }],
+        );
+        secrets.operating_keys = vec![crate::server::secret_store::OperatingKey {
+            kid: format!("{DID}#extra"),
+            role: OperatingKeyRole::Messaging,
+            key_type: vta_sdk::keys::KeyType::X25519,
+            private: extra.get_private_keymultibase().unwrap(),
+        }]
+        .into();
+        let identity = identity_with(
+            vec![current.clone(), old.clone()],
+            vec![signing, ka, old_signing, old_ka.clone(), extra.clone()],
+        )
+        .await;
+        Self {
+            store,
+            current,
+            old,
+            old_ka,
+            extra,
+            secret_store: MockSecretStore::new(secrets),
+            identity,
+        }
+    }
+
+    fn doc(&self, revoked: Vec<String>) -> ResolvedIdentityDoc {
+        ResolvedIdentityDoc {
+            signing_kid: self.current.signing_kid.clone(),
+            ka_kid: self.current.ka_kid.clone(),
+            ka_public_multibase: None,
+            signing_public_multibase: self.current.signing_public_multibase.clone(),
+            separates_keys_by_role: false,
+            version: Some(1),
+            revoked_keys: revoked,
+        }
+    }
+
+    async fn reload(&self, doc: &ResolvedIdentityDoc) -> Result<ReloadOutcome, AppError> {
+        reload_against(
+            &self.identity,
+            &self.store,
+            &self.secret_store,
+            self.current.mediator_did.as_deref(),
+            self.current.protocols,
+            3600,
+            doc,
+        )
+        .await
+    }
+
+    async fn decrypts(&self, kid: &str) -> bool {
+        self.identity
+            .secrets_resolver
+            .get_secret(kid)
+            .await
+            .is_some()
+    }
+
+    /// Make the remembered set unreadable.
+    async fn break_remembered(&self) {
+        self.store
+            .keyspace(KS_IDENTITY)
+            .unwrap()
+            .insert_raw(b"identity:revoked".to_vec(), b"not json".to_vec())
+            .await
+            .unwrap();
+    }
+}
+
+/// MUST-1: a store failure on reload never leaves a revoked key live: the
+/// document's revoked keys leave memory before the remembered set is read
+/// or written, and the reload then fails closed.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_store_failure_on_reload_still_drops_the_revoked_keys() {
+    let fx = RevokedFixture::new().await;
+    fx.break_remembered().await;
+    let result = fx
+        .reload(&fx.doc(vec![fx.old_ka.get_public_keymultibase().unwrap()]))
+        .await;
+    assert!(result.is_err(), "fails closed: {result:?}");
+    assert!(
+        !fx.decrypts(&fx.old.ka_kid).await,
+        "dropped from memory first"
+    );
+}
+
+/// MUST-3: a revoked extra key-agreement key (an operating key) is purged
+/// from the secret store, not only from memory.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_revoked_operating_key_is_purged_from_the_secret_store() {
+    let fx = RevokedFixture::new().await;
+    let outcome = fx
+        .reload(&fx.doc(vec![fx.extra.get_public_keymultibase().unwrap()]))
+        .await
+        .unwrap();
+    assert_eq!(outcome, ReloadOutcome::Unchanged);
+    assert!(!fx.decrypts(&format!("{DID}#extra")).await);
+    assert!(fx.secret_store.snapshot().operating_keys.is_empty());
+}
+
+/// SHOULD-3: a reload that cannot read the document still enforces what the
+/// remembered set says.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unresolvable_reload_still_purges_remembered_revocations() {
+    let fx = RevokedFixture::new().await;
+    revocation::remember(
+        &fx.store.keyspace(KS_IDENTITY).unwrap(),
+        &RevokedSet::from_keys([fx.old_ka.get_public_keymultibase().unwrap()]),
+    )
+    .await
+    .unwrap();
+    // The DID is not hosted here and cannot be resolved offline.
+    let outcome = reload_service_identity(
+        &fx.identity,
+        &fx.store,
+        &fx.secret_store,
+        fx.current.mediator_did.as_deref(),
+        fx.current.protocols,
+        3600,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, ReloadOutcome::Unresolvable);
+    assert!(!fx.decrypts(&fx.old.ka_kid).await);
+    assert!(fx.secret_store.snapshot().retired.is_empty());
+    // And the generation record of a revoked key-agreement key is gone.
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    assert!(
+        ks.get_raw(gen_key(fx.old.id)).await.unwrap().is_none(),
+        "the revoked generation's record is deleted"
+    );
+}
+
+/// SHOULD-2: boot purges the secret store at once, not at the first reload.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn boot_purges_remembered_revocations_from_the_secret_store() {
+    let fx = RevokedFixture::new().await;
+    revocation::remember(
+        &fx.store.keyspace(KS_IDENTITY).unwrap(),
+        &RevokedSet::from_keys([fx.old_ka.get_public_keymultibase().unwrap()]),
+    )
+    .await
+    .unwrap();
+    enforce_revocations_at_boot(
+        Some(&fx.identity),
+        &fx.store,
+        Ok(Box::new(fx.secret_store.clone())),
+    )
+    .await;
+    assert!(fx.secret_store.snapshot().retired.is_empty());
+    assert_eq!(fx.secret_store.snapshot().operating_keys.len(), 1);
+}
+
+/// LOW: pruning reads generations from the store too: a generation a CLI
+/// rotation wrote, which this process has not loaded, keeps its retired
+/// material; one nothing names, and expired, goes.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn pruning_keeps_material_a_stored_unloaded_generation_names() {
+    let fx = RevokedFixture::new().await;
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    let (mut cli, _, cli_ka) = keyed_generation(7, "cli");
+    cli.retired_at = Some(now_epoch());
+    cli.expires_at = Some(now_epoch() + 3600);
+    ks.insert(gen_key(cli.id), &cli).await.unwrap();
+    let orphan_ka = Secret::generate_x25519(None, None).unwrap();
+    let entry = |kid: &str, s: &Secret| RetiredKeys {
+        ka_kid: kid.to_string(),
+        key_agreement_key: s.get_private_keymultibase().unwrap(),
+        signing_kid: String::new(),
+        signing_key: String::new(),
+        operating_keys: Default::default(),
+        expires_at: None,
+    };
+    let mut secrets = fx.secret_store.snapshot();
+    secrets.retired.push(entry(&cli.ka_kid, &cli_ka));
+    secrets
+        .retired
+        .push(entry(&format!("{DID}#orphan"), &orphan_ka));
+    assert!(fx.identity.generations().iter().all(|g| g.id != cli.id));
+    prune_retired(&fx.identity, &fx.store, &mut secrets, now_epoch()).await;
+    let kids: Vec<&str> = secrets.retired.iter().map(|r| r.ka_kid.as_str()).collect();
+    assert!(kids.contains(&cli.ka_kid.as_str()), "{kids:?}");
+    assert!(kids.contains(&fx.old.ka_kid.as_str()), "{kids:?}");
+    assert!(!kids.iter().any(|k| k.ends_with("#orphan")), "{kids:?}");
 }

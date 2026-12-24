@@ -642,16 +642,27 @@ impl KeysCommand {
 }
 
 /// What an import knows of the identity `did`: its current DID document
-/// (from this service's hosted log, else resolved) and the update-key
-/// material of its hosted log, or why the log could not be read.
+/// (from this service's hosted log, else resolved), the update-key material
+/// of its hosted log (or why it could not be read), and every revocation the
+/// service remembers. A remembered set that cannot be read refuses the
+/// import: a key revoked before must never be stored again.
 async fn import_context_for<C: ServiceConfig>(
     config: &C,
     did: &str,
-) -> (
-    Option<serde_json::Value>,
-    Result<super::identity_import_log::UpdateKeyMaterial, String>,
-    Vec<String>,
-) {
+) -> Result<
+    (
+        Option<serde_json::Value>,
+        Result<super::identity_import_log::UpdateKeyMaterial, String>,
+        super::revocation::RevokedSet,
+    ),
+    String,
+> {
+    let revoked_seen = read_revoked_seen(config).await.map_err(|e| {
+        format!(
+            "the revoked keys this service has seen cannot be read ({e}). Nothing was \
+             written: an import could otherwise store a key revoked before"
+        )
+    })?;
     let document = resolve_bundle_document(config, did).await;
     if document.is_none() {
         eprintln!(
@@ -660,31 +671,18 @@ async fn import_context_for<C: ServiceConfig>(
         );
     }
     let hosted_log = read_hosted_update_keys(config, did).await;
-    let revoked_seen = match read_revoked_seen(config).await {
-        Ok(seen) => seen,
-        Err(e) => {
-            // Not fatal: the service filters what it has seen revoked at
-            // every load, whatever this import keeps.
-            eprintln!(
-                "  Could not read the revoked keys this service has seen ({e}); checking \
-                 against the DID document and hosted log only"
-            );
-            Vec::new()
-        }
-    };
-    (document, hosted_log, revoked_seen)
+    Ok((document, hosted_log, revoked_seen))
 }
 
 /// The public keys this service has seen marked revoked
-/// ([`super::identity::remember_revoked`]).
-async fn read_revoked_seen<C: ServiceConfig>(config: &C) -> Result<Vec<String>, String> {
+/// ([`super::revocation::remembered`]).
+async fn read_revoked_seen<C: ServiceConfig>(
+    config: &C,
+) -> Result<super::revocation::RevokedSet, String> {
     let store = super::store::Store::open(config.store())
         .await
         .map_err(|e| format!("the store cannot be opened: {e}"))?;
-    let identity_ks = store
-        .keyspace(super::store::KS_IDENTITY)
-        .map_err(|e| format!("the identity keyspace: {e}"))?;
-    super::identity::revoked_seen(&identity_ks)
+    super::revocation::RevokedSet::load_for(&store, config.server_did(), None)
         .await
         .map_err(|e| e.to_string())
 }
@@ -784,7 +782,7 @@ async fn import_secrets<C: ServiceConfig>(
             .map_err(|e| format!("failed to decode VTA secrets bundle: {e}"))?;
         eprintln!("  VTA bundle decoded for DID: {}", bundle.did);
         eprintln!("  Found {} secret(s)", bundle.secrets.len());
-        let (document, hosted_log, revoked_seen) = import_context_for(config, &bundle.did).await;
+        let (document, hosted_log, revoked_seen) = import_context_for(config, &bundle.did).await?;
         let ctx = ImportContext {
             server_did: config.server_did(),
             document: document.as_ref(),
@@ -796,7 +794,13 @@ async fn import_secrets<C: ServiceConfig>(
         plan_bundle_import(&bundle, &ctx, existing.as_ref(), &flags)?
     } else if let Some(signing) = signing_key {
         let ka = ka_key.ok_or("--ka-key is required when using --signing-key")?;
-        plan_pair_import(signing, ka, existing.as_ref(), &flags)?
+        let revoked = read_revoked_seen(config).await.map_err(|e| {
+            format!(
+                "the revoked keys this service has seen cannot be read ({e}). Nothing was \
+                 written: an import could otherwise store a key revoked before"
+            )
+        })?;
+        plan_pair_import(signing, ka, existing.as_ref(), &flags, &revoked)?
     } else {
         return Err("provide either --vta-bundle or --signing-key + --ka-key".into());
     };
@@ -856,8 +860,18 @@ async fn export_sealed<C: ServiceConfig>(
             )
         }
     };
+    // A revoked key is never exported, nor signs the producer assertion.
+    let revoked = read_revoked_seen(config).await.map_err(|e| {
+        format!("the revoked keys this service has seen cannot be read ({e}); nothing was exported")
+    })?;
+    let mut revoked = revoked;
+    revoked.union(&super::revocation::RevokedSet::stated(
+        document.as_ref(),
+        None,
+    ));
     let signing_key = secrets.signing_key_for(&signing_kid).to_string();
-    let bundle = exportable_bundle(&producer_did, &secrets, &signing_kid, &ka_kid);
+    super::revocation::refuse_private_if_revoked("signing key", &signing_key, &revoked)?;
+    let bundle = exportable_bundle(&producer_did, &secrets, &signing_kid, &ka_kid, &revoked)?;
 
     let info = export_sealed_did_secrets(
         request,
@@ -926,12 +940,23 @@ async fn export_sealed<C: ServiceConfig>(
 /// ([`super::secret_store::ServerSecrets::operating_keys`], post-quantum ones
 /// included) under its own kid. The signing key leads, as a VTA-built bundle
 /// does, so an importer without the document picks it.
+///
+/// A key in `revoked` is never exported: a revoked signing or key-agreement
+/// key refuses the export, a revoked other key is left out.
 pub fn exportable_bundle(
     did: &str,
     secrets: &super::secret_store::ServerSecrets,
     signing_kid: &str,
     ka_kid: &str,
-) -> vta_sdk::did_secrets::DidSecretsBundle {
+    revoked: &super::revocation::RevokedSet,
+) -> Result<vta_sdk::did_secrets::DidSecretsBundle, super::error::AppError> {
+    use super::revocation::refuse_private_if_revoked;
+    refuse_private_if_revoked("signing key", secrets.signing_key_for(signing_kid), revoked)?;
+    refuse_private_if_revoked(
+        "key-agreement key",
+        secrets.key_agreement_key_for(ka_kid),
+        revoked,
+    )?;
     use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
     use vta_sdk::keys::KeyType;
     let mut entries = vec![
@@ -947,7 +972,9 @@ pub fn exportable_bundle(
         },
     ];
     for key in &secrets.operating_keys {
-        if entries.iter().any(|e| e.key_id == key.kid) {
+        if entries.iter().any(|e| e.key_id == key.kid)
+            || key.to_secret().is_ok_and(|s| revoked.contains_secret(&s))
+        {
             continue;
         }
         entries.push(SecretEntry {
@@ -956,10 +983,10 @@ pub fn exportable_bundle(
             private_key_multibase: key.private.clone(),
         });
     }
-    DidSecretsBundle {
+    Ok(DidSecretsBundle {
         did: did.to_string(),
         secrets: entries,
-    }
+    })
 }
 
 async fn import_sealed<C: ServiceConfig>(
@@ -996,7 +1023,8 @@ async fn import_sealed<C: ServiceConfig>(
 
     // By role and kid against the identity's DID document, as
     // `import-secrets --vta-bundle` reads a bundle.
-    let (document, hosted_log, revoked_seen) = import_context_for(config, &result.bundle.did).await;
+    let (document, hosted_log, revoked_seen) =
+        import_context_for(config, &result.bundle.did).await?;
     let ctx = ImportContext {
         server_did: config.server_did(),
         document: document.as_ref(),

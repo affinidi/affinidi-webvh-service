@@ -12,8 +12,8 @@ use did_hosting_common::server::backup::{
     BATCH_SIZE, KvEntry, decode_entry, encode_pairs, restore_keyspace, write_pairs,
 };
 use did_hosting_common::server::store::{
-    KS_ASSIGNMENTS, KS_DIDS, KS_DOMAINS, KS_META, KS_PENDING_PURGES, KS_REGISTRY, KS_STATS,
-    KS_TIMESERIES, KS_WITNESSES,
+    KS_ASSIGNMENTS, KS_DIDS, KS_DOMAINS, KS_IDENTITY, KS_META, KS_PENDING_PURGES, KS_REGISTRY,
+    KS_STATS, KS_TIMESERIES, KS_WITNESSES,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -31,6 +31,10 @@ use std::path::PathBuf;
 ///   Trust Task's proof), so both keyspaces are permanently empty on this
 ///   binary and never worth a backup entry. Restoring an older backup still
 ///   works; its `acl`/`sessions` data, if any, is simply not restored.
+///
+/// Any version may carry `revoked`: the keys the service's own identity has
+/// seen revoked (`identity:revoked:*` rows), so a restore never forgets a
+/// revocation. Restored only by adding rows, never by deleting one.
 const BACKUP_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
@@ -68,6 +72,10 @@ struct BackupKeyspaces {
     meta: Vec<KvEntry>,
     #[serde(default)]
     witnesses: Vec<KvEntry>,
+    /// The remembered revocations of the service's own identity
+    /// ([`did_hosting_common::server::revocation::rows`]).
+    #[serde(default)]
+    revoked: Vec<KvEntry>,
 }
 
 pub async fn run_backup(config_path: Option<PathBuf>, output: String) -> Result<(), AppError> {
@@ -97,6 +105,9 @@ pub async fn run_backup(config_path: Option<PathBuf>, output: String) -> Result<
     let timeseries = encode_pairs(timeseries_ks.iter_all().await?);
     let meta = encode_pairs(meta_ks.iter_all().await?);
     let witnesses = encode_pairs(witnesses_ks.iter_all().await?);
+    let revoked = encode_pairs(
+        did_hosting_common::server::revocation::rows(&store.keyspace(KS_IDENTITY)?).await?,
+    );
 
     let backup = Backup {
         version: BACKUP_VERSION,
@@ -113,6 +124,7 @@ pub async fn run_backup(config_path: Option<PathBuf>, output: String) -> Result<
             timeseries,
             meta,
             witnesses,
+            revoked,
         },
     };
 
@@ -135,7 +147,8 @@ pub async fn run_backup(config_path: Option<PathBuf>, output: String) -> Result<
         + backup.keyspaces.registry.len()
         + backup.keyspaces.timeseries.len()
         + backup.keyspaces.meta.len()
-        + backup.keyspaces.witnesses.len();
+        + backup.keyspaces.witnesses.len()
+        + backup.keyspaces.revoked.len();
 
     eprintln!();
     eprintln!("  Backup complete!");
@@ -284,6 +297,7 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     let meta_count = restore_keyspace(&store, &meta_ks, &backup.keyspaces.meta).await?;
     let witnesses_count =
         restore_keyspace(&store, &witnesses_ks, &backup.keyspaces.witnesses).await?;
+    let revoked_count = restore_revoked(&store, &backup.keyspaces.revoked).await?;
 
     let total = dids_count
         + stats_count
@@ -293,7 +307,8 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
         + registry_count
         + timeseries_count
         + meta_count
-        + witnesses_count;
+        + witnesses_count
+        + revoked_count;
 
     eprintln!();
     eprintln!("  Restore complete!");
@@ -307,10 +322,22 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     eprintln!("  timeseries:     {timeseries_count} entries");
     eprintln!("  meta:           {meta_count} entries");
     eprintln!("  witnesses:      {witnesses_count} entries");
+    eprintln!("  revoked keys:   {revoked_count} entries");
     eprintln!("  total:          {total} entries");
     eprintln!();
 
     Ok(())
+}
+
+/// Add a backup's remembered revocations to the store's: never deleting one,
+/// so an older backup cannot make the service forget a revocation.
+async fn restore_revoked(store: &Store, entries: &[KvEntry]) -> Result<usize, AppError> {
+    let pairs = entries
+        .iter()
+        .map(decode_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    did_hosting_common::server::revocation::restore_rows(&store.keyspace(KS_IDENTITY)?, &pairs)
+        .await
 }
 
 /// A DID log a restore puts back, checked by
@@ -655,6 +682,30 @@ mod history_tests {
     }
 
     /// A backup entry's key, decoded.
+    /// The edge's backup carries its identity's remembered revocations, and
+    /// restoring an older one adds them to what the store remembers since,
+    /// never replacing it.
+    #[tokio::test]
+    async fn restoring_an_older_backup_keeps_a_later_revocation() {
+        use did_hosting_common::server::revocation::{self, RevokedSet};
+        let (_dir, store, _dids) = store().await;
+        let ks = store.keyspace(KS_IDENTITY).unwrap();
+        revocation::remember(&ks, &RevokedSet::from_keys(["z6LSolder"]))
+            .await
+            .unwrap();
+        let carried = encode_pairs(revocation::rows(&ks).await.unwrap());
+        assert_eq!(carried.len(), 1);
+        revocation::remember(&ks, &RevokedSet::from_keys(["z6LSlater"]))
+            .await
+            .unwrap();
+        assert_eq!(restore_revoked(&store, &carried).await.unwrap(), 1);
+        let set = revocation::remembered(&ks).await.unwrap();
+        assert!(
+            set.contains("z6LSolder") && set.contains("z6LSlater"),
+            "{set:?}"
+        );
+    }
+
     fn key_of(entry: &KvEntry) -> Vec<u8> {
         BASE64.decode(&entry.key).unwrap()
     }
@@ -796,6 +847,7 @@ mod history_tests {
                 timeseries: vec![],
                 meta: vec![],
                 witnesses: vec![],
+                revoked: vec![],
             },
         };
         let work = tempfile::tempdir().unwrap();
@@ -926,6 +978,7 @@ mod tests {
                 timeseries: entry.clone(),
                 meta: entry.clone(),
                 witnesses: entry.clone(),
+                revoked: vec![],
             },
         };
 

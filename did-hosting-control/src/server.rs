@@ -903,6 +903,13 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         &store,
     )
     .await;
+    // Revoked keys out of the secret store now, not at the first reload.
+    identity::enforce_revocations_at_boot(
+        identity.as_deref(),
+        &store,
+        crate::secret_store::create_secret_store(&config),
+    )
+    .await;
     // No unsigned mode: a control plane that cannot sign refuses to start.
     crate::signing::require_signing_identity(identity.as_deref(), config.server_did.as_deref())?;
 

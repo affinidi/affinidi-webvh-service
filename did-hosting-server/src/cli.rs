@@ -326,6 +326,7 @@ fn read_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
 /// DID should advertise: what minting a DID for it needs.
 async fn minting_inputs<C: ServiceConfig>(
     config: &C,
+    store: &did_hosting_common::server::store::Store,
     binary: &str,
 ) -> Result<
     (
@@ -347,6 +348,16 @@ async fn minting_inputs<C: ServiceConfig>(
     let signing = Secret::from_multibase(&secrets.signing_key, None)
         .map_err(|e| format!("invalid signing_key: {e}"))?;
     let ka = Secret::from_multibase(&secrets.key_agreement_key, None).ok();
+    // A DID is never minted over a key this service has seen revoked; a
+    // remembered set that cannot be read refuses.
+    {
+        use did_hosting_common::server::revocation;
+        let revoked = revocation::RevokedSet::load_for(store, config.server_did(), None).await?;
+        revocation::refuse_secret_if_revoked("signing key", &signing, &revoked)?;
+        if let Some(ka) = &ka {
+            revocation::refuse_secret_if_revoked("key-agreement key", ka, &revoked)?;
+        }
+    }
     // The mediator the DID's DIDCommMessaging service points at.
     let mediator_uri = match config.mediator_did() {
         Some(vta_did) => {
@@ -408,7 +419,8 @@ async fn bootstrap_did<C: ServiceConfig>(
         result
     } else {
         // Auto-bootstrap: generate a new DID
-        let (signing_secret, ka_secret, mediator_uri) = minting_inputs(config, binary).await?;
+        let (signing_secret, ka_secret, mediator_uri) =
+            minting_inputs(config, &store, binary).await?;
         let result = bootstrap::bootstrap_did(
             &store,
             &dids_ks,
@@ -504,7 +516,7 @@ async fn recreate_did<C: ServiceConfig>(config: &C, binary: &str, mnemonic: Stri
         eprintln!("  Removed existing DID at path '{mnemonic}'");
     }
 
-    let (signing_secret, ka_secret, mediator_uri) = minting_inputs(config, binary).await?;
+    let (signing_secret, ka_secret, mediator_uri) = minting_inputs(config, &store, binary).await?;
     let result = crate::bootstrap::bootstrap_did(
         &store,
         &dids_ks,
