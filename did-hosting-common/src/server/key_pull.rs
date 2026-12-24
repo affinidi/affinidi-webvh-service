@@ -22,9 +22,32 @@
 //! (`ServerSecrets::vta_credential`): the context-scoped admin online setup
 //! minted, whose `key-export` covers its own context (`[vta] context_id`).
 //! The client is `vta-sdk`'s, on the transport both DID documents advertise,
-//! TSP > DIDComm > REST ([`vta_sdk::session::TransportChoice::Auto`]); the
-//! reply's proof is verified against the VTA's DID by the SDK, refusals
-//! included.
+//! TSP > DIDComm > REST ([`vta_sdk::session::TransportChoice::Auto`]).
+//!
+//! **The credential must not be used by another process at the same time.**
+//! Each fetch opens a session as the credential's DID; the mediator keeps one
+//! websocket per DID, so a second process holding the same credential (a
+//! `pnm` run with it, a second node configured with the same secrets) would
+//! have the two sessions evict each other. Give each node its own credential.
+//!
+//! # What is believed
+//!
+//! A reply is believed only when all of these hold ([`read_reply`]):
+//!
+//! - its Data Integrity proof verifies and its signer **is** the VTA's DID.
+//!   The SDK checks this already — its client requires a signed reply
+//!   (`require_signed_replies` is on unless `trusting_unsigned_replies` is
+//!   called, which this module never does) and binds the proven signer to
+//!   the credential's `vtaDid` in `verify_reply` — and this module checks it
+//!   again over the document as received, so the decision to destroy keys
+//!   rests on a check in this repository;
+//! - its `recipient` is the credential's DID and its `issuedAt` is within
+//!   [`MAX_REPLY_SKEW_SECS`] of now (the 1.0 policy requires both on the
+//!   response);
+//! - its payload validates against the pinned `vta/contexts/secrets/1.0`
+//!   response schema (`trust-tasks.lock`) before anything reads it, so an
+//!   unknown `keyType` or an extra member refuses the bundle, with a security
+//!   alert.
 //!
 //! # What is installed
 //!
@@ -37,47 +60,77 @@
 //! **any** post-quantum private key (ML-DSA, ML-KEM, X-Wing) installs
 //! nothing, and a security alert names the fix. Raising to a hybrid key set
 //! at runtime waits for `vta/contexts/secrets/2.0`, which seals the bundle.
+//! Private keys read from a reply are zeroized when dropped.
 //!
 //! # Withdrawal
 //!
-//! A refusal `vta/contexts/secrets:failedPrecondition` whose proof verifies
-//! against the VTA's DID says the context's DID has no key that may be used
-//! (no DID recorded, the DID deactivated, or every key withdrawn), and that
-//! the holder stops operating as the DID rather than wait for keys. The
-//! service then destroys every key it holds — remembered as revoked and
-//! purged from the secret store ([`super::revocation`]), dropped from memory
-//! — suspends signing for good and stops its messaging listener. A refusal
-//! whose proof did not verify is logged and changes nothing. The code is the
-//! one `vta/contexts/secrets` declares (2.0's `errorCodes`); 1.0 declares
+//! A refusal `vta/contexts/secrets:failedPrecondition` whose proof is
+//! believed says the context has no DID whose keys may be used: no DID is
+//! recorded on it, the DID is deactivated, or every key is withdrawn. The
+//! refusal does not say which (the specification gives the three one code
+//! and no detail), so what the service does turns on whether this context
+//! has been seen, at least once, to return a bundle for the service's own
+//! DID (remembered in the store):
+//!
+//! - **Seen**: the keys are withdrawn. The service remembers every key it
+//!   holds as revoked (the tombstone, written first), records that it is
+//!   withdrawn, purges the keys from the secret store, drops every live key
+//!   from memory, suspends signing for good and stops its messaging
+//!   listener. Writing that down is retried on every tick until it holds, and
+//!   a restart stays withdrawn ([`restore_withdrawal`]).
+//! - **Never seen**: most likely `[vta] context_id` names the wrong context,
+//!   or no DID is recorded on it. Signing is suspended and the listener
+//!   stopped for this process, with a security alert; nothing is destroyed.
+//!
+//! A refusal that is not believed is logged and changes nothing. The code is
+//! the one `vta/contexts/secrets` declares (2.0's `errorCodes`); 1.0 declares
 //! only `notFound` and `notReleasable`, so a conformant 1.0 VTA answers a
 //! withdrawn key set with fewer keys, never with this code.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
+use serde_json::Value;
 use tracing::{debug, error, info, warn};
 use vta_sdk::credentials::CredentialBundle;
-use vta_sdk::did_secrets::DidSecretsBundle;
+use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::keys::KeyType;
-use vta_sdk::protocols::context_management::secrets::ContextSecretsResultBody;
+use vta_sdk::trust_task_proof::TrustTaskVmResolver;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::config::{KeyPullConfig, VtaConfig};
 use super::identity::{ReloadOutcome, ServiceIdentity};
 use super::key_import::{ImportFlags, InstallTarget};
-use super::revocation;
+use super::revocation::{self, RevokedSet};
 use super::secret_store::SecretStore;
 use super::store::{KS_IDENTITY, Store};
 
-/// The refusal that says the service's keys are withdrawn: `vta/contexts/secrets`
-/// `failedPrecondition`, as the specification's `errorCodes` name it.
+/// The refusal that says the context has no DID whose keys may be used:
+/// `vta/contexts/secrets` `failedPrecondition`, as the specification's
+/// `errorCodes` name it.
 pub const WITHDRAWN_CODE: &str = "vta/contexts/secrets:failedPrecondition";
+
+/// The task this module speaks.
+pub const TASK: &str = vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_1_0;
 
 /// How often a service runs [`KeyPull::tick`]. Cheap when nothing is wanted:
 /// it reads two numbers.
 pub const TICK_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How far a reply's `issuedAt` may be from now, either way.
+pub const MAX_REPLY_SKEW_SECS: u64 = 300;
+
+/// The identity-keyspace row recording which DID a context was seen to
+/// return a bundle for (`key-pull:seen:<context id>` → the DID).
+const SEEN_PREFIX: &str = "key-pull:seen:";
+
+/// The identity-keyspace row recording that the service's keys were
+/// withdrawn ([`WithdrawnRecord`]).
+const WITHDRAWN_KEY: &str = "key-pull:withdrawn";
 
 /// What the fetcher is asked for.
 pub struct FetchRequest {
@@ -89,15 +142,46 @@ pub struct FetchRequest {
     pub timeout: Duration,
 }
 
-/// What the VTA answered, read off a reply the SDK verified.
-#[derive(Clone)]
-pub enum FetchReply {
-    /// The context's DID and its keys, as the task's response carries them.
-    Bundle(ContextSecretsResultBody),
-    /// A `trust-task-error` refusal: its `code`, and whether it carried a
-    /// proof — which the SDK verified against the VTA's DID, or it would not
-    /// have returned the document at all.
-    Refused { code: String, verified: bool },
+/// A reply document as received off the wire. It can carry private keys, so
+/// every string in it is zeroized when it is dropped; it is never cloned.
+pub struct ReplyDocument(Value);
+
+impl ReplyDocument {
+    /// Hold `document`.
+    pub fn new(document: Value) -> Self {
+        Self(document)
+    }
+
+    /// The document, to read.
+    pub fn get(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl Drop for ReplyDocument {
+    fn drop(&mut self) {
+        scrub(&mut self.0);
+    }
+}
+
+/// Zeroize every string in `value`.
+fn scrub(value: &mut Value) {
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(scrub),
+        Value::Object(map) => map.values_mut().for_each(scrub),
+        _ => {}
+    }
+}
+
+/// What a fetch brought back.
+pub enum Fetched {
+    /// The reply document, which the SDK verified. [`read_reply`] checks it
+    /// again before anything is believed.
+    Reply(ReplyDocument),
+    /// The SDK refused the reply as unsigned (`VtaError::UnsignedReply`):
+    /// a result or a refusal, it is evidence of nothing.
+    Unsigned(String),
 }
 
 /// Asks the VTA for the keys. [`VtaKeyFetcher`] in service; a test injects
@@ -105,9 +189,8 @@ pub enum FetchReply {
 #[async_trait::async_trait]
 pub trait KeyFetcher: Send + Sync {
     /// One `vta/contexts/secrets/1.0` exchange. An error is a failed
-    /// attempt (transport, timeout, an unreadable reply); a refusal is a
-    /// reply.
-    async fn fetch(&self, request: &FetchRequest) -> Result<FetchReply, String>;
+    /// attempt (transport, timeout); a refusal is a reply.
+    async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String>;
 }
 
 /// The fetcher that talks to the VTA: `vta-sdk`'s client over the transport
@@ -120,7 +203,7 @@ const SESSION_KEY: &str = "key-pull";
 /// A session store that lives only as long as one fetch: the credential is
 /// already in the secret store, and is never written anywhere else.
 #[derive(Default)]
-struct MemorySessions(Mutex<HashMap<String, zeroize::Zeroizing<String>>>);
+struct MemorySessions(Mutex<HashMap<String, Zeroizing<String>>>);
 
 impl vta_sdk::session::SessionBackend for MemorySessions {
     fn load(&self, key: &str) -> Option<String> {
@@ -135,7 +218,7 @@ impl vta_sdk::session::SessionBackend for MemorySessions {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(key.to_string(), zeroize::Zeroizing::new(value.to_string()));
+            .insert(key.to_string(), Zeroizing::new(value.to_string()));
         Ok(())
     }
 
@@ -146,7 +229,7 @@ impl vta_sdk::session::SessionBackend for MemorySessions {
 
 #[async_trait::async_trait]
 impl KeyFetcher for VtaKeyFetcher {
-    async fn fetch(&self, request: &FetchRequest) -> Result<FetchReply, String> {
+    async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String> {
         // The SDK's transport selection holds a non-`Send` error across its
         // awaits, so the exchange runs on a runtime of its own, on a blocking
         // thread, bounded by the request's timeout there too.
@@ -179,7 +262,7 @@ async fn fetch_over_sdk(
     credential: &CredentialBundle,
     context_id: &str,
     timeout: Duration,
-) -> Result<FetchReply, String> {
+) -> Result<Fetched, String> {
     use vta_sdk::session::{SessionStore, TransportChoice};
     let sessions = SessionStore::with_backend(Box::new(MemorySessions::default()));
     sessions
@@ -191,7 +274,10 @@ async fn fetch_over_sdk(
         )
         .map_err(|e| format!("the VTA session could not be prepared: {e}"))?;
     // TSP > DIDComm > REST, from what the VTA's DID document advertises; the
-    // credential's REST URL is used only if REST is what it comes to.
+    // credential's REST URL is used only if REST is what it comes to. The
+    // client this returns requires signed replies (never
+    // `trusting_unsigned_replies` here) and binds their signer to
+    // `credential.vta_did`.
     let client = sessions
         .connect_with_transport(
             SESSION_KEY,
@@ -203,74 +289,255 @@ async fn fetch_over_sdk(
         .map_err(|e| format!("could not connect to the VTA: {e}"))?;
     let reply = client
         .dispatch_trust_task_document(
-            vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_1_0,
+            TASK,
             serde_json::json!({ "id": context_id }),
             timeout.as_secs().max(1),
         )
         .await;
     client.shutdown().await;
     match reply {
-        Ok(document) => read_reply(document),
-        // A refusal without a proof, from a VTA that ought to sign it: not
-        // evidence of anything.
-        Err(vta_sdk::error::VtaError::UnsignedReply(why)) => {
-            warn!(reason = %why, "the VTA's answer to the key fetch was not signed");
-            Ok(FetchReply::Refused {
-                code: String::new(),
-                verified: false,
-            })
-        }
+        Ok(document) => Ok(Fetched::Reply(ReplyDocument::new(document))),
+        Err(vta_sdk::error::VtaError::UnsignedReply(why)) => Ok(Fetched::Unsigned(why)),
         Err(e) => Err(format!("the key fetch failed: {e}")),
     }
 }
 
-/// Read a verified reply document: the task's response, or a refusal.
-pub fn read_reply(document: serde_json::Value) -> Result<FetchReply, String> {
+/// One key of a fetched bundle. The private key is zeroized when dropped.
+pub struct FetchedKey {
+    pub key_id: String,
+    pub key_type: KeyType,
+    pub private_key_multibase: Zeroizing<String>,
+}
+
+/// A bundle read off a believed reply ([`read_reply`]).
+pub struct FetchedBundle {
+    /// The DID recorded on the context.
+    pub did: String,
+    pub secrets: Vec<FetchedKey>,
+}
+
+/// The SDK's bundle type, for the install path, zeroized when dropped.
+struct InstallBundle(DidSecretsBundle);
+
+impl From<&FetchedBundle> for InstallBundle {
+    fn from(fetched: &FetchedBundle) -> Self {
+        Self(DidSecretsBundle {
+            did: fetched.did.clone(),
+            secrets: fetched
+                .secrets
+                .iter()
+                .map(|k| SecretEntry {
+                    key_id: k.key_id.clone(),
+                    key_type: k.key_type.clone(),
+                    private_key_multibase: k.private_key_multibase.to_string(),
+                })
+                .collect(),
+        })
+    }
+}
+
+impl Drop for InstallBundle {
+    fn drop(&mut self) {
+        for entry in &mut self.0.secrets {
+            entry.private_key_multibase.zeroize();
+        }
+    }
+}
+
+/// What a reply says, once read.
+pub enum Reply {
+    /// The task's response, believed and schema-valid.
+    Bundle(FetchedBundle),
+    /// A `trust-task-error` refusal: its `code`, and why it is not believed,
+    /// if it is not.
+    Refused {
+        code: String,
+        unbelieved: Option<String>,
+    },
+}
+
+/// Why a reply was not read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// A response whose proof, signer, recipient or freshness does not hold:
+    /// nothing in it is used.
+    Unbelieved(String),
+    /// A believed reply that does not conform to the pinned schema, or is not
+    /// this task's: refused, with a security alert.
+    Nonconformant(String),
+}
+
+/// What [`read_reply`] holds a reply to.
+pub struct ReplyExpectation<'a> {
+    /// The VTA's DID: the only signer believed.
+    pub vta_did: &'a str,
+    /// The DID that asked (the credential's): the reply's `recipient`.
+    pub requester_did: &'a str,
+    /// Now, a Unix second, for `issuedAt`.
+    pub now: u64,
+}
+
+/// Read a reply: believed only when its proof verifies, its signer is the
+/// VTA, its `recipient` is the requester and its `issuedAt` is fresh
+/// (`check_provenance`); and a response only when its payload validates
+/// against the pinned response schema.
+pub async fn read_reply(
+    mut document: ReplyDocument,
+    expect: &ReplyExpectation<'_>,
+    resolver: &TrustTaskVmResolver,
+) -> Result<Reply, ReadError> {
     let kind = document
+        .get()
         .get("type")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let error_family = trust_tasks_rs::TRUST_TASK_ERROR_TYPE_URI
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let provenance = check_provenance(document.get(), expect, resolver).await;
+    if is_error_type(&kind) {
+        let code = document
+            .get()
+            .pointer("/payload/code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let conforms = match crate::tasks::payload_schema(&kind) {
+            Some(schema) => trust_tasks_rs::validate::against_schema(
+                schema,
+                document.get().get("payload").unwrap_or(&Value::Null),
+            )
+            .map_err(|e| format!("the refusal does not match its schema: {e:?}")),
+            None => Ok(()),
+        };
+        return Ok(Reply::Refused {
+            code,
+            unbelieved: provenance.and(conforms).err(),
+        });
+    }
+    if kind.strip_suffix("#response") != Some(TASK) {
+        return Err(ReadError::Nonconformant(format!(
+            "the VTA answered the key fetch with a `{kind}` document"
+        )));
+    }
+    provenance.map_err(ReadError::Unbelieved)?;
+    let schema = crate::tasks::payload_schema(&kind).ok_or_else(|| {
+        ReadError::Nonconformant(format!("{kind} is not pinned in trust-tasks.lock"))
+    })?;
+    let payload = document
+        .0
+        .get_mut("payload")
+        .ok_or_else(|| ReadError::Nonconformant("the response carries no payload".into()))?;
+    trust_tasks_rs::validate::against_schema(schema, payload).map_err(|e| {
+        ReadError::Nonconformant(format!(
+            "the response does not match the pinned schema: {e:?}"
+        ))
+    })?;
+    take_bundle(payload)
+        .map(Reply::Bundle)
+        .map_err(ReadError::Nonconformant)
+}
+
+/// Whether `kind` is the framework's `trust-task-error`, any version.
+fn is_error_type(kind: &str) -> bool {
+    let family = trust_tasks_rs::TRUST_TASK_ERROR_TYPE_URI
         .rsplit_once('/')
         .map(|(family, _)| family)
         .unwrap_or(trust_tasks_rs::TRUST_TASK_ERROR_TYPE_URI);
-    if kind
-        .strip_prefix(error_family)
+    kind.strip_prefix(family)
         .is_some_and(|rest| rest.starts_with('/'))
-    {
-        let code = document
-            .pointer("/payload/code")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let verified = document.get("proof").is_some_and(|p| !p.is_null());
-        return Ok(FetchReply::Refused { code, verified });
-    }
-    if kind.strip_suffix("#response") == Some(vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_1_0) {
-        let payload = document
-            .get("payload")
-            .cloned()
-            .ok_or("the VTA's response carries no payload")?;
-        return serde_json::from_value(payload)
-            .map(FetchReply::Bundle)
-            .map_err(|e| format!("the VTA's response is not a secrets bundle: {e}"));
-    }
-    Err(format!(
-        "the VTA answered the key fetch with a `{kind}` document"
-    ))
 }
 
-/// The key ids of every entry of `body` that is not a classical key: its
+/// Whether `document` is the VTA's answer to this requester, now: a proof
+/// that verifies over the document as received, by the VTA's DID; the
+/// requester as `recipient`; an `issuedAt` within [`MAX_REPLY_SKEW_SECS`].
+async fn check_provenance(
+    document: &Value,
+    expect: &ReplyExpectation<'_>,
+    resolver: &TrustTaskVmResolver,
+) -> Result<(), String> {
+    if document.get("proof").is_none_or(Value::is_null) {
+        return Err("it carries no proof".into());
+    }
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(document, resolver)
+        .await
+        .map_err(|e| format!("its proof does not verify ({e})"))?;
+    if signer != expect.vta_did {
+        return Err(format!(
+            "it is signed by {signer}, not the VTA ({})",
+            expect.vta_did
+        ));
+    }
+    let recipient = document
+        .get("recipient")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let recipient = recipient.split('#').next().unwrap_or_default();
+    if recipient != expect.requester_did {
+        return Err(format!(
+            "it is addressed to `{recipient}`, not to the credential's DID"
+        ));
+    }
+    let issued = document
+        .get("issuedAt")
+        .and_then(Value::as_str)
+        .ok_or("it carries no issuedAt")?;
+    let issued = super::time::parse_epoch_secs(issued)
+        .map_err(|e| format!("its issuedAt cannot be read ({e})"))?;
+    if issued.abs_diff(expect.now) > MAX_REPLY_SKEW_SECS {
+        return Err(format!(
+            "it was issued at {issued}, more than {MAX_REPLY_SKEW_SECS} s from now ({})",
+            expect.now
+        ));
+    }
+    Ok(())
+}
+
+/// The bundle in a schema-valid response payload, its private keys moved out
+/// (not copied) into zeroizing strings.
+fn take_bundle(payload: &mut Value) -> Result<FetchedBundle, String> {
+    let did = payload
+        .get("did")
+        .and_then(Value::as_str)
+        .ok_or("the response names no DID")?
+        .to_string();
+    let entries = payload
+        .get_mut("secrets")
+        .and_then(Value::as_array_mut)
+        .ok_or("the response carries no secrets array")?;
+    let mut secrets = Vec::with_capacity(entries.len());
+    for entry in entries.iter_mut() {
+        let key_id = entry
+            .get("keyId")
+            .and_then(Value::as_str)
+            .ok_or("an entry names no keyId")?
+            .to_string();
+        let stated = entry.get("keyType").cloned().unwrap_or(Value::Null);
+        let key_type: KeyType = serde_json::from_value(stated.clone())
+            .map_err(|_| format!("{key_id}: keyType {stated} is not one this service knows"))?;
+        let private = match entry.get_mut("privateKeyMultibase") {
+            Some(Value::String(s)) => Zeroizing::new(std::mem::take(s)),
+            _ => return Err(format!("{key_id}: no privateKeyMultibase")),
+        };
+        secrets.push(FetchedKey {
+            key_id,
+            key_type,
+            private_key_multibase: private,
+        });
+    }
+    Ok(FetchedBundle { did, secrets })
+}
+
+/// The key ids of every entry of `bundle` that is not a classical key: its
 /// stated type is not Ed25519, X25519 or P-256, or its private key's
 /// multicodec is not one of theirs. Empty when the bundle may be installed
 /// from a 1.0 answer.
-pub fn non_classical_keys(body: &ContextSecretsResultBody) -> Vec<String> {
+pub fn non_classical_keys(bundle: &FetchedBundle) -> Vec<String> {
     const CLASSICAL: [u64; 3] = [
         affinidi_encoding::ED25519_PRIV,
         affinidi_encoding::X25519_PRIV,
         affinidi_encoding::P256_PRIV,
     ];
-    body.secrets
+    bundle
+        .secrets
         .iter()
         .filter(|entry| {
             let stated = matches!(
@@ -279,7 +546,10 @@ pub fn non_classical_keys(body: &ContextSecretsResultBody) -> Vec<String> {
             );
             let encoded =
                 affinidi_encoding::decode_multikey_with_codec(&entry.private_key_multibase)
-                    .is_ok_and(|(codec, _)| CLASSICAL.contains(&codec));
+                    .is_ok_and(|(codec, mut raw)| {
+                        raw.zeroize();
+                        CLASSICAL.contains(&codec)
+                    });
             !(stated && encoded)
         })
         .map(|entry| entry.key_id.clone())
@@ -295,13 +565,19 @@ pub enum PullOutcome {
     Installed { notes: Vec<String> },
     /// The bundle held no key the service does not already hold.
     NothingNew,
-    /// The bundle was refused whole; nothing was installed.
+    /// The bundle was refused whole (post-quantum keys, a nonconformant
+    /// reply); nothing was installed.
     Refused { reason: String },
-    /// A verified refusal withdrew the keys: they are destroyed and signing
+    /// A believed refusal withdrew the keys: destroyed, recorded, signing
     /// suspended. The caller stops its messaging listener.
     Withdrawn,
-    /// The attempt failed (transport, timeout, an unverified or other
-    /// refusal, an install the plan refused); it is retried after a backoff.
+    /// A believed refusal from a context never seen to hold this service's
+    /// DID: signing is suspended and the caller stops its listener, but
+    /// nothing is destroyed.
+    Halted { reason: String },
+    /// The attempt failed (transport, timeout, an unbelieved or other
+    /// refusal, an install the plan refused, a withdrawal not yet written
+    /// down); it is retried.
     Failed { reason: String },
 }
 
@@ -321,7 +597,8 @@ pub struct PullContext<'a> {
 struct PullState {
     /// Why keys are wanted (what the last reload found missing), if they are.
     want: Option<String>,
-    /// Failed attempts for `want`.
+    /// Attempts for `want` that did not end it: failures, refusals, a bundle
+    /// with nothing new, an install the next reload still finds short.
     attempts: u32,
     /// No attempt before this Unix second.
     not_before: u64,
@@ -329,6 +606,20 @@ struct PullState {
     last_attempt: u64,
     /// Whether "attempts exhausted" was already said for `want`.
     exhausted_said: bool,
+    /// A withdrawal acted on in memory and not yet written down: the public
+    /// keys that were live, which the tombstone must cover.
+    pending_withdrawal: Option<RevokedSet>,
+    /// Whether the caller has stopped the listener since the identity
+    /// stopped operating.
+    listener_stopped: bool,
+}
+
+/// What [`WITHDRAWN_KEY`] holds.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WithdrawnRecord {
+    did: String,
+    at: u64,
+    reason: String,
 }
 
 /// The runtime key pull of one service identity.
@@ -337,6 +628,8 @@ pub struct KeyPull {
     context_id: String,
     fetcher: Arc<dyn KeyFetcher>,
     state: Mutex<PullState>,
+    /// A tick is running (a service runs ticks off its own loop).
+    in_flight: AtomicBool,
 }
 
 impl KeyPull {
@@ -358,6 +651,7 @@ impl KeyPull {
             context_id,
             fetcher,
             state: Mutex::new(PullState::default()),
+            in_flight: AtomicBool::new(false),
         }))
     }
 
@@ -370,12 +664,35 @@ impl KeyPull {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Claim the right to run a tick; `None` while another runs. Released
+    /// when the guard drops.
+    pub fn try_begin(&self) -> Option<InFlight<'_>> {
+        self.in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| InFlight(&self.in_flight))
+    }
+
+    /// Whether the caller still has to stop the listener: the identity has
+    /// stopped operating ([`ServiceIdentity::withdrawn`]) and the listener
+    /// was not stopped since.
+    pub fn listener_needs_stopping(&self, identity: &ServiceIdentity) -> bool {
+        identity.withdrawn() && !self.state().listener_stopped
+    }
+
+    /// The caller stopped the listener.
+    pub fn note_listener_stopped(&self) {
+        self.state().listener_stopped = true;
+    }
+
     /// After a reload: mark the keys wanted when the document lists keys the
     /// service does not hold — `outcome` refused a rotation for want of its
     /// key, coverage has gaps, the current key-agreement key is missing, or
     /// signing is suspended for a key the document lists and the service
     /// does not hold — and not wanted otherwise. Cheap and synchronous: the
-    /// fetch happens on the next [`Self::tick`].
+    /// fetch happens on the next [`Self::tick`]. The same keys still missing
+    /// keep their attempts and backoff; only a change of what is missing
+    /// (keys that came, or others missing) starts again.
     pub fn note_reload(&self, identity: &ServiceIdentity, outcome: Option<&ReloadOutcome>) {
         let want = wanted(identity, outcome);
         let mut state = self.state();
@@ -386,7 +703,6 @@ impl KeyPull {
             info!(missing = %why, "the DID document lists keys this service does not hold; \
                    asking the VTA for them");
         }
-        // A different set missing is a new question: attempts start again.
         state.want = want;
         state.attempts = 0;
         state.not_before = 0;
@@ -418,65 +734,74 @@ impl KeyPull {
             && now >= state.last_attempt.saturating_add(self.config.interval_secs)
     }
 
-    /// Record an attempt that finished at `now`.
+    /// Record an attempt that finished at `now`. While keys are wanted, every
+    /// attempt counts and backs off — a bundle with nothing new, and an
+    /// install, as much as a failure — because only the reload that finds
+    /// nothing missing ends the question ([`Self::note_reload`]); a VTA that
+    /// legitimately withholds a key is then asked at most `max_attempts`
+    /// times, not every tick.
     fn record(&self, outcome: &PullOutcome, now: u64) {
         let mut state = self.state();
         state.last_attempt = now;
-        match outcome {
-            PullOutcome::Installed { .. } | PullOutcome::NothingNew | PullOutcome::Withdrawn => {
-                state.attempts = 0;
-                state.not_before = 0;
-            }
-            PullOutcome::Refused { .. } | PullOutcome::Failed { .. } => {
-                state.attempts = state.attempts.saturating_add(1);
-                let doubling = 1u64 << state.attempts.saturating_sub(1).min(32);
-                let wait = self
-                    .config
-                    .backoff_secs
-                    .max(1)
-                    .saturating_mul(doubling)
-                    .min(self.config.backoff_max_secs.max(1));
-                state.not_before = now.saturating_add(wait);
-            }
-            PullOutcome::Idle => {}
+        if matches!(
+            outcome,
+            PullOutcome::Idle | PullOutcome::Withdrawn | PullOutcome::Halted { .. }
+        ) || state.want.is_none()
+        {
+            return;
         }
+        state.attempts = state.attempts.saturating_add(1);
+        let doubling = 1u64 << state.attempts.saturating_sub(1).min(32);
+        let wait = self
+            .config
+            .backoff_secs
+            .max(1)
+            .saturating_mul(doubling)
+            .min(self.config.backoff_max_secs.max(1));
+        state.not_before = now.saturating_add(wait);
     }
 
     /// Run an attempt if one is due: fetch (within `timeout_secs`), then
-    /// install, refuse, or withdraw. The caller reloads the identity after
-    /// [`PullOutcome::Installed`] and stops its listener after
-    /// [`PullOutcome::Withdrawn`].
+    /// install, refuse, withdraw or halt. The caller reloads the identity
+    /// after [`PullOutcome::Installed`], and stops its listener whenever
+    /// [`Self::listener_needs_stopping`].
     pub async fn tick(&self, ctx: &PullContext<'_>) -> PullOutcome {
         self.tick_at(ctx, super::auth::session::now_epoch()).await
     }
 
     /// [`Self::tick`] at `now` (a Unix second).
     pub async fn tick_at(&self, ctx: &PullContext<'_>, now: u64) -> PullOutcome {
+        // A withdrawal acted on but not written down is retried on every
+        // tick, before anything else, until it holds.
+        if self.state().pending_withdrawal.is_some() {
+            return self.persist_withdrawal(ctx, now).await;
+        }
         if ctx.identity.withdrawn() || !self.due(now) {
             return PullOutcome::Idle;
         }
-        let outcome = self.attempt(ctx).await;
+        let outcome = self.attempt(ctx, now).await;
         match &outcome {
-            PullOutcome::Idle => return outcome,
+            PullOutcome::Idle | PullOutcome::Withdrawn | PullOutcome::Halted { .. } => {}
             PullOutcome::Installed { notes } => {
                 info!(notes = ?notes, "keys fetched from the VTA and installed");
             }
             PullOutcome::NothingNew => {
-                debug!("the VTA's bundle holds no key this service does not hold");
+                info!("the VTA's bundle holds no key this service does not hold");
             }
             PullOutcome::Refused { reason } => {
                 warn!(reason = %reason, "the bundle fetched from the VTA was refused");
             }
-            PullOutcome::Withdrawn => {}
             PullOutcome::Failed { reason } => {
                 warn!(reason = %reason, "the runtime key pull failed; retrying after a backoff");
             }
         }
-        self.record(&outcome, now);
+        if outcome != PullOutcome::Idle {
+            self.record(&outcome, now);
+        }
         outcome
     }
 
-    async fn attempt(&self, ctx: &PullContext<'_>) -> PullOutcome {
+    async fn attempt(&self, ctx: &PullContext<'_>, now: u64) -> PullOutcome {
         let credential = match read_credential(ctx.secret_store).await {
             Ok(Some(credential)) => credential,
             Ok(None) => {
@@ -491,8 +816,8 @@ impl KeyPull {
             context_id: self.context_id.clone(),
             timeout,
         };
-        let reply = match tokio::time::timeout(timeout, self.fetcher.fetch(&request)).await {
-            Ok(Ok(reply)) => reply,
+        let fetched = match tokio::time::timeout(timeout, self.fetcher.fetch(&request)).await {
+            Ok(Ok(fetched)) => fetched,
             Ok(Err(reason)) => return PullOutcome::Failed { reason },
             Err(_) => {
                 return PullOutcome::Failed {
@@ -500,43 +825,278 @@ impl KeyPull {
                 };
             }
         };
-        match reply {
-            FetchReply::Bundle(body) => install_fetched(ctx, body).await,
-            FetchReply::Refused {
+        let document = match fetched {
+            Fetched::Reply(document) => document,
+            Fetched::Unsigned(why) => {
+                warn!(
+                    security_alert = true,
+                    reason = %why,
+                    "the VTA's reply to the key fetch was not signed; nothing in it is used"
+                );
+                return PullOutcome::Failed {
+                    reason: "an unsigned reply".into(),
+                };
+            }
+        };
+        let expect = ReplyExpectation {
+            vta_did: &request.credential.vta_did,
+            requester_did: &request.credential.did,
+            now,
+        };
+        let resolver = TrustTaskVmResolver::new(ctx.identity.did_resolver.clone());
+        match read_reply(document, &expect, &resolver).await {
+            Ok(Reply::Bundle(bundle)) => {
+                if bundle.did == ctx.identity.did
+                    && let Err(e) = self.record_seen(ctx.store, &bundle.did).await
+                {
+                    warn!("could not record that the context holds this DID: {e}");
+                }
+                install_fetched(ctx, &bundle).await
+            }
+            Ok(Reply::Refused {
                 code,
-                verified: true,
-            } if code == WITHDRAWN_CODE => match withdraw(ctx).await {
-                Ok(()) => PullOutcome::Withdrawn,
-                Err(reason) => PullOutcome::Failed { reason },
+                unbelieved: None,
+            }) if code == WITHDRAWN_CODE => match self.seen_holding(ctx).await {
+                Ok(true) => self.begin_withdrawal(ctx, now).await,
+                Ok(false) => self.halt(ctx, None).await,
+                Err(e) => self.halt(ctx, Some(e)).await,
             },
-            FetchReply::Refused {
+            Ok(Reply::Refused {
                 code,
-                verified: false,
-            } => {
+                unbelieved: Some(why),
+            }) => {
                 warn!(
                     security_alert = true,
                     claimed = %code,
-                    "the VTA's refusal of the key fetch carries no verified proof; it is ignored"
+                    reason = %why,
+                    "a refusal of the key fetch that is not believed; it is ignored"
                 );
                 PullOutcome::Failed {
-                    reason: "an unverified refusal".into(),
+                    reason: format!("a refusal that is not believed ({why})"),
                 }
             }
-            FetchReply::Refused { code, .. } => PullOutcome::Failed {
+            Ok(Reply::Refused { code, .. }) => PullOutcome::Failed {
                 reason: format!("the VTA refused the key fetch: {code}"),
             },
+            Err(ReadError::Unbelieved(why)) => {
+                warn!(
+                    security_alert = true,
+                    reason = %why,
+                    "the VTA's answer to the key fetch is not believed; nothing in it is used"
+                );
+                PullOutcome::Failed {
+                    reason: format!("a reply that is not believed ({why})"),
+                }
+            }
+            Err(ReadError::Nonconformant(why)) => {
+                error!(
+                    security_alert = true,
+                    reason = %why,
+                    "the VTA's answer to the key fetch does not conform to \
+                     vta/contexts/secrets/1.0; nothing from it is installed"
+                );
+                PullOutcome::Refused { reason: why }
+            }
+        }
+    }
+
+    /// Remember that this context returned a bundle for `did`.
+    async fn record_seen(&self, store: &Store, did: &str) -> Result<(), String> {
+        let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+        let key = format!("{SEEN_PREFIX}{}", self.context_id).into_bytes();
+        if ks
+            .get::<String>(key.clone())
+            .await
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            == Some(did)
+        {
+            return Ok(());
+        }
+        ks.insert(key, &did.to_string())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether this context has been seen to return a bundle for the
+    /// service's own DID.
+    async fn seen_holding(&self, ctx: &PullContext<'_>) -> Result<bool, String> {
+        let ks = ctx.store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+        let seen = ks
+            .get::<String>(format!("{SEEN_PREFIX}{}", self.context_id).into_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(seen.as_deref() == Some(ctx.identity.did.as_str()))
+    }
+
+    /// A believed `failedPrecondition` from a context never seen to hold this
+    /// DID (or whose record cannot be read): stop operating for this process,
+    /// destroy nothing.
+    async fn halt(&self, ctx: &PullContext<'_>, unreadable: Option<String>) -> PullOutcome {
+        let reason = format!(
+            "the VTA answered {WITHDRAWN_CODE} for context `{}`, which has never been seen to \
+             hold this service's DID{}: most likely `[vta] context_id` names the wrong context, \
+             or no DID is recorded on it. Signing is suspended and the listener stopped; no key \
+             is destroyed. Correct the configuration and restart",
+            self.context_id,
+            unreadable
+                .map(|e| format!(" (the record cannot be read: {e})"))
+                .unwrap_or_default()
+        );
+        error!(did = %ctx.identity.did, security_alert = true, "{reason}");
+        ctx.identity.withdraw(reason.clone()).await;
+        PullOutcome::Halted { reason }
+    }
+
+    /// The keys are withdrawn: in memory at once (every live key dropped,
+    /// signing suspended for good), then written down
+    /// ([`Self::persist_withdrawal`]).
+    async fn begin_withdrawal(&self, ctx: &PullContext<'_>, now: u64) -> PullOutcome {
+        let identity = ctx.identity;
+        error!(
+            did = %identity.did,
+            security_alert = true,
+            "the VTA says, by a refusal whose proof verifies against its DID, that this \
+             service's keys are withdrawn ({WITHDRAWN_CODE}): destroying them, suspending \
+             signing and stopping the messaging listener"
+        );
+        {
+            let _rotation = identity.rotation_guard().await;
+            let live = super::identity::live_public_keys(identity);
+            super::identity::drop_all_live(identity).await;
+            identity.withdraw(withdrawn_reason()).await;
+            self.state().pending_withdrawal = Some(live);
+        }
+        self.persist_withdrawal(ctx, now).await
+    }
+
+    /// Write a withdrawal down: the tombstone first (every key held, in the
+    /// store or in memory, remembered as revoked), then the record that the
+    /// service is withdrawn, then the keys purged from the secret store.
+    /// Anything failing leaves the withdrawal pending, retried next tick; a
+    /// restart in between still refuses every tombstoned key.
+    async fn persist_withdrawal(&self, ctx: &PullContext<'_>, now: u64) -> PullOutcome {
+        let Some(live) = self.state().pending_withdrawal.clone() else {
+            return PullOutcome::Idle;
+        };
+        let identity = ctx.identity;
+        let _rotation = identity.rotation_guard().await;
+        let written: Result<(), String> = async {
+            let held = ctx
+                .secret_store
+                .get()
+                .await
+                .map_err(|e| format!("the held secrets cannot be read: {e}"))?;
+            let mut withdrawn = live;
+            if let Some(held) = &held {
+                withdrawn.union(&revocation::held_keys(held));
+            }
+            let identity_ks = ctx
+                .store
+                .keyspace(KS_IDENTITY)
+                .map_err(|e| format!("the identity keyspace: {e}"))?;
+            revocation::remember(&identity_ks, &withdrawn)
+                .await
+                .map_err(|e| format!("the withdrawn keys could not be remembered: {e}"))?;
+            identity_ks
+                .insert(
+                    WITHDRAWN_KEY.as_bytes().to_vec(),
+                    &WithdrawnRecord {
+                        did: identity.did.clone(),
+                        at: now,
+                        reason: withdrawn_reason(),
+                    },
+                )
+                .await
+                .map_err(|e| format!("the withdrawal could not be recorded: {e}"))?;
+            if let Some(mut held) = held {
+                let report = revocation::purge(&mut held, &withdrawn);
+                revocation::alert(&report);
+                ctx.secret_store
+                    .set(&held)
+                    .await
+                    .map_err(|e| format!("the secret store could not be written: {e}"))?;
+            }
+            Ok(())
+        }
+        .await;
+        match written {
+            Ok(()) => {
+                self.state().pending_withdrawal = None;
+                PullOutcome::Withdrawn
+            }
+            Err(reason) => {
+                error!(
+                    did = %identity.did,
+                    security_alert = true,
+                    reason = %reason,
+                    "the withdrawal is in force in memory but not yet written down; retrying \
+                     every tick"
+                );
+                PullOutcome::Failed { reason }
+            }
         }
     }
 }
 
-/// Attach the runtime key pull `identity` (`[identity]`, `[vta]`) is
+/// Held while a tick runs ([`KeyPull::try_begin`]).
+pub struct InFlight<'a>(&'a AtomicBool);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn withdrawn_reason() -> String {
+    format!(
+        "the VTA withdrew this service's keys ({WITHDRAWN_CODE}); they are destroyed. Import a \
+         new identity and restart"
+    )
+}
+
+/// At boot: if the store records that `identity`'s keys were withdrawn, stop
+/// operating as the DID again — every live key dropped, signing suspended,
+/// no listener. Returns whether it did. A record that cannot be read is
+/// treated as a withdrawal (fail closed).
+pub async fn restore_withdrawal(identity: &ServiceIdentity, store: &Store) -> bool {
+    let record = match store.keyspace(KS_IDENTITY) {
+        Ok(ks) => ks
+            .get::<WithdrawnRecord>(WITHDRAWN_KEY.as_bytes().to_vec())
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let reason = match record {
+        Ok(Some(record)) if record.did == identity.did => record.reason,
+        Ok(_) => return false,
+        Err(e) => format!(
+            "whether this service's keys were withdrawn cannot be read ({e}); not operating \
+             until it can"
+        ),
+    };
+    error!(
+        did = %identity.did,
+        security_alert = true,
+        reason = %reason,
+        "this service's keys were withdrawn by its VTA: not operating as the DID"
+    );
+    super::identity::drop_all_live(identity).await;
+    identity.withdraw(reason).await;
+    true
+}
+
+/// At boot: restore a recorded withdrawal ([`restore_withdrawal`]), then
+/// attach the runtime key pull `identity` (`[identity]`, `[vta]`) is
 /// configured for, talking to the VTA: not in self-managed mode (there is
 /// no VTA), nor without `[vta] context_id`, nor when turned off.
-pub fn attach(
+pub async fn attach(
     identity: &ServiceIdentity,
     identity_config: &super::config::IdentityConfig,
     vta: &VtaConfig,
+    store: &Store,
 ) {
+    restore_withdrawal(identity, store).await;
     if identity_config.mode != super::config::IdentityMode::Vta {
         return;
     }
@@ -579,10 +1139,10 @@ async fn read_credential(
     else {
         return Ok(None);
     };
-    let encoded = zeroize::Zeroizing::new(encoded);
+    let encoded = Zeroizing::new(encoded);
     let json = match BASE64.decode(encoded.trim().as_bytes()) {
-        Ok(bytes) => zeroize::Zeroizing::new(bytes),
-        Err(_) => zeroize::Zeroizing::new(encoded.as_bytes().to_vec()),
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(_) => Zeroizing::new(encoded.as_bytes().to_vec()),
     };
     serde_json::from_slice(&json)
         .map(Some)
@@ -590,8 +1150,8 @@ async fn read_credential(
 }
 
 /// Install a fetched bundle through the one install path, or refuse it.
-async fn install_fetched(ctx: &PullContext<'_>, body: ContextSecretsResultBody) -> PullOutcome {
-    let non_classical = non_classical_keys(&body);
+async fn install_fetched(ctx: &PullContext<'_>, fetched: &FetchedBundle) -> PullOutcome {
+    let non_classical = non_classical_keys(fetched);
     if !non_classical.is_empty() {
         error!(
             security_alert = true,
@@ -609,16 +1169,16 @@ async fn install_fetched(ctx: &PullContext<'_>, body: ContextSecretsResultBody) 
             ),
         };
     }
-    let bundle = DidSecretsBundle::from(body);
-    if bundle.did != ctx.identity.did {
+    if fetched.did != ctx.identity.did {
         return PullOutcome::Refused {
             reason: format!(
                 "the bundle is for {}, and this service is {}",
-                bundle.did, ctx.identity.did
+                fetched.did, ctx.identity.did
             ),
         };
     }
-    match install(ctx, &bundle).await {
+    let bundle = InstallBundle::from(fetched);
+    match install(ctx, &bundle.0).await {
         Ok(Some(notes)) => PullOutcome::Installed { notes },
         Ok(None) => PullOutcome::NothingNew,
         Err(reason) => PullOutcome::Failed { reason },
@@ -675,54 +1235,6 @@ async fn install(
     )
     .await
     .map(|plan| Some(plan.notes))
-}
-
-/// Destroy every key the service holds, as the VTA's verified refusal
-/// requires: remembered as revoked (never stored or used again), purged from
-/// the secret store, dropped from memory; then signing is suspended for good
-/// ([`ServiceIdentity::withdraw`]).
-async fn withdraw(ctx: &PullContext<'_>) -> Result<(), String> {
-    let identity = ctx.identity;
-    error!(
-        did = %identity.did,
-        security_alert = true,
-        "the VTA says, by a refusal whose proof verifies against its DID, that this service's \
-         keys are withdrawn ({WITHDRAWN_CODE}): destroying them, suspending signing and stopping \
-         the messaging listener"
-    );
-    let _rotation = identity.rotation_guard().await;
-    let held = ctx
-        .secret_store
-        .get()
-        .await
-        .map_err(|e| format!("the held secrets cannot be read: {e}"))?;
-    let withdrawn = held.as_ref().map(revocation::held_keys).unwrap_or_default();
-    // In memory first: whatever the store does next, nothing withdrawn stays
-    // live.
-    super::identity::drop_revoked_live(identity, &withdrawn).await;
-    identity
-        .withdraw(format!(
-            "the VTA withdrew this service's keys ({WITHDRAWN_CODE}); they are destroyed. Import \
-             a new identity and restart"
-        ))
-        .await;
-    let Some(mut held) = held else {
-        return Ok(());
-    };
-    let identity_ks = ctx
-        .store
-        .keyspace(KS_IDENTITY)
-        .map_err(|e| format!("the identity keyspace: {e}"))?;
-    revocation::remember(&identity_ks, &withdrawn)
-        .await
-        .map_err(|e| format!("the withdrawn keys could not be remembered: {e}"))?;
-    let report = revocation::purge(&mut held, &withdrawn);
-    revocation::alert(&report);
-    ctx.secret_store
-        .set(&held)
-        .await
-        .map_err(|e| format!("the secret store could not be written: {e}"))?;
-    Ok(())
 }
 
 #[cfg(test)]

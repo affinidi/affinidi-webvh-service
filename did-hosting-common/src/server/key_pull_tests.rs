@@ -1,4 +1,5 @@
-//! Tests for [`super`]: the runtime key pull, against an injected fetcher.
+//! Tests for [`super`]: the runtime key pull, against an injected fetcher
+//! answering with reply documents a test VTA (a `did:key`) signs.
 
 // The tests that open a store are fjall-only (a fresh temp-dir store each);
 // what only they use is unused on other backends.
@@ -7,14 +8,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_tdk::secrets_resolver::SecretsResolver;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use vta_sdk::keys::KeyType;
-use vta_sdk::protocols::context_management::secrets::{
-    ContextSecretEntry, ContextSecretsResultBody,
-};
+use serde_json::{Value, json};
 
 use super::*;
+use crate::server::auth::session::now_epoch;
 use crate::server::config::{StoreConfig, VtaConfig};
 use crate::server::error::AppError;
 use crate::server::identity::{
@@ -22,30 +22,132 @@ use crate::server::identity::{
 };
 use crate::server::secret_store::{BoxFuture, ServerSecrets};
 
-const VTA_DID: &str = "did:webvh:QmVta:vta.example.com";
+/// The DID the service's credential authenticates as (the reply's
+/// `recipient`).
+const ADMIN_DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+/// The test VTA's key: its DID is that key's `did:key`.
+fn vta_secret() -> Secret {
+    Secret::generate_ed25519(None, Some(&[9u8; 32]))
+}
+
+fn did_key_of(secret: &Secret) -> String {
+    format!("did:key:{}", secret.get_public_keymultibase().unwrap())
+}
+
+fn vta_did() -> String {
+    did_key_of(&vta_secret())
+}
+
+/// `body` with a Data Integrity proof by `signer` (a `did:key`).
+async fn signed_by(signer: &Secret, body: Value) -> Value {
+    let pk = signer.get_public_keymultibase().unwrap();
+    let mut key = signer.clone();
+    key.id = format!("did:key:{pk}#{pk}");
+    let proof = DataIntegrityProof::sign(&body, &key, SignOptions::new())
+        .await
+        .expect("sign");
+    let mut doc = body;
+    doc["proof"] = serde_json::to_value(&proof).unwrap();
+    doc
+}
+
+/// An unsigned reply envelope from the VTA to [`ADMIN_DID`], issued at `at`.
+fn envelope(kind: &str, payload: Value, at: u64) -> Value {
+    json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": kind,
+        "issuer": vta_did(),
+        "recipient": ADMIN_DID,
+        "issuedAt": crate::server::time::rfc3339_at(at),
+        "payload": payload,
+    })
+}
+
+/// A `vta/contexts/secrets/1.0` response, signed by the VTA, issued now.
+async fn response(did: &str, secrets: &[(String, &str, &Secret)]) -> Value {
+    let entries: Vec<Value> = secrets
+        .iter()
+        .map(|(kid, kind, secret)| {
+            json!({
+                "keyId": kid,
+                "keyType": kind,
+                "privateKeyMultibase": secret.get_private_keymultibase().unwrap(),
+            })
+        })
+        .collect();
+    signed_by(
+        &vta_secret(),
+        envelope(
+            &format!("{TASK}#response"),
+            json!({ "did": did, "secrets": entries }),
+            now_epoch(),
+        ),
+    )
+    .await
+}
+
+/// A `trust-task-error` refusal with `code`, signed by the VTA, issued now.
+async fn refusal(code: &str) -> Value {
+    signed_by(&vta_secret(), refusal_body(code, now_epoch())).await
+}
+
+fn refusal_body(code: &str, at: u64) -> Value {
+    envelope(
+        trust_tasks_rs::TRUST_TASK_ERROR_TYPE_URI,
+        json!({ "code": code, "message": "refused" }),
+        at,
+    )
+}
 
 /// In-memory `SecretStore` with the real backends' whole-blob `set`. A clone
-/// shares the same secrets.
+/// shares the same secrets. `failing_sets` writes fail before one succeeds.
 #[derive(Clone)]
-struct MemSecretStore(Arc<StdMutex<Option<ServerSecrets>>>);
+struct MemSecretStore {
+    secrets: Arc<StdMutex<Option<ServerSecrets>>>,
+    failing_sets: Arc<AtomicUsize>,
+}
 
 impl MemSecretStore {
     fn new(secrets: ServerSecrets) -> Self {
-        Self(Arc::new(StdMutex::new(Some(secrets))))
+        Self {
+            secrets: Arc::new(StdMutex::new(Some(secrets))),
+            failing_sets: Arc::new(AtomicUsize::new(0)),
+        }
     }
     fn snapshot(&self) -> ServerSecrets {
-        self.0.lock().unwrap().clone().expect("secrets present")
+        self.secrets
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("secrets present")
+    }
+    fn replace(&self, secrets: ServerSecrets) {
+        *self.secrets.lock().unwrap() = Some(secrets);
     }
 }
 
 impl SecretStore for MemSecretStore {
     fn get(&self) -> BoxFuture<'_, Result<Option<ServerSecrets>, AppError>> {
-        let v = self.0.lock().unwrap().clone();
+        let v = self.secrets.lock().unwrap().clone();
         Box::pin(async move { Ok(v) })
     }
     fn set(&self, secrets: &ServerSecrets) -> BoxFuture<'_, Result<(), AppError>> {
-        *self.0.lock().unwrap() = Some(secrets.clone());
-        Box::pin(async move { Ok(()) })
+        let left = self.failing_sets.load(Ordering::SeqCst);
+        let fail = left > 0;
+        if fail {
+            self.failing_sets.store(left - 1, Ordering::SeqCst);
+        }
+        if !fail {
+            *self.secrets.lock().unwrap() = Some(secrets.clone());
+        }
+        Box::pin(async move {
+            if fail {
+                Err(AppError::Internal("the secret store is unavailable".into()))
+            } else {
+                Ok(())
+            }
+        })
     }
     fn get_bootstrap_seed(
         &self,
@@ -64,18 +166,25 @@ impl SecretStore for MemSecretStore {
     }
 }
 
-/// Answers every fetch with the same reply, counting the calls.
+/// Answers every fetch with what `reply` makes, counting the calls.
 struct Scripted {
-    reply: Result<FetchReply, String>,
+    reply: Box<dyn Fn() -> Result<Fetched, String> + Send + Sync>,
     calls: AtomicUsize,
 }
 
 impl Scripted {
-    fn new(reply: Result<FetchReply, String>) -> Arc<Self> {
+    fn new(reply: impl Fn() -> Result<Fetched, String> + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
-            reply,
+            reply: Box::new(reply),
             calls: AtomicUsize::new(0),
         })
+    }
+    /// Always the document `doc`.
+    fn document(doc: Value) -> Arc<Self> {
+        Self::new(move || Ok(Fetched::Reply(ReplyDocument::new(doc.clone()))))
+    }
+    fn failing(why: &'static str) -> Arc<Self> {
+        Self::new(move || Err(why.to_string()))
     }
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
@@ -84,11 +193,12 @@ impl Scripted {
 
 #[async_trait::async_trait]
 impl KeyFetcher for Scripted {
-    async fn fetch(&self, request: &FetchRequest) -> Result<FetchReply, String> {
+    async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String> {
         assert_eq!(request.context_id, "svc-context");
-        assert_eq!(request.credential.vta_did, VTA_DID);
+        assert_eq!(request.credential.vta_did, vta_did());
+        assert_eq!(request.credential.did, ADMIN_DID);
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.reply.clone()
+        (self.reply)()
     }
 }
 
@@ -97,7 +207,7 @@ struct Silent;
 
 #[async_trait::async_trait]
 impl KeyFetcher for Silent {
-    async fn fetch(&self, _request: &FetchRequest) -> Result<FetchReply, String> {
+    async fn fetch(&self, _request: &FetchRequest) -> Result<Fetched, String> {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         Err("unreachable".into())
     }
@@ -117,7 +227,7 @@ fn config(max_attempts: u32) -> KeyPullConfig {
 fn vta() -> VtaConfig {
     VtaConfig {
         url: None,
-        did: Some(VTA_DID.into()),
+        did: Some(vta_did()),
         context_id: Some("svc-context".into()),
     }
 }
@@ -129,19 +239,17 @@ fn pull_with(fetcher: Arc<dyn KeyFetcher>, max_attempts: u32) -> Arc<KeyPull> {
 fn credential() -> String {
     let admin = Secret::generate_ed25519(None, None);
     crate::server::vta_setup::build_vta_credential_b64(
-        "did:key:z6MkAdmin",
+        ADMIN_DID,
         &admin.get_private_keymultibase().unwrap(),
-        VTA_DID,
+        &vta_did(),
         None,
     )
     .unwrap()
 }
 
-fn entry(key_id: &str, key_type: KeyType, secret: &Secret) -> ContextSecretEntry {
-    ContextSecretEntry {
-        key_id: key_id.to_string(),
-        key_type,
-        private_key_multibase: secret.get_private_keymultibase().unwrap(),
+fn refused() -> identity::ReloadOutcome {
+    identity::ReloadOutcome::Refused {
+        reason: "no key for #key-2".into(),
     }
 }
 
@@ -154,6 +262,49 @@ async fn fjall_store() -> Store {
     };
     std::mem::forget(dir);
     Store::open(&cfg).await.expect("open fjall")
+}
+
+/// A bare identity with only a credential held, for the tests that never
+/// reach an install.
+#[cfg(feature = "store-fjall")]
+struct Bare {
+    store: Store,
+    identity: Arc<ServiceIdentity>,
+    secret_store: MemSecretStore,
+}
+
+#[cfg(feature = "store-fjall")]
+impl Bare {
+    const DID: &str = "did:webvh:QmSvc:example.com:svc";
+
+    async fn new(credential: Option<String>) -> Self {
+        let identity =
+            ServiceIdentity::from_signing_secret(Self::DID, Secret::generate_ed25519(None, None))
+                .await
+                .unwrap();
+        Self {
+            store: fjall_store().await,
+            identity,
+            secret_store: MemSecretStore::new(ServerSecrets {
+                signing_key: String::new(),
+                key_agreement_key: String::new(),
+                jwt_signing_key: String::new(),
+                vta_credential: credential,
+                retired: Vec::new(),
+                operating_keys: Default::default(),
+            }),
+        }
+    }
+
+    fn ctx(&self) -> PullContext<'_> {
+        PullContext {
+            identity: &self.identity,
+            store: &self.store,
+            secret_store: &self.secret_store,
+            server_did: Some(Self::DID),
+            retain_secs: 3600,
+        }
+    }
 }
 
 /// A level-1 service identity whose hosted log then rotates its
@@ -193,7 +344,7 @@ impl Rotation {
         let did = head.document["id"].as_str().unwrap().to_string();
         let store = fjall_store().await;
         host(&store, &did, &v1).await;
-        let mut secrets = ServerSecrets {
+        let secrets = ServerSecrets {
             signing_key: signing.get_private_keymultibase().unwrap(),
             key_agreement_key: old_ka.get_private_keymultibase().unwrap(),
             jwt_signing_key: Secret::generate_ed25519(None, None)
@@ -203,7 +354,6 @@ impl Rotation {
             retired: Vec::new(),
             operating_keys: Default::default(),
         };
-        secrets.vta_credential = Some(credential());
         let identity = load_identity(Some(&did), None, protocols(), &secrets, &store)
             .await
             .expect("boots at level 1");
@@ -217,12 +367,11 @@ impl Rotation {
         let new_kid = format!("{did}#key-2");
         for vm in v2_doc["verificationMethod"].as_array_mut().unwrap() {
             if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-1")) {
-                vm["id"] = serde_json::json!(new_kid);
-                vm["publicKeyMultibase"] =
-                    serde_json::json!(new_ka.get_public_keymultibase().unwrap());
+                vm["id"] = json!(new_kid);
+                vm["publicKeyMultibase"] = json!(new_ka.get_public_keymultibase().unwrap());
             }
         }
-        v2_doc["keyAgreement"] = serde_json::json!([new_kid]);
+        v2_doc["keyAgreement"] = json!([new_kid]);
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let (v2, _) =
             crate::server::own_did_entry::append_own_document_entry(&v1, &signing, &v2_doc)
@@ -266,22 +415,15 @@ impl Rotation {
 
     /// What the VTA releases after the rotation: the signing key and the new
     /// key-agreement key, both classical.
-    fn bundle(&self) -> ContextSecretsResultBody {
-        ContextSecretsResultBody {
-            did: self.did.clone(),
-            secrets: vec![
-                entry(
-                    &format!("{}#key-0", self.did),
-                    KeyType::Ed25519,
-                    &self.signing,
-                ),
-                entry(
-                    &format!("{}#key-2", self.did),
-                    KeyType::X25519,
-                    &self.new_ka,
-                ),
+    async fn bundle(&self) -> Value {
+        response(
+            &self.did,
+            &[
+                (format!("{}#key-0", self.did), "ed25519", &self.signing),
+                (format!("{}#key-2", self.did), "x25519", &self.new_ka),
             ],
-        }
+        )
+        .await
     }
 
     /// Attach `fetcher`'s pull, reload onto the rotated document (refused:
@@ -308,6 +450,12 @@ impl Rotation {
             .await
             .is_some()
     }
+
+    async fn remembered(&self) -> RevokedSet {
+        revocation::remembered(&self.store.keyspace(KS_IDENTITY).unwrap())
+            .await
+            .unwrap()
+    }
 }
 
 #[cfg(feature = "store-fjall")]
@@ -328,7 +476,7 @@ async fn host(store: &Store, did: &str, log: &str) {
     )
     .await
     .unwrap();
-    let record: crate::did_ops::DidRecord = serde_json::from_value(serde_json::json!({
+    let record: crate::did_ops::DidRecord = serde_json::from_value(json!({
         "owner": "did:key:zOwner",
         "mnemonic": mnemonic,
         "created_at": 1,
@@ -347,16 +495,22 @@ async fn host(store: &Store, did: &str, log: &str) {
         .unwrap();
 }
 
-/// A classical bundle goes through the shared install path, and the reload
-/// after it rotates onto the fetched key.
+// ---------------------------------------------------------------------------
+// Installing
+// ---------------------------------------------------------------------------
+
+/// A classical bundle goes through the shared install path, the reload after
+/// it rotates onto the fetched key, and the context is remembered as holding
+/// the service's DID.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn a_classical_bundle_installs_through_the_shared_path_and_the_reload_picks_it_up() {
     let fx = Rotation::new().await;
-    let fetcher = Scripted::new(Ok(FetchReply::Bundle(fx.bundle())));
+    let fetcher = Scripted::document(fx.bundle().await);
     let pull = fx.wanting(fetcher.clone()).await;
 
-    let outcome = pull.tick_at(&fx.ctx(), 1_000).await;
+    let now = now_epoch();
+    let outcome = pull.tick_at(&fx.ctx(), now).await;
     assert!(
         matches!(outcome, PullOutcome::Installed { .. }),
         "{outcome:?}"
@@ -375,6 +529,7 @@ async fn a_classical_bundle_installs_through_the_shared_path_and_the_reload_pick
         "the replaced key is retired for its grace period, as an offline import does"
     );
     assert!(held.vta_credential.is_some(), "the credential is kept");
+    assert!(pull.seen_holding(&fx.ctx()).await.unwrap());
 
     let reloaded = fx.reload().await;
     assert!(
@@ -387,7 +542,7 @@ async fn a_classical_bundle_installs_through_the_shared_path_and_the_reload_pick
         "nothing is missing after the reload"
     );
     assert_eq!(
-        pull.tick_at(&fx.ctx(), 2_000).await,
+        pull.tick_at(&fx.ctx(), now + 1).await,
         PullOutcome::Idle,
         "nothing is fetched again"
     );
@@ -401,17 +556,19 @@ async fn a_classical_bundle_installs_through_the_shared_path_and_the_reload_pick
 async fn a_bundle_with_any_post_quantum_key_installs_nothing() {
     let fx = Rotation::new().await;
     let before = fx.secret_store.snapshot();
-    let mut bundle = fx.bundle();
-    bundle.secrets.push(entry(
-        &format!("{}#op-pq", fx.did),
-        KeyType::MlDsa65,
-        &Secret::generate_ml_dsa_65(None, None),
-    ));
-    let pull = fx
-        .wanting(Scripted::new(Ok(FetchReply::Bundle(bundle))))
-        .await;
+    let pq = Secret::generate_ml_dsa_65(None, None);
+    let doc = response(
+        &fx.did,
+        &[
+            (format!("{}#key-0", fx.did), "ed25519", &fx.signing),
+            (format!("{}#key-2", fx.did), "x25519", &fx.new_ka),
+            (format!("{}#op-pq", fx.did), "mldsa65", &pq),
+        ],
+    )
+    .await;
+    let pull = fx.wanting(Scripted::document(doc)).await;
 
-    let outcome = pull.tick_at(&fx.ctx(), 1_000).await;
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
     let PullOutcome::Refused { reason } = outcome else {
         panic!("refused whole: {outcome:?}");
     };
@@ -422,10 +579,7 @@ async fn a_bundle_with_any_post_quantum_key_installs_nothing() {
     assert!(after.operating_keys.is_empty() && after.retired.is_empty());
     assert!(!fx.decrypts(&format!("{}#key-2", fx.did)).await);
     assert!(
-        !fx.identity.coverage_gaps().is_empty()
-            || fx.identity.key_agreement_missing()
-            || fx.identity.signing_suspension().is_some()
-            || pull.state().want.is_some(),
+        pull.state().want.is_some(),
         "still wanting the key, so health stays degraded on the gap"
     );
 }
@@ -434,118 +588,50 @@ async fn a_bundle_with_any_post_quantum_key_installs_nothing() {
 /// stated as Ed25519, or a key that does not decode, is refused too.
 #[test]
 fn the_classical_screen_reads_the_key_not_only_its_label() {
-    let ed = Secret::generate_ed25519(None, None);
-    let x = Secret::generate_x25519(None, None).unwrap();
-    let pq = Secret::generate_ml_dsa_65(None, None);
-    let body = |secrets| ContextSecretsResultBody {
+    let key = |id: &str, key_type: KeyType, private: String| FetchedKey {
+        key_id: id.into(),
+        key_type,
+        private_key_multibase: Zeroizing::new(private),
+    };
+    let private = |s: &Secret| s.get_private_keymultibase().unwrap();
+    let bundle = |secrets| FetchedBundle {
         did: "did:webvh:x:example.com:svc".into(),
         secrets,
     };
+    let ed = Secret::generate_ed25519(None, None);
+    let x = Secret::generate_x25519(None, None).unwrap();
+    let pq = Secret::generate_ml_dsa_65(None, None);
     assert!(
-        non_classical_keys(&body(vec![
-            entry("#a", KeyType::Ed25519, &ed),
-            entry("#b", KeyType::X25519, &x),
+        non_classical_keys(&bundle(vec![
+            key("#a", KeyType::Ed25519, private(&ed)),
+            key("#b", KeyType::X25519, private(&x)),
         ]))
         .is_empty()
     );
     assert_eq!(
-        non_classical_keys(&body(vec![entry("#mislabelled", KeyType::Ed25519, &pq)])),
+        non_classical_keys(&bundle(vec![key(
+            "#mislabelled",
+            KeyType::Ed25519,
+            private(&pq)
+        )])),
         vec!["#mislabelled".to_string()]
     );
     assert_eq!(
-        non_classical_keys(&body(vec![entry(
+        non_classical_keys(&bundle(vec![key(
             "#kem",
             KeyType::MlKem1024,
-            &Secret::generate_ml_kem_1024(None, None)
+            private(&Secret::generate_ml_kem_1024(None, None))
         )])),
         vec!["#kem".to_string()]
     );
-    let mut garbled = entry("#garbled", KeyType::Ed25519, &ed);
-    garbled.private_key_multibase = "not a key".into();
     assert_eq!(
-        non_classical_keys(&body(vec![garbled])),
+        non_classical_keys(&bundle(vec![key(
+            "#garbled",
+            KeyType::Ed25519,
+            "not a key".into()
+        )])),
         vec!["#garbled".to_string()]
     );
-}
-
-/// A refusal `failedPrecondition` whose proof verified withdraws the keys:
-/// destroyed (remembered revoked, purged, out of memory), signing suspended
-/// for good, health degraded, and the listener never rebuilt.
-#[cfg(feature = "store-fjall")]
-#[tokio::test]
-async fn a_verified_failed_precondition_destroys_the_keys_and_suspends() {
-    let fx = Rotation::new().await;
-    let fetcher = Scripted::new(Ok(FetchReply::Refused {
-        code: WITHDRAWN_CODE.into(),
-        verified: true,
-    }));
-    let pull = fx.wanting(fetcher.clone()).await;
-    let old_ka_kid = format!("{}#key-1", fx.did);
-    assert!(fx.decrypts(&old_ka_kid).await);
-
-    assert_eq!(pull.tick_at(&fx.ctx(), 1_000).await, PullOutcome::Withdrawn);
-
-    let held = fx.secret_store.snapshot();
-    assert!(held.signing_key.is_empty(), "the signing key is destroyed");
-    assert!(
-        held.key_agreement_key.is_empty(),
-        "the key-agreement key too"
-    );
-    assert!(held.retired.is_empty() && held.operating_keys.is_empty());
-    let remembered = revocation::remembered(&fx.store.keyspace(KS_IDENTITY).unwrap())
-        .await
-        .unwrap();
-    for key in [&fx.signing, &fx.old_ka] {
-        assert!(
-            remembered.contains(&key.get_public_keymultibase().unwrap()),
-            "never stored or used again"
-        );
-    }
-    assert!(!fx.decrypts(&old_ka_kid).await, "out of memory at once");
-    assert!(fx.identity.withdrawn());
-    assert!(fx.identity.suspended_for_revocation());
-    assert!(!ServiceIdentity::healthy(Some(&fx.identity), true));
-    assert!(
-        fx.identity.claim_listener_rebuild(None).is_some(),
-        "the change of state calls for the rebuild that removes the listener"
-    );
-    assert!(
-        !fx.identity.resume_signing(Some(u64::MAX)).await,
-        "no document resumes it"
-    );
-    assert_eq!(
-        pull.tick_at(&fx.ctx(), 5_000).await,
-        PullOutcome::Idle,
-        "a withdrawn identity asks for nothing"
-    );
-    assert_eq!(fetcher.calls(), 1);
-}
-
-/// The same refusal without a verified proof changes nothing.
-#[cfg(feature = "store-fjall")]
-#[tokio::test]
-async fn an_unverified_failed_precondition_is_ignored() {
-    let fx = Rotation::new().await;
-    let before = fx.secret_store.snapshot();
-    let pull = fx
-        .wanting(Scripted::new(Ok(FetchReply::Refused {
-            code: WITHDRAWN_CODE.into(),
-            verified: false,
-        })))
-        .await;
-
-    let outcome = pull.tick_at(&fx.ctx(), 1_000).await;
-    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
-    let after = fx.secret_store.snapshot();
-    assert_eq!(after.signing_key, before.signing_key);
-    assert_eq!(after.key_agreement_key, before.key_agreement_key);
-    assert!(!fx.identity.withdrawn());
-    assert!(!fx.identity.suspended_for_revocation());
-    assert!(fx.decrypts(&format!("{}#key-1", fx.did)).await);
-    let remembered = revocation::remembered(&fx.store.keyspace(KS_IDENTITY).unwrap())
-        .await
-        .unwrap();
-    assert!(remembered.is_empty());
 }
 
 /// A key the service knows revoked is refused in a fetched bundle as in an
@@ -556,16 +642,14 @@ async fn a_revoked_key_in_a_fetched_bundle_is_refused() {
     let fx = Rotation::new().await;
     revocation::remember(
         &fx.store.keyspace(KS_IDENTITY).unwrap(),
-        &revocation::RevokedSet::from_keys([fx.new_ka.get_public_keymultibase().unwrap()]),
+        &RevokedSet::from_keys([fx.new_ka.get_public_keymultibase().unwrap()]),
     )
     .await
     .unwrap();
     let before = fx.secret_store.snapshot();
-    let pull = fx
-        .wanting(Scripted::new(Ok(FetchReply::Bundle(fx.bundle()))))
-        .await;
+    let pull = fx.wanting(Scripted::document(fx.bundle().await)).await;
 
-    let outcome = pull.tick_at(&fx.ctx(), 1_000).await;
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
     let PullOutcome::Failed { reason } = outcome else {
         panic!("refused: {outcome:?}");
     };
@@ -576,35 +660,278 @@ async fn a_revoked_key_in_a_fetched_bundle_is_refused() {
     assert!(!fx.decrypts(&format!("{}#key-2", fx.did)).await);
 }
 
+/// A reply that does not conform to the pinned schema — here a `keyType` the
+/// schema does not list — installs nothing and is refused (with a security
+/// alert), not retried silently.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_bundle_that_does_not_match_the_schema_is_refused() {
+    let fx = Bare::new(Some(credential())).await;
+    let unknown = signed_by(
+        &vta_secret(),
+        envelope(
+            &format!("{TASK}#response"),
+            json!({ "did": Bare::DID, "secrets": [{
+                "keyId": format!("{}#key-0", Bare::DID),
+                "keyType": "rsa4096",
+                "privateKeyMultibase": "z1111",
+            }] }),
+            now_epoch(),
+        ),
+    )
+    .await;
+    let pull = pull_with(Scripted::document(unknown), 3);
+    pull.note_reload(&fx.identity, Some(&refused()));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("schema")),
+        "{outcome:?}"
+    );
+    assert_eq!(pull.state().attempts, 1, "counted, and so bounded");
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Withdrawal
+// ---------------------------------------------------------------------------
+
+/// A believed `failedPrecondition` from a context seen to hold this DID
+/// withdraws the keys: every live key dropped (one only memory held
+/// included), every key remembered revoked, the store purged, the
+/// withdrawal recorded, signing suspended for good, health degraded and the
+/// listener to be stopped.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_believed_failed_precondition_from_a_context_seen_to_hold_the_did_destroys_the_keys() {
+    let fx = Rotation::new().await;
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+    let pull = fx.wanting(fetcher.clone()).await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    // The store no longer holds the key-agreement key; memory still does.
+    let mut held = fx.secret_store.snapshot();
+    held.key_agreement_key = String::new();
+    fx.secret_store.replace(held);
+    let old_ka_kid = format!("{}#key-1", fx.did);
+    assert!(fx.decrypts(&old_ka_kid).await);
+
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+
+    let held = fx.secret_store.snapshot();
+    assert!(held.signing_key.is_empty(), "the signing key is destroyed");
+    assert!(held.retired.is_empty() && held.operating_keys.is_empty());
+    let remembered = fx.remembered().await;
+    for key in [&fx.signing, &fx.old_ka] {
+        assert!(
+            remembered.contains(&key.get_public_keymultibase().unwrap()),
+            "never stored or used again, the key only memory held included"
+        );
+    }
+    assert!(!fx.decrypts(&old_ka_kid).await, "out of memory at once");
+    assert!(
+        !fx.decrypts(&format!("{}#key-0", fx.did)).await,
+        "every live key goes"
+    );
+    assert!(fx.identity.withdrawn());
+    assert!(fx.identity.suspended_for_revocation());
+    assert!(!ServiceIdentity::healthy(Some(&fx.identity), true));
+    assert!(pull.listener_needs_stopping(&fx.identity));
+    pull.note_listener_stopped();
+    assert!(!pull.listener_needs_stopping(&fx.identity));
+    assert!(
+        !fx.identity.resume_signing(Some(u64::MAX)).await,
+        "no document resumes it"
+    );
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch() + 5_000).await,
+        PullOutcome::Idle,
+        "a withdrawn identity asks for nothing"
+    );
+    assert_eq!(fetcher.calls(), 1);
+}
+
+/// The same refusal from a context never seen to hold this DID (most likely
+/// a misconfigured `context_id`) stops operating but destroys nothing.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_without_destroying()
+{
+    let fx = Rotation::new().await;
+    let before = fx.secret_store.snapshot();
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Halted { reason } if reason.contains("context_id")),
+        "{outcome:?}"
+    );
+    assert!(fx.identity.withdrawn(), "stopped for this process");
+    assert!(fx.identity.signing_suspension().is_some());
+    assert!(pull.listener_needs_stopping(&fx.identity));
+    let after = fx.secret_store.snapshot();
+    assert_eq!(after.signing_key, before.signing_key, "nothing destroyed");
+    assert_eq!(after.key_agreement_key, before.key_agreement_key);
+    assert!(fx.remembered().await.is_empty());
+    assert!(fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    let restarted = ServiceIdentity::from_signing_secret(&fx.did, fx.signing.clone())
+        .await
+        .unwrap();
+    assert!(
+        !restore_withdrawal(&restarted, &fx.store).await,
+        "a halt is not recorded: a corrected restart operates"
+    );
+}
+
+/// A refusal that is not believed changes nothing: a signer other than the
+/// VTA here (the other cases are [`replies_are_believed_only_from_the_vta_to_us_now`]).
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_failed_precondition_that_is_not_believed_is_ignored() {
+    let fx = Rotation::new().await;
+    let before = fx.secret_store.snapshot();
+    let forged = signed_by(
+        &Secret::generate_ed25519(None, None),
+        refusal_body(WITHDRAWN_CODE, now_epoch()),
+    )
+    .await;
+    let pull = fx.wanting(Scripted::document(forged)).await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("not believed")),
+        "{outcome:?}"
+    );
+    let after = fx.secret_store.snapshot();
+    assert_eq!(after.signing_key, before.signing_key);
+    assert_eq!(after.key_agreement_key, before.key_agreement_key);
+    assert!(!fx.identity.withdrawn());
+    assert!(!fx.identity.suspended_for_revocation());
+    assert!(fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    assert!(fx.remembered().await.is_empty());
+}
+
+/// An answer the SDK refused as unsigned is logged as such and changes
+/// nothing.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unsigned_answer_is_ignored() {
+    let fx = Bare::new(Some(credential())).await;
+    let pull = pull_with(
+        Scripted::new(|| Ok(Fetched::Unsigned("no proof on the reply".into()))),
+        3,
+    );
+    pull.note_reload(&fx.identity, Some(&refused()));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("unsigned")),
+        "{outcome:?}"
+    );
+    assert!(!fx.identity.withdrawn());
+}
+
+/// A withdrawal whose writing-down fails is in force in memory at once, and
+/// retried on the next tick — never Idle — until it holds; the tombstone is
+/// written before the store is touched.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_that_cannot_be_written_down_is_retried_until_it_is() {
+    let fx = Rotation::new().await;
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+    let pull = fx.wanting(fetcher.clone()).await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    fx.secret_store.failing_sets.store(1, Ordering::SeqCst);
+    let now = now_epoch();
+
+    let first = pull.tick_at(&fx.ctx(), now).await;
+    assert!(matches!(first, PullOutcome::Failed { .. }), "{first:?}");
+    assert!(fx.identity.withdrawn(), "in force in memory at once");
+    assert!(!fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    assert!(
+        fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap()),
+        "the tombstone was written first"
+    );
+    assert!(
+        !fx.secret_store.snapshot().signing_key.is_empty(),
+        "the purge did not land"
+    );
+
+    let second = pull.tick_at(&fx.ctx(), now).await;
+    assert_eq!(second, PullOutcome::Withdrawn, "retried at once, not Idle");
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+    assert_eq!(
+        fetcher.calls(),
+        1,
+        "the retry writes; it does not ask again"
+    );
+    assert_eq!(pull.tick_at(&fx.ctx(), now).await, PullOutcome::Idle);
+}
+
+/// A restart after a withdrawal stays withdrawn: the record is read at boot,
+/// before any listener, and the identity stops operating again.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_restart_after_a_withdrawal_stays_withdrawn() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+
+    let restarted = ServiceIdentity::from_signing_secret(&fx.did, fx.signing.clone())
+        .await
+        .unwrap();
+    assert!(!restarted.withdrawn());
+    let identity_config = crate::server::config::IdentityConfig {
+        mode: crate::server::config::IdentityMode::Vta,
+        ..Default::default()
+    };
+    attach(&restarted, &identity_config, &vta(), &fx.store).await;
+    assert!(restarted.withdrawn());
+    assert!(restarted.suspended_for_revocation());
+    assert!(
+        restarted.secret(&format!("{}#key-0", fx.did)).is_none(),
+        "no live key survives the restart"
+    );
+    assert!(
+        restarted
+            .key_pull()
+            .unwrap()
+            .listener_needs_stopping(&restarted)
+    );
+
+    let other =
+        ServiceIdentity::from_signing_secret(Bare::DID, Secret::generate_ed25519(None, None))
+            .await
+            .unwrap();
+    assert!(
+        !restore_withdrawal(&other, &fx.store).await,
+        "the record is for the withdrawn DID only"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Backoff and limits
+// ---------------------------------------------------------------------------
+
 /// Failed attempts back off, doubling to the cap, and stop at the bound; a
 /// reload that finds a different set missing starts again.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn failed_attempts_back_off_and_are_bounded() {
-    let store = fjall_store().await;
-    let identity = ServiceIdentity::from_signing_secret(
-        "did:webvh:QmSvc:example.com:svc",
-        Secret::generate_ed25519(None, None),
-    )
-    .await
-    .unwrap();
-    let secrets = ServerSecrets {
-        signing_key: String::new(),
-        key_agreement_key: String::new(),
-        jwt_signing_key: String::new(),
-        vta_credential: Some(credential()),
-        retired: Vec::new(),
-        operating_keys: Default::default(),
-    };
-    let secret_store = MemSecretStore::new(secrets);
-    let ctx = PullContext {
-        identity: &identity,
-        store: &store,
-        secret_store: &secret_store,
-        server_did: Some("did:webvh:QmSvc:example.com:svc"),
-        retain_secs: 3600,
-    };
-    let fetcher = Scripted::new(Err("the VTA is unreachable".into()));
+    let fx = Bare::new(Some(credential())).await;
+    let ctx = fx.ctx();
+    let fetcher = Scripted::failing("the VTA is unreachable");
     let pull = pull_with(fetcher.clone(), 3);
 
     assert_eq!(
@@ -612,10 +939,7 @@ async fn failed_attempts_back_off_and_are_bounded() {
         PullOutcome::Idle,
         "nothing wanted"
     );
-    let refused = identity::ReloadOutcome::Refused {
-        reason: "no key for #key-2".into(),
-    };
-    pull.note_reload(&identity, Some(&refused));
+    pull.note_reload(&fx.identity, Some(&refused()));
 
     let failed = |o: &PullOutcome| matches!(o, PullOutcome::Failed { .. });
     assert!(failed(&pull.tick_at(&ctx, 1_000).await)); // 1st; next at +30
@@ -632,52 +956,84 @@ async fn failed_attempts_back_off_and_are_bounded() {
     assert_eq!(fetcher.calls(), 3);
 
     // The same keys missing again: still exhausted.
-    pull.note_reload(&identity, Some(&refused));
+    pull.note_reload(&fx.identity, Some(&refused()));
     assert_eq!(pull.tick_at(&ctx, 10_001).await, PullOutcome::Idle);
     // A different set missing: a new question.
     let other = identity::ReloadOutcome::Refused {
         reason: "no key for #key-3".into(),
     };
-    pull.note_reload(&identity, Some(&other));
+    pull.note_reload(&fx.identity, Some(&other));
     assert!(failed(&pull.tick_at(&ctx, 10_002).await));
     assert_eq!(fetcher.calls(), 4);
+}
+
+/// A VTA that legitimately withholds the wanted key answers with nothing
+/// new: that counts and backs off like a failure, so it is asked at most
+/// `max_attempts` times — not every tick, each a full key export.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_bundle_with_nothing_new_backs_off_and_is_bounded() {
+    let fx = Rotation::new().await;
+    let doc = response(
+        &fx.did,
+        &[
+            (format!("{}#key-0", fx.did), "ed25519", &fx.signing),
+            (format!("{}#key-1", fx.did), "x25519", &fx.old_ka),
+        ],
+    )
+    .await;
+    let fetcher = Scripted::document(doc);
+    let pull = fx.wanting(fetcher.clone()).await;
+    let now = now_epoch();
+
+    assert_eq!(pull.tick_at(&fx.ctx(), now).await, PullOutcome::NothingNew);
+    assert_eq!(pull.tick_at(&fx.ctx(), now + 15).await, PullOutcome::Idle);
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now + 30).await,
+        PullOutcome::NothingNew
+    );
+    // The reload still finds the same key missing: the count stands.
+    fx.reload().await;
+    assert_eq!(pull.state().attempts, 2);
+    assert_eq!(pull.tick_at(&fx.ctx(), now + 60).await, PullOutcome::Idle);
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now + 90).await,
+        PullOutcome::NothingNew
+    );
+    assert_eq!(pull.tick_at(&fx.ctx(), now + 290).await, PullOutcome::Idle);
+    assert_eq!(fetcher.calls(), 3, "bounded at max_attempts");
+}
+
+/// An install counts against the question too: only a reload that finds
+/// nothing missing ends it.
+#[test]
+fn an_install_the_next_reload_still_finds_short_counts_as_an_attempt() {
+    let pull = pull_with(Scripted::failing("unused"), 3);
+    pull.state().want = Some("no key for #key-2".into());
+    pull.record(&PullOutcome::Installed { notes: Vec::new() }, 1_000);
+    assert_eq!(pull.state().attempts, 1);
+    assert_eq!(pull.state().not_before, 1_030);
+    pull.record(&PullOutcome::NothingNew, 1_030);
+    assert_eq!(pull.state().attempts, 2);
+    assert_eq!(pull.state().not_before, 1_090);
+    // Nothing wanted: an attempt on `interval_secs` neither counts nor waits.
+    pull.state().want = None;
+    pull.state().attempts = 0;
+    pull.state().not_before = 0;
+    pull.record(&PullOutcome::NothingNew, 2_000);
+    assert_eq!(pull.state().attempts, 0);
+    assert_eq!(pull.state().not_before, 0);
 }
 
 /// A fetch that does not answer is abandoned at the timeout, never waited on.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn a_fetch_that_does_not_answer_times_out() {
-    let store = fjall_store().await;
-    let identity = ServiceIdentity::from_signing_secret(
-        "did:webvh:QmSvc:example.com:svc",
-        Secret::generate_ed25519(None, None),
-    )
-    .await
-    .unwrap();
-    let secret_store = MemSecretStore::new(ServerSecrets {
-        signing_key: String::new(),
-        key_agreement_key: String::new(),
-        jwt_signing_key: String::new(),
-        vta_credential: Some(credential()),
-        retired: Vec::new(),
-        operating_keys: Default::default(),
-    });
-    let ctx = PullContext {
-        identity: &identity,
-        store: &store,
-        secret_store: &secret_store,
-        server_did: None,
-        retain_secs: 3600,
-    };
+    let fx = Bare::new(Some(credential())).await;
     let pull = pull_with(Arc::new(Silent), 3);
-    pull.note_reload(
-        &identity,
-        Some(&identity::ReloadOutcome::Refused {
-            reason: "missing".into(),
-        }),
-    );
+    pull.note_reload(&fx.identity, Some(&refused()));
     let started = std::time::Instant::now();
-    let outcome = pull.tick_at(&ctx, 1_000).await;
+    let outcome = pull.tick_at(&fx.ctx(), 1_000).await;
     assert!(
         matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("did not answer")),
         "{outcome:?}"
@@ -689,38 +1045,22 @@ async fn a_fetch_that_does_not_answer_times_out() {
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn without_a_credential_nothing_is_fetched() {
-    let store = fjall_store().await;
-    let identity = ServiceIdentity::from_signing_secret(
-        "did:webvh:QmSvc:example.com:svc",
-        Secret::generate_ed25519(None, None),
-    )
-    .await
-    .unwrap();
-    let secret_store = MemSecretStore::new(ServerSecrets {
-        signing_key: String::new(),
-        key_agreement_key: String::new(),
-        jwt_signing_key: String::new(),
-        vta_credential: None,
-        retired: Vec::new(),
-        operating_keys: Default::default(),
-    });
-    let ctx = PullContext {
-        identity: &identity,
-        store: &store,
-        secret_store: &secret_store,
-        server_did: None,
-        retain_secs: 3600,
-    };
-    let fetcher = Scripted::new(Err("never asked".into()));
+    let fx = Bare::new(None).await;
+    let fetcher = Scripted::failing("never asked");
     let pull = pull_with(fetcher.clone(), 3);
-    pull.note_reload(
-        &identity,
-        Some(&identity::ReloadOutcome::Refused {
-            reason: "missing".into(),
-        }),
-    );
-    assert_eq!(pull.tick_at(&ctx, 1_000).await, PullOutcome::Idle);
+    pull.note_reload(&fx.identity, Some(&refused()));
+    assert_eq!(pull.tick_at(&fx.ctx(), 1_000).await, PullOutcome::Idle);
     assert_eq!(fetcher.calls(), 0);
+}
+
+/// One tick at a time.
+#[test]
+fn ticks_do_not_overlap() {
+    let pull = pull_with(Scripted::failing("unused"), 3);
+    let first = pull.try_begin().expect("free");
+    assert!(pull.try_begin().is_none());
+    drop(first);
+    assert!(pull.try_begin().is_some());
 }
 
 /// Turned off, or with no context to ask for, there is no pull.
@@ -735,49 +1075,131 @@ fn the_pull_needs_to_be_on_and_to_know_its_context() {
     assert!(KeyPull::for_vta(&KeyPullConfig::default(), &vta()).is_some());
 }
 
-/// A reply is read as the VTA wrote it: the response's bundle, or a
-/// refusal's code and whether it carried a (SDK-verified) proof.
-#[test]
-fn replies_are_read_as_bundle_or_refusal() {
-    let task = vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_1_0;
-    let response = serde_json::json!({
-        "type": format!("{task}#response"),
-        "payload": { "did": "did:webvh:x:example.com:svc", "secrets": [] },
-        "proof": { "type": "DataIntegrityProof" },
-    });
-    assert!(matches!(
-        read_reply(response),
-        Ok(FetchReply::Bundle(body)) if body.secrets.is_empty()
-    ));
-    let refusal = |proof: Option<serde_json::Value>| {
-        let mut doc = serde_json::json!({
-            "type": trust_tasks_rs::TRUST_TASK_ERROR_TYPE_URI,
-            "payload": { "code": WITHDRAWN_CODE, "message": "withdrawn" },
-        });
-        if let Some(proof) = proof {
-            doc["proof"] = proof;
-        }
-        doc
+// ---------------------------------------------------------------------------
+// Reading a reply
+// ---------------------------------------------------------------------------
+
+fn expectation(vta: &str, now: u64) -> ReplyExpectation<'_> {
+    ReplyExpectation {
+        vta_did: vta,
+        requester_did: ADMIN_DID,
+        now,
+    }
+}
+
+async fn read(doc: Value, now: u64) -> Result<Reply, ReadError> {
+    let vta = vta_did();
+    read_reply(
+        ReplyDocument::new(doc),
+        &expectation(&vta, now),
+        &TrustTaskVmResolver::did_key_only(),
+    )
+    .await
+}
+
+fn unbelieved(reply: Result<Reply, ReadError>) -> Option<String> {
+    match reply {
+        Ok(Reply::Refused { unbelieved, .. }) => unbelieved,
+        Ok(Reply::Bundle(_)) => None,
+        Err(ReadError::Unbelieved(why)) => Some(why),
+        Err(ReadError::Nonconformant(why)) => panic!("nonconformant: {why}"),
+    }
+}
+
+/// The invariants "verified" rests on, checked here over the document as
+/// received (the SDK checks the first two too): a proof that verifies, by
+/// the VTA's DID; the requester as `recipient`; a fresh `issuedAt`.
+#[tokio::test]
+async fn replies_are_believed_only_from_the_vta_to_us_now() {
+    let now = now_epoch();
+    let ed = Secret::generate_ed25519(None, None);
+    let did = "did:webvh:QmSvc:example.com:svc";
+    let good = response(did, &[(format!("{did}#key-0"), "ed25519", &ed)]).await;
+
+    let Ok(Reply::Bundle(bundle)) = read(good.clone(), now).await else {
+        panic!("a reply from the VTA to us, now, is read");
     };
+    assert_eq!(bundle.did, did);
+    assert_eq!(
+        bundle.secrets[0].private_key_multibase.as_str(),
+        ed.get_private_keymultibase().unwrap()
+    );
+    let Ok(Reply::Refused {
+        code,
+        unbelieved: None,
+    }) = read(refusal(WITHDRAWN_CODE).await, now).await
+    else {
+        panic!("a refusal from the VTA to us, now, is believed");
+    };
+    assert_eq!(code, WITHDRAWN_CODE);
+
+    let mut unsigned = good.clone();
+    unsigned.as_object_mut().unwrap().remove("proof");
+    let why = unbelieved(read(unsigned, now).await).expect("no proof");
+    assert!(why.contains("no proof"), "{why}");
+    let why = unbelieved(read(refusal_body(WITHDRAWN_CODE, now), now).await).expect("no proof");
+    assert!(why.contains("no proof"), "{why}");
+
+    let mut tampered = good.clone();
+    tampered["payload"]["did"] = json!("did:webvh:QmOther:example.com:other");
+    let why = unbelieved(read(tampered, now).await).expect("tampered");
+    assert!(why.contains("does not verify"), "{why}");
+
+    let other = Secret::generate_ed25519(None, None);
+    let forged = signed_by(&other, refusal_body(WITHDRAWN_CODE, now)).await;
+    let why = unbelieved(read(forged, now).await).expect("another signer");
+    assert!(why.contains("not the VTA"), "{why}");
+
+    let mut misaddressed = refusal_body(WITHDRAWN_CODE, now);
+    misaddressed["recipient"] = json!("did:key:z6MkSomeoneElse");
+    let misaddressed = signed_by(&vta_secret(), misaddressed).await;
+    let why = unbelieved(read(misaddressed, now).await).expect("another recipient");
+    assert!(why.contains("addressed to"), "{why}");
+
+    let stale = signed_by(&vta_secret(), refusal_body(WITHDRAWN_CODE, now - 3_600)).await;
+    let why = unbelieved(read(stale, now).await).expect("stale");
+    assert!(why.contains("issued at"), "{why}");
+}
+
+/// A believed reply is still checked against the pinned 1.0 response schema
+/// before anything reads it.
+#[tokio::test]
+async fn a_believed_reply_must_match_the_pinned_schema() {
+    let now = now_epoch();
+    let did = "did:webvh:QmSvc:example.com:svc";
+    let extra = signed_by(
+        &vta_secret(),
+        envelope(
+            &format!("{TASK}#response"),
+            json!({ "did": did, "secrets": [], "note": "unexpected" }),
+            now,
+        ),
+    )
+    .await;
     assert!(matches!(
-        read_reply(refusal(Some(serde_json::json!({ "type": "DataIntegrityProof" })))),
-        Ok(FetchReply::Refused { code, verified: true }) if code == WITHDRAWN_CODE
+        read(extra, now).await,
+        Err(ReadError::Nonconformant(why)) if why.contains("schema")
     ));
+    let other = signed_by(
+        &vta_secret(),
+        envelope("https://example.com/other/1.0#response", json!({}), now),
+    )
+    .await;
     assert!(matches!(
-        read_reply(refusal(None)),
-        Ok(FetchReply::Refused {
-            verified: false,
-            ..
-        })
+        read(other, now).await,
+        Err(ReadError::Nonconformant(_))
     ));
-    assert!(matches!(
-        read_reply(refusal(Some(serde_json::Value::Null))),
-        Ok(FetchReply::Refused {
-            verified: false,
-            ..
-        })
-    ));
+    let empty = signed_by(
+        &vta_secret(),
+        envelope(
+            &format!("{TASK}#response"),
+            json!({ "did": did, "secrets": [] }),
+            now,
+        ),
+    )
+    .await;
     assert!(
-        read_reply(serde_json::json!({ "type": "https://example.com/other#response" })).is_err()
+        matches!(read(empty, now).await, Ok(Reply::Bundle(b)) if b.secrets.is_empty()),
+        "an empty bundle is not an error (the spec says MAY be empty)"
     );
 }

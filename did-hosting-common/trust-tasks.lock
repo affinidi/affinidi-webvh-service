@@ -579,6 +579,12 @@ type_uri = "https://trusttasks.org/spec/did-management/stats/timeseries/0.2"
 digest = "sha256:483b44cdc2a418c947c46d716a95b95588b079244dfb55b2150c269c50c03cab"
 
 [[task]]
+slug = "vta/contexts/secrets"
+version = "1.0"
+type_uri = "https://trusttasks.org/spec/vta/contexts/secrets/1.0"
+digest = "sha256:3f059e299ab654ee6a90b8b5c13718ee1d65f8534ca18f8349660b1414c9cc99"
+
+[[task]]
 slug = "webvh/sync/batch"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/webvh/sync/batch/0.1"

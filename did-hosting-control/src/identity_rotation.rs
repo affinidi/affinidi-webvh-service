@@ -244,15 +244,19 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
 
 /// One tick of the runtime key pull: when a reload found keys the DID
 /// document lists and the secret store does not hold, fetch them from the
-/// VTA and install them through the one install path, then reload; after a
-/// verified withdrawal, stop the listener (its rebuild removes it and adds
-/// nothing back). See [`did_hosting_common::server::key_pull`].
+/// VTA and install them through the one install path, then reload; once the
+/// identity has stopped operating, stop the listener (its rebuild removes it
+/// and adds nothing back). See [`did_hosting_common::server::key_pull`].
 pub async fn pull_keys(state: &AppState) {
     use did_hosting_common::server::key_pull::{PullContext, PullOutcome};
     let Some(identity) = state.identity.as_ref() else {
         return;
     };
     let Some(pull) = identity.key_pull() else {
+        return;
+    };
+    // One tick at a time: a fetch can take up to its timeout.
+    let Some(_running) = pull.try_begin() else {
         return;
     };
     let secret_store = match create_secret_store(&state.config) {
@@ -269,18 +273,18 @@ pub async fn pull_keys(state: &AppState) {
         server_did: state.config.server_did.as_deref(),
         retain_secs: state.config.identity.rotation_grace_secs(),
     };
-    match pull.tick(&ctx).await {
-        PullOutcome::Installed { .. } => {
-            if let Err(e) = reload_now(state).await {
-                error!("identity reload after the key pull failed: {e}");
-            }
+    if let PullOutcome::Installed { .. } = pull.tick(&ctx).await
+        && let Err(e) = reload_now(state).await
+    {
+        error!("identity reload after the key pull failed: {e}");
+    }
+    // Whenever the identity has stopped operating (withdrawn, halted, or
+    // restored withdrawn at boot), the listener goes, retried until it has.
+    if pull.listener_needs_stopping(identity) {
+        match rebuild_listener(state).await {
+            Ok(()) => pull.note_listener_stopped(),
+            Err(e) => error!("stopping the listener of a withdrawn identity failed: {e}"),
         }
-        PullOutcome::Withdrawn => {
-            if let Err(e) = rebuild_listener(state).await {
-                error!("stopping the listener of a withdrawn identity failed: {e}");
-            }
-        }
-        _ => {}
     }
 }
 

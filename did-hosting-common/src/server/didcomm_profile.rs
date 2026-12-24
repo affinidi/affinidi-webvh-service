@@ -551,6 +551,13 @@ pub async fn build_own_listener(
     ),
     AppError,
 > {
+    // A service that stopped operating as its DID (`key_pull`) builds no
+    // listener, whatever path asks.
+    if identity.withdrawn() {
+        return Err(AppError::Config(
+            "this service has stopped operating as its DID: no listener is built".into(),
+        ));
+    }
     let mediator = discover_mediator(Some(mediator_did), Some(&identity.did_resolver)).await;
     // No secrets in the profile: the listener reads them from the identity's
     // own resolver, which it shares (`listener_tdk_config`).

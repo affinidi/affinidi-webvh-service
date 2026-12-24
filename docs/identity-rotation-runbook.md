@@ -716,19 +716,28 @@ backoff_secs = 30                # doubled after each failure…
 backoff_max_secs = 3600          # …up to this
 ```
 
-What it does with the answer:
+A reply is believed only if its proof verifies and is the VTA's own, it is
+addressed to the credential's DID, it was issued within 5 minutes of now, and
+its payload matches the pinned `vta/contexts/secrets/1.0` response schema.
+What the service does with the answer:
 
 | Answer | What the service does |
 |---|---|
-| A bundle of classical keys (Ed25519, X25519, P-256) | Installs it through the same path as `import-secrets --vta-bundle` (checked against the current document and the hosted log, revoked keys refused, the document no older than the version the service follows), then reloads. Look for `keys fetched from the VTA and installed`, then `service identity rotated`. |
+| A bundle of classical keys (Ed25519, X25519, P-256) | Installs it through the same path as `import-secrets --vta-bundle` (checked against the current document and the hosted log, revoked keys refused, the document no older than the version the service follows), then reloads. Look for `keys fetched from the VTA and installed`, then `service identity rotated`. It also remembers that this context holds the service's DID. |
+| A bundle with nothing the service lacks | Counted as an attempt and backed off like a failure: a VTA that will not release a key is asked at most `max_attempts` times. |
 | A bundle with **any** post-quantum key | Installs nothing, and logs a security alert. 1.0 carries keys in the clear, so post-quantum keys come offline: `import-sealed` (§6), or wait for `vta/contexts/secrets/2.0`. Health stays degraded while the document advertises keys the service does not hold. |
-| A refusal `vta/contexts/secrets:failedPrecondition` whose proof verifies against the VTA's DID | The keys are withdrawn: the service destroys every key it holds (remembered as revoked, purged from the secret store), suspends signing for good and stops its messaging listener. Health reports degraded. Recovery is a new identity: import it, then restart. |
-| The same refusal without a verified proof | Logged as a security alert and ignored. |
+| A reply that does not match the schema (an unknown `keyType`, an extra member) | Installs nothing, logs a security alert, and counts as an attempt. |
+| A refusal `vta/contexts/secrets:failedPrecondition`, believed, from a context the service has seen hold its DID | The keys are withdrawn. In this order, the service remembers every key it holds as revoked, records that it is withdrawn, purges the keys from the secret store, drops them from memory, suspends signing for good and stops its messaging listener. If writing any of that fails, it retries every tick. A restart stays withdrawn: the messaging service does not start. Recovery is a new identity: import it, then restart. |
+| The same refusal from a context never seen to hold the service's DID | Most likely `[vta] context_id` names the wrong context, or no DID is recorded on it. The service suspends signing and stops its listener until restarted, with a security alert. Nothing is destroyed. Fix the configuration and restart. |
+| A refusal or response that is not believed (unsigned, signed by another key, addressed elsewhere, stale) | Logged as a security alert and ignored. |
 | No answer, or any other refusal | Retried after the backoff, at most `max_attempts` times for the same missing keys. |
 
 The credential is a context-scoped admin with `key-export` over its own context
 (what online setup mints). A VTA that refuses with `permissionDenied` names the
-`pnm acl` command that grants it.
+`pnm acl` command that grants it. **Do not use that credential from another
+process at the same time** (a `pnm` run with it, or a second node given the
+same secrets): the mediator allows one connection per DID, so the two sessions
+would evict each other. Give each node its own credential.
 
 ---
 

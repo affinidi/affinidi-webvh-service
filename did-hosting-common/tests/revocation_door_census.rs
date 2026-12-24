@@ -372,10 +372,35 @@ const EXEMPT: &[Exemption] = &[
     ),
     (
         "did-hosting-common/src/server/key_pull.rs::non_classical_keys",
-        "fn non_classical_keys(body:&ContextSecretsResultBody)",
+        "fn non_classical_keys(bundle:&FetchedBundle)",
         1,
         "decodes a fetched bundle's key codecs to refuse it; install_bundle refuses its \
          revoked keys",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::take_bundle",
+        "fn take_bundle(payload:&mut Value)",
+        1,
+        "moves a fetched bundle's keys out of the reply; install_bundle refuses its revoked \
+         keys",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::from",
+        "fn from(fetched:&FetchedBundle)",
+        1,
+        "converts a fetched bundle for install_bundle, which refuses its revoked keys",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::drop",
+        "fn drop(&mut self)",
+        1,
+        "zeroizes a fetched bundle's keys; uses none",
+    ),
+    (
+        "did-hosting-common/src/server/identity.rs::live_public_keys",
+        "fn live_public_keys(identity:&ServiceIdentity)",
+        1,
+        "derives public keys, for the tombstone a withdrawal writes",
     ),
     (
         "did-hosting-common/src/server/key_pull.rs::install",

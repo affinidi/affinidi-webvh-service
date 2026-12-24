@@ -285,7 +285,13 @@ impl AppState {
         // The runtime pull of the identity's keys from its VTA, which every
         // reload feeds and the `identity-key-pull` tick runs.
         if let Some(identity) = identity.as_deref() {
-            did_hosting_common::server::key_pull::attach(identity, &config.identity, &config.vta);
+            did_hosting_common::server::key_pull::attach(
+                identity,
+                &config.identity,
+                &config.vta,
+                &store,
+            )
+            .await;
         }
 
         let webauthn = config.public_url.as_ref().and_then(|url| {
@@ -730,9 +736,14 @@ pub fn background_tasks(state: &AppState) -> Vec<PeriodicTask> {
         PeriodicTask::new(
             tasks::IDENTITY_KEY_PULL,
             did_hosting_common::server::key_pull::TICK_INTERVAL,
+            // Spawned, so a fetch waiting on the VTA (up to its timeout)
+            // never holds up the periodic tasks after it; `pull_keys` runs one
+            // tick at a time.
             move |_| {
                 let state = state.clone();
-                async move { crate::identity_rotation::pull_keys(&state).await }
+                async move {
+                    tokio::spawn(async move { crate::identity_rotation::pull_keys(&state).await });
+                }
             },
         )
         .enabled_if(pulls)
@@ -1105,6 +1116,17 @@ pub async fn start_didcomm_service(
             return Ok(None);
         }
     };
+
+    // Keys withdrawn by the VTA (`key_pull`), or the identity halted: no
+    // listener, at boot as after a rebuild.
+    if identity.withdrawn() {
+        warn!(
+            security_alert = true,
+            "this service has stopped operating as its DID (see the key pull's alert); the \
+             messaging service is not started"
+        );
+        return Ok(None);
+    }
 
     let mediator_did = match identity.mediator_did() {
         Some(did) => did,

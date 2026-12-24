@@ -620,11 +620,14 @@ impl ServiceIdentity {
         self.rotation.lock().await
     }
 
-    /// Stop operating as this DID: the VTA has said, by a refusal whose proof
-    /// verifies against its DID, that the keys are withdrawn. Signing is
+    /// Stop operating as this DID, for the rest of this process: signing is
     /// suspended as for a revoked current key (no document resumes it), and
-    /// the messaging listener is never rebuilt again
-    /// ([`Self::withdrawn`]). The caller has already destroyed the keys.
+    /// the messaging listener is stopped and never rebuilt
+    /// ([`Self::withdrawn`]). The runtime key pull calls it when the VTA has
+    /// said, by a refusal whose proof verifies against its DID, that the keys
+    /// may not be used — after dropping every live key, when the keys are
+    /// withdrawn (`drop_all_live`); keeping them, when the refusal might
+    /// only be a misconfigured context ([`super::key_pull`]).
     pub async fn withdraw(&self, reason: String) {
         self.withdrawn
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -644,7 +647,8 @@ impl ServiceIdentity {
         self.key_pull.get()
     }
 
-    /// Whether the service's keys were withdrawn ([`Self::withdraw`]).
+    /// Whether the service has stopped operating as its DID
+    /// ([`Self::withdraw`]).
     pub fn withdrawn(&self) -> bool {
         self.withdrawn.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1846,6 +1850,47 @@ fn accepts(endpoint: Option<&serde_json::Value>, profile: &str) -> bool {
             .is_some_and(|a| a.iter().any(|p| p.as_str() == Some(profile))),
         _ => false,
     }
+}
+
+/// The public keys of every key the identity holds live (in its secrets
+/// resolver), whatever the secret store says: what a withdrawal remembers as
+/// revoked beside what the store holds.
+pub(crate) fn live_public_keys(identity: &ServiceIdentity) -> RevokedSet {
+    let live = identity.live.read().expect("identity lock");
+    let mut set = RevokedSet::from_keys(
+        live.secrets
+            .iter()
+            .filter_map(|s| s.get_public_keymultibase().ok()),
+    );
+    set.add(live.current_extra.iter().filter_map(|k| {
+        k.to_secret()
+            .ok()
+            .and_then(|s| s.get_public_keymultibase().ok())
+    }));
+    set
+}
+
+/// Drop every key the identity holds live — from the live set and from the
+/// secrets resolver the listener shares — whatever the secret store holds:
+/// a withdrawal ([`super::key_pull`]) leaves nothing that decrypts or signs.
+/// Returns how many were dropped.
+pub(crate) async fn drop_all_live(identity: &ServiceIdentity) -> usize {
+    let doomed: Vec<String> = {
+        let mut live = identity.live.write().expect("identity lock");
+        let doomed = live.secrets.iter().map(|s| s.id.clone()).collect();
+        live.secrets.clear();
+        live.held_over.clear();
+        live.signing_extra.clear();
+        live.current_extra.clear();
+        doomed
+    };
+    for kid in &doomed {
+        identity.secrets_resolver.remove_secret(kid).await;
+    }
+    identity
+        .signing_state
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    doomed.len()
 }
 
 /// Drop every live key a document marks revoked — from the live set, the
