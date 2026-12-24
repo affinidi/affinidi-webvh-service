@@ -555,18 +555,19 @@ cached document still listed it is still read. The list is computed from the
 live set only, so a revoked key is never named, and it is set again after
 every reload, sweep, early retirement and revocation purge.
 
-**Frames can be lost on a new connection.** The messaging framework hands the
-service its connection only with an inbound message, so on every new
-connection (a start, a reconnect, a listener rebuild) the list is set when
-the first DIDComm message or TSP frame is decrypted. A TSP frame sealed to
-a held key the document does not list, arriving before that, is not
-decrypted, and the mediator has already acknowledged it: it is **lost**, and
-its sender is not told. Frames sealed to keys the document lists are not
-affected. To keep the window small, a rotation on the same mediator and
-transports no longer rebuilds the listener (the new keys reach it through
-the shared resolver), so the connection and its list stay. The window
-closes only when the messaging framework tells the service about a
-connection as it is made.
+**Every new connection has the list before its first TSP frame.** Each
+listener (the main one and every drain) runs an on-connect hook
+(affinidi-messaging-didcomm-service 0.48.1): on every new listener ATM — the
+first connect, every restart, every rebuild — the hook registers the
+connection and names the list after the websocket opens and before the
+listener unpacks or acknowledges any TSP frame. TSP frames that arrive
+meanwhile wait at the mediator. So no TSP frame sealed to a held key is lost
+to a connection that has not named it yet. A websocket reconnect inside the
+SDK keeps the same ATM and the list set on it. If the hook cannot register
+the connection, the connect attempt fails and the listener retries: it never
+receives without the list. A rotation on the same mediator and transports
+does not rebuild the listener (the new keys reach it through the shared
+resolver).
 
 **A short overlap for the old messaging key.** `identity-import-log` runs
 against a stopped service, and boot adopts the new document in place. The

@@ -397,14 +397,18 @@ A generation rotation on the same mediator and transports needs no rebuild
 either (`Rotated { listener_changed: false }`).
 
 TSP's decryption kid list (`ATM::profile_set_tsp_decryption_kids`) is per
-ATM. `didcomm-service` exposes its ATM only in a handler's context, so the
-service registers each connection from a router layer and its TSP handlers
-(`ServiceIdentity::attach_messaging`, one entry point taking an ATM and a
-profile, which an on-connect hook can call directly once the framework has
-one), keyed by profile alias so a reconnect replaces its entry, and sets the
-list on every registered connection after each change. Until a connection
-is registered, a TSP frame sealed to an unlisted held key is not decrypted
-and, the mediator having acknowledged it, is lost.
+ATM. Every listener is started with an on-connect hook
+(`didcomm_profile::identity_connect_hook`, `didcomm-service` 0.48.1) that
+registers each new listener ATM with the identity
+(`ServiceIdentity::attach_messaging`) after its websocket opens and before
+the listener unpacks or acknowledges any TSP frame; a hook that cannot
+register fails the connect attempt, and the restart policy retries. The
+registry is keyed by profile alias, so a restart replaces its entry (only
+from a live transport), and the list is set again on every registered
+connection after each change. No TSP frame reaches a connection whose list
+is not set. The router-layer and TSP-handler registration that preceded the
+hook was removed: every new ATM passes through the hook, so it had nothing
+left to catch, and only re-opened the stale-connection race.
 
 ### Runtime topology
 

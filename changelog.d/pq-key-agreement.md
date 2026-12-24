@@ -13,11 +13,11 @@ the X25519 key.
   is suspended.
 - TSP decrypts with held keys the document does not list (held over, staged,
   a retired generation's), named to the messaging SDK; a revoked key is never
-  named. The messaging framework shows the service a connection only with an
-  inbound message, so on each new connection (start, reconnect, rebuild) the
-  keys are named when the first frame is decrypted. A TSP frame sealed to an
-  unlisted held key that arrives before then is lost: the mediator has
-  already acknowledged it.
+  named. Every listener names them on each new connection from the
+  messaging framework's on-connect hook, before the first TSP frame is
+  unpacked or acknowledged, so no TSP frame sealed to a held key is lost on a
+  start, restart or rebuild; a connection that cannot be registered retries
+  rather than receive without them.
 - A key rotation on the same mediator and transports no longer rebuilds the
   listener: the new keys reach it through the shared resolver, and the
   connection is kept.
@@ -29,7 +29,8 @@ the X25519 key.
   drops reaches the running connection at once, and no reconnect brings back
   a dropped key.
 
-`affinidi-messaging-sdk` 0.60.1 and `affinidi-messaging-didcomm-service` 0.48.
+`affinidi-messaging-sdk` 0.60.1 and `affinidi-messaging-didcomm-service`
+0.48.1 (the on-connect hook).
 
 ### Breaking — `ReloadOutcome::KeySetChanged`, `Rotated { listener_changed }`
 

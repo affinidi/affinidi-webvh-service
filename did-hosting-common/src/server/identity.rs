@@ -908,27 +908,32 @@ impl ServiceIdentity {
     /// expiry and revocation pushes the recomputed list to it
     /// ([`Self::apply_tsp_decryption_kids`]).
     ///
-    /// The one entry point for a connection, whoever sees it: today the
-    /// router layer and the TSP handlers, from a handler's context (the only
-    /// place `didcomm-service` hands its ATM out), so a new connection is
-    /// registered with its first inbound message; an on-connect hook, when
-    /// the framework has one, calls this directly. Cheap when the connection
-    /// is already registered. Keyed by the profile's alias: the same alias on
-    /// a new ATM (a reconnect, a rebuild) replaces the old entry and releases
-    /// its ATM, but only while the incoming connection's transport is alive
-    /// (a websocket connection state whose sender still runs), so a handler
-    /// still running on a connection that has since closed cannot put its
-    /// dead ATM back over the live one. A profile of another DID is ignored.
+    /// The one entry point for a connection: the service's on-connect hook
+    /// (`didcomm_profile::on_listener_connect`) calls it for every new
+    /// listener ATM, after its websocket is open and before it receives
+    /// anything. Cheap when the connection is already registered. Keyed by
+    /// the profile's alias: the same alias on a new ATM (a restart, a
+    /// rebuild) replaces the old entry and releases its ATM, but only while
+    /// the incoming connection's transport is alive (a websocket connection
+    /// state whose sender still runs), so a connection that has since closed
+    /// cannot put its dead ATM back over the live one.
+    ///
+    /// Whether the connection is now registered with the current list named
+    /// on it; false for a profile of another DID, a dead transport refused,
+    /// or a connection that takes no list.
     pub async fn attach_messaging(
         &self,
         atm: &affinidi_messaging_sdk::ATM,
         profile: &affinidi_messaging_sdk::profiles::ATMProfile,
-    ) {
-        if profile.inner.did != self.did || self.is_registered(profile) {
-            return;
+    ) -> bool {
+        if profile.inner.did != self.did {
+            return false;
+        }
+        if self.is_registered(profile) {
+            return true;
         }
         let alive = transport_alive(profile).await;
-        self.register_connection(atm, profile, alive).await;
+        self.register_connection(atm, profile, alive).await
     }
 
     /// Whether `profile` is the connection registered under its alias.
@@ -944,13 +949,14 @@ impl ServiceIdentity {
     /// transport is alive already known. A first registration under an alias
     /// needs no proof of life; replacing another connection does. If the
     /// incoming connection takes no list (its profile is gone), the entry it
-    /// displaced is put back.
+    /// displaced is put back. Whether the connection is now registered with
+    /// the list named.
     async fn register_connection(
         &self,
         atm: &affinidi_messaging_sdk::ATM,
         profile: &affinidi_messaging_sdk::profiles::ATMProfile,
         alive: bool,
-    ) {
+    ) -> bool {
         let target = MessagingTarget {
             atm: atm.clone(),
             profile: profile.clone(),
@@ -959,7 +965,7 @@ impl ServiceIdentity {
         let displaced = {
             let mut targets = self.messaging.lock().unwrap_or_else(|p| p.into_inner());
             match targets.get(&profile.inner.alias) {
-                Some(t) if t.is(profile) => return,
+                Some(t) if t.is(profile) => return true,
                 Some(_) if !alive => {
                     debug!(
                         did = %self.did,
@@ -967,13 +973,16 @@ impl ServiceIdentity {
                         "a connection whose transport is not alive does not replace the \
                          registered one"
                     );
-                    return;
+                    return false;
                 }
                 _ => {}
             }
             targets.insert(profile.inner.alias.clone(), target.clone())
         };
-        if !self.push_tsp_decryption_kids(&target).await {
+        if self.push_tsp_decryption_kids(&target).await {
+            return true;
+        }
+        {
             let mut targets = self.messaging.lock().unwrap_or_else(|p| p.into_inner());
             if targets
                 .get(&profile.inner.alias)
@@ -989,6 +998,7 @@ impl ServiceIdentity {
                 }
             }
         }
+        false
     }
 
     /// Name the recomputed TSP decryption keys ([`Self::tsp_decryption_kids`])
