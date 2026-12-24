@@ -21,11 +21,13 @@
 //! - It is a door when it names one of [`TOUCHES`], or opens a secret store
 //!   and reads its blob ([`touches`]); it is routed when it makes a call
 //!   into the module that consults what is known revoked ([`routed`]): a
-//!   `revocation::…(` call, a `RevokedSet::…(` call other than one that
-//!   builds an empty set (`default`, `new`), an `enforce_revocations…(`
-//!   call, a `refuse_*if_revoked(` call, or a `RevokedSet` query
-//!   (`.contains_secret(`, `.contains_private(`). A bare name, a `use`, a
-//!   type in a signature or an empty set does not count.
+//!   `revocation::…(` or `RevokedSet::…(` call to an item in
+//!   [`CONSULTING`] (one that loads a set, or refuses or purges by one), an
+//!   `enforce_revocations…(` call, a `refuse_*if_revoked(` call, or a
+//!   `RevokedSet` query (`.contains_secret(`, `.contains_private(`). A bare
+//!   name, a `use`, a type in a signature, an empty set or a helper that
+//!   consults no set (`hosts_log`, `require_resolved`, `canonical`) does not
+//!   count.
 //! - The revocation module itself is the owner, not a door.
 
 use std::collections::BTreeSet;
@@ -790,12 +792,29 @@ fn has_token(hay: &str, token: &str) -> bool {
     })
 }
 
-/// What builds a `RevokedSet` that consults nothing: never routing.
-const EMPTY_SETS: &[&str] = &["default", "new"];
+/// The module's items whose call consults what is known revoked: they load a
+/// set (from the remembered rows, a document or a log), or refuse or purge
+/// by one. Everything else in the module consults no set — `default`,
+/// `canonical`, `hosts_log`, `current_document`, `require_resolved`,
+/// `remember`, `alert`, … — and a call to it routes nothing.
+const CONSULTING: &[&str] = &[
+    "load",
+    "load_for",
+    "load_current",
+    "load_for_import",
+    "remembered",
+    "stated",
+    "in_document",
+    "from_keys",
+    "purge",
+    "refuse_if_revoked",
+    "refuse_secret_if_revoked",
+    "refuse_private_if_revoked",
+];
 
 /// Whether `text` (whitespace removed) calls into the revocation module in a
-/// way that consults what is known revoked. `RevokedSet::default()` does
-/// not: an empty set refuses nothing.
+/// way that consults what is known revoked ([`CONSULTING`]).
+/// `RevokedSet::default()` does not: an empty set refuses nothing.
 fn routed(text: &str) -> bool {
     // A `revocation::<path>(` call, or a `RevokedSet::<item>(` call.
     for prefix in ["revocation::", "RevokedSet::"] {
@@ -815,10 +834,9 @@ fn routed(text: &str) -> bool {
                 continue;
             }
             let item = path.rsplit("::").next().unwrap_or_default();
-            if path.ends_with("RevokedSet") || EMPTY_SETS.contains(&item) {
-                continue;
+            if CONSULTING.contains(&item) {
+                return true;
             }
-            return true;
         }
     }
     [
@@ -902,6 +920,7 @@ fn after(s: &ServerSecrets) { revocation::purge(s, &set); }
 fn named_only(s: &ServerSecrets) { use revocation::RevokedSet; }
 fn empty(s: &ServerSecrets) { let r = revocation::RevokedSet::default(); }
 fn quote(s: &ServerSecrets) { let q = ('\'','{'); }
+fn helper(s: &ServerSecrets) { revocation::hosts_log(store, did); revocation::canonical(k); }
 fn loaded(s: &ServerSecrets) { let r = RevokedSet::load_for(store, None, None); }
 "##;
     let code = without_test_items(&strip(source));
@@ -918,6 +937,7 @@ fn loaded(s: &ServerSecrets) { let r = RevokedSet::load_for(store, None, None); 
             ("named_only".to_string(), false),
             ("empty".to_string(), false),
             ("quote".to_string(), false),
+            ("helper".to_string(), false),
             ("loaded".to_string(), true),
         ]
     );

@@ -336,6 +336,22 @@ fn read_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
         .map_err(|e| format!("failed to read {}: {e}", path.display()).into())
 }
 
+/// Whether `did` (the configured `server_did`) is the DID this service would
+/// host at `mnemonic`: its path is `mnemonic`, and its host is this
+/// service's `public_url` host. A `server_did` naming another host is never
+/// treated as the service's own DID minted afresh.
+fn own_did_at<C: ServiceConfig>(config: &C, did: &str, mnemonic: &str) -> bool {
+    let did_host = did
+        .strip_prefix("did:webvh:")
+        .and_then(|rest| rest.split(':').nth(1));
+    let our_host = config
+        .public_url()
+        .and_then(|url| did_hosting_common::did::encode_host(url).ok());
+    did_hosting_common::server::identity::mnemonic_from_did(did).as_deref() == Some(mnemonic)
+        && did_host.is_some()
+        && did_host == our_host.as_deref()
+}
+
 /// The service's signing and key-agreement secrets, and the mediator its
 /// DID should advertise: what minting a DID for it needs.
 ///
@@ -372,15 +388,19 @@ async fn minting_inputs<C: ServiceConfig>(
     {
         use did_hosting_common::server::revocation;
         let revoked = match config.server_did() {
-            // The service's own DID minted afresh at its own path, with no
-            // log for it here (a first bootstrap, or `recreate-did`, which
-            // removed it): nothing published for it is left to read, and
-            // the revocations the service remembers still hold.
+            // The service's own DID minted afresh at its own path on its own
+            // host, with no log for it here (a first bootstrap, or
+            // `recreate-did`, which remembered the old log's revocations
+            // before removing it): nothing published for it is left to
+            // read, and the revocations the service remembers still hold.
             Some(did)
-                if did_hosting_common::server::identity::mnemonic_from_did(did).as_deref()
-                    == Some(mnemonic)
+                if own_did_at(config, did, mnemonic)
                     && !revocation::hosts_log(store, did).await? =>
             {
+                eprintln!(
+                    "  Minting this service's own DID afresh at '{mnemonic}': its keys are \
+                     checked against the revocations the service remembers"
+                );
                 revocation::RevokedSet::load_for(store, Some(did), None).await?
             }
             Some(did) => revocation::RevokedSet::load_current(store, did, offline).await?,
@@ -533,6 +553,29 @@ async fn recreate_did<C: ServiceConfig>(
 
     let store = Store::open(config.store()).await?;
     let dids_ks = store.keyspace(KS_DIDS)?;
+
+    // Recreating the service's own DID: remember every revocation its log
+    // states before the log is deleted, so the keys it revoked stay refused
+    // once nothing published is left to read. A log that does not validate
+    // refuses: what it revokes cannot be known.
+    if let Some(did) = config.server_did()
+        && own_did_at(config, did, &mnemonic)
+    {
+        use did_hosting_common::server::revocation;
+        let seen = revocation::RevokedSet::load_for(&store, Some(did), None)
+            .await
+            .map_err(|e| {
+                format!(
+                    "the revocations in {did}'s log cannot be read ({e}); nothing was removed. \
+                     Restore the log first"
+                )
+            })?;
+        revocation::remember(
+            &store.keyspace(did_hosting_common::server::store::KS_IDENTITY)?,
+            &seen,
+        )
+        .await?;
+    }
 
     // Delete the DID at this path, if any. The record is read first so the
     // right `owner:{owner}:{mnemonic}` reverse-index entry goes with it — not

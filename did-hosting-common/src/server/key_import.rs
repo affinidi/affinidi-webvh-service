@@ -42,6 +42,7 @@ use crate::server::revocation::{self, RevokedSet};
 
 /// What the operator asked of an import.
 #[derive(Debug, Default, Clone)]
+#[non_exhaustive]
 pub struct ImportFlags {
     /// The JWT signing key to store (`--jwt-key`).
     pub jwt_key: Option<String>,

@@ -121,16 +121,30 @@ impl RevokedSet {
     /// (the command's `--offline`) accepts the remembered set alone, with a
     /// warning.
     pub async fn load_current(store: &Store, did: &str, offline: bool) -> Result<Self, AppError> {
-        if hosted_log(store, did).await?.is_some() {
-            return Self::load_for(store, Some(did), None).await;
+        let document = current_document(store, did, offline).await?;
+        Self::load_for(store, Some(did), document.as_ref()).await
+    }
+
+    /// What an import of keys for `imported` (the DID the bundle is for) is
+    /// checked against: everything [`Self::load_for`] reads for `imported`
+    /// with its current `document` (read by the caller under
+    /// [`current_document`]'s rule; `None` when this store hosts its log or
+    /// `--offline` accepted none), and, when the configured `server_did`
+    /// names another DID, everything [`Self::load_current`] reads for that
+    /// one too. A first import, with no `server_did` yet, is still checked
+    /// against the imported identity's own log.
+    pub async fn load_for_import(
+        store: &Store,
+        imported: &str,
+        document: Option<&serde_json::Value>,
+        configured: Option<&str>,
+        offline: bool,
+    ) -> Result<Self, AppError> {
+        let mut set = Self::load_for(store, Some(imported), document).await?;
+        if let Some(configured) = configured.filter(|c| *c != imported) {
+            set.union(&Self::load_current(store, configured, offline).await?);
         }
-        match resolve_document(did).await {
-            Ok(document) => Self::load_for(store, Some(did), Some(&document)).await,
-            Err(why) => {
-                require_resolved(did, &why, offline)?;
-                Self::load_for(store, Some(did), None).await
-            }
-        }
+        Ok(set)
     }
 
     /// Add `keys` (any encoding).
@@ -207,6 +221,29 @@ pub async fn hosts_log(store: &Store, did: &str) -> Result<bool, AppError> {
         .get_raw(crate::did_ops::content_log_key(&mnemonic))
         .await?
         .is_some())
+}
+
+/// `did`'s current DID document for a CLI door that checks revocations
+/// against it. `None` when this store hosts `did`'s log (which
+/// [`RevokedSet::load_for`] reads, every entry, and refuses if it does not
+/// validate), or when `offline` accepts the remembered revocations alone
+/// ([`require_resolved`]). Otherwise resolved within ten seconds, and a
+/// failure refuses.
+pub async fn current_document(
+    store: &Store,
+    did: &str,
+    offline: bool,
+) -> Result<Option<serde_json::Value>, AppError> {
+    if hosts_log(store, did).await? {
+        return Ok(None);
+    }
+    match resolve_document(did).await {
+        Ok(document) => Ok(Some(document)),
+        Err(why) => {
+            require_resolved(did, &why, offline)?;
+            Ok(None)
+        }
+    }
 }
 
 /// `did`'s DID document, resolved within ten seconds, or why it was not.

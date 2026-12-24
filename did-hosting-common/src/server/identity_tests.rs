@@ -3887,70 +3887,168 @@ async fn a_revoked_current_key_is_deleted_and_signing_suspended() {
     assert!(restarted.is_none(), "no key, no identity");
 }
 
-/// S1 (pass 8): the recovery path is honest. Revoked and deleted, a restart
-/// loads no identity and health reports degraded, not `ok`; importing a new
-/// identity (keys the DID log then lists) and restarting is healthy again.
+/// S1 (passes 8, 9): the recovery path is honest, end to end. The hosted DID
+/// log's next entry revokes the current key-agreement key: it is deleted and
+/// signing suspended; a restart loads no identity and health reports
+/// degraded, not `ok`; importing the VTA's bundle for the keys that entry
+/// lists, through the real planner, and restarting is healthy again.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn recovery_from_a_revoked_current_key_is_degraded_until_a_new_identity() {
-    let fx = RevokedFixture::new().await;
-    let signing_public = fx.current.signing_public_multibase.clone().unwrap();
-    fx.reload(&fx.doc(vec![signing_public.clone()]))
-        .await
-        .unwrap();
-    let boot = |secrets: ServerSecrets| {
-        let store = &fx.store;
-        let current = &fx.current;
-        async move {
-            load_identity(
-                Some(DID),
-                current.mediator_did.as_deref(),
-                current.protocols,
-                &secrets,
-                store,
-            )
-            .await
-        }
+    use crate::server::identity_import_log::UpdateKeyMaterial;
+    use crate::server::key_import::{ImportContext, ImportFlags, plan_bundle_import};
+    let fx = RaiseFixture::new().await;
+    let store = fx.hosted_store(&fx.v1).await;
+    let secret_store = MockSecretStore::new(fx.level1_secrets());
+    let protocols = ProtocolSet {
+        didcomm: true,
+        tsp: false,
     };
+    let identity = load_identity(
+        Some(&fx.did),
+        None,
+        protocols,
+        &secret_store.snapshot(),
+        &store,
+    )
+    .await
+    .expect("boots on the level-1 keys");
+    assert!(ServiceIdentity::healthy(Some(&identity), true));
 
-    let restarted = boot(fx.secret_store.snapshot()).await;
-    assert!(restarted.is_none());
+    // The VTA publishes an entry that revokes the current key-agreement key.
+    let raised = raised_revoking_old_ka(&fx).await;
+    fx.host(&store, &raised).await;
+    let old_ka = fx.old_ka.get_public_keymultibase().unwrap();
+    enforce_revocations(
+        &identity,
+        &store,
+        &secret_store,
+        std::slice::from_ref(&old_ka),
+    )
+    .await
+    .expect("enforced");
+    assert!(
+        secret_store.snapshot().key_agreement_key.is_empty(),
+        "deleted"
+    );
+    assert!(identity.suspended_for_revocation());
+    assert!(!ServiceIdentity::healthy(Some(&identity), true));
+
+    // Restart: the store holds no key the hosted document lists.
+    let restarted = load_identity(
+        Some(&fx.did),
+        None,
+        protocols,
+        &secret_store.snapshot(),
+        &store,
+    )
+    .await;
+    assert!(restarted.is_none(), "no identity loads");
     assert!(
         !ServiceIdentity::healthy(restarted.as_deref(), true),
         "a configured DID with no identity is degraded"
     );
     assert!(ServiceIdentity::healthy(None, false), "no DID configured");
 
-    // The revoked key cannot come back in.
-    let revoked = RevokedSet::load_for(&fx.store, Some(DID), None)
+    // Import the new identity as `import-secrets --vta-bundle` does, against
+    // the hosted document that lists its keys.
+    let document = crate::server::identity_rotate::load_validated_state(&raised)
+        .unwrap()
+        .log_entries()
+        .last()
+        .unwrap()
+        .log_entry
+        .get_state()
+        .clone();
+    let ctx = ImportContext {
+        server_did: Some(&fx.did),
+        document: Some(&document),
+        hosted_log: UpdateKeyMaterial::of_log(&raised),
+        now: now_epoch(),
+        retain_secs: 3600,
+        revoked_seen: RevokedSet::load_for_import(
+            &store,
+            &fx.did,
+            Some(&document),
+            Some(&fx.did),
+            false,
+        )
         .await
-        .unwrap();
-    let old = fx.secret_store.snapshot();
-    let flags = super::super::key_import::ImportFlags::default();
-    // A new identity: fresh keys, which the DID log's next entry lists.
-    let (mut fresh, new_signing, new_ka) = keyed_generation(2, "new");
-    fresh.signing_public_multibase = Some(new_signing.get_public_keymultibase().unwrap());
-    fresh.ka_public_multibase = Some(new_ka.get_public_keymultibase().unwrap());
-    let plan = super::super::key_import::plan_pair_import(
-        new_signing.get_private_keymultibase().unwrap(),
-        new_ka.get_private_keymultibase().unwrap(),
-        Some(&old),
-        &flags,
-        &revoked,
+        .unwrap(),
+    };
+    assert!(ctx.revoked_seen.contains(&old_ka));
+    let plan = plan_bundle_import(
+        &fx.bundle(),
+        &ctx,
+        Some(&secret_store.snapshot()),
+        &ImportFlags::default(),
     )
-    .expect("fresh keys import");
-    fx.secret_store.set(&plan.secrets).await.unwrap();
-    save_current_generation(&fx.store, &fx.store.keyspace(KS_IDENTITY).unwrap(), &fresh)
-        .await
-        .unwrap();
+    .expect("the VTA's bundle imports");
+    secret_store.set(&plan.secrets).await.unwrap();
 
-    let restarted = boot(fx.secret_store.snapshot())
-        .await
-        .expect("a new identity loads");
+    let restarted = load_identity(
+        Some(&fx.did),
+        None,
+        protocols,
+        &secret_store.snapshot(),
+        &store,
+    )
+    .await
+    .expect("the new identity loads");
     assert!(!restarted.key_agreement_missing());
     assert!(
         ServiceIdentity::healthy(Some(&restarted), true),
         "healthy again"
+    );
+}
+
+/// SHOULD-1 (pass 9): an import is checked against the DID log of the
+/// identity it imports, not only the configured one — a first import, with
+/// no `server_did`, included — and against the configured one's too when it
+/// names another DID.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_import_is_checked_against_the_imported_identitys_log() {
+    let fx = RaiseFixture::new().await;
+    let raised = raised_revoking_old_ka(&fx).await;
+    let store = fx.hosted_store(&raised).await;
+    let old_ka = fx.old_ka.get_public_keymultibase().unwrap();
+
+    // The witness's `import-sealed` and the bundle import: the imported DID
+    // is hosted here, so its document comes from the hosted log.
+    assert!(
+        revocation::current_document(&store, &fx.did, false)
+            .await
+            .unwrap()
+            .is_none(),
+        "the hosted log, never the network"
+    );
+    let first = RevokedSet::load_for_import(&store, &fx.did, None, None, false)
+        .await
+        .unwrap();
+    assert!(first.contains(&old_ka), "no server_did: the imported log");
+
+    // Importing another identity while server_did names this one: both
+    // logs count.
+    let other_doc = serde_json::json!({ "id": "did:webvh:QmOther:other.example" });
+    let both = RevokedSet::load_for_import(
+        &store,
+        "did:webvh:QmOther:other.example",
+        Some(&other_doc),
+        Some(&fx.did),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(both.contains(&old_ka), "the configured DID's log too");
+
+    // An imported identity whose hosted log does not validate refuses.
+    let broken = fjall_store().await;
+    fx.host(&broken, "not a did log").await;
+    assert!(
+        RevokedSet::load_for_import(&broken, &fx.did, None, None, false)
+            .await
+            .is_err()
     );
 }
 

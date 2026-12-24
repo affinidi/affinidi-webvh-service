@@ -135,7 +135,14 @@ client's address identify it in every per-address limit.
   point the load balancer at it so a stale edge is drained. A restart resets
   the staleness clock, so also alert on restart loops.
 - `GET /api/health` on the control plane, witness and watcher, and `GET
-  /health` on the daemon, are liveness probes.
+  /health` on the daemon, report health, not liveness. Every one of them
+  (the edge's too) answers `503 degraded` while the service's identity is
+  unusable: signing suspended because its DID log revokes a current key, no
+  key-agreement key loaded, or `server_did` set and no identity loaded. A
+  restart does not cure that; importing a new identity does
+  (`docs/identity-rotation-runbook.md` §6). Alert on it, and never point a
+  `livenessProbe` at it, or the process is restarted in a loop: point
+  liveness at `/livez`.
 - `GET /livez` and `GET /readyz` are Kubernetes-style probes on every binary
   that runs an HTTP listener, at the root (the daemon serves one pair, not one
   per embedded service). They are unauthenticated and outside the rate

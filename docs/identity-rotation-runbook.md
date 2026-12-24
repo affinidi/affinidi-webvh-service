@@ -564,9 +564,14 @@ every path that uses a held key goes through it:
   it does not host, they resolve it, and refuse when it does not resolve
   within ten seconds: a revocation published since the service last read
   its log would otherwise pass. `--offline` accepts the revocations the
-  service remembers alone, with a warning. Minting the service's own DID
-  afresh at its own path (a first `bootstrap-did`, or `recreate-did`) needs
-  no `--offline`: there is no published log left to read.
+  service remembers alone, with a warning. An import is checked against the
+  DID log of the identity it imports (a first import, before `server_did`
+  is set, included), and against the configured `server_did`'s too when it
+  names another DID. Minting the service's own DID afresh at its own path on
+  its own host (a first `bootstrap-did`, or `recreate-did`) needs no
+  `--offline`, and says so: there is no published log left to read.
+  `recreate-did` first remembers every revocation the log it replaces
+  states, and refuses if that log does not validate.
 - **What the service remembers.** The service remembers every revocation it
   sees in its identity store, one row per key (`identity:revoked:<key>`). The
   key stays refused after a later entry drops the revoked method, and on a

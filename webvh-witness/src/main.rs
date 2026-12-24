@@ -851,14 +851,21 @@ async fn run_import_sealed(
     Secret::from_multibase(&result.key_agreement_multibase, None)
         .map_err(|e| format!("invalid key-agreement key in bundle: {e}"))?;
     // A key this witness has seen revoked is never stored again; a
-    // remembered set that cannot be read refuses.
+    // remembered set that cannot be read refuses. Checked against the
+    // imported identity's own DID log (a first import has no `server_did`
+    // yet), and the configured one's too when it names another DID.
     {
         use did_hosting_common::server::revocation;
         let store = store::Store::open_with(&config.store, &config.fjall).await?;
-        let revoked = match config.server_did.as_deref() {
-            Some(did) => revocation::RevokedSet::load_current(&store, did, offline).await?,
-            None => revocation::RevokedSet::load_for(&store, None, None).await?,
-        };
+        let document = revocation::current_document(&store, &result.did, offline).await?;
+        let revoked = revocation::RevokedSet::load_for_import(
+            &store,
+            &result.did,
+            document.as_ref(),
+            config.server_did.as_deref(),
+            offline,
+        )
+        .await?;
         revocation::refuse_private_if_revoked(
             "signing key",
             &result.signing_key_multibase,

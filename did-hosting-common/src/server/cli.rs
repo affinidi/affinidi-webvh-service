@@ -695,7 +695,7 @@ async fn import_context_for<C: ServiceConfig>(
              them against its DID document at start"
         );
     }
-    let revoked_seen = read_revoked_seen(config, document.as_ref())
+    let revoked_seen = read_revoked_seen(config, Some(did), document.as_ref(), offline)
         .await
         .map_err(|e| {
             format!(
@@ -707,20 +707,32 @@ async fn import_context_for<C: ServiceConfig>(
     Ok((document, hosted_log, revoked_seen))
 }
 
-/// Everything this service knows revoked ([`super::revocation::RevokedSet::load_for`]):
-/// what it remembers, what `document` (the current DID document, when read)
-/// states, and what every entry of the hosted log states. A hosted log that
-/// does not validate is an error, as is a remembered set that cannot be read.
+/// Everything this service knows revoked for the identity `did` whose keys
+/// are imported or exported
+/// ([`super::revocation::RevokedSet::load_for_import`]): what it remembers,
+/// what `document` (`did`'s current DID document, when read) states, what
+/// every entry of `did`'s hosted log states, and, when the configured
+/// `server_did` names another DID, what that one's states too. A hosted log
+/// that does not validate is an error, as is a remembered set that cannot
+/// be read. Without a `did` (no `server_did`, a pair import), only the
+/// remembered set.
 async fn read_revoked_seen<C: ServiceConfig>(
     config: &C,
+    did: Option<&str>,
     document: Option<&serde_json::Value>,
+    offline: bool,
 ) -> Result<super::revocation::RevokedSet, String> {
+    use super::revocation::RevokedSet;
     let store = super::store::Store::open(config.store())
         .await
         .map_err(|e| format!("the store cannot be opened: {e}"))?;
-    super::revocation::RevokedSet::load_for(&store, config.server_did(), document)
-        .await
-        .map_err(|e| e.to_string())
+    match did {
+        Some(did) => {
+            RevokedSet::load_for_import(&store, did, document, config.server_did(), offline).await
+        }
+        None => RevokedSet::load_for(&store, None, None).await,
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// The update-key material of the log this store hosts for `did`.
@@ -835,14 +847,19 @@ async fn import_secrets<C: ServiceConfig>(
             Some(did) => current_document(config, did, flags.offline).await?,
             None => None,
         };
-        let revoked = read_revoked_seen(config, document.as_ref())
-            .await
-            .map_err(|e| {
-                format!(
-                    "the revoked keys this service has seen cannot be read ({e}). Nothing \
+        let revoked = read_revoked_seen(
+            config,
+            config.server_did(),
+            document.as_ref(),
+            flags.offline,
+        )
+        .await
+        .map_err(|e| {
+            format!(
+                "the revoked keys this service has seen cannot be read ({e}). Nothing \
                      was written: an import could otherwise store a key revoked before"
-                )
-            })?;
+            )
+        })?;
         plan_pair_import(signing, ka, existing.as_ref(), &flags, &revoked)?
     } else {
         return Err("provide either --vta-bundle or --signing-key + --ka-key".into());
@@ -905,7 +922,7 @@ async fn export_sealed<C: ServiceConfig>(
         }
     };
     // A revoked key is never exported, nor signs the producer assertion.
-    let revoked = read_revoked_seen(config, document.as_ref())
+    let revoked = read_revoked_seen(config, Some(&producer_did), document.as_ref(), offline)
         .await
         .map_err(|e| {
             format!(
@@ -1371,9 +1388,10 @@ async fn current_document<C: ServiceConfig>(
     did: &str,
     offline: bool,
 ) -> Result<Option<serde_json::Value>, String> {
-    if let Some(document) = resolve_bundle_document(config, did).await {
-        return Ok(Some(document));
-    }
+    let why = match resolve_bundle_document(config, did).await {
+        Ok(document) => return Ok(Some(document)),
+        Err(why) => why,
+    };
     let store = super::store::Store::open(config.store())
         .await
         .map_err(|e| format!("the store cannot be opened: {e}"))?;
@@ -1381,23 +1399,23 @@ async fn current_document<C: ServiceConfig>(
         .await
         .map_err(|e| e.to_string())?
     {
-        super::revocation::require_resolved(did, "it did not resolve within 10 s", offline)
-            .map_err(|e| e.to_string())?;
+        super::revocation::require_resolved(did, &why, offline).map_err(|e| e.to_string())?;
     }
     Ok(None)
 }
 
 /// The current DID document of `did`: from this service's own hosted log
 /// when it hosts `did` (so the role-based pick works offline, and first), else
-/// resolved within a few seconds.
+/// resolved within a few seconds. The error says why the network resolve
+/// failed.
 async fn resolve_bundle_document<C: ServiceConfig>(
     config: &C,
     did: &str,
-) -> Option<serde_json::Value> {
+) -> Result<serde_json::Value, String> {
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
     let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
         .await
-        .ok()?;
+        .map_err(|e| format!("no DID resolver: {e}"))?;
     // The store is locked while the service runs; then only the network is
     // asked, and the service checks the imported key against its log at start.
     if let Ok(store) = super::store::Store::open(config.store()).await
@@ -1407,11 +1425,11 @@ async fn resolve_bundle_document<C: ServiceConfig>(
         )
         .await
     {
-        return Some(document);
+        return Ok(document);
     }
     let resolved = tokio::time::timeout(std::time::Duration::from_secs(10), client.resolve(did))
         .await
-        .ok()?
-        .ok()?;
-    serde_json::to_value(&resolved.doc).ok()
+        .map_err(|_| "it did not resolve within 10 s".to_string())?
+        .map_err(|e| format!("it did not resolve: {e}"))?;
+    serde_json::to_value(&resolved.doc).map_err(|e| format!("its DID document: {e}"))
 }
