@@ -41,11 +41,17 @@ affinidi-tdk = "0.61"
 # (the crate compiles TSP support out).
 # 0.47.1 (and messaging-sdk 0.59.3): the first to send a message for the
 # service's own mediator to it directly, not in a forward it refuses.
-affinidi-messaging-didcomm-service = { version = "0.47.1", features = ["tsp"] }
+# 0.48 is the release on affinidi-messaging-sdk 0.60, whose ATM names the
+# held keys TSP receive decrypts with beside those the DID document lists
+# (`ATM::profile_set_tsp_decryption_kids`): the listener's `HandlerContext`
+# hands out that ATM, so the two move together.
+affinidi-messaging-didcomm-service = { version = "0.48.0", features = ["tsp"] }
 affinidi-tdk-common = "0.11"
 # 0.17.2 / 0.7.2: the TDK release that reads ML-DSA keys from an RFC 9964 AKP
 # JWK (and DIDComm JWS ML-DSA).
-affinidi-messaging-didcomm = "0.17.3"
+# `post-quantum`: the ML-KEM-1024 `env=pq-hybrid` envelope and ML-DSA JWS,
+# named rather than inherited from the messaging SDK.
+affinidi-messaging-didcomm = { version = "0.17.3", features = ["post-quantum"] }
 affinidi-secrets-resolver = "0.7.5"
 # ML-DSA (FIPS 204) verification for the ML-DSA-44/65/87 JWS a SIOPv2
 # `id_token` may carry (`server::didcomm_unpack`). The same 0.5 line
@@ -746,7 +752,9 @@ trust-tasks-build = "0.5.0"
 # Trust Spanning Protocol implementation for the Affinidi TDK. Consumed
 # directly for the outbound TSP send path and VID/envelope helpers. `messaging-core` pulls the
 # protocol-agnostic `affinidi-messaging-core` traits shared with DIDComm.
-affinidi-tsp = { version = "0.7.5", features = ["messaging-core"] }
+# `pq`: `MLKEM768-X25519` sealing and ML-DSA signatures on TSP, named rather
+# than inherited from the messaging SDK's `post-quantum`.
+affinidi-tsp = { version = "0.7.5", features = ["messaging-core", "pq"] }
 # Affinidi Messaging SDK — named directly only for the durable TSP relationship
 # store types (`RelationshipKv`, `PersistentRelationshipStore`,
 # `RelationshipStore`) that back `server::tsp_relationship_store`. Not a new
@@ -754,7 +762,21 @@ affinidi-tsp = { version = "0.7.5", features = ["messaging-core"] }
 # already resolves (transitively via vta-sdk / -didcomm-service), pinned here so
 # a crate can name it. Moves with that family; `tsp` feature exposes the store
 # surface.
-affinidi-messaging-sdk = { version = "0.59.3", features = ["tsp"] }
+#
+# 0.60.1: `ATM::profile_set_tsp_decryption_kids`, so TSP receive opens
+# messages sealed to a held-over or staged key-agreement key the DID document
+# does not list (`ServiceIdentity::apply_tsp_decryption_kids`). Its features
+# are named, not inherited: `post-quantum` (ML-KEM-1024 DIDComm envelopes,
+# `MLKEM768-X25519` TSP, ML-DSA signatures, a hybrid posture) is the SDK's
+# default today, and a default is not a promise; `tsp` is the TSP surface.
+#
+# A second copy, for now: vta-sdk 0.118, affinidi-tdk 0.61 and the test
+# mediator 0.71 are still on 0.59, and no release of them is on 0.60 yet.
+# Nothing passes a messaging-sdk type between the two copies: the listener,
+# its `HandlerContext` and the relationship store are all 0.60 (through
+# -didcomm-service 0.48); vta-sdk's client uses its own. Collapse it when
+# vta-sdk moves.
+affinidi-messaging-sdk = { version = "0.60.1", default-features = false, features = ["tsp", "post-quantum"] }
 # Pinned to the same major.minor `trust-tasks-proof`'s `affinidi` feature
 # resolves, so the lock keeps a single copy (avoids the crypto-stack diamond).
 # Used directly by `did-hosting-common`'s `TransportBoundVerifier` for the
