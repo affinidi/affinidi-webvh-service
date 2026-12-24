@@ -72,12 +72,13 @@
 //! has been seen, at least once, to return a bundle for the service's own
 //! DID (remembered in the store):
 //!
-//! - **Seen**: the keys are withdrawn. The service first writes it down:
-//!   every key it holds, in the store or in memory, remembered as revoked
-//!   (the tombstone), the record that it is withdrawn, the keys purged from
-//!   the secret store. Then, whether or not those writes succeeded, it drops
-//!   every live key from memory, suspends signing for good and has its
-//!   messaging listener stopped. Writes that failed are retried on every tick
+//! - **Seen**: the keys are withdrawn. At once, in memory, the service
+//!   suspends signing for good and has its messaging listener stopped. Then
+//!   it writes it down, within `timeout_secs`: every key it holds, in the
+//!   store or in memory, remembered as revoked (the tombstone), the record
+//!   that it is withdrawn, the keys purged from the secret store. Then,
+//!   whether or not those writes succeeded, it drops every live key from
+//!   memory. Writes that failed or stalled are retried on every tick
 //!   until they hold, and a restart stays withdrawn ([`restore_withdrawal`]). At
 //!   boot the pull asks once whatever is wanted, so a withdrawal the VTA
 //!   still asserts is learnt again even if a restart came before it was
@@ -1011,21 +1012,24 @@ impl KeyPull {
              service's keys are withdrawn ({WITHDRAWN_CODE}): destroying them, suspending \
              signing and stopping the messaging listener"
         );
-        // What is live now, for the tombstone: taken before anything changes.
-        let live = {
+        // At once, in memory only: what is live is taken for the tombstone,
+        // then signing is suspended and the listener flagged to stop. Nothing
+        // here touches a store, so nothing here can stall.
+        {
             let _rotation = identity.rotation_guard().await;
-            super::identity::live_public_keys(identity)
-        };
-        self.state().pending_withdrawal = Some(live);
-        // Written down first — the tombstone, the record, the purge — so that
+            let live = super::identity::live_public_keys(identity);
+            identity.withdraw(withdrawn_reason()).await;
+            self.state().pending_withdrawal = Some(live);
+        }
+        // Then written down — the tombstone, the record, the purge — so that
         // a crash after this point restarts withdrawn and refusing every key.
+        // Bounded: a write that stalls counts as one that failed.
         let outcome = self.persist_withdrawal(ctx, now).await;
         // Then out of memory, whatever the writes did: failing closed, the
         // live keys go now and the writes are retried every tick.
         {
             let _rotation = identity.rotation_guard().await;
             super::identity::drop_all_live(identity).await;
-            identity.withdraw(withdrawn_reason()).await;
         }
         outcome
     }
@@ -1033,15 +1037,17 @@ impl KeyPull {
     /// Write a withdrawal down: the tombstone first (every key held, in the
     /// store or in memory, remembered as revoked), then the record that the
     /// service is withdrawn, then the keys purged from the secret store.
-    /// Anything failing leaves the withdrawal pending, retried next tick; a
-    /// restart in between still refuses every tombstoned key.
+    /// Anything failing, or the whole not done within `timeout_secs`, leaves
+    /// the withdrawal pending, retried next tick; a restart in between still
+    /// refuses every tombstoned key.
     async fn persist_withdrawal(&self, ctx: &PullContext<'_>, now: u64) -> PullOutcome {
         let Some(live) = self.state().pending_withdrawal.clone() else {
             return PullOutcome::Idle;
         };
         let identity = ctx.identity;
-        let _rotation = identity.rotation_guard().await;
-        let written: Result<(), String> = async {
+        let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
+        let written = async {
+            let _rotation = identity.rotation_guard().await;
             let held = ctx
                 .secret_store
                 .get()
@@ -1077,9 +1083,16 @@ impl KeyPull {
                     .await
                     .map_err(|e| format!("the secret store could not be written: {e}"))?;
             }
-            Ok(())
-        }
-        .await;
+            Ok::<(), String>(())
+        };
+        let written = tokio::time::timeout(timeout, written)
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "writing the withdrawal down did not finish within {}s",
+                    timeout.as_secs()
+                ))
+            });
         match written {
             Ok(()) => {
                 self.state().pending_withdrawal = None;

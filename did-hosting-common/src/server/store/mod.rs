@@ -912,6 +912,83 @@ impl KeyspaceHandle {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+impl Store {
+    /// A view of this store in which every handle to keyspace `name` fails
+    /// writes once `allowed` have succeeded
+    /// ([`KeyspaceHandle::failing_writes_after`]), for code that opens its
+    /// keyspaces itself. Other keyspaces, batches and reads are untouched.
+    pub fn failing_writes_in(
+        &self,
+        name: &str,
+        allowed: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(FailingKeyspaceBackend {
+                inner: self.inner.clone(),
+                name: name.to_string(),
+                allowed,
+            }),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct FailingKeyspaceBackend {
+    inner: Arc<dyn StorageBackend>,
+    name: String,
+    allowed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl FailingKeyspaceBackend {
+    fn wrap(
+        &self,
+        name: &str,
+        opened: Result<(String, Arc<dyn KeyspaceOps>), AppError>,
+    ) -> Result<(String, Arc<dyn KeyspaceOps>), AppError> {
+        let (internal, ops) = opened?;
+        if name != self.name {
+            return Ok((internal, ops));
+        }
+        let failing: Arc<dyn KeyspaceOps> = Arc::new(FailingWrites {
+            inner: ops,
+            allowed: self.allowed.clone(),
+            apply: false,
+            error: injected_write_failure,
+        });
+        Ok((internal, failing))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl StorageBackend for FailingKeyspaceBackend {
+    fn keyspace(&self, name: &str) -> Result<(String, Arc<dyn KeyspaceOps>), AppError> {
+        self.wrap(name, self.inner.keyspace(name))
+    }
+    fn keyspace_consistent(&self, name: &str) -> Result<(String, Arc<dyn KeyspaceOps>), AppError> {
+        self.wrap(name, self.inner.keyspace_consistent(name))
+    }
+    fn keyspace_consistent_with_scans(
+        &self,
+        name: &str,
+    ) -> Result<(String, Arc<dyn KeyspaceOps>), AppError> {
+        self.wrap(name, self.inner.keyspace_consistent_with_scans(name))
+    }
+    fn batch(&self) -> Box<dyn BatchOps> {
+        self.inner.batch()
+    }
+    fn persist(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        self.inner.persist()
+    }
+    fn probe<'a>(&'a self, ks: &'a dyn KeyspaceOps) -> BoxFuture<'a, Result<(), AppError>> {
+        self.inner.probe(ks)
+    }
+    fn max_item_bytes(&self) -> Option<usize> {
+        self.inner.max_item_bytes()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 struct FailingWrites {
     inner: Arc<dyn KeyspaceOps>,
     allowed: Arc<std::sync::atomic::AtomicUsize>,

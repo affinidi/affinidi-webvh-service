@@ -111,11 +111,12 @@ struct MemSecretStore {
     secrets: Arc<StdMutex<Option<ServerSecrets>>>,
     failing_sets: Arc<AtomicUsize>,
     /// Run at each `set`, before it lands: what a test checks the order of
-    /// writes with.
+    /// writes with. Returning `true` makes that `set` never complete, as a
+    /// stalled remote store would.
     on_set: SetHook,
 }
 
-type SetHook = Arc<StdMutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+type SetHook = Arc<StdMutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>>;
 
 impl MemSecretStore {
     fn new(secrets: ServerSecrets) -> Self {
@@ -143,8 +144,14 @@ impl SecretStore for MemSecretStore {
         Box::pin(async move { Ok(v) })
     }
     fn set(&self, secrets: &ServerSecrets) -> BoxFuture<'_, Result<(), AppError>> {
-        if let Some(hook) = self.on_set.lock().unwrap().as_ref() {
-            hook();
+        let stall = self
+            .on_set
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|hook| hook());
+        if stall {
+            return Box::pin(std::future::pending());
         }
         let left = self.failing_sets.load(Ordering::SeqCst);
         let fail = left > 0;
@@ -1439,10 +1446,10 @@ fn the_missing_kids_are_read_out_of_the_reasons() {
     assert!(kids_named(did, "did:webvh:QmOther:example.com:x#key-0").is_empty());
 }
 
-/// A withdrawal is written down before the keys leave memory: when the
-/// secret store is written (the purge, the last write) the tombstone and the
-/// record are already in the store and the identity has not yet dropped its
-/// keys; right after, it has.
+/// A withdrawal suspends signing at once and is written down before the
+/// keys leave memory: when the secret store is written (the purge, the last
+/// write) the identity is already withdrawn but still holds its keys; right
+/// after, it does not.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn a_withdrawal_is_written_down_before_the_keys_leave_memory() {
@@ -1459,6 +1466,7 @@ async fn a_withdrawal_is_written_down_before_the_keys_leave_memory() {
         *fx.secret_store.on_set.lock().unwrap() = Some(Box::new(move || {
             *seen_live.lock().unwrap() =
                 Some((identity.secret(&kid).is_some(), identity.withdrawn()));
+            false
         }));
     }
     assert_eq!(
@@ -1467,10 +1475,93 @@ async fn a_withdrawal_is_written_down_before_the_keys_leave_memory() {
     );
     assert_eq!(
         *seen_live.lock().unwrap(),
-        Some((true, false)),
-        "the purge ran while the keys were still live: the writes come first"
+        Some((true, true)),
+        "at the purge signing is already suspended, and the keys are still in the \
+         resolver: they leave it only after the writes"
     );
     assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
     assert!(fx.identity.secret(&format!("{}#key-0", fx.did)).is_none());
     assert!(fx.identity.withdrawn());
+}
+
+/// A write that never completes (a stalled remote store) does not hold the
+/// keys open: the persist gives up within `timeout_secs`, the keys are
+/// dropped, and the withdrawal stays pending, retried on the next tick.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_whose_writes_stall_still_drops_the_keys() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    *fx.secret_store.on_set.lock().unwrap() = Some(Box::new(|| true));
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    assert!(fx.identity.withdrawn());
+    assert!(fx.identity.secret(&format!("{}#key-0", fx.did)).is_none());
+    assert!(!fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    assert!(pull.state().pending_withdrawal.is_some(), "still pending");
+
+    // The store recovers: the retry writes it down.
+    *fx.secret_store.on_set.lock().unwrap() = None;
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+}
+
+/// The tombstone write itself failing: nothing is recorded or purged, the
+/// keys still leave memory at once, and the next tick writes it all down.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_whose_tombstone_cannot_be_written_is_retried() {
+    let fx = Rotation::new().await;
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+    let pull = fx.wanting(fetcher.clone()).await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    let allowed = Arc::new(AtomicUsize::new(0));
+    let failing = fx.store.failing_writes_in(KS_IDENTITY, allowed.clone());
+    let ctx = PullContext {
+        store: &failing,
+        ..fx.ctx()
+    };
+    let now = now_epoch();
+
+    let first = pull.tick_at(&ctx, now).await;
+    assert!(
+        matches!(&first, PullOutcome::Failed { reason } if reason.contains("remembered")),
+        "{first:?}"
+    );
+    assert!(fx.identity.withdrawn());
+    assert!(fx.identity.secret(&format!("{}#key-0", fx.did)).is_none());
+    assert!(!fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    assert!(
+        !fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap()),
+        "the tombstone did not land"
+    );
+    assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert!(
+        !fx.secret_store.snapshot().signing_key.is_empty(),
+        "nothing purged before the tombstone holds"
+    );
+
+    allowed.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(pull.tick_at(&ctx, now).await, PullOutcome::Withdrawn);
+    assert_eq!(
+        fetcher.calls(),
+        1,
+        "the retry writes; it does not ask again"
+    );
+    assert!(
+        fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap())
+    );
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
 }
