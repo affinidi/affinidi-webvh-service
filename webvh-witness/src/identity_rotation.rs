@@ -59,9 +59,9 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
         state.config.identity.rotation_grace_secs(),
     )
     .await;
-    // Signing suspended or resumed since the listener was last built: its
-    // profile copied the secrets, so rebuild it either way, whatever the
-    // outcome. Claimed once across concurrent reloads; a failed rebuild gives
+    // Signing suspended or resumed since the listener was last built: the
+    // resolver it shares already holds or withholds the signing keys; the
+    // rebuild is kept as the conservative path, whatever the outcome. Claimed once across concurrent reloads; a failed rebuild gives
     // the claim back, so the next reload retries.
     if let Some(claim) = identity.claim_listener_rebuild(outcome.as_ref().ok()) {
         info!("signing suspended or resumed — rebuilding listener");
@@ -142,15 +142,24 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
             new_generation,
             retired_generation,
             expires_at,
+            listener_changed,
         } => {
             info!(
                 new_generation,
-                retired_generation, expires_at, "witness identity rotated — rebuilding listener"
+                retired_generation, expires_at, listener_changed, "witness identity rotated"
             );
             // Order matters: rebuild first (re-pointing the main listener at the
             // new mediator), then drain — otherwise two connections would pull
             // the same queue, and the mediator evicts a duplicate DID.
-            rebuild_listener(state).await?;
+            //
+            // The new keys already reached the running listener through the
+            // secrets resolver it shares, so a rotation on the same mediator
+            // and transports keeps the connection (and the TSP decryption keys
+            // named on it). Rebuilt only when the mediator or the transports
+            // moved.
+            if listener_changed {
+                rebuild_listener(state).await?;
+            }
 
             if let Some(retired) = identity
                 .generations()

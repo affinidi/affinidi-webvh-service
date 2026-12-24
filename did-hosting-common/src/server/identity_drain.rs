@@ -172,6 +172,8 @@ pub async fn wait_until_generation_retires(identity: Arc<ServiceIdentity>, gener
                 generation = generation_id,
                 "retired generation is no longer live — stopping its mediator drain"
             );
+            // Its connection takes no more TSP decryption keys: release it.
+            identity.forget_drain(generation_id);
             return;
         }
     }

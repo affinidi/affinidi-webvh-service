@@ -553,11 +553,20 @@ generation's) is named to the messaging SDK
 (`profile_set_tsp_decryption_kids`), so a peer that sealed to it while its
 cached document still listed it is still read. The list is computed from the
 live set only, so a revoked key is never named, and it is set again after
-every reload, sweep, early retirement and revocation purge. The messaging
-framework hands the service its connection only with an inbound message, so
-on a new or rebuilt listener the list is set when the first DIDComm message
-or TSP frame arrives. Until then, a frame sealed to a key the document no
-longer lists is not read.
+every reload, sweep, early retirement and revocation purge.
+
+**Frames can be lost on a new connection.** The messaging framework hands the
+service its connection only with an inbound message, so on every new
+connection (a start, a reconnect, a listener rebuild) the list is set when
+the first DIDComm message or TSP frame is decrypted. A TSP frame sealed to
+a held key the document does not list, arriving before that, is not
+decrypted, and the mediator has already acknowledged it: it is **lost**, and
+its sender is not told. Frames sealed to keys the document lists are not
+affected. To keep the window small, a rotation on the same mediator and
+transports no longer rebuilds the listener (the new keys reach it through
+the shared resolver), so the connection and its list stay. The window
+closes only when the messaging framework tells the service about a
+connection as it is made.
 
 **A short overlap for the old messaging key.** `identity-import-log` runs
 against a stopped service, and boot adopts the new document in place. The

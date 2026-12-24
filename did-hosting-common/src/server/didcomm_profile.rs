@@ -589,7 +589,9 @@ pub async fn attach_messaging(
     ctx: &affinidi_messaging_didcomm_service::HandlerContext,
 ) {
     if let Some(identity) = identity {
-        identity.attach_messaging(&ctx.atm, &ctx.profile).await;
+        identity
+            .attach_messaging(&ctx.atm, ctx.profile.as_ref())
+            .await;
     }
 }
 
@@ -784,8 +786,10 @@ pub async fn wait_for_did_resolution(
 /// generation is live. The framework re-seeds its resolver from
 /// `profile.secrets()` on every reconnect, so a profile built here is a copy
 /// taken now: the service's own listeners use an empty profile and the shared
-/// resolver instead ([`listener_tdk_config`]), and this stays for a client
-/// that runs its own ATM on the identity (the daemon's test support).
+/// resolver instead ([`listener_tdk_config`]). Test support only (a test
+/// client that runs its own ATM on an identity, as the daemon's e2e tests
+/// do), so no service listener can be built on a copy again.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn build_tdk_profile_for_identity(
     alias: &str,
     identity: &ServiceIdentity,

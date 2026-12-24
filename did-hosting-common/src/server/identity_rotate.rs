@@ -557,8 +557,10 @@ pub async fn rotate_keys(
         // The entry this rotation appends is the newest version seen.
         doc_version: current.doc_version.max(u64::try_from(version_count).ok()),
         older_log_accepted: current.older_log_accepted.clone(),
-        key_agreement_set: Vec::new(),
-        pq_signing_set: Vec::new(),
+        // What the document this rotation publishes lists, so the next reload
+        // of that document reads as unchanged rather than a change of key set.
+        key_agreement_set: crate::server::identity::key_agreement_set(&did_id, &new_doc),
+        pq_signing_set: crate::server::identity::pq_signing_set(&did_id, &new_doc),
         mediator_did: current.mediator_did.clone(),
         protocols: current.protocols,
         created_at: now,

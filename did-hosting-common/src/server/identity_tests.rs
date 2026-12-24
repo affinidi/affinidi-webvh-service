@@ -110,7 +110,8 @@ async fn identity_with(
         listener_built: std::sync::atomic::AtomicU64::new(0),
         ka_missing: std::sync::atomic::AtomicBool::new(false),
         coverage_gaps: std::sync::Mutex::new(Vec::new()),
-        messaging: std::sync::Mutex::new(Vec::new()),
+        advertised: std::sync::Mutex::new(Vec::new()),
+        messaging: std::sync::Mutex::new(Default::default()),
     })
 }
 
@@ -1448,6 +1449,7 @@ async fn every_suspend_or_resume_claims_one_listener_rebuild() {
                 new_generation: 1,
                 retired_generation: 0,
                 expires_at: 0,
+                listener_changed: true,
             }))
             .is_none()
     );
@@ -1850,6 +1852,14 @@ async fn rotate_keys_refuses_unreadable_generations_before_writing_anything() {
     let current = load_generations(&identity_ks, now_epoch()).await.unwrap();
     assert_eq!(current[0].id, report.new_generation);
     assert_eq!(current[0].doc_version, Some(2));
+    // The key-agreement set is the published document's, so the reload that
+    // reads it back is not taken for a change of key set.
+    assert_eq!(current[0].key_agreement_set.len(), 1);
+    assert_eq!(current[0].key_agreement_set[0].kid, current[0].ka_kid);
+    assert_eq!(
+        current[0].key_agreement_set[0].public_multibase,
+        current[0].ka_public_multibase
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4745,6 +4755,55 @@ fn required_keys_follow_what_the_document_advertises() {
         .collect();
     assert_eq!(required, vec![kid("xw"), kid("op")]);
 
+    // The public key each required key is held to is the document's.
+    let required = required_keys(DID, &document);
+    assert_eq!(
+        required[0].public_multibase.as_deref(),
+        Some(pk(&kem).as_str())
+    );
+
+    // No TSPTransport service: TSP signs nothing, so no ML-DSA key is
+    // required. An ML-DSA-44 operational key never is (the SDK signs with
+    // ML-DSA-65 only).
+    let mut no_tsp = document.clone();
+    no_tsp["service"].as_array_mut().unwrap().truncate(1);
+    let required: Vec<String> = required_keys(DID, &no_tsp)
+        .into_iter()
+        .map(|r| r.kid)
+        .collect();
+    assert_eq!(required, vec![kid("kem")]);
+    let mut op44 = document.clone();
+    op44["verificationMethod"][4] = vm("op", &Secret::generate_ml_dsa_44(None, None));
+    let required: Vec<String> = required_keys(DID, &op44)
+        .into_iter()
+        .map(|r| r.kid)
+        .collect();
+    assert_eq!(required, vec![kid("kem"), kid("xw")]);
+
+    // Every TSPTransport service is read.
+    let (xw2, _) = xwing("x2", 5);
+    let mut two_tsp = document.clone();
+    two_tsp["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(vm("xw2", &xw2));
+    two_tsp["keyAgreement"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(kid("xw2")));
+    two_tsp["service"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(
+            { "id": "#tsp2", "type": "TSPTransport", "serviceEndpoint": "did:web:m2.example",
+              "encryptionKey": "#xw2" }
+        ));
+    let required: Vec<String> = required_keys(DID, &two_tsp)
+        .into_iter()
+        .map(|r| r.kid)
+        .collect();
+    assert_eq!(required, vec![kid("kem"), kid("xw"), kid("xw2"), kid("op")]);
+
     let resolved = kids_from_document(DID, &document).expect("names keys");
     assert_eq!(resolved.key_agreement_set.len(), 4);
     assert_eq!(
@@ -4770,10 +4829,12 @@ async fn advertising_a_key_that_is_not_held_degrades_health() {
     doc.required = vec![
         RequiredKey {
             kid: fx.kem.id.clone(),
+            public_multibase: Some(fx.kem.get_public_keymultibase().unwrap()),
             why: "held",
         },
         RequiredKey {
             kid: missing.clone(),
+            public_multibase: None,
             why: "the DIDCommMessaging service accepts didcomm/v2;env=pq-hybrid",
         },
     ];
@@ -4787,6 +4848,40 @@ async fn advertising_a_key_that_is_not_held_degrades_health() {
     fx.reload(&doc).await;
     assert!(fx.identity.coverage_gaps().is_empty());
     assert!(ServiceIdentity::healthy(Some(&fx.identity), true));
+
+    // A held secret under the kid, but another key than the document gives:
+    // senders seal to the document's key, which nothing held opens.
+    let (other_xwing, _) = xwing("x", 9);
+    doc.required = vec![RequiredKey {
+        kid: fx.xwing.id.clone(),
+        public_multibase: Some(other_xwing.get_public_keymultibase().unwrap()),
+        why: "the TSPTransport service names it as its encryptionKey",
+    }];
+    fx.reload(&doc).await;
+    assert_eq!(
+        fx.identity.coverage_gaps().len(),
+        1,
+        "compared by key, not kid"
+    );
+    assert!(!ServiceIdentity::healthy(Some(&fx.identity), true));
+
+    // A change that reads no document (an expiry sweep, an early retirement)
+    // is held to what the document last read advertises.
+    doc.required = vec![RequiredKey {
+        kid: fx.xwing.id.clone(),
+        public_multibase: Some(fx.xwing.get_public_keymultibase().unwrap()),
+        why: "held",
+    }];
+    fx.reload(&doc).await;
+    assert!(fx.identity.coverage_gaps().is_empty());
+    fx.identity
+        .live
+        .write()
+        .unwrap()
+        .secrets
+        .retain(|s| s.id != fx.xwing.id);
+    fx.identity.recheck_coverage();
+    assert_eq!(fx.identity.coverage_gaps().len(), 1);
 }
 
 /// The listener shares the identity's secrets resolver: a key the identity
@@ -4823,54 +4918,374 @@ async fn the_listener_shares_the_identitys_secrets_resolver() {
     );
 }
 
-/// A listener connection is remembered once, and forgotten when its profile
-/// is gone; a profile of another DID is never taken.
+/// A service-side messaging connection on the identity's shared resolvers:
+/// an ATM with the listener's TDK configuration and the identity's profile
+/// registered under `alias`, as `didcomm-service` builds one per connect.
+#[cfg(feature = "store-fjall")]
+async fn service_connection(
+    identity: &ServiceIdentity,
+    alias: &str,
+) -> (
+    affinidi_messaging_sdk::ATM,
+    Arc<affinidi_messaging_sdk::profiles::ATMProfile>,
+) {
+    use affinidi_messaging_sdk::{ATM, config::ATMConfigBuilder, profiles::ATMProfile};
+    let config = crate::server::didcomm_profile::listener_tdk_config(identity).unwrap();
+    let tdk = Arc::new(
+        affinidi_tdk_common::TDKSharedState::new(config)
+            .await
+            .unwrap(),
+    );
+    let atm = ATM::new(
+        ATMConfigBuilder::default()
+            .with_tsp_relationship_gating(false)
+            .build()
+            .unwrap(),
+        tdk,
+    )
+    .await
+    .unwrap();
+    let profile = ATMProfile::new(
+        &atm,
+        Some(alias.into()),
+        identity.did.clone(),
+        Some(test_mediator()),
+    )
+    .await
+    .unwrap();
+    let profile = atm.profile_add(&profile, false).await.unwrap();
+    (atm, profile)
+}
+
+/// A mediator DID that resolves offline (a `did:key`): a profile needs one,
+/// and nothing here connects to it.
+fn test_mediator() -> String {
+    format!(
+        "did:key:{}",
+        Secret::generate_ed25519(None, Some(&[7u8; 32]))
+            .get_public_keymultibase()
+            .unwrap()
+    )
+}
+
+/// A connection is registered once per profile, keyed by alias: the same
+/// alias on a new ATM (a reconnect) replaces the entry and releases the old
+/// ATM; another listener's alias stays (no eviction); a profile of another
+/// DID is never taken; a drain's entry goes with its generation.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
-async fn tsp_decryption_kids_reach_every_live_connection_and_forget_dead_ones() {
-    use affinidi_messaging_sdk::{ATM, config::ATMConfigBuilder, profiles::ATMProfile};
+async fn tsp_connections_are_keyed_by_alias_and_replaced_on_reconnect() {
+    use affinidi_messaging_sdk::profiles::ATMProfile;
     let fx = PqFixture::new().await;
-    let tdk = Arc::new(
-        affinidi_tdk_common::TDKSharedState::new(
-            affinidi_tdk_common::config::TDKConfig::headless().unwrap(),
-        )
-        .await
-        .unwrap(),
-    );
-    let atm = ATM::new(ATMConfigBuilder::default().build().unwrap(), tdk)
+
+    let (first, profile) = service_connection(&fx.identity, "server").await;
+    fx.identity.attach_messaging(&first, &profile).await;
+    fx.identity.attach_messaging(&first, &profile).await;
+    assert_eq!(fx.identity.messaging_aliases(), vec!["server".to_string()]);
+
+    let other = ATMProfile::new(&first, Some("o".into()), "did:example:other".into(), None)
         .await
         .unwrap();
-    let targets = |i: &ServiceIdentity| i.messaging.lock().unwrap().len();
-
-    let unregistered = ATMProfile::new(&atm, Some("t".into()), DID.into(), None)
-        .await
-        .unwrap();
-    fx.identity
-        .attach_messaging(&atm, &Arc::new(unregistered.clone()))
-        .await;
-    assert_eq!(targets(&fx.identity), 0, "a profile the ATM does not hold");
-
-    let added = atm.profile_add(&unregistered, false).await.unwrap();
-    fx.identity.attach_messaging(&atm, &added).await;
-    fx.identity.attach_messaging(&atm, &added).await;
-    assert_eq!(targets(&fx.identity), 1, "once per connection");
-
-    let other = ATMProfile::new(&atm, Some("o".into()), "did:example:other".into(), None)
-        .await
-        .unwrap();
-    let other = atm.profile_add(&other, false).await.unwrap();
-    fx.identity.attach_messaging(&atm, &other).await;
+    let other = first.profile_add(&other, false).await.unwrap();
+    fx.identity.attach_messaging(&first, &other).await;
     assert_eq!(
-        targets(&fx.identity),
-        1,
+        fx.identity.messaging_aliases(),
+        vec!["server".to_string()],
         "another DID's profile is not ours"
     );
 
-    atm.profile_remove("t").await.unwrap();
-    fx.identity.apply_tsp_decryption_kids().await;
+    let (drain, drain_profile) = service_connection(&fx.identity, "server-drain-0").await;
+    fx.identity.attach_messaging(&drain, &drain_profile).await;
+
+    // The framework reconnects: a new ATM, the same alias.
+    let (second, reconnected) = service_connection(&fx.identity, "server").await;
+    fx.identity.attach_messaging(&second, &reconnected).await;
     assert_eq!(
-        targets(&fx.identity),
-        0,
-        "a rebuilt listener's old ATM is forgotten"
+        fx.identity.messaging_aliases(),
+        vec!["server".to_string(), "server-drain-0".to_string()],
+        "the reconnect replaced its own entry and evicted no other listener"
+    );
+    {
+        let targets = fx.identity.messaging.lock().unwrap();
+        assert!(targets["server"].is(&reconnected), "the new connection");
+    }
+    // The old ATM's entry is gone, so the identity holds no clone of it.
+    assert!(
+        !fx.identity
+            .messaging
+            .lock()
+            .unwrap()
+            .values()
+            .any(|t| t.is(&profile)),
+        "the dead ATM is released"
+    );
+
+    fx.identity.forget_drain(0);
+    assert_eq!(fx.identity.messaging_aliases(), vec!["server".to_string()]);
+}
+
+/// End to end, no mediator: a real TSP X-Wing frame, sealed by another
+/// party's ATM to a key the service's current document no longer lists (a
+/// held-over key after a post-quantum-only rotation) and to a key not yet
+/// published (staged), opens through the service's own ATM once the
+/// connection is registered and the kids named. A revoked key's frame is
+/// refused. A reconnect gets a new ATM, which names nothing until it is
+/// registered: a frame to an unlisted key it receives first is not opened
+/// (in service, the mediator has acked it, so it is lost); after
+/// registration it is.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn tsp_frames_to_held_keys_open_through_the_services_atm() {
+    use affinidi_messaging_sdk::{ATM, config::ATMConfigBuilder, profiles::ATMProfile};
+    use vta_sdk::keys::KeyType;
+    let fx = PqFixture::new().await;
+
+    // The post-quantum-only rotation: X-Wing moves to xwing-b, xwing-a is held
+    // over.
+    let (xwing_b, xwing_b_private) = xwing(&format!("{DID}#xwing-b"), 2);
+    let mut secrets = fx.secret_store.snapshot();
+    secrets.operating_keys = vec![
+        held(
+            &fx.kem.id,
+            OperatingKeyRole::Messaging,
+            KeyType::MlKem1024,
+            fx.kem.get_private_keymultibase().unwrap(),
+        ),
+        held(
+            &xwing_b.id,
+            OperatingKeyRole::Messaging,
+            KeyType::MlKem768X25519,
+            xwing_b_private,
+        ),
+    ]
+    .into();
+    fx.secret_store.set(&secrets).await.unwrap();
+    let outcome = fx
+        .reload(&fx.doc(
+            vec![method(&fx.ka), method(&fx.kem), method(&xwing_b)],
+            Vec::new(),
+        ))
+        .await;
+    assert!(matches!(
+        outcome,
+        ReloadOutcome::KeySetChanged { held_over: 1, .. }
+    ));
+    // A staged X-Wing key: held ahead of the document that will publish it.
+    let (staged, _) = xwing(&format!("{DID}#xwing-next"), 3);
+    fx.identity
+        .live
+        .write()
+        .unwrap()
+        .secrets
+        .push(staged.clone());
+    fx.identity.secrets_resolver.insert(staged.clone()).await;
+
+    let pk = |s: &Secret| s.get_public_keymultibase().unwrap();
+    let vm = |did: &str, s: &Secret| {
+        serde_json::json!({ "id": s.id, "type": "Multikey", "controller": did,
+                            "publicKeyMultibase": pk(s) })
+    };
+    // The service's document as a sender may hold it, sealing to `xwing`.
+    let service_doc = |xwing: &Secret| -> affinidi_did_common::Document {
+        serde_json::from_value(serde_json::json!({
+            "id": DID,
+            "verificationMethod": [vm(DID, &fx.signing), vm(DID, &fx.ka), vm(DID, xwing)],
+            "authentication": [fx.signing.id],
+            "keyAgreement": [fx.ka.id, xwing.id],
+        }))
+        .unwrap()
+    };
+
+    // The sender: its own DID, keys and resolver.
+    let sender_did = "did:webvh:example:sender";
+    let sender_sign = Secret::generate_ed25519(Some(&format!("{sender_did}#sign")), None);
+    let sender_ka = Secret::generate_x25519(Some(&format!("{sender_did}#ka")), None).unwrap();
+    let sender_doc: affinidi_did_common::Document = serde_json::from_value(serde_json::json!({
+        "id": sender_did,
+        "verificationMethod": [vm(sender_did, &sender_sign), vm(sender_did, &sender_ka)],
+        "authentication": [sender_sign.id],
+        "keyAgreement": [sender_ka.id],
+    }))
+    .unwrap();
+    let mut sender_resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    sender_resolver
+        .add_did_document(sender_did, sender_doc.clone())
+        .await;
+    let (sender_secrets, _handle) = ThreadedSecretsResolver::new(None).await;
+    sender_secrets.insert(sender_sign.clone()).await;
+    sender_secrets.insert(sender_ka.clone()).await;
+    let sender_tdk = affinidi_tdk_common::config::TDKConfig::builder()
+        .with_load_environment(false)
+        .with_use_atm(false)
+        .with_secrets_resolver(sender_secrets)
+        .with_did_resolver(sender_resolver.clone())
+        .build()
+        .unwrap();
+    let sender_atm = ATM::new(
+        ATMConfigBuilder::default().build().unwrap(),
+        Arc::new(
+            affinidi_tdk_common::TDKSharedState::new(sender_tdk)
+                .await
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let sender = ATMProfile::new(
+        &sender_atm,
+        Some("sender".into()),
+        sender_did.into(),
+        Some(test_mediator()),
+    )
+    .await
+    .unwrap();
+    let sender = sender_atm.profile_add(&sender, false).await.unwrap();
+    let seal_to = |xwing: Secret, payload: &'static [u8]| {
+        let mut resolver = sender_resolver.clone();
+        let atm = sender_atm.clone();
+        let sender = sender.clone();
+        let doc = service_doc(&xwing);
+        async move {
+            resolver.remove(DID).await;
+            resolver.add_did_document(DID, doc).await;
+            atm.tsp().pack(&sender, DID, payload).await.unwrap()
+        }
+    };
+
+    // The service resolves its own current document (xwing-b) and the
+    // sender's.
+    let mut service_resolver = fx.identity.did_resolver.clone();
+    service_resolver
+        .add_did_document(DID, service_doc(&xwing_b))
+        .await;
+    service_resolver
+        .add_did_document(sender_did, sender_doc)
+        .await;
+
+    let held_over_frame = seal_to(fx.xwing.clone(), b"to the held-over key").await;
+    let staged_frame = seal_to(staged.clone(), b"to the staged key").await;
+    let listed_frame = seal_to(xwing_b.clone(), b"to the listed key").await;
+
+    let (atm, profile) = service_connection(&fx.identity, "server").await;
+    // Before the connection is registered: only the listed key opens.
+    assert_eq!(
+        atm.tsp()
+            .unpack_bytes(&profile, &listed_frame)
+            .await
+            .unwrap()
+            .0,
+        b"to the listed key"
+    );
+    assert!(
+        atm.tsp()
+            .unpack_bytes(&profile, &held_over_frame)
+            .await
+            .is_err(),
+        "no kid named yet: an unlisted key is not tried"
+    );
+
+    fx.identity.attach_messaging(&atm, &profile).await;
+    let mut named = vec![fx.xwing.id.clone(), staged.id.clone()];
+    named.sort();
+    assert_eq!(fx.identity.tsp_decryption_kids(), named);
+    for (frame, payload) in [
+        (&held_over_frame, &b"to the held-over key"[..]),
+        (&staged_frame, &b"to the staged key"[..]),
+    ] {
+        let (opened, from) = atm.tsp().unpack_bytes(&profile, frame).await.unwrap();
+        assert_eq!(opened, payload);
+        assert_eq!(from, sender_did);
+    }
+
+    // Revoked: the held-over key leaves the resolver and the list at once.
+    drop_revoked_live(&fx.identity, &RevokedSet::from_keys([pk(&fx.xwing)])).await;
+    fx.identity.apply_tsp_decryption_kids().await;
+    assert_eq!(fx.identity.tsp_decryption_kids(), vec![staged.id.clone()]);
+    assert!(
+        atm.tsp()
+            .unpack_bytes(&profile, &held_over_frame)
+            .await
+            .is_err(),
+        "a revoked key never opens a frame"
+    );
+
+    // A reconnect: a new ATM under the same alias names nothing until it is
+    // registered, then the staged key opens again.
+    let (atm2, profile2) = service_connection(&fx.identity, "server").await;
+    assert!(
+        atm2.tsp()
+            .unpack_bytes(&profile2, &staged_frame)
+            .await
+            .is_err()
+    );
+    fx.identity.attach_messaging(&atm2, &profile2).await;
+    assert_eq!(
+        atm2.tsp()
+            .unpack_bytes(&profile2, &staged_frame)
+            .await
+            .unwrap()
+            .0,
+        b"to the staged key"
+    );
+    assert!(
+        atm2.tsp()
+            .unpack_bytes(&profile2, &held_over_frame)
+            .await
+            .is_err()
+    );
+}
+
+/// A post-quantum key re-issued under its own kid cannot be held over (a kid
+/// names one key): it is reported as not held over, and the old private key
+/// is not kept in the store, where nothing could load it.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_same_kid_re_key_is_not_held_over() {
+    use vta_sdk::keys::KeyType;
+    let fx = PqFixture::new().await;
+    let kem_new = Secret::generate_ml_kem_1024(Some(&fx.kem.id), None);
+    let mut secrets = fx.secret_store.snapshot();
+    let old_private = fx.kem.get_private_keymultibase().unwrap();
+    for key in secrets.operating_keys.iter_mut() {
+        if key.kid == fx.kem.id {
+            key.private = kem_new.get_private_keymultibase().unwrap();
+            key.key_type = KeyType::MlKem1024;
+        }
+    }
+    fx.secret_store.set(&secrets).await.unwrap();
+    let outcome = fx
+        .reload(&fx.doc(
+            vec![method(&fx.ka), method(&kem_new), method(&fx.xwing)],
+            Vec::new(),
+        ))
+        .await;
+    assert_eq!(
+        outcome,
+        ReloadOutcome::KeySetChanged {
+            generation: fx.current.id,
+            metadata_changed: false,
+            held_over: 0,
+        }
+    );
+    let stored = fx.secret_store.snapshot();
+    assert!(
+        !stored
+            .retired
+            .iter()
+            .flat_map(|r| r.operating_keys.iter())
+            .any(|k| k.private == old_private),
+        "the old key is not kept"
+    );
+    let loaded = fx
+        .identity
+        .secrets_resolver
+        .get_secret(&fx.kem.id)
+        .await
+        .expect("the new key decrypts");
+    assert_eq!(
+        loaded.get_public_keymultibase().unwrap(),
+        kem_new.get_public_keymultibase().unwrap()
     );
 }

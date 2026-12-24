@@ -13,7 +13,14 @@ the X25519 key.
   is suspended.
 - TSP decrypts with held keys the document does not list (held over, staged,
   a retired generation's), named to the messaging SDK; a revoked key is never
-  named.
+  named. The messaging framework shows the service a connection only with an
+  inbound message, so on each new connection (start, reconnect, rebuild) the
+  keys are named when the first frame is decrypted. A TSP frame sealed to an
+  unlisted held key that arrives before then is lost: the mediator has
+  already acknowledged it.
+- A key rotation on the same mediator and transports no longer rebuilds the
+  listener: the new keys reach it through the shared resolver, and the
+  connection is kept.
 - Health is degraded, with a `security_alert` log naming the fix, while the
   document advertises a key the service does not hold (`env=pq-hybrid`
   DIDComm without the ML-KEM-1024 key, a TSP `encryptionKey` without its
@@ -24,8 +31,11 @@ the X25519 key.
 
 `affinidi-messaging-sdk` 0.60.1 and `affinidi-messaging-didcomm-service` 0.48.
 
-### Breaking — `ReloadOutcome::KeySetChanged`
+### Breaking — `ReloadOutcome::KeySetChanged`, `Rotated { listener_changed }`
 
 `did_hosting_common::server::identity::ReloadOutcome` has a new variant for a
 reload of the key set without a generation rotation; an exhaustive match on it
-needs an arm. `IdentityGeneration` and `ResolvedIdentityDoc` have new fields.
+needs an arm. `Rotated` gains `listener_changed`. `IdentityGeneration`,
+`ResolvedIdentityDoc` and `RequiredKey` have new fields.
+`didcomm_profile::build_tdk_profile_for_identity` is test support only
+(`test-support` feature).

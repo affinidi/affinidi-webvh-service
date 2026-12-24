@@ -209,6 +209,9 @@ pub struct MethodRef {
 pub struct RequiredKey {
     /// The absolute kid.
     pub kid: String,
+    /// The public key the document gives for it. A held secret under the kid
+    /// with another public key does not cover it: a sender seals to this key.
+    pub public_multibase: Option<String>,
     /// Why the document makes peers rely on it.
     pub why: &'static str,
 }
@@ -438,13 +441,20 @@ pub struct ServiceIdentity {
     /// reload that loads the key clears it.
     coverage_gaps: std::sync::Mutex<Vec<String>>,
 
-    /// The messaging connections (an ATM and its profile, one per listener
-    /// connection the service has seen) whose TSP decryption keys this
-    /// identity names ([`Self::apply_tsp_decryption_kids`]). Registered from
-    /// the listener's own handler context ([`Self::attach_messaging`]), the
-    /// only place the messaging framework hands the ATM out; a connection
-    /// whose profile is gone is dropped on the next push.
-    messaging: std::sync::Mutex<Vec<MessagingTarget>>,
+    /// What the DID document last read advertises ([`required_keys`]): what
+    /// [`Self::recheck_coverage`] holds the live keys to after a change that
+    /// reads no document (an expiry sweep, an early retirement).
+    advertised: std::sync::Mutex<Vec<RequiredKey>>,
+
+    /// The messaging connections whose TSP decryption keys this identity
+    /// names ([`Self::apply_tsp_decryption_kids`]), by profile alias: one per
+    /// listener (the main one, a drain per retiring mediator). A reconnect or
+    /// rebuild arrives under the same alias on a new ATM and replaces the
+    /// entry, so a dead ATM is released, and no live listener is ever evicted
+    /// to make room. A drain's entry goes when its generation does
+    /// ([`Self::forget_drain`]); an entry whose profile is gone goes on the
+    /// next push.
+    messaging: std::sync::Mutex<std::collections::BTreeMap<String, MessagingTarget>>,
 }
 
 /// A listener connection [`ServiceIdentity::apply_tsp_decryption_kids`]
@@ -452,12 +462,14 @@ pub struct ServiceIdentity {
 #[derive(Clone)]
 struct MessagingTarget {
     atm: affinidi_messaging_sdk::ATM,
-    profile: Arc<affinidi_messaging_sdk::profiles::ATMProfile>,
+    profile: affinidi_messaging_sdk::profiles::ATMProfile,
 }
 
-/// At most this many listener connections are remembered: one main listener
-/// and a drain per retiring mediator, each replaced on a rebuild.
-const MAX_MESSAGING_TARGETS: usize = 8;
+impl MessagingTarget {
+    fn is(&self, profile: &affinidi_messaging_sdk::profiles::ATMProfile) -> bool {
+        Arc::ptr_eq(&self.profile.inner, &profile.inner)
+    }
+}
 
 /// A claim on the listener rebuild a change of suspension state calls for
 /// ([`ServiceIdentity::claim_listener_rebuild`]). Give it back with
@@ -497,10 +509,10 @@ impl ServiceIdentity {
     /// Claim the listener rebuild a change of suspension state calls for:
     /// `Some` when signing was suspended or resumed since the listener was
     /// last built, and `outcome` (`None` for an error) is not one the caller
-    /// rebuilds for anyway (that rebuild notes the mark itself). A listener's
-    /// profile copied the secrets when it was built, so without this a
-    /// suspended key would go on signing TSP envelopes, and a resumed one stay
-    /// unable to.
+    /// rebuilds for anyway (that rebuild notes the mark itself). The
+    /// listener shares the resolver the signing keys are withheld from, so
+    /// the change already reached the connection; this rebuild is kept as the
+    /// conservative path.
     ///
     /// Compare-and-set: of two concurrent reloads only one gets the claim, so
     /// the listener is rebuilt once. A rebuild that fails gives the claim back
@@ -512,7 +524,10 @@ impl ServiceIdentity {
             Some(
                 ReloadOutcome::MetadataUpdated { .. }
                     | ReloadOutcome::Established { .. }
-                    | ReloadOutcome::Rotated { .. }
+                    | ReloadOutcome::Rotated {
+                        listener_changed: true,
+                        ..
+                    }
                     | ReloadOutcome::RotatedWithoutOverlap { .. }
                     | ReloadOutcome::KeySetChanged {
                         metadata_changed: true,
@@ -773,16 +788,31 @@ impl ServiceIdentity {
 
     /// Hold the live keys to what the DID document makes peers rely on
     /// (`required`, [`required_keys`]): every required kid must have a live
-    /// secret. A gap is never silent: health reports degraded
+    /// secret, whose public key is the one the document gives for it (a
+    /// secret under the kid with another key decrypts nothing sealed to it).
+    /// A gap is never silent: health reports degraded
     /// ([`Self::healthy`]) and a security alert names each missing key and
     /// the fix, once per change. Recomputed whole, so a later call that finds
     /// the key loaded clears it.
     pub fn check_coverage(&self, required: &[RequiredKey]) {
+        *self.advertised.lock().unwrap_or_else(|p| p.into_inner()) = required.to_vec();
+        self.recheck_coverage();
+    }
+
+    /// [`Self::check_coverage`] against what the document last read
+    /// advertises: after a change of the live keys that reads no document
+    /// (an expiry sweep, an early retirement).
+    pub fn recheck_coverage(&self) {
+        let required = self
+            .advertised
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let gaps: Vec<String> = {
             let live = self.live.read().expect("identity lock");
             required
                 .iter()
-                .filter(|r| !live.secrets.iter().any(|s| s.id == r.kid))
+                .filter(|r| !live.secrets.iter().any(|s| covers(s, r)))
                 .map(|r| format!("{} ({})", r.kid, r.why))
                 .collect()
         };
@@ -851,17 +881,24 @@ impl ServiceIdentity {
         kids
     }
 
-    /// Remember a listener connection (from its handler context: the only
-    /// place the messaging framework hands its ATM out) and name this
-    /// identity's TSP decryption keys on it ([`Self::tsp_decryption_kids`]),
-    /// once per connection. Every later reload, rotation, expiry and
-    /// revocation pushes the recomputed list to it
-    /// ([`Self::apply_tsp_decryption_kids`]). A profile of another DID is
-    /// ignored.
+    /// Register a listener connection, an ATM and the profile of this
+    /// identity's DID on it, and name this identity's TSP decryption keys on
+    /// it ([`Self::tsp_decryption_kids`]). Every later reload, rotation,
+    /// expiry and revocation pushes the recomputed list to it
+    /// ([`Self::apply_tsp_decryption_kids`]).
+    ///
+    /// The one entry point for a connection, whoever sees it: today the
+    /// router layer and the TSP handlers, from a handler's context (the only
+    /// place `didcomm-service` hands its ATM out), so a new connection is
+    /// registered with its first inbound message; an on-connect hook, when
+    /// the framework has one, calls this directly. Cheap when the connection
+    /// is already registered. Keyed by the profile's alias: the same alias on
+    /// a new ATM (a reconnect, a rebuild) replaces the old entry and releases
+    /// its ATM. A profile of another DID is ignored.
     pub async fn attach_messaging(
         &self,
         atm: &affinidi_messaging_sdk::ATM,
-        profile: &Arc<affinidi_messaging_sdk::profiles::ATMProfile>,
+        profile: &affinidi_messaging_sdk::profiles::ATMProfile,
     ) {
         if profile.inner.did != self.did {
             return;
@@ -873,15 +910,12 @@ impl ServiceIdentity {
         {
             let mut targets = self.messaging.lock().unwrap_or_else(|p| p.into_inner());
             if targets
-                .iter()
-                .any(|t| Arc::ptr_eq(&t.profile.inner, &profile.inner))
+                .get(&profile.inner.alias)
+                .is_some_and(|t| t.is(profile))
             {
                 return;
             }
-            if targets.len() >= MAX_MESSAGING_TARGETS {
-                targets.remove(0);
-            }
-            targets.push(target.clone());
+            targets.insert(profile.inner.alias.clone(), target.clone());
         }
         let kids = self.tsp_decryption_kids();
         if !self.push_tsp_decryption_kids(&target, kids).await {
@@ -890,17 +924,19 @@ impl ServiceIdentity {
     }
 
     /// Name the recomputed TSP decryption keys ([`Self::tsp_decryption_kids`])
-    /// on every listener connection this identity has seen, an empty list
-    /// when none is held. Called after every reload, rotation, expiry sweep
-    /// and revocation enforcement, so a key that left the live set (expired,
-    /// retired early, revoked) stops being named at once. A connection whose
-    /// profile is gone (its listener was rebuilt) is forgotten.
+    /// on every listener connection registered, an empty list when none is
+    /// held. Called after every reload, rotation, expiry sweep and revocation
+    /// enforcement, so a key that left the live set (expired, retired early,
+    /// revoked) stops being named at once. A connection whose profile is gone
+    /// is forgotten.
     pub async fn apply_tsp_decryption_kids(&self) {
         let targets: Vec<MessagingTarget> = self
             .messaging
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone();
+            .values()
+            .cloned()
+            .collect();
         if targets.is_empty() {
             return;
         }
@@ -910,6 +946,26 @@ impl ServiceIdentity {
                 self.forget_target(target);
             }
         }
+    }
+
+    /// Forget the drain listener of generation `generation_id` (its alias
+    /// ends `-drain-<id>`): its service is stopping, and its ATM is released.
+    pub fn forget_drain(&self, generation_id: u64) {
+        let suffix = format!("-drain-{generation_id}");
+        self.messaging
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|alias, _| !alias.ends_with(&suffix));
+    }
+
+    /// The aliases of the registered listener connections.
+    pub fn messaging_aliases(&self) -> Vec<String> {
+        self.messaging
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Whether `kids` were set on `target` (false: its profile is gone).
@@ -934,11 +990,16 @@ impl ServiceIdentity {
         }
     }
 
+    /// Forget `target`, unless its alias has been registered again since on
+    /// another connection.
     fn forget_target(&self, target: &MessagingTarget) {
-        self.messaging
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|t| !Arc::ptr_eq(&t.profile.inner, &target.profile.inner));
+        let mut targets = self.messaging.lock().unwrap_or_else(|p| p.into_inner());
+        if targets
+            .get(&target.profile.inner.alias)
+            .is_some_and(|t| t.is(&target.profile))
+        {
+            targets.remove(&target.profile.inner.alias);
+        }
     }
 
     /// Make the secrets resolver hold exactly the keys [`Self::secrets`]
@@ -1022,7 +1083,8 @@ impl ServiceIdentity {
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
-            messaging: std::sync::Mutex::new(Vec::new()),
+            advertised: std::sync::Mutex::new(Vec::new()),
+            messaging: std::sync::Mutex::new(Default::default()),
         }))
     }
 
@@ -1097,7 +1159,8 @@ impl ServiceIdentity {
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
-            messaging: std::sync::Mutex::new(Vec::new()),
+            advertised: std::sync::Mutex::new(Vec::new()),
+            messaging: std::sync::Mutex::new(Default::default()),
         }))
     }
 
@@ -1124,7 +1187,8 @@ impl ServiceIdentity {
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
-            messaging: std::sync::Mutex::new(Vec::new()),
+            advertised: std::sync::Mutex::new(Vec::new()),
+            messaging: std::sync::Mutex::new(Default::default()),
         })
     }
 }
@@ -1462,14 +1526,14 @@ fn method_refs(
 
 /// Every method `document` lists under `keyAgreement`
 /// ([`IdentityGeneration::key_agreement_set`]).
-fn key_agreement_set(did: &str, document: &serde_json::Value) -> Vec<MethodRef> {
+pub(crate) fn key_agreement_set(did: &str, document: &serde_json::Value) -> Vec<MethodRef> {
     method_refs(did, document, "keyAgreement", |_| true)
 }
 
 /// The ML-DSA methods `document` lists under `authentication` — at key
 /// assurance level 2 or 3 only those it binds to `operational`, never an
 /// attestation key ([`IdentityGeneration::pq_signing_set`]).
-fn pq_signing_set(did: &str, document: &serde_json::Value) -> Vec<MethodRef> {
+pub(crate) fn pq_signing_set(did: &str, document: &serde_json::Value) -> Vec<MethodRef> {
     use vta_sdk::keys::KeyType;
     let roles = document.get("keyRoles").is_some_and(|r| r.is_object());
     let operational = role_members(did, document, "operational");
@@ -1491,28 +1555,54 @@ fn method_revoked(did: &str, document: &serde_json::Value, relationship: &str, k
         .is_some_and(|r| !r.is_null())
 }
 
+/// Whether the live `secret` covers `required`: the same kid, and, when the
+/// document gives the public key, the same key (compared as
+/// [`super::revocation::same_multikey`] compares them, as `pq_signing_keys` does).
+fn covers(secret: &Secret, required: &RequiredKey) -> bool {
+    secret.id == required.kid
+        && required.public_multibase.as_deref().is_none_or(|listed| {
+            secret
+                .get_public_keymultibase()
+                .is_ok_and(|held| super::revocation::same_multikey(&held, listed))
+        })
+}
+
 /// The keys `document` makes peers rely on beyond the X25519 key, which the
 /// service must hold to serve what it advertises:
 ///
 /// - every ML-KEM-1024 `keyAgreement` key, when a `DIDCommMessaging` service
 ///   accepts `didcomm/v2;env=pq-hybrid` (a sender then seals to it);
-/// - the key a `TSPTransport` service names as its `encryptionKey`, or, when
-///   it names none, the first `MLKEM768-X25519` `keyAgreement` key (the one a
-///   sender picks, ahead of any X25519 key);
-/// - every ML-DSA operational key it lists under `authentication` (TSP signs
-///   with it at a hybrid posture).
+/// - for every `TSPTransport` service, the key it names as its
+///   `encryptionKey`, or, when it names none, the first `MLKEM768-X25519`
+///   `keyAgreement` key (the one a sender picks, ahead of any X25519 key);
+/// - when the document has a `TSPTransport` service, every ML-DSA-65
+///   operational key it lists under `authentication`.
+///
+/// Only what the messaging SDK uses is required. TSP is the one transport
+/// that signs with a post-quantum key, and it signs hybrid with ML-DSA-65
+/// only (affinidi-messaging-sdk 0.60, `own_tsp_keys`); an ML-DSA-44 or -87
+/// operational key is loaded if listed but signs nothing the service sends,
+/// so its absence leaves no peer unable to reach or verify the service.
 ///
 /// A method the document marks revoked is never required: it is refused at
 /// every use. Deduplicated by kid, first reason kept.
 pub fn required_keys(did: &str, document: &serde_json::Value) -> Vec<RequiredKey> {
     use vta_sdk::keys::KeyType;
     let mut out: Vec<RequiredKey> = Vec::new();
-    let mut require = |kid: String, why: &'static str| {
+    let mut require = |kid: String, relationship: &str, why: &'static str| {
         if !method_revoked(did, document, "keyAgreement", &kid)
             && !method_revoked(did, document, "authentication", &kid)
             && !out.iter().any(|r| r.kid == kid)
         {
-            out.push(RequiredKey { kid, why });
+            let public_multibase = listed_method(did, document, relationship, &kid)
+                .and_then(|m| m.get("publicKeyMultibase"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            out.push(RequiredKey {
+                kid,
+                public_multibase,
+                why,
+            });
         }
     };
     let services: Vec<&serde_json::Value> = document
@@ -1547,6 +1637,7 @@ pub fn required_keys(did: &str, document: &serde_json::Value) -> Vec<RequiredKey
             if *key_type == Some(KeyType::MlKem1024) {
                 require(
                     kid.clone(),
+                    "keyAgreement",
                     "the DIDCommMessaging service accepts didcomm/v2;env=pq-hybrid, so senders \
                      seal to this ML-KEM-1024 key",
                 );
@@ -1554,11 +1645,16 @@ pub fn required_keys(did: &str, document: &serde_json::Value) -> Vec<RequiredKey
         }
     }
 
-    if let Some(tsp) = services.iter().find(|s| has_type(s, "TSPTransport")) {
+    let tsp_services: Vec<&&serde_json::Value> = services
+        .iter()
+        .filter(|s| has_type(s, "TSPTransport"))
+        .collect();
+    for tsp in &tsp_services {
         match tsp.get("encryptionKey").and_then(|v| v.as_str()) {
             Some(named) => require(
                 absolute_kid(did, named),
-                "the TSPTransport service names it as its encryptionKey, so TSP senders seal to it",
+                "keyAgreement",
+                "a TSPTransport service names it as its encryptionKey, so TSP senders seal to it",
             ),
             None => {
                 if let Some((kid, _)) = key_agreement
@@ -1567,6 +1663,7 @@ pub fn required_keys(did: &str, document: &serde_json::Value) -> Vec<RequiredKey
                 {
                     require(
                         kid.clone(),
+                        "keyAgreement",
                         "it is the first MLKEM768-X25519 keyAgreement key, which TSP senders \
                          seal to",
                     );
@@ -1575,12 +1672,21 @@ pub fn required_keys(did: &str, document: &serde_json::Value) -> Vec<RequiredKey
         }
     }
 
-    for method in pq_signing_set(did, document) {
-        require(
-            method.kid,
-            "it is an ML-DSA operational key listed for authentication, which TSP signs with at \
-             a hybrid posture",
-        );
+    if !tsp_services.is_empty() {
+        for method in pq_signing_set(did, document) {
+            let ml_dsa_65 = method
+                .public_multibase
+                .as_deref()
+                .and_then(KeyType::from_public_multibase)
+                == Some(KeyType::MlDsa65);
+            if ml_dsa_65 {
+                require(
+                    method.kid,
+                    "authentication",
+                    "it is the ML-DSA-65 operational key TSP signs with, hybrid with Ed25519",
+                );
+            }
+        }
     }
     out
 }
@@ -1599,9 +1705,9 @@ fn accepts(endpoint: Option<&serde_json::Value>, profile: &str) -> bool {
 }
 
 /// Drop every live key a document marks revoked — from the live set, the
-/// held-over keys, the current generation's extras and the resolver — and
-/// mark the listener for a rebuild, since its profile holds a copy. Returns
-/// how many keys went.
+/// held-over keys, the current generation's extras and the resolver, which
+/// the listener shares, so the running connection stops using them at once.
+/// Returns how many keys went.
 pub(crate) async fn drop_revoked_live(identity: &ServiceIdentity, revoked: &RevokedSet) -> usize {
     if revoked.is_empty() {
         return 0;
@@ -3007,7 +3113,8 @@ pub async fn load_identity(
         listener_built: std::sync::atomic::AtomicU64::new(0),
         ka_missing: std::sync::atomic::AtomicBool::new(ka_missing),
         coverage_gaps: std::sync::Mutex::new(Vec::new()),
-        messaging: std::sync::Mutex::new(Vec::new()),
+        advertised: std::sync::Mutex::new(Vec::new()),
+        messaging: std::sync::Mutex::new(Default::default()),
     });
     // A key the document advertises but this service does not hold: degraded,
     // loudly, rather than advertising what cannot be served. Only against a
@@ -3156,10 +3263,17 @@ pub enum ReloadOutcome {
     Refused { reason: String },
     /// A new generation is current; the previous one is retired and stays
     /// decryptable until `expires_at`.
+    ///
+    /// The keys already reached the running listener through the secrets
+    /// resolver it shares. `listener_changed`: the new generation moved the
+    /// mediator or the transports, so the caller rebuilds the listener (and
+    /// drains the old mediator). When it is false the caller does not
+    /// rebuild: the connection, and the TSP decryption keys named on it, stay.
     Rotated {
         new_generation: u64,
         retired_generation: u64,
         expires_at: u64,
+        listener_changed: bool,
     },
     /// The document's **non-key** attributes changed — `protocols` and/or
     /// `mediator_did` — but the keys did not. **Not a rotation.** The current
@@ -3422,6 +3536,32 @@ async fn reload_against(
     grace_secs: u64,
     doc: &ResolvedIdentityDoc,
 ) -> Result<ReloadOutcome, AppError> {
+    let outcome = reload_against_document(
+        identity,
+        store,
+        secret_store,
+        mediator_did,
+        protocols,
+        grace_secs,
+        doc,
+    )
+    .await;
+    // Whatever changed, was refused or failed: does the service hold every
+    // key this document advertises?
+    identity.check_coverage(&doc.required);
+    outcome
+}
+
+/// [`reload_against`], before the coverage check.
+async fn reload_against_document(
+    identity: &ServiceIdentity,
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    mediator_did: Option<&str>,
+    protocols: ProtocolSet,
+    grace_secs: u64,
+    doc: &ResolvedIdentityDoc,
+) -> Result<ReloadOutcome, AppError> {
     let current = identity.current();
     // The outgoing key-agreement keys, read before revoked keys leave memory.
     let outgoing: Vec<String> = {
@@ -3486,9 +3626,6 @@ async fn reload_against(
     .await;
     // And no revoked key came in with the new generation (an extra, say).
     drop_revoked_live(identity, &revoked).await;
-    // Whatever changed or was refused: does the service hold every key this
-    // document advertises?
-    identity.check_coverage(&doc.required);
     outcome
 }
 
@@ -4037,6 +4174,8 @@ async fn reload_screened(
         new_generation: candidate.id,
         retired_generation: retiring.id,
         expires_at,
+        listener_changed: retiring.mediator_did != candidate.mediator_did
+            || retiring.protocols != candidate.protocols,
     })
 }
 
@@ -4078,7 +4217,7 @@ async fn reload_key_set(
     // The key-agreement keys leaving memory: held as extras, but the store
     // holds them no longer (by kid and key), and no held-over entry keeps
     // them. A revoked key is never kept.
-    let leaving: Vec<super::secret_store::OperatingKey> = {
+    let outgoing: Vec<super::secret_store::OperatingKey> = {
         let live = identity.live.read().expect("identity lock");
         live.current_extra
             .iter()
@@ -4097,6 +4236,21 @@ async fn reload_key_set(
             .cloned()
             .collect()
     };
+    // A key re-issued under its own kid cannot be held beside its successor:
+    // the resolver holds one key per kid. It stops decrypting now, and is not
+    // kept in the store either, where nothing could load it.
+    let (replaced_in_place, leaving): (Vec<_>, Vec<_>) = outgoing
+        .into_iter()
+        .partition(|k| secrets.operating_keys.iter().any(|n| n.kid == k.kid));
+    if !replaced_in_place.is_empty() {
+        warn!(
+            did = %identity.did,
+            replaced = ?replaced_in_place.iter().map(|k| k.kid.as_str()).collect::<Vec<_>>(),
+            "key-agreement key(s) re-issued under the same kid stop decrypting at once: a kid \
+             names one key, so the old one cannot be held over. Ask the VTA for keys under new \
+             fragments to keep an overlap"
+        );
+    }
 
     // No revoked key stays anywhere in the store, and expired retired
     // material goes with this write, which this service owns.
@@ -4438,6 +4592,7 @@ pub const DEFAULT_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::fr
 pub async fn run_sweep_once(identity: &ServiceIdentity, store: &Store) -> u64 {
     let left = sweep_once_locked(identity, store).await;
     if left > 0 {
+        identity.recheck_coverage();
         identity.apply_tsp_decryption_kids().await;
     }
     left
@@ -4588,9 +4743,11 @@ pub async fn retire_generation_now(
         ));
     }
 
-    expire_generation(identity, store, Some(secret_store), generation).await?;
+    let expired = expire_generation(identity, store, Some(secret_store), generation).await;
     drop(_guard);
+    identity.recheck_coverage();
     identity.apply_tsp_decryption_kids().await;
+    expired?;
     Ok(())
 }
 

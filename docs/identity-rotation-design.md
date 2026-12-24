@@ -393,11 +393,18 @@ A rotation of only the post-quantum key-agreement or signing keys (the
 X25519 kid unchanged) is a `KeySetChanged`, not a generation rotation: the
 current generation is updated in place and needs no listener rebuild.
 
+A generation rotation on the same mediator and transports needs no rebuild
+either (`Rotated { listener_changed: false }`).
+
 TSP's decryption kid list (`ATM::profile_set_tsp_decryption_kids`) is per
 ATM. `didcomm-service` exposes its ATM only in a handler's context, so the
 service registers each connection from a router layer and its TSP handlers
-(`ServiceIdentity::attach_messaging`) and sets the list on every registered
-connection after each change.
+(`ServiceIdentity::attach_messaging`, one entry point taking an ATM and a
+profile, which an on-connect hook can call directly once the framework has
+one), keyed by profile alias so a reconnect replaces its entry, and sets the
+list on every registered connection after each change. Until a connection
+is registered, a TSP frame sealed to an unlisted held key is not decrypted
+and, the mediator having acknowledged it, is lost.
 
 ### Runtime topology
 

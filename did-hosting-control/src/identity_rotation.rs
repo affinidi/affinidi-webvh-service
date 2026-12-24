@@ -108,9 +108,9 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
         state.config.identity.rotation_grace_secs(),
     )
     .await;
-    // Signing suspended or resumed since the listener was last built: its
-    // profile copied the secrets, so rebuild it either way, whatever the
-    // outcome. Claimed once across concurrent reloads; a failed rebuild gives
+    // Signing suspended or resumed since the listener was last built: the
+    // resolver it shares already holds or withholds the signing keys; the
+    // rebuild is kept as the conservative path, whatever the outcome. Claimed once across concurrent reloads; a failed rebuild gives
     // the claim back, so the next reload retries.
     if let Some(claim) = identity.claim_listener_rebuild(outcome.as_ref().ok()) {
         info!("signing suspended or resumed — rebuilding listener");
@@ -195,10 +195,11 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
             new_generation,
             retired_generation,
             expires_at,
+            listener_changed,
         } => {
             info!(
                 new_generation,
-                retired_generation, expires_at, "service identity rotated — rebuilding listener"
+                retired_generation, expires_at, listener_changed, "service identity rotated"
             );
             // Order matters: rebuild first, drain second.
             //
@@ -208,7 +209,15 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
             // pulling the same queue (the live listener's websocket and its
             // periodic offline sync, racing the drain), and the same DID twice
             // on one mediator is exactly what that mediator evicts.
-            rebuild_listener(state).await?;
+            //
+            // The new keys already reached the running listener through the
+            // secrets resolver it shares, so a rotation on the same mediator
+            // and transports keeps the connection (and the TSP decryption keys
+            // named on it). Rebuilt only when the mediator or the transports
+            // moved.
+            if listener_changed {
+                rebuild_listener(state).await?;
+            }
 
             // If the rotation moved us to a different mediator, peers holding a
             // stale DID document are still delivering to the old one. Stay
@@ -230,10 +239,11 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
 
 /// Rebuild the DIDComm listener against the current live set.
 ///
-/// Necessary because the framework re-seeds its secrets resolver from
-/// `ListenerConfig.profile.secrets()` on every reconnect — a secret that is not
-/// in the profile vector vanishes the moment the socket drops, no matter that
-/// we inserted it into the shared resolver.
+/// Needed when what the listener carries changes (its mediator, its
+/// transports, the kids of a first establish), and on a change of suspension
+/// state. Not for keys alone: the listener shares the identity's secrets
+/// resolver (`didcomm_profile::listener_tdk_config`), so a key loaded or
+/// dropped reaches the running connection without a rebuild.
 async fn rebuild_listener(state: &AppState) -> Result<(), AppError> {
     let Some(svc) = state.didcomm_service.get() else {
         debug!("no messaging service running — nothing to rebuild");
