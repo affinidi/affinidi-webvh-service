@@ -650,6 +650,7 @@ async fn import_context_for<C: ServiceConfig>(
 ) -> (
     Option<serde_json::Value>,
     Result<super::identity_import_log::UpdateKeyMaterial, String>,
+    Vec<String>,
 ) {
     let document = resolve_bundle_document(config, did).await;
     if document.is_none() {
@@ -658,7 +659,34 @@ async fn import_context_for<C: ServiceConfig>(
              them against its DID document at start"
         );
     }
-    (document, read_hosted_update_keys(config, did).await)
+    let hosted_log = read_hosted_update_keys(config, did).await;
+    let revoked_seen = match read_revoked_seen(config).await {
+        Ok(seen) => seen,
+        Err(e) => {
+            // Not fatal: the service filters what it has seen revoked at
+            // every load, whatever this import keeps.
+            eprintln!(
+                "  Could not read the revoked keys this service has seen ({e}); checking \
+                 against the DID document and hosted log only"
+            );
+            Vec::new()
+        }
+    };
+    (document, hosted_log, revoked_seen)
+}
+
+/// The public keys this service has seen marked revoked
+/// ([`super::identity::remember_revoked`]).
+async fn read_revoked_seen<C: ServiceConfig>(config: &C) -> Result<Vec<String>, String> {
+    let store = super::store::Store::open(config.store())
+        .await
+        .map_err(|e| format!("the store cannot be opened: {e}"))?;
+    let identity_ks = store
+        .keyspace(super::store::KS_IDENTITY)
+        .map_err(|e| format!("the identity keyspace: {e}"))?;
+    super::identity::revoked_seen(&identity_ks)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The update-key material of the log this store hosts for `did`.
@@ -756,11 +784,12 @@ async fn import_secrets<C: ServiceConfig>(
             .map_err(|e| format!("failed to decode VTA secrets bundle: {e}"))?;
         eprintln!("  VTA bundle decoded for DID: {}", bundle.did);
         eprintln!("  Found {} secret(s)", bundle.secrets.len());
-        let (document, hosted_log) = import_context_for(config, &bundle.did).await;
+        let (document, hosted_log, revoked_seen) = import_context_for(config, &bundle.did).await;
         let ctx = ImportContext {
             server_did: config.server_did(),
             document: document.as_ref(),
             hosted_log,
+            revoked_seen,
             now: super::auth::session::now_epoch(),
             retain_secs: config.identity().rotation_grace_secs(),
         };
@@ -967,11 +996,12 @@ async fn import_sealed<C: ServiceConfig>(
 
     // By role and kid against the identity's DID document, as
     // `import-secrets --vta-bundle` reads a bundle.
-    let (document, hosted_log) = import_context_for(config, &result.bundle.did).await;
+    let (document, hosted_log, revoked_seen) = import_context_for(config, &result.bundle.did).await;
     let ctx = ImportContext {
         server_did: config.server_did(),
         document: document.as_ref(),
         hosted_log,
+        revoked_seen,
         now: super::auth::session::now_epoch(),
         retain_secs: config.identity().rotation_grace_secs(),
     };

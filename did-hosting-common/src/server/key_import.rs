@@ -70,6 +70,10 @@ pub struct ImportContext<'a> {
     /// How long keys this import retires are kept (`[identity]
     /// rotation_grace_period`).
     pub retain_secs: u64,
+    /// The public keys the service has seen marked revoked
+    /// ([`crate::server::identity::remember_revoked`]): never stored, held
+    /// over or kept retired, though the document has since dropped them.
+    pub revoked_seen: Vec<String>,
 }
 
 /// The secrets to store, and what to tell the operator about them.
@@ -138,9 +142,13 @@ pub fn plan_bundle_import(
     if let Ok(hosted) = &ctx.hosted_log {
         revoked.extend(hosted.revoked_keys.iter().cloned());
     }
+    revoked.extend(ctx.revoked_seen.iter().cloned());
     refuse_revoked_bundle_keys(&revoked, &signing, &ka, &operating_keys)?;
 
     let mut retired = existing.map(|e| e.retired.clone()).unwrap_or_default();
+    // Retired material an import filed, whose expiry has passed: pruned by
+    // this write (the service's sweep never writes the secret store).
+    retired.retain(|r| r.expires_at.is_none_or(|at| at > ctx.now));
     refuse_retired_kid_reuse(&retired, &operating_keys)?;
     if same_identity && let Some(held) = existing {
         retire_replaced(

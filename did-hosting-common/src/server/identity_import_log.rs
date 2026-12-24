@@ -454,10 +454,38 @@ pub async fn import_own_log(
     }
     check_no_vta_keys(server_did, &document, new_log, &secrets)?;
 
-    // A key the new log marks revoked, in any entry, is never held over:
-    // dropped from the retired set before anything else is written. Written
-    // first so a failure after it leaves the revoked keys gone, never kept.
-    let revoked = crate::server::identity::revoked_keys_in_log(new_log).unwrap_or_default();
+    // A key the new log marks revoked, in any entry, or any seen revoked
+    // before, is never held over: remembered, then dropped from the retired
+    // set before anything else is written, so a failure after it leaves the
+    // revoked keys gone, never kept.
+    let revoked = crate::server::identity::remember_revoked(
+        &identity_ks,
+        &crate::server::identity::revoked_keys_in_log(new_log).unwrap_or_default(),
+    )
+    .await
+    .map_err(|e| ImportLogError::Store(format!("the revoked keys seen: {e}")))?;
+    // Nor is a document followed that names a revoked key as the one to
+    // sign or decrypt with.
+    for (kid, purpose, public) in [
+        (
+            &doc.signing_kid,
+            "signing",
+            doc.signing_public_multibase.as_deref(),
+        ),
+        (
+            &doc.ka_kid,
+            "key agreement",
+            doc.ka_public_multibase.as_deref(),
+        ),
+    ] {
+        if public.is_some_and(|p| crate::server::identity::is_revoked(&revoked, p)) {
+            return Err(ImportLogError::KeyNotHeld {
+                kid: kid.clone(),
+                purpose,
+                reason: "the DID log marks it revoked, and a revoked key is never used".into(),
+            });
+        }
+    }
     let mut stripped_secrets = secrets.clone();
     let revoked_dropped =
         crate::server::identity::strip_revoked_retired(&mut stripped_secrets, &revoked);

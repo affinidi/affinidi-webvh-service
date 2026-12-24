@@ -124,6 +124,7 @@ fn ctx(document: Option<&serde_json::Value>) -> ImportContext<'_> {
         hosted_log: Ok(Default::default()),
         now: NOW,
         retain_secs: RETAIN,
+        revoked_seen: Vec::new(),
     }
 }
 

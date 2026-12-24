@@ -419,8 +419,8 @@ Both forms of step 2 list every key they store, by role, type and kid.
   the new log.
 - **Replaced key-agreement keys are retired.** They are kept in the retired
   set until the rotation grace period passes. Until then they decrypt, as
-  decrypt-only keys loaded beside the current generation. Then they are
-  swept. Replaced signing
+  decrypt-only keys loaded beside the current generation. Then they stop
+  decrypting, and the next import or rotation prunes them. Replaced signing
   keys are not kept, because retired keys only decrypt. A key the bundle
   gives under a retired key-agreement kid with other material is refused,
   because a kid names one key.
@@ -512,14 +512,21 @@ against a stopped service, and boot adopts the new document in place. The
 level-1 X25519 key that step 2 replaced is kept in the retired set until
 `[identity] rotation_grace_period` after step 2 ran. Until then the service
 loads it as a decrypt-only key, so peers whose cached document still names it
-can reach the service. It never signs and is in no DID document. A key the
-DID log marks `revoked` (in any entry) gets no overlap: it is dropped from the
-retired set by the import, never loaded at boot, and a reload onto a document
-that revokes the outgoing key retires it at once. After that
-time it stops decrypting, and the identity sweep drops it. A peer that has not
-re-resolved by then (at most the DID cache TTL) cannot reach the service until
-it does. Run steps 2 to 4 within the grace period, or raise it for the
-raise.
+can reach the service. It never signs and is in no DID document. After that
+time the identity sweep stops it decrypting. The sweep never writes the secret
+store, so the stored entry is pruned by the next import or rotation; it is not
+loaded meanwhile. A peer that has not re-resolved by then (at most the DID
+cache TTL) cannot reach the service until it does. Run steps 2 to 4 within the
+grace period, or raise it for the raise.
+
+**No overlap for a revoked key.** A key the DID log marks `revoked`, in any
+entry, is dropped from the retired set by the import, never loaded at boot,
+and deleted from the retired set by the next reload. A reload onto a document
+that revokes the outgoing key retires it at once, and a document that names a
+revoked key as the one to sign or decrypt with is not followed. The service
+remembers every revocation it sees, in its identity store, so the key stays
+refused after a later entry drops the revoked method, and on a service that
+does not host its own log.
 
 ### Failure signatures
 

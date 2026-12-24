@@ -64,6 +64,10 @@ const KEY_CURRENT: &str = "identity:current";
 /// Prefix for the per-generation records.
 const GEN_PREFIX: &str = "identity:gen:";
 
+/// Store key holding every public key this service has seen marked
+/// `revoked`, in every encoding ([`remember_revoked`]). It only grows.
+const KEY_REVOKED: &str = "identity:revoked";
+
 /// Zero-padded so the raw prefix iteration comes back in id order.
 fn gen_key(id: u64) -> String {
     format!("{GEN_PREFIX}{id:020}")
@@ -361,10 +365,6 @@ pub struct ServiceIdentity {
     /// against, not a mark taken before a reload, so a failed rebuild is
     /// retried by the next reload.
     listener_built: std::sync::atomic::AtomicU64,
-
-    /// When [`sweep_expired_retired_keys`] last read the secret store (Unix
-    /// second, 0 for never): it reads at most once an hour.
-    retired_sweep_at: std::sync::atomic::AtomicU64,
 }
 
 /// A claim on the listener rebuild a change of suspension state calls for
@@ -628,7 +628,6 @@ impl ServiceIdentity {
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
-            retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -699,7 +698,6 @@ impl ServiceIdentity {
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
-            retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -724,7 +722,6 @@ impl ServiceIdentity {
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
-            retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -1050,6 +1047,59 @@ pub fn same_multikey(a: &str, b: &str) -> bool {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }
+}
+
+/// The public keys this service has ever seen marked `revoked`
+/// ([`remember_revoked`]).
+pub async fn revoked_seen(identity_ks: &KeyspaceHandle) -> Result<Vec<String>, AppError> {
+    Ok(identity_ks
+        .get::<Vec<String>>(KEY_REVOKED.as_bytes().to_vec())
+        .await?
+        .unwrap_or_default())
+}
+
+/// Remember `seen` as revoked — every encoding of each key — and return
+/// everything ever seen revoked. A revocation, once seen, outlives the
+/// document that stated it: a later entry that drops the revoked method, a
+/// coalesced reload that only reads that later entry, or a restart that
+/// cannot read the log at all still finds it here. Only ever grows.
+pub async fn remember_revoked(
+    identity_ks: &KeyspaceHandle,
+    seen: &[String],
+) -> Result<Vec<String>, AppError> {
+    let mut all = revoked_seen(identity_ks).await?;
+    let before = all.len();
+    for public in seen {
+        for form in std::iter::once(public.clone()).chain(multikey_forms(public)) {
+            if !all.contains(&form) {
+                all.push(form);
+            }
+        }
+    }
+    if all.len() > before {
+        identity_ks
+            .insert(KEY_REVOKED.as_bytes().to_vec(), &all)
+            .await?;
+    }
+    Ok(all)
+}
+
+/// Everything known revoked for this service, remembered: what `document`
+/// marks revoked, what any entry of the hosted log marks (when this store
+/// hosts it), and what was seen before ([`remember_revoked`]).
+async fn revocations_seen(
+    store: &Store,
+    did: &str,
+    document: &[String],
+) -> Result<Vec<String>, AppError> {
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let mut seen = document.to_vec();
+    if let OwnLog::Hosted(log) = read_own_log(store, did).await
+        && let Some(in_log) = revoked_keys_in_log(&log)
+    {
+        seen.extend(in_log);
+    }
+    remember_revoked(&identity_ks, &seen).await
 }
 
 /// Whether `public` is one of `revoked`.
@@ -2143,21 +2193,40 @@ pub async fn load_identity(
         }
     };
 
-    // What the hosted log marks revoked, over every entry: never loaded.
-    // `None` when the log is not hosted here, which loads no held-over key
-    // (it cannot be checked) and filters nothing else.
-    let revoked: Option<Vec<String>> = from_log.as_ref().map(|d| d.revoked_keys.clone());
-
-    let current = resolve_current_generation(
-        did,
-        mediator_did,
-        protocols,
-        &did_resolver,
-        from_log,
-        stored.first(),
-        now,
+    // The hosted log when there is one, else the network document.
+    let resolved = match from_log {
+        Some(from_log) => Some(from_log),
+        None => resolve_identity_doc(did, &did_resolver).await,
+    };
+    // Everything known revoked, remembered: what the document (over every
+    // entry of a hosted log) marks revoked, and every revocation seen before,
+    // which holds when the document has since dropped the method or cannot
+    // be read. Never loaded, from any generation, extra or held-over key.
+    let document_read = resolved.is_some();
+    let revoked = match remember_revoked(
+        &identity_ks,
+        &resolved
+            .as_ref()
+            .map(|d| d.revoked_keys.clone())
+            .unwrap_or_default(),
     )
-    .await;
+    .await
+    {
+        Ok(revoked) => revoked,
+        Err(e) => {
+            error!(
+                did = did,
+                security_alert = true,
+                "the revoked keys this service has seen cannot be read ({e}); refusing to \
+                 start rather than load a key that may be revoked"
+            );
+            return None;
+        }
+    };
+
+    let current =
+        resolve_current_generation(did, mediator_did, protocols, resolved, stored.first(), now)
+            .await;
 
     // Persist only what we actually resolved. `resolve_current_generation`
     // returns `None` when the document is unreachable *and* we have nothing
@@ -2296,7 +2365,7 @@ pub async fn load_identity(
     let (secrets_resolver, _handle) = ThreadedSecretsResolver::new(None).await;
     let mut all_secrets: Vec<Secret> = Vec::new();
     let mut extra_kids = std::collections::HashMap::new();
-    let revoked_list = revoked.as_deref().unwrap_or_default();
+    let revoked_list = revoked.as_slice();
     for generation in &generations {
         for secret in secrets_for(generation, secrets) {
             // The current generation's key under a kid wins over a retired
@@ -2327,9 +2396,13 @@ pub async fn load_identity(
         .cloned()
         .collect();
     let mut held_over = Vec::new();
-    let held_over_keys = match &revoked {
-        Some(revoked) => held_over_secrets(secrets, now_epoch(), revoked),
-        None => Vec::new(),
+    // Only against a document read: a held-over key is honoured for peers
+    // holding a document that named it, and that document is what says
+    // whether it has since been revoked.
+    let held_over_keys = if document_read {
+        held_over_secrets(secrets, now_epoch(), revoked_list)
+    } else {
+        Vec::new()
     };
     for (secret, expires_at) in held_over_keys {
         if all_secrets.iter().any(|s| s.id == secret.id) {
@@ -2365,7 +2438,6 @@ pub async fn load_identity(
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
-        retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
     }))
 }
 
@@ -2380,19 +2452,14 @@ async fn resolve_current_generation(
     did: &str,
     mediator_did: Option<&str>,
     protocols: ProtocolSet,
-    did_resolver: &DIDCacheClient,
-    from_log: Option<ResolvedIdentityDoc>,
+    resolved: Option<ResolvedIdentityDoc>,
     stored: Option<&IdentityGeneration>,
     now: u64,
 ) -> Option<(IdentityGeneration, bool)> {
-    // Prefer the locally-hosted log (authoritative, and available before the
-    // HTTP listener / load balancer is, already screened by
-    // `screen_boot_log`); only a DID this store does not host falls back to
-    // the network resolve.
-    let resolved = match from_log {
-        Some(from_log) => Some(from_log),
-        None => resolve_identity_doc(did, did_resolver).await,
-    };
+    // `resolved`: the locally-hosted log's document (authoritative, and
+    // available before the HTTP listener / load balancer is, already
+    // screened by `screen_boot_log`), or for a DID this store does not host
+    // the network resolve's; `None` when neither could be read.
     let Some(doc) = resolved else {
         if let Some(stored) = stored {
             warn!(
@@ -2715,36 +2782,138 @@ async fn reload_against(
     grace_secs: u64,
     doc: &ResolvedIdentityDoc,
 ) -> Result<ReloadOutcome, AppError> {
+    // Everything known revoked: the document, every entry of the hosted log
+    // (a revocation a later entry dropped, which a coalesced reload reading
+    // only that entry would miss), and every revocation seen before.
+    let revoked = revocations_seen(store, &identity.did, &doc.revoked_keys).await?;
     let current = identity.current();
-    let now = now_epoch();
-    let identity_ks = store.keyspace(KS_IDENTITY)?;
 
-    // A key the document marks revoked gets no grace period: if the outgoing
-    // generation's key-agreement key (or one of its extras) is revoked, the
-    // generation is retired at once. Then every revoked key leaves the live
-    // set, whatever else this reload does.
+    // A revoked key gets no grace period: if the outgoing generation's
+    // key-agreement key (or one of its extras) is revoked, the generation is
+    // retired at once.
     let outgoing_revoked = {
         let live = identity.live.read().expect("identity lock");
         live.secrets
             .iter()
             .filter(|s| s.id == current.ka_kid)
-            .any(|s| secret_is_revoked(&doc.revoked_keys, s))
-            || live.current_extra.iter().any(|k| {
-                k.to_secret()
-                    .is_ok_and(|s| secret_is_revoked(&doc.revoked_keys, &s))
-            })
+            .any(|s| secret_is_revoked(&revoked, s))
+            || live
+                .current_extra
+                .iter()
+                .any(|k| k.to_secret().is_ok_and(|s| secret_is_revoked(&revoked, &s)))
     };
     let grace_secs = if outgoing_revoked {
         warn!(
             did = %identity.did,
             security_alert = true,
-            "the DID document marks the outgoing key-agreement key revoked; no grace period"
+            "a revoked key is among the outgoing key-agreement keys; no grace period"
         );
         0
     } else {
         grace_secs
     };
-    drop_revoked_live(identity, &doc.revoked_keys).await;
+
+    // Whatever else this reload does: every revoked key leaves memory, and
+    // the retired set in the secret store, so a restart cannot bring it back.
+    drop_revoked_live(identity, &revoked).await;
+    purge_revoked_retired(identity, store, secret_store, &revoked).await?;
+
+    // A document naming a revoked key as the one to sign or decrypt with is
+    // not followed.
+    for (what, public) in [
+        ("key-agreement", doc.ka_public_multibase.as_deref()),
+        ("signing", doc.signing_public_multibase.as_deref()),
+    ] {
+        if public.is_some_and(|p| is_revoked(&revoked, p)) {
+            let reason =
+                format!("the DID document names a revoked key as its {what} key; not followed");
+            warn!(did = %identity.did, security_alert = true, "{reason}");
+            return Ok(ReloadOutcome::Refused { reason });
+        }
+    }
+
+    let outcome = reload_screened(
+        identity,
+        store,
+        secret_store,
+        mediator_did,
+        protocols,
+        grace_secs,
+        doc,
+        &revoked,
+    )
+    .await;
+    // And no revoked key came in with the new generation (an extra, say).
+    drop_revoked_live(identity, &revoked).await;
+    outcome
+}
+
+/// Delete every revoked key from the retired set in the secret store, and
+/// prune what has expired while writing. The caller holds the rotation lock.
+async fn purge_revoked_retired(
+    identity: &ServiceIdentity,
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    revoked: &[String],
+) -> Result<(), AppError> {
+    if revoked.is_empty() {
+        return Ok(());
+    }
+    let Some(mut secrets) = secret_store.get().await? else {
+        return Ok(());
+    };
+    let stripped = strip_revoked_retired(&mut secrets, revoked);
+    if stripped == 0 {
+        return Ok(());
+    }
+    prune_retired(identity, store, &mut secrets, now_epoch()).await;
+    secret_store.set(&secrets).await?;
+    warn!(
+        did = %identity.did,
+        security_alert = true,
+        stripped,
+        "deleted revoked key(s) from the retired set"
+    );
+    Ok(())
+}
+
+/// Drop from `secrets.retired` what has expired ([`drop_expired_retired`]),
+/// against every generation in memory or in the store: pruning rides on a
+/// write this service owns (a rotation, a revocation purge), never on the
+/// sweep, which does not write the secret store.
+async fn prune_retired(
+    identity: &ServiceIdentity,
+    store: &Store,
+    secrets: &mut ServerSecrets,
+    now: u64,
+) {
+    let mut named = identity.generations();
+    match store.keyspace(KS_IDENTITY) {
+        Ok(ks) => match load_generations(&ks, now).await {
+            Ok(stored) => named.extend(stored),
+            // Unread, nothing is pruned: a generation might name anything.
+            Err(_) => return,
+        },
+        Err(_) => return,
+    }
+    drop_expired_retired(&mut secrets.retired, &named, now);
+}
+
+/// [`reload_against`] once the revoked keys are known and dropped.
+#[allow(clippy::too_many_arguments)]
+async fn reload_screened(
+    identity: &ServiceIdentity,
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    mediator_did: Option<&str>,
+    protocols: ProtocolSet,
+    grace_secs: u64,
+    doc: &ResolvedIdentityDoc,
+    revoked: &[String],
+) -> Result<ReloadOutcome, AppError> {
+    let current = identity.current();
+    let now = now_epoch();
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
 
     // Has a generation ever actually been recorded?
     //
@@ -2919,7 +3088,7 @@ async fn reload_against(
     }
 
     // No revoked key stays in the retired set.
-    strip_revoked_retired(&mut secrets, &doc.revoked_keys);
+    strip_revoked_retired(&mut secrets, revoked);
 
     // Retire the outgoing generation and stash its key material. Its `Secret`s
     // are still in memory from when it was current, which is the only place the
@@ -2928,6 +3097,9 @@ async fn reload_against(
     let mut retiring = current.clone();
     retiring.retired_at = Some(now);
     retiring.expires_at = Some(expires_at);
+
+    // Expired retired material goes with this write, which this service owns.
+    prune_retired(identity, store, &mut secrets, now).await;
 
     if grace_secs > 0 {
         match retired_keys_for(identity, &retiring) {
@@ -3156,7 +3328,9 @@ fn retired_keys_for(
         ka_kid: generation.ka_kid.clone(),
         key_agreement_key: find(&generation.ka_kid)?,
         signing_kid: generation.signing_kid.clone(),
-        signing_key: find(&generation.signing_kid)?,
+        // Retired material only decrypts: a signing key no longer in memory
+        // (revoked, say) does not cost the key-agreement key its grace.
+        signing_key: find(&generation.signing_kid).unwrap_or_default(),
         // The current generation's other key-agreement keys go with it.
         operating_keys: if live.generations.first().map(|g| g.id) == Some(generation.id) {
             live.current_extra.clone().into()
@@ -3257,15 +3431,15 @@ pub const DEFAULT_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// this, a CLI retire would remove the record and the key from disk while the
 /// running process happily kept decrypting with the copy in its resolver, which
 /// is precisely the opposite of what someone reaching for the kill switch wants.
-pub async fn run_sweep_once(
-    identity: &ServiceIdentity,
-    store: &Store,
-    secret_store: &dyn SecretStore,
-) -> u64 {
-    // The secret store has no compare-and-swap: every read-modify-write of
-    // it here (expiring generations, dropping expired retired keys) runs
-    // under the rotation lock, as rotations do, so neither overwrites the
-    // other.
+///
+/// Takes no secret store: the sweep never writes it (a CLI in another process
+/// may be writing it, and the store has no compare-and-swap), so that is
+/// held by the signature rather than by care. Expired retired material is
+/// pruned by the next write this service owns.
+pub async fn run_sweep_once(identity: &ServiceIdentity, store: &Store) -> u64 {
+    // Under the rotation lock, so a sweep never interleaves with a rotation's
+    // change to the live set. It reads the secret store not at all, and
+    // writes it never.
     let _guard = identity.rotation.lock().await;
     let now = now_epoch();
     let live = identity.generations();
@@ -3301,8 +3475,13 @@ pub async fn run_sweep_once(
         .map(|g| g.id)
         .collect();
 
+    // Expired keys stop decrypting here, in memory. The sweep never writes the
+    // secret store: a CLI writes it from another process, out of reach of the
+    // rotation lock, and the store has no compare-and-swap, so a sweep's write
+    // could put back a stale copy over the CLI's. Expired retired material is
+    // pruned from the store by the next write this service owns
+    // ([`prune_retired`]); it is never loaded meanwhile.
     let held_over_dropped = drop_expired_held_over(identity, now).await as u64;
-    sweep_expired_retired_keys(identity, secret_store, &live, now).await;
 
     if doomed_ids.is_empty() {
         return held_over_dropped;
@@ -3342,7 +3521,7 @@ pub async fn run_sweep_once(
 
     let mut reaped = 0;
     for generation in &to_expire {
-        if let Err(e) = expire_generation(identity, store, secret_store, generation).await {
+        if let Err(e) = expire_generation(identity, store, None, generation).await {
             warn!(id = generation.id, "failed to expire generation: {e}");
             continue;
         }
@@ -3357,81 +3536,17 @@ pub async fn run_sweep_once(
     reaped + held_over_dropped
 }
 
-/// Drop retired key material that carries its own expiry
-/// ([`RetiredKeys::expires_at`]: keys an import replaced offline) once the
-/// expiry passes and no live generation names its kid. Entries without an
-/// expiry go with their generation ([`expire_generation`]).
-async fn sweep_expired_retired_keys(
-    identity: &ServiceIdentity,
-    secret_store: &dyn SecretStore,
-    live: &[IdentityGeneration],
-    now: u64,
-) {
-    // At most once an hour: the secret store may be a paid remote service,
-    // and these entries are kept for a grace period, not to the second. The
-    // keys themselves stop decrypting on time ([`drop_expired_held_over`]).
-    let last = identity
-        .retired_sweep_at
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < 3600 {
-        return;
-    }
-    identity
-        .retired_sweep_at
-        .store(now.max(1), std::sync::atomic::Ordering::Relaxed);
-    let Ok(Some(read)) = secret_store.get().await else {
-        return;
-    };
-    let mut probe = read.clone();
-    if drop_expired_retired(&mut probe.retired, live, now) == 0 {
-        return;
-    }
-    // The rotation lock covers this process only: a CLI (`rotate-keys`,
-    // `import-secrets`) writes the secret store from another, and the store
-    // has no compare-and-swap. Re-read just before the write and drop from
-    // that copy; if it is not the copy first read, something else wrote in
-    // between, and the drop is left to the next sweep rather than risk
-    // writing back a stale snapshot over it.
-    let Ok(Some(mut secrets)) = secret_store.get().await else {
-        return;
-    };
-    if !same_secrets(&read, &secrets) {
-        info!("identity sweep: the secret store changed while sweeping; retrying next sweep");
-        identity
-            .retired_sweep_at
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    let dropped = drop_expired_retired(&mut secrets.retired, live, now);
-    match secret_store.set(&secrets).await {
-        Ok(()) => info!(
-            dropped,
-            "identity sweep: dropped expired retired key material"
-        ),
-        Err(e) => warn!("identity sweep: could not drop expired retired key material: {e}"),
-    }
-}
-
-/// Whether two readings of the secret store are the same, compared as
-/// stored (unreadable entries included); the serialised copies are wiped.
-fn same_secrets(a: &ServerSecrets, b: &ServerSecrets) -> bool {
-    let bytes = |s: &ServerSecrets| serde_json::to_vec(s).ok().map(zeroize::Zeroizing::new);
-    match (bytes(a), bytes(b)) {
-        (Some(a), Some(b)) => *a == *b,
-        _ => false,
-    }
-}
-
-/// Remove from `retired` every entry whose own expiry has passed and whose
-/// kid no live generation names; returns how many were removed.
+/// Remove from `retired` every entry no generation in `named` names whose
+/// own expiry has passed, or which has none (it went with its generation);
+/// returns how many were removed.
 fn drop_expired_retired(
     retired: &mut Vec<RetiredKeys>,
-    live: &[IdentityGeneration],
+    named: &[IdentityGeneration],
     now: u64,
 ) -> usize {
     let before = retired.len();
     retired.retain(|r| {
-        r.expires_at.is_none_or(|at| at > now) || live.iter().any(|g| g.ka_kid == r.ka_kid)
+        r.expires_at.is_some_and(|at| at > now) || named.iter().any(|g| g.ka_kid == r.ka_kid)
     });
     before - retired.len()
 }
@@ -3465,7 +3580,7 @@ pub async fn retire_generation_now(
         ));
     }
 
-    expire_generation(identity, store, secret_store, generation).await
+    expire_generation(identity, store, Some(secret_store), generation).await
 }
 
 /// Drop a generation: from the secrets resolver, the live set, the store, and
@@ -3473,14 +3588,18 @@ pub async fn retire_generation_now(
 async fn expire_generation(
     identity: &ServiceIdentity,
     store: &Store,
-    secret_store: &dyn SecretStore,
+    secret_store: Option<&dyn SecretStore>,
     generation: &IdentityGeneration,
 ) -> Result<(), AppError> {
     // Key material first. If a later step fails we have still stopped honouring
     // the key, which is the direction to fail in.
     drop_generation_secrets(identity, generation).await;
 
-    if let Some(mut secrets) = secret_store.get().await? {
+    // Only the operator's kill switch writes the secret store; the sweep
+    // passes `None` and the next owned write prunes the entry.
+    if let Some(secret_store) = secret_store
+        && let Some(mut secrets) = secret_store.get().await?
+    {
         let before = secrets.retired.len();
         secrets.retired.retain(|r| r.ka_kid != generation.ka_kid);
         if secrets.retired.len() != before {

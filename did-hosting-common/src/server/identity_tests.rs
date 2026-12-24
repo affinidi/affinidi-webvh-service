@@ -105,7 +105,6 @@ async fn identity_with(
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
-        retired_sweep_at: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -511,7 +510,7 @@ async fn the_sweep_reaps_an_expired_generation_and_stops_honouring_its_key() {
             .is_some()
     );
 
-    let reaped = run_sweep_once(&identity, &store, &secret_store).await;
+    let reaped = run_sweep_once(&identity, &store).await;
     assert_eq!(reaped, 1);
 
     // The old key stops decrypting...
@@ -532,9 +531,11 @@ async fn the_sweep_reaps_an_expired_generation_and_stops_honouring_its_key() {
             .is_some()
     );
 
-    // And it is gone from both stores, so a restart does not resurrect it.
+    // And its record is gone, so a restart does not resurrect it. The secret
+    // store is not written by the sweep: the entry goes with the next write
+    // this service owns, and no generation loads it meanwhile.
     assert_eq!(identity.generations(), vec![new_gen]);
-    assert!(secret_store.snapshot().retired.is_empty());
+    assert_eq!(secret_store.snapshot().retired.len(), 1);
     assert!(
         load_generations(&ks, now_epoch())
             .await
@@ -639,8 +640,6 @@ async fn the_sweep_drops_a_generation_deleted_out_of_band() {
     old_gen.retired_at = Some(now_epoch());
     old_gen.expires_at = Some(now_epoch() + 3_600);
 
-    let secret_store = MockSecretStore::new(server_secrets(&new_signing, &new_ka, Vec::new()));
-
     // Only the current generation is persisted — the retired one's record is
     // absent, as it would be after an offline `identity-retire-now`.
     save_current_generation(&store, &ks, &new_gen)
@@ -653,7 +652,7 @@ async fn the_sweep_drops_a_generation_deleted_out_of_band() {
     )
     .await;
 
-    assert_eq!(run_sweep_once(&identity, &store, &secret_store).await, 1);
+    assert_eq!(run_sweep_once(&identity, &store).await, 1);
     assert!(
         identity
             .secrets_resolver
@@ -674,12 +673,11 @@ async fn the_sweep_never_drops_the_current_generation() {
     // anything at all.
     let store = fjall_store().await;
     let (current, signing, ka) = keyed_generation(1, "cur");
-    let secret_store = MockSecretStore::new(server_secrets(&signing, &ka, Vec::new()));
 
     // Nothing at all persisted — the harshest version of a read miss.
     let identity = identity_with(vec![current.clone()], vec![signing, ka]).await;
 
-    assert_eq!(run_sweep_once(&identity, &store, &secret_store).await, 0);
+    assert_eq!(run_sweep_once(&identity, &store).await, 0);
     assert!(
         identity
             .secrets_resolver
@@ -701,8 +699,6 @@ async fn the_sweep_leaves_a_generation_inside_its_window() {
     old_gen.retired_at = Some(now_epoch());
     old_gen.expires_at = Some(now_epoch() + 3_600); // an hour to run
 
-    let secret_store = MockSecretStore::new(server_secrets(&new_signing, &new_ka, Vec::new()));
-
     // Both records persisted — the state a real rotation leaves behind. The
     // sweep reconciles against the store, so a retired generation that is
     // genuinely still live has to be *in* it.
@@ -719,7 +715,7 @@ async fn the_sweep_leaves_a_generation_inside_its_window() {
     )
     .await;
 
-    assert_eq!(run_sweep_once(&identity, &store, &secret_store).await, 0);
+    assert_eq!(run_sweep_once(&identity, &store).await, 0);
     assert!(
         identity
             .secrets_resolver
@@ -1161,7 +1157,6 @@ async fn the_sweep_never_strips_a_key_a_survivor_still_uses() {
     retired.retired_at = Some(1);
     retired.expires_at = Some(2); // long past its grace window
 
-    let secret_store = MockSecretStore::new(server_secrets(&signing, &ka, Vec::new()));
     save_current_generation(&store, &ks, &current)
         .await
         .expect("save current");
@@ -1172,7 +1167,7 @@ async fn the_sweep_never_strips_a_key_a_survivor_still_uses() {
     let identity = identity_with(vec![current.clone(), retired.clone()], vec![signing, ka]).await;
 
     assert_eq!(
-        run_sweep_once(&identity, &store, &secret_store).await,
+        run_sweep_once(&identity, &store).await,
         0,
         "must not expire a retired generation that shares the current key-agreement kid"
     );
@@ -2882,9 +2877,8 @@ async fn identity_import_log_refuses_holding_an_attestation_or_update_key() {
     );
 }
 
-/// Retired material an import filed with its own expiry is dropped once the
-/// expiry passes, unless a live generation still names its kid; entries
-/// without an expiry go only with their generation.
+/// Retired material is dropped once its own expiry passes, or — without
+/// one — once no generation names its kid; a named entry always stays.
 #[test]
 fn expired_import_retired_keys_are_dropped() {
     let entry = |ka_kid: &str, expires_at| RetiredKeys {
@@ -2902,9 +2896,9 @@ fn expired_import_retired_keys_are_dropped() {
         entry("named", Some(10)),
     ];
     let live = vec![generation(1, "named")];
-    assert_eq!(drop_expired_retired(&mut retired, &live, 50), 1);
+    assert_eq!(drop_expired_retired(&mut retired, &live, 50), 2);
     let kids: Vec<&str> = retired.iter().map(|r| r.ka_kid.as_str()).collect();
-    assert_eq!(kids, vec!["pending", "generation's", "named"]);
+    assert_eq!(kids, vec!["pending", "named"]);
 }
 
 /// The import removes witness proofs of the old log when the new one has
@@ -3156,13 +3150,6 @@ async fn an_import_retired_key_decrypts_until_its_expiry() {
         "no longer decrypts after its expiry"
     );
     assert!(!identity.secrets().iter().any(|s| s.id == old_kid));
-
-    // The secret store's expired entry goes with the next sweep.
-    let mut expired = secrets.clone();
-    expired.retired[0].expires_at = Some(1);
-    let secret_store = MockSecretStore::new(expired);
-    run_sweep_once(&identity, &store, &secret_store).await;
-    assert!(secret_store.snapshot().retired.is_empty());
 }
 
 /// A level-2 raise whose document marks `revoked` the level-1 key-agreement
@@ -3373,83 +3360,369 @@ async fn an_empty_update_keys_keeps_the_inherited_key_in_force() {
     assert!(material.lists(&pk), "{:?}", material.update_keys);
 }
 
-/// SHOULD-2: the sweep re-reads the secret store before writing, and leaves
-/// it alone when something else (a CLI in another process) wrote between.
+/// S2: expired retired material is pruned by a write this service owns
+/// (a rotation, a revocation purge), against every generation in memory and
+/// in the store — never by the sweep, which takes no secret store.
+#[cfg(feature = "store-fjall")]
 #[tokio::test]
-async fn the_sweep_never_writes_back_over_a_concurrent_write() {
-    struct Racing {
-        inner: MockSecretStore,
-        reads: std::sync::atomic::AtomicUsize,
-        writes: std::sync::atomic::AtomicUsize,
-    }
-    impl SecretStore for Racing {
-        fn get(
-            &self,
-        ) -> super::super::secret_store::BoxFuture<'_, Result<Option<ServerSecrets>, AppError>>
-        {
-            // After the first read, a CLI writes a rotation.
-            if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-                let mut changed = self.inner.snapshot();
-                changed.key_agreement_key = Secret::generate_x25519(None, None)
-                    .unwrap()
-                    .get_private_keymultibase()
-                    .unwrap();
-                *self.inner.0.lock().unwrap() = Some(changed);
-            }
-            self.inner.get()
-        }
-        fn set(
-            &self,
-            secrets: &ServerSecrets,
-        ) -> super::super::secret_store::BoxFuture<'_, Result<(), AppError>> {
-            self.writes
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.set(secrets)
-        }
-        fn get_bootstrap_seed(
-            &self,
-        ) -> super::super::secret_store::BoxFuture<
-            '_,
-            Result<Option<crate::server::vta_setup::BootstrapSeed>, AppError>,
-        > {
-            self.inner.get_bootstrap_seed()
-        }
-        fn set_bootstrap_seed(
-            &self,
-            seed: &[u8; 32],
-            suite: crate::server::vta_setup::SealedSuite,
-        ) -> super::super::secret_store::BoxFuture<'_, Result<(), AppError>> {
-            self.inner.set_bootstrap_seed(seed, suite)
-        }
-        fn clear_bootstrap_seed(
-            &self,
-        ) -> super::super::secret_store::BoxFuture<'_, Result<(), AppError>> {
-            self.inner.clear_bootstrap_seed()
-        }
-    }
-
-    let (current, signing, ka) = keyed_generation(0, "cur");
+async fn an_owned_write_prunes_expired_retired_material() {
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    let (current, signing, ka) = keyed_generation(1, "cur");
+    let (mut stored_only, _, _) = keyed_generation(0, "stored");
+    stored_only.retired_at = Some(now_epoch());
+    stored_only.expires_at = Some(now_epoch() + 3600);
+    save_current_generation(&store, &ks, &current)
+        .await
+        .unwrap();
+    ks.insert(gen_key(stored_only.id), &stored_only)
+        .await
+        .unwrap();
     let identity = identity_with(vec![current.clone()], vec![signing.clone(), ka.clone()]).await;
-    let expired = Secret::generate_x25519(None, None).unwrap();
-    let store = Racing {
-        inner: MockSecretStore::new(server_secrets(
+    let key = Secret::generate_x25519(None, None).unwrap();
+    // As a rotation files it: no expiry of its own, it goes with its generation.
+    let generations_entry = |kid: &str, key: &Secret| {
+        let mut entry = retired_ka(kid, key, 0);
+        entry.expires_at = None;
+        entry
+    };
+    let mut secrets = server_secrets(
+        &signing,
+        &ka,
+        vec![
+            retired_ka("expired-import", &key, 1),
+            retired_ka("pending-import", &key, now_epoch() + 3600),
+            generations_entry(&stored_only.ka_kid, &key),
+            generations_entry("expired-generation", &key),
+        ],
+    );
+    prune_retired(&identity, &store, &mut secrets, now_epoch()).await;
+    let kept: Vec<&str> = secrets.retired.iter().map(|r| r.ka_kid.as_str()).collect();
+    assert_eq!(kept, vec!["pending-import", stored_only.ka_kid.as_str()]);
+}
+
+/// M1: a key revoked in entry N and dropped from entry N+1 gets no grace
+/// period from a reload that reads only N+1: the hosted log's history (and
+/// the remembered revocations) say it is revoked. Without the revocation, the
+/// same reload keeps the outgoing key for its grace period.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_revocation_a_later_entry_dropped_still_denies_the_grace_period() {
+    for revoke in [false, true] {
+        let fx = RaiseFixture::new().await;
+        let store = fx.hosted_store(&fx.v1).await;
+        let secrets = fx.imported_secrets();
+        let protocols = ProtocolSet {
+            didcomm: true,
+            tsp: false,
+        };
+        let identity = load_identity(Some(&fx.did), None, protocols, &secrets, &store)
+            .await
+            .expect("boots at level 1");
+        let old_kid = fx.kid("key-1");
+        assert!(
+            identity
+                .secrets_resolver
+                .get_secret(&old_kid)
+                .await
+                .is_some()
+        );
+
+        let mut revoking = fx.level2_doc();
+        if revoke {
+            revoking["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": old_kid, "type": "Multikey", "controller": fx.did,
+                    "publicKeyMultibase": fx.old_ka.get_public_keymultibase().unwrap(),
+                    "revoked": "2026-12-23T00:00:00Z",
+                }));
+        }
+        let n = fx.raise_with(&fx.v1, &revoking, false).await;
+        let n_plus_1 = fx.raise_with(&n, &fx.level2_doc(), false).await;
+        fx.host(&store, &n_plus_1).await;
+
+        let secret_store = MockSecretStore::new(secrets.clone());
+        let outcome =
+            reload_service_identity(&identity, &store, &secret_store, None, protocols, 3600)
+                .await
+                .unwrap();
+        assert!(
+            matches!(outcome, ReloadOutcome::Rotated { .. }),
+            "{revoke}: {outcome:?}"
+        );
+        let decrypts = identity
+            .secrets_resolver
+            .get_secret(&old_kid)
+            .await
+            .is_some();
+        let kept = secret_store
+            .snapshot()
+            .retired
+            .iter()
+            .any(|r| r.ka_kid == old_kid);
+        assert_eq!(decrypts, !revoke, "revoked: {revoke}");
+        assert_eq!(kept, !revoke, "revoked: {revoke}");
+        let remembered = revoked_seen(&store.keyspace(KS_IDENTITY).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            is_revoked(&remembered, &fx.old_ka.get_public_keymultibase().unwrap()),
+            revoke
+        );
+    }
+}
+
+/// M2: a service that does not host its own log (and here cannot resolve
+/// it either) never loads a key it has seen revoked: the remembered
+/// revocations hold once the document no longer states them.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_remembered_revocation_holds_without_a_hosted_log() {
+    for remembered in [false, true] {
+        let store = fjall_store().await;
+        let ks = store.keyspace(KS_IDENTITY).unwrap();
+        let (current, signing, ka) = keyed_generation(1, "cur");
+        let (mut old, old_signing, old_ka) = keyed_generation(0, "old");
+        old.retired_at = Some(now_epoch());
+        old.expires_at = Some(now_epoch() + 3600);
+        save_current_generation(&store, &ks, &current)
+            .await
+            .unwrap();
+        ks.insert(gen_key(old.id), &old).await.unwrap();
+        if remembered {
+            remember_revoked(&ks, &[old_ka.get_public_keymultibase().unwrap()])
+                .await
+                .unwrap();
+        }
+        let secrets = server_secrets(
             &signing,
             &ka,
-            vec![retired_ka(&format!("{DID}#gone"), &expired, 1)],
-        )),
-        reads: Default::default(),
-        writes: Default::default(),
+            vec![RetiredKeys {
+                ka_kid: old.ka_kid.clone(),
+                key_agreement_key: old_ka.get_private_keymultibase().unwrap(),
+                signing_kid: old.signing_kid.clone(),
+                signing_key: old_signing.get_private_keymultibase().unwrap(),
+                operating_keys: Default::default(),
+                expires_at: None,
+            }],
+        );
+        let identity = load_identity(
+            Some(DID),
+            current.mediator_did.as_deref(),
+            current.protocols,
+            &secrets,
+            &store,
+        )
+        .await
+        .expect("boots on the stored generations");
+        assert_eq!(
+            identity
+                .secrets_resolver
+                .get_secret(&old.ka_kid)
+                .await
+                .is_some(),
+            !remembered,
+            "remembered: {remembered}"
+        );
+    }
+}
+
+/// S1 and L2: a reload that changes nothing still deletes a revoked key from
+/// the retired set in the secret store, so a restart cannot bring it back;
+/// and a document naming a revoked key as its current one is not followed.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_revoked_retired_key_is_deleted_by_an_unchanged_reload() {
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    let (mut current, signing, ka) = keyed_generation(1, "cur");
+    current.signing_public_multibase = Some(signing.get_public_keymultibase().unwrap());
+    let (mut old, old_signing, old_ka) = keyed_generation(0, "old");
+    old.retired_at = Some(now_epoch());
+    old.expires_at = Some(now_epoch() + 3600);
+    save_current_generation(&store, &ks, &current)
+        .await
+        .unwrap();
+    ks.insert(gen_key(old.id), &old).await.unwrap();
+    let secret_store = MockSecretStore::new(server_secrets(
+        &signing,
+        &ka,
+        vec![RetiredKeys {
+            ka_kid: old.ka_kid.clone(),
+            key_agreement_key: old_ka.get_private_keymultibase().unwrap(),
+            signing_kid: old.signing_kid.clone(),
+            signing_key: old_signing.get_private_keymultibase().unwrap(),
+            operating_keys: Default::default(),
+            expires_at: None,
+        }],
+    ));
+    let identity = identity_with(
+        vec![current.clone(), old.clone()],
+        vec![signing.clone(), ka.clone(), old_signing, old_ka.clone()],
+    )
+    .await;
+    let doc = |revoked: Vec<String>, ka_public: Option<String>| ResolvedIdentityDoc {
+        signing_kid: current.signing_kid.clone(),
+        ka_kid: current.ka_kid.clone(),
+        ka_public_multibase: ka_public,
+        signing_public_multibase: current.signing_public_multibase.clone(),
+        separates_keys_by_role: false,
+        version: Some(1),
+        revoked_keys: revoked,
     };
-    let live = identity.generations();
-    sweep_expired_retired_keys(&identity, &store, &live, 10_000).await;
-    assert_eq!(store.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(
-        store.inner.snapshot().retired.len(),
-        1,
-        "left to the next sweep"
+    let reload = async |doc: &ResolvedIdentityDoc| {
+        reload_against(
+            &identity,
+            &store,
+            &secret_store,
+            current.mediator_did.as_deref(),
+            current.protocols,
+            3600,
+            doc,
+        )
+        .await
+        .unwrap()
+    };
+
+    // Revoked within its grace period, nothing else changing.
+    let outcome = reload(&doc(vec![old_ka.get_public_keymultibase().unwrap()], None)).await;
+    assert_eq!(outcome, ReloadOutcome::Unchanged);
+    assert!(
+        identity
+            .secrets_resolver
+            .get_secret(&old.ka_kid)
+            .await
+            .is_none()
+    );
+    assert!(
+        secret_store.snapshot().retired.is_empty(),
+        "deleted from the secret store, not only skipped"
     );
 
-    // The next sweep, with nothing racing it, drops the entry.
-    sweep_expired_retired_keys(&identity, &store, &live, 10_001).await;
-    assert!(store.inner.snapshot().retired.is_empty());
+    // A restart never decrypts with it.
+    let restarted = load_identity(
+        Some(DID),
+        current.mediator_did.as_deref(),
+        current.protocols,
+        &secret_store.snapshot(),
+        &store,
+    )
+    .await
+    .expect("restarts");
+    assert!(
+        restarted
+            .secrets_resolver
+            .get_secret(&old.ka_kid)
+            .await
+            .is_none()
+    );
+
+    // L2: a document naming a revoked key as its key-agreement key is refused.
+    let ka_public = ka.get_public_keymultibase().unwrap();
+    let outcome = reload(&doc(vec![ka_public.clone()], Some(ka_public))).await;
+    assert!(
+        matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("revoked")),
+        "{outcome:?}"
+    );
+}
+
+/// L1: an outgoing generation whose signing key is revoked still keeps its
+/// key-agreement key for the grace period (retired material only decrypts).
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_revoked_signing_key_does_not_cost_the_key_agreement_key_its_grace() {
+    let (mut current, signing, old_ka) = keyed_generation(0, "cur");
+    current.signing_public_multibase = Some(signing.get_public_keymultibase().unwrap());
+    current.ka_public_multibase = Some(old_ka.get_public_keymultibase().unwrap());
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    save_current_generation(&store, &ks, &current)
+        .await
+        .unwrap();
+    let identity =
+        identity_with(vec![current.clone()], vec![signing.clone(), old_ka.clone()]).await;
+    let new_signing = Secret::generate_ed25519(None, None);
+    let new_ka = Secret::generate_x25519(None, None).unwrap();
+    let new_signing_kid = format!("{DID}#z6Mknew");
+    let secret_store = MockSecretStore::new(server_secrets(&new_signing, &new_ka, Vec::new()));
+    let doc = ResolvedIdentityDoc {
+        signing_kid: new_signing_kid,
+        ka_kid: format!("{DID}#z6LSnew"),
+        ka_public_multibase: Some(new_ka.get_public_keymultibase().unwrap()),
+        signing_public_multibase: Some(new_signing.get_public_keymultibase().unwrap()),
+        separates_keys_by_role: false,
+        version: Some(2),
+        revoked_keys: vec![signing.get_public_keymultibase().unwrap()],
+    };
+    let outcome = reload_against(
+        &identity,
+        &store,
+        &secret_store,
+        current.mediator_did.as_deref(),
+        current.protocols,
+        3600,
+        &doc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, ReloadOutcome::Rotated { .. }),
+        "{outcome:?}"
+    );
+    let snapshot = secret_store.snapshot();
+    let retired = snapshot
+        .retired
+        .iter()
+        .find(|r| r.ka_kid == current.ka_kid)
+        .expect("the key-agreement key keeps its grace");
+    assert_eq!(
+        retired.key_agreement_key,
+        old_ka.get_private_keymultibase().unwrap()
+    );
+    assert_eq!(
+        retired.signing_key, "",
+        "the revoked signing key is not kept"
+    );
+    assert!(
+        identity
+            .secrets_resolver
+            .get_secret(&current.ka_kid)
+            .await
+            .is_some()
+    );
+}
+
+/// L2: `identity-import-log` refuses a log whose document names a revoked
+/// key as the one to decrypt with.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn identity_import_log_refuses_a_revoked_current_key() {
+    use crate::server::identity_import_log::{ImportLogError, import_own_log};
+    let fx = RaiseFixture::new().await;
+    let messaging = fx.kid("msg-x");
+    let raised = raised_with(&fx, |doc| {
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            if vm["id"] == serde_json::json!(messaging) {
+                vm["revoked"] = serde_json::json!("2026-12-23T00:00:00Z");
+            }
+        }
+    })
+    .await;
+    let store = fx.hosted_store(&fx.v1).await;
+    let err = import_own_log(
+        &store,
+        &MockSecretStore::new(fx.imported_secrets()),
+        &fx.did,
+        &raised,
+        None,
+        Default::default(),
+    )
+    .await
+    .expect_err("a revoked current key");
+    assert!(
+        matches!(&err, ImportLogError::KeyNotHeld { reason, .. } if reason.contains("revoked")),
+        "{err}"
+    );
 }
