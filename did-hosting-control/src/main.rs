@@ -128,7 +128,7 @@ async fn main() {
         ),
         Some(Command::Admin(cmd)) => exit_on_error("Error", cmd.run(load()).await),
         Some(Command::Stats(cmd)) => exit_on_error("Error", cmd.run(load()).await),
-        Some(Command::Identity(cmd)) => exit_on_error("Error", cmd.run(load()).await),
+        Some(Command::Identity(cmd)) => exit_on_error("Error", cmd.run(SERVICE, load()).await),
         Some(Command::Tsp(cmd)) => exit_on_error("Error", cmd.run(load()).await),
         Some(Command::Keys(cmd)) => exit_on_error("Error", cmd.run(SERVICE, load()).await),
         Some(Command::Vta(cmd)) => exit_on_error("Error", cmd.run(SERVICE).await),

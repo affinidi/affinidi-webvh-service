@@ -136,7 +136,15 @@ async fn main() {
             "Setup error",
             setup::run_setup_offline_complete(bundle, expect_digest, state).await,
         ),
-        Some(Command::Identity(cmd)) => exit_on_error("Error", cmd.run(load()).await),
+        Some(Command::Identity(cmd)) => exit_on_error(
+            "Error",
+            cmd.run_with(
+                SERVICE,
+                load(),
+                Some(&did_hosting_server::control_register::EdgeHistory),
+            )
+            .await,
+        ),
         Some(Command::Tsp(cmd)) => exit_on_error("Error", cmd.run(load()).await),
         Some(Command::Did(cmd)) => exit_on_error("Error", cmd.run(SERVICE.binary(), load()).await),
         Some(Command::Keys(cmd)) => exit_on_error("Error", cmd.run(SERVICE, load()).await),

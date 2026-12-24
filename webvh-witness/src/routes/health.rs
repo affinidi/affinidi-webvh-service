@@ -1,6 +1,10 @@
-//! `GET /api/health`: the unauthenticated liveness probe.
+//! `GET /api/health`: the unauthenticated health check (not liveness: a
+//! degraded service answers `503` until the cause is fixed, which a restart
+//! does not do; liveness is `/livez`).
 
 use axum::Json;
+use axum::http::StatusCode;
+use did_hosting_common::server::identity::ServiceIdentity;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -9,11 +13,26 @@ pub struct HealthResponse {
     pub version: &'static str,
 }
 
-pub async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
-    })
+/// `503 degraded` while signing is suspended because the DID log revokes
+/// the witness's current key, while its key-agreement key is missing, or
+/// when a `server_did` is configured (`did_configured`) but no identity
+/// loaded ([`ServiceIdentity::healthy`]).
+pub async fn health(
+    identity: Option<&ServiceIdentity>,
+    did_configured: bool,
+) -> (StatusCode, Json<HealthResponse>) {
+    let ok = ServiceIdentity::healthy(identity, did_configured);
+    (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(HealthResponse {
+            status: if ok { "ok" } else { "degraded" },
+            version: env!("CARGO_PKG_VERSION"),
+        }),
+    )
 }
 
 /// `GET /livez` and `GET /readyz` (see [`did_hosting_common::server::probes`]):

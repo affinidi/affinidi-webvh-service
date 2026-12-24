@@ -372,6 +372,7 @@ pub async fn apply_recipe(
         jwt_signing_key: vta_setup::generate_ed25519_multibase(),
         vta_credential: credential,
         retired: Vec::new(),
+        operating_keys: Default::default(),
     };
     crate::secret_store::create_secret_store(&config)?
         .set(&secrets)

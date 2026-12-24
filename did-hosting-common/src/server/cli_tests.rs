@@ -78,3 +78,137 @@ fn each_service_names_its_own_artifacts_and_next_step() {
         super::super::vta_setup::OfflineOpenNextStep::ImportSecrets { .. }
     ));
 }
+
+/// A secret store whose reads fail.
+struct Unreadable;
+
+impl super::super::secret_store::SecretStore for Unreadable {
+    fn get(
+        &self,
+    ) -> super::super::secret_store::BoxFuture<
+        '_,
+        Result<Option<super::super::secret_store::ServerSecrets>, super::super::error::AppError>,
+    > {
+        Box::pin(async { Err(super::super::error::AppError::Internal("corrupt".into())) })
+    }
+    fn set(
+        &self,
+        _: &super::super::secret_store::ServerSecrets,
+    ) -> super::super::secret_store::BoxFuture<'_, Result<(), super::super::error::AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn get_bootstrap_seed(
+        &self,
+    ) -> super::super::secret_store::BoxFuture<
+        '_,
+        Result<Option<super::super::vta_setup::BootstrapSeed>, super::super::error::AppError>,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+    fn set_bootstrap_seed(
+        &self,
+        _: &[u8; 32],
+        _: super::super::vta_setup::SealedSuite,
+    ) -> super::super::secret_store::BoxFuture<'_, Result<(), super::super::error::AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn clear_bootstrap_seed(
+        &self,
+    ) -> super::super::secret_store::BoxFuture<'_, Result<(), super::super::error::AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// An unreadable secret store refuses an import — `--force` overwrites only
+/// secrets it can read — and only `--discard-unreadable` replaces it.
+#[tokio::test]
+async fn unreadable_secrets_need_discard_unreadable_not_force() {
+    let err = read_existing_secrets(&Unreadable, false)
+        .await
+        .expect_err("refused without --discard-unreadable");
+    assert!(err.to_string().contains("--discard-unreadable"), "{err}");
+    assert!(
+        read_existing_secrets(&Unreadable, true)
+            .await
+            .unwrap()
+            .is_none(),
+        "replaced, keeping nothing"
+    );
+
+    // `--force` does not reach the read at all: the flags are parsed apart.
+    let probe = Probe::try_parse_from([
+        "probe",
+        "import-secrets",
+        "--signing-key",
+        "z",
+        "--ka-key",
+        "z",
+        "--force",
+    ])
+    .unwrap();
+    match probe.cmd {
+        Probed::Keys(KeysCommand::ImportSecrets {
+            force,
+            discard_unreadable,
+            ..
+        }) => assert!(force && !discard_unreadable),
+        _ => panic!("parsed as import-secrets"),
+    }
+}
+
+/// `export-sealed` never exports a revoked key: a revoked other key is left
+/// out of the bundle, and a revoked signing or key-agreement key refuses the
+/// export.
+#[test]
+fn exportable_bundle_never_carries_a_revoked_key() {
+    use super::super::revocation::RevokedSet;
+    use super::super::secret_store::{OperatingKey, OperatingKeyRole, ServerSecrets};
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    let did = "did:webvh:scid:example.com";
+    let private = |s: &Secret| s.get_private_keymultibase().unwrap();
+    let public = |s: &Secret| s.get_public_keymultibase().unwrap();
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let revoked_extra = Secret::generate_x25519(None, None).unwrap();
+    let kept_extra = Secret::generate_x25519(None, None).unwrap();
+    let op = |s: &Secret, kid: &str| OperatingKey {
+        kid: format!("{did}#{kid}"),
+        role: OperatingKeyRole::Messaging,
+        key_type: vta_sdk::keys::KeyType::X25519,
+        private: private(s),
+    };
+    let secrets = ServerSecrets {
+        signing_key: private(&signing),
+        key_agreement_key: private(&ka),
+        jwt_signing_key: private(&Secret::generate_ed25519(None, None)),
+        vta_credential: None,
+        retired: Vec::new(),
+        operating_keys: vec![op(&revoked_extra, "old"), op(&kept_extra, "new")].into(),
+    };
+    let (s_kid, ka_kid) = (format!("{did}#key-0"), format!("{did}#key-1"));
+
+    let bundle = exportable_bundle(
+        did,
+        &secrets,
+        &s_kid,
+        &ka_kid,
+        &RevokedSet::from_keys([public(&revoked_extra)]),
+    )
+    .expect("exports");
+    let kids: Vec<&str> = bundle.secrets.iter().map(|e| e.key_id.as_str()).collect();
+    assert!(kids.iter().any(|k| k.ends_with("#new")), "{kids:?}");
+    assert!(!kids.iter().any(|k| k.ends_with("#old")), "{kids:?}");
+
+    for revoked in [public(&signing), public(&ka)] {
+        assert!(
+            exportable_bundle(
+                did,
+                &secrets,
+                &s_kid,
+                &ka_kid,
+                &RevokedSet::from_keys([revoked])
+            )
+            .is_err()
+        );
+    }
+}

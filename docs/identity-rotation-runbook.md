@@ -356,12 +356,288 @@ key now fails — as intended.
 
 ---
 
+## 6. Raising the service's DID to level 2
+
+Key assurance level 2 separates the service's keys by role
+(VTI-KEY-070 onward). The VTA keeps the `attestation` and `update` keys. The
+service holds its `operational` keys (Ed25519 and, at a hybrid posture, ML-DSA)
+and its `messaging` keys (X25519 and, at a hybrid posture, ML-KEM-1024). From
+then on the service never signs its own DID log. The VTA signs each new
+version, and the service publishes it.
+
+The order matters: **store the keys first, then the log.** The service picks
+each key by the kid its DID document names. If a document names an
+operational key the secret store does not hold, the service suspends signing
+as soon as it reads that document. `identity-import-log` refuses such a
+document.
+
+```bash
+# 1. Raise the DID at the VTA. --previous-keys keep leaves the level-1 keys
+#    resolvable to the VTA. The new log comes back for the service to publish
+#    itself (selfPublish).
+pnm did-mgmt dids upgrade --did <server_did> --previous-keys keep \
+  --acknowledge-holder-break [--layout …]
+#    Save the signed log it returns (every entry, from the first) as did.jsonl,
+#    and its witness proofs as did-witness.json if the log names witnesses.
+
+# Service STOPPED from here. A local store is exclusively locked while the
+# service runs; a remote one (Redis, DynamoDB, Firestore, Cosmos DB) is not,
+# so stop every process using it first.
+
+# 2. Store every key of the raised identity. Either sealed (preferred): with
+#    a request and seed from `pnm bootstrap request` on this host,
+pnm keys bundle <context> --recipient bootstrap-request.json > bundle.armor
+$BIN --config config.toml import-sealed --bundle bundle.armor \
+  --expect-digest <digest> --seed bootstrap-seed.bin --force
+#    or as a base64url secrets bundle (the vta/contexts/secrets task):
+$BIN --config config.toml import-secrets --vta-bundle <bundle> --force
+
+# 3. Publish the raised document.
+$BIN --config config.toml identity-import-log --did-log did.jsonl \
+  [--did-witness did-witness.json]
+
+# 4. Start the service.
+```
+
+Both forms of step 2 list every key they store, by role, type and kid.
+
+- **Whose keys.** A bundle for another DID than `server_did` is refused.
+  Pass `--new-identity` only when the service is taking that identity (set
+  `server_did` to it first).
+- **The JWT key and the VTA credential.** When the bundle is the held
+  identity's, both are kept. `--rotate-jwt-key` replaces the JWT key (which
+  signs every console session out), and `--jwt-key` sets it. A bundle the
+  service cannot tie to the held keys gets a fresh JWT key and no credential.
+- **Which keys.** Only operational and messaging keys are stored. The whole
+  bundle is refused (VTI-VTA-033) if it carries a key the document binds to
+  `attestation` or `update`, a key the hosted log commits to in
+  `nextKeyHashes`, or a key the hosted log lists in `updateKeys`. At level 1
+  the document's own signing key is the update key, which is the one
+  exception. At level 2 the hosted log must be readable (service stopped,
+  on the node that hosts the DID), or nothing is stored. A bundle staged
+  ahead of its document is checked again in step 3, against the roles of
+  the new log.
+- **Replaced key-agreement keys are retired.** They are kept in the retired
+  set until the rotation grace period passes. Until then they decrypt, as
+  decrypt-only keys loaded beside the current generation. Then they stop
+  decrypting, and the next import or rotation prunes them. Replaced signing
+  keys are not kept, because retired keys only decrypt. A key the bundle
+  gives under a retired key-agreement kid with other material is refused,
+  because a kid names one key.
+- **Re-key under new kids.** A key re-issued under the kid of the key it
+  replaces cannot be kept beside it, so the old key stops decrypting at
+  once. Ask the VTA for keys under new fragments.
+- **Unreadable secrets.** If the held secrets cannot be read, the import is
+  refused. `--force` only overwrites secrets it can read.
+  `--discard-unreadable` replaces unreadable ones, and keeps nothing they
+  held.
+
+A post-quantum key is sealed only to a post-quantum (v2) request. The local
+document is still the level-1 one at this point, so the bundle need not hold
+the keys that document lists. In that case the import keeps the held pair
+and stores the bundle's keys next to it:
+
+```
+  The bundle does not hold the keys <did>'s current DID document lists (…).
+  Keeping the current keys, and storing the bundle's beside them: publish the document that names them with `identity-import-log`.
+    Operational Ed25519  <did>#…
+    Operational MlDsa65  <did>#…
+    Messaging X25519  <did>#…
+    Messaging MlKem1024  <did>#…
+```
+
+Step 3 checks these things:
+
+- the file is a valid log for `server_did`, witnessed if it names witnesses,
+  and its last entry does not deactivate the DID;
+- it extends the log this store holds, with every earlier entry identical;
+- it is newer than any version this service has seen;
+- on a server or daemon, it extends every history this store has served for
+  the DID (its high-water marks);
+- the secret store holds the keys the new document names: the operational
+  Ed25519 key, the key-agreement key (whose public key the document must
+  give), and every key listed under `keyRoles.messaging`, ML-KEM included;
+- no key the secret store holds is one the new log makes an `attestation` or
+  `update` key (VTI-KEY-114). This covers operating keys, the legacy signing
+  and key-agreement keys, and retired keys.
+
+Only then does it write the log, the slot's record and, on a server or
+daemon, the high-water mark, in one write, where `bootstrap-did` put the
+first version. Witness proofs of the old log are removed when the new log
+has none. A later sync or backup restore carrying the older log is then
+refused, as any rollback is.
+
+Who serves the new version:
+
+- **Control plane or daemon.** The import records that the version is still
+  to be sent. At the next start the control plane queues it to every
+  registered server and watcher, in the same write that clears the record. A
+  start that fails before that write queues it next time.
+- **Standalone server.** It serves its own DID itself. If a control plane
+  also hosts the DID, import the log there too. Otherwise the control plane
+  holds the older version, and this server now refuses it.
+
+```
+  Imported the DID log for <did>.
+    version        : 2 (was 1)
+    signs with     : <did>#<ed25519 operational key>
+    decrypts with  : <did>#<x25519 messaging key>
+    key assurance  : level 2 or 3 (keys separated by role)
+
+  Start the service: it reads the new document at boot.
+  At that start it queues the new version to every registered server and
+  watcher, which serve it once their sync is applied.
+```
+
+**Verify:**
+
+- `identity/list/0.1` reports the operational Ed25519 kid as `signingKeyId`
+  and the messaging X25519 kid as `keyAgreementKeyId`.
+- No `SIGNING SUSPENDED` line appears in the log.
+- Wallet sign-in completes through the operational exchange (`claim/0.4`,
+  `prove/0.6`, `respond/0.4`).
+- A wallet that still asks for the attested versions (`claim/0.2`, `prove/0.3`)
+  is answered `unsupportedVersion`. That is expected at level 2, not a failure.
+
+Trust Task proofs stay `eddsa-jcs-2022`. When the document lists both an
+ML-DSA and an Ed25519 operational key, the service signs with the Ed25519 one.
+It loads every messaging key, the ML-KEM-1024 one included, for decryption.
+
+**Do not set `dids posture hybrid` yet.** It is unsafe until post-quantum
+messaging lands in the service. A peer that encrypts only to the ML-KEM key
+reaches no transport the service speaks.
+
+**A short overlap for the old messaging key.** `identity-import-log` runs
+against a stopped service, and boot adopts the new document in place. The
+level-1 X25519 key that step 2 replaced is kept in the retired set until
+`[identity] rotation_grace_period` after step 2 ran. Until then the service
+loads it as a decrypt-only key, so peers whose cached document still names it
+can reach the service. It never signs and is in no DID document. After that
+time the identity sweep stops it decrypting. The sweep never writes the secret
+store, so the stored entry is pruned by the next import or rotation; it is not
+loaded meanwhile. A peer that has not re-resolved by then (at most the DID
+cache TTL) cannot reach the service until it does. Run steps 2 to 4 within the
+grace period, or raise it for the raise.
+
+**No overlap for a revoked key.** A key the DID log marks `revoked`, in any
+entry, is refused at every use, decryption included, and never given a grace
+period. One module (`did_hosting_common::server::revocation`) owns this, and
+every path that uses a held key goes through it:
+
+- **Where a key lives.** The key is deleted from every place the secret store
+  holds one: the current signing and key-agreement keys, the retired set, the
+  held-over keys, and the extra keys (`operating_keys`: an extra
+  key-agreement key, the X25519 key held before a raise, an ML-KEM key). The
+  generation record of a revoked key-agreement key is deleted too. This
+  happens at start, on every reload whatever its outcome (a document that
+  cannot be read or is not followed included), and on every import or
+  rotation. A stored key that cannot be decoded is deleted when the public
+  key stored beside it is revoked; one that names no public key is kept,
+  never loaded, and logged as unverifiable.
+- **The current key.** A revoked current signing or key-agreement key is
+  deleted, never kept. The service suspends signing at once: every Trust
+  Task is refused `unavailable`, `/api/health` (`/health` on the daemon)
+  reports `degraded`, and a `security_alert` names the fix. No later document
+  resumes signing. Fix it by importing a new identity: get a bundle from the
+  VTA for keys the DID log lists, run `import-secrets --vta-bundle <bundle>
+  --force` with the service stopped, then start it. Until then, after a
+  restart the identity does not load: the control plane refuses to start
+  (it cannot run unsigned), and the server, witness, watcher and daemon start
+  without an identity, log why, and report `degraded` on their health
+  endpoint: a service with `server_did` set and no identity loaded is never
+  `ok`. The `health` CLI reports the deleted key as absent. Every CLI door
+  refuses the key as well: `identity-rotate-keys`, `identity-scid-alias`,
+  `export-sealed`, `bootstrap-did`.
+- **No key-agreement key.** An identity that loads with no secret for its
+  current key-agreement key (deleted as revoked, never imported, or a
+  document that gave no key to match it) stays up but degraded until a
+  restart onto a store that holds it: health reports `degraded`, a
+  `security_alert` names the fix, and no DIDComm or TSP message addressed to
+  the service can be decrypted, so none is answered.
+- **Exports.** `export-sealed` leaves out a revoked extra key, and refuses
+  when the signing or key-agreement key is revoked, or deleted. The sealing
+  step itself refuses a revoked key, whatever its caller checked.
+- **A document that cannot be read.** The CLI doors (`import-secrets`,
+  `import-sealed`, `export-sealed`, `bootstrap-did`, `recreate-did`, the
+  witness's `export-sealed` and `import-sealed`) read the identity's
+  current DID document from the log this store hosts. A log is the
+  identity's only when the DID it names is the identity's, SCID and host
+  included: two root DIDs on different hosts share `.well-known`, and one's
+  log is never read as the other's. For a DID whose log it does not host,
+  they resolve it, and refuse when it does not resolve
+  within ten seconds: a revocation published since the service last read
+  its log would otherwise pass. `--offline` accepts the revocations the
+  service remembers alone, with a warning. An import is checked against the
+  DID log of the identity it imports (a first import, before `server_did`
+  is set, included), and against the configured `server_did`'s too when it
+  names another DID. Minting the service's own DID afresh at its own path on
+  its own host (a first `bootstrap-did`) needs no `--offline`, and says so:
+  there is no published log left to read. `recreate-did` first remembers
+  every revocation the log it replaces states, and refuses if that log does
+  not validate; then it checks the keys it would mint over against that log
+  and the remembered set, and a revoked key refuses with nothing removed.
+- **What the service remembers.** The service remembers every revocation it
+  sees in its identity store, one row per key (`identity:revoked:<key>`). The
+  key stays refused after a later entry drops the revoked method, and on a
+  service that does not host its own log. Rows are only ever added: a backup
+  carries them, and a restore, even of an older backup, adds its rows and
+  deletes none.
+- **Fail closed.** If the remembered set cannot be read, the identity does
+  not load at start, and `import-secrets`, `import-sealed`, `export-sealed`,
+  `identity-rotate-keys` and `bootstrap-did` refuse. The same holds for a
+  hosted log that is present but does not validate: what it revokes is
+  unknown, never "nothing". A reload that cannot read either still drops
+  from memory every key the document revokes first, then fails. While the
+  hosted log does not validate, deleting revoked keys from the secret store
+  waits (they stay out of memory), and `identity-import-log` refuses to
+  extend it. Restore the log from a backup (§1, failure signatures: `…but it
+  does not validate…`), then run `identity-import-log` with the VTA's
+  current `did.jsonl` if it is newer; the next reload or start deletes the
+  revoked keys.
+- **One writer at a time.** The CLI commands that write keys
+  (`import-secrets`, `import-sealed`, `identity-import-log`,
+  `identity-rotate-keys`, `identity-scid-alias`) must not run while the
+  service runs against the same store and secret store. A local fjall store
+  enforces this with its lock; a shared remote store (Redis, DynamoDB,
+  Firestore, Cosmos DB) and a remote secret store do not. There, stop every
+  instance first: a CLI write racing the service's revocation purge can
+  write back a key the purge just deleted, until the next reload deletes it
+  again.
+- **did:web.** A did:web document has no history and no signature: whoever
+  serves it can mark this service's own keys `revoked`, and the service then
+  deletes them for good and suspends signing. Serve a did:web identity only
+  from a host you control, or use did:webvh.
+
+### Failure signatures
+
+| Output | Means |
+|---|---|
+| `the secret store does not hold <kid>, which the new DID document names as this service's signing (operational) key … Run, with the service stopped: $BIN import-secrets --vta-bundle <bundle> --force` | Step 2 was skipped, or the bundle came from another context or identity. Run step 2 (either form), then step 3 again. Nothing was written. |
+| `… names as this service's key-agreement (messaging) key …` or `… as this service's messaging key …` | As above, for a messaging key (the ML-KEM one included). If the reason is `the document gives no public key for it`, the document cannot be checked. Ask the VTA for a document that publishes it. |
+| `the secret store holds <kid>, which the new DID log makes an attestation key` (or `an update key`) | The secret store holds a key that must stay at the VTA (VTI-KEY-114). Re-import only the operational and messaging keys (step 2 with a bundle of those), then run step 3 again. Nothing was written. |
+| `the DID log deactivates <did>` | The file deactivates the DID. A deactivated DID is not imported as the service's identity. |
+| `this store has served a history of the DID that the log does not extend …` (server or daemon) | The store has served a later or different history of the DID than this file extends. Do not force it. Find out which log is authentic. |
+| `the DID log is at version N, not newer than version M this service already holds or has seen` | This version is already imported, or the file is an older copy. Nothing to do, or get the newer log from the VTA. |
+| `did.jsonl is not an extension of the hosted log (… or the shared history differs); refusing a rollback or fork` | The file's earlier entries differ from the log this store holds. Either the VTA signed from another copy of the log, or the file is not this service's history. Do not force it. Find out which log is authentic. |
+| `the DID log is for <did>, not this service's DID <server_did>` | The file is another DID's log. Check `server_did` in `config.toml` and the `--did` you raised. |
+| `this store holds no DID log for <did>` | This store does not host the service's own log (or its record), so there is nothing to extend. Run the command on the node that hosts it (control plane or daemon). |
+| `the DID log does not verify: …` | The file is truncated or altered, or a witness proof is missing or wrong. Get the log again, with its `did-witness.json` if it names witnesses. |
+| `the secrets bundle carries <kid>, which the DID document binds to a role whose keys never leave the VTA` or `… which <did>'s DID log authorises as an update key` | The bundle holds an `attestation` or `update` key. Those keys must stay at the VTA (VTI-VTA-033). Nothing was stored. Ask the VTA for a bundle of the service's own context. |
+| `… DID document separates keys by role, but its hosted DID log cannot be read (…)` | At level 2 the bundle is checked against the hosted log's update keys, and the log could not be read. Stop the service (its store is locked while it runs) and run the import on the node that hosts the DID. Nothing was stored. |
+| `the held secrets cannot be read: … run again with --discard-unreadable` | The secret store holds secrets this build cannot read. Fix the backend if you can. Pass `--discard-unreadable` only if they are lost for good. |
+| `the bundle is for <did>, and this service's DID (server_did) is …` | The bundle is another identity's. If the service is taking that identity, set `server_did` to it and pass `--new-identity`. |
+| `refusing to seal post-quantum keys under X25519 alone` (`export-sealed`) | After the raise, the service holds post-quantum keys. Ask the receiver for a post-quantum (v2) bootstrap request. |
+
+---
+
 ## Rollback
 
 Nothing here changes the DID document or the wire protocol; it changes which keys
 a process *honours*. To back out, deploy the previous build. `KS_IDENTITY` and
 `ServerSecrets.retired` are additive and ignored by older code — the old build
-reads `signing_key` / `key_agreement_key` exactly as before.
+reads `signing_key` / `key_agreement_key` exactly as before. `ServerSecrets.operating_keys`
+is additive too. But after a raise to level 2 (§6), an older build would sign
+with the level-1 keys against a level-2 document: stay on the new build.
 
 The one thing that does not roll back: if you have already rotated your DID
 document to new keys, the old build will use the guessed `#key-0`/`#key-1` kids

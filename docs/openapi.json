@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Affinidi DID Hosting — edge HTTP surface",
-    "description": "HTTP surface of the did-hosting-server edge node: public, unauthenticated DID resolution, a liveness probe, and the HTTPS binding of the Trust Task listener. The edge is written to only by its control plane's signed Trust Tasks, which arrive over TSP, DIDComm or this binding alike.",
+    "description": "HTTP surface of the did-hosting-server edge node: public, unauthenticated DID resolution, a health check, and the HTTPS binding of the Trust Task listener. The edge is written to only by its control plane's signed Trust Tasks, which arrive over TSP, DIDComm or this binding alike.",
     "contact": {
       "name": "Glenn Gore",
       "email": "glenn@affinidi.com"
@@ -201,7 +201,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Unauthenticated liveness probe; degraded while the service's own DID is\nnot being served.",
+        "summary": "Unauthenticated health check; degraded while the service's own DID is\nnot being served, the edge is past its staleness bound, or its identity\nis degraded.",
         "operationId": "health",
         "responses": {
           "200": {
@@ -211,7 +211,7 @@
             }
           },
           "503": {
-            "description": "Service is up but its own DID isn't being served locally, or it has not reconciled with its control plane within the staleness bound",
+            "description": "Service is degraded: its own DID isn't being served locally, it has not reconciled with its control plane within the staleness bound, or its identity is degraded (no identity loaded for a configured server_did, its key-agreement key missing, or signing suspended because its DID log revokes its current key). A restart does not cure it; point liveness at /livez",
             "content": {
               "application/json": {}
             }

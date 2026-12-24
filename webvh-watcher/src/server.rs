@@ -139,6 +139,13 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         &store,
     )
     .await;
+    // Revoked keys out of the secret store now, not at the first reload.
+    identity::enforce_revocations_at_boot(
+        identity.as_deref(),
+        &store,
+        crate::secret_store::create_secret_store(&config),
+    )
+    .await;
 
     let std_listener = if config.features.http_listener {
         let addr = format!("{}:{}", config.server.host, config.server.port);
@@ -349,6 +356,8 @@ fn run_rest_thread(
             .spawn_gc(rate_limit_gc.clone());
         let trusted_proxies = state.config.server.trusted_proxies.clone();
         let probes = routes::health::probe_routes(&state);
+        let health_identity = state.identity.clone();
+        let did_configured = state.config.server_did.is_some();
         let app = routes::router_with_resolve_limit(resolve_limit)
             .with_state(state)
             .layer(
@@ -363,7 +372,13 @@ fn run_rest_thread(
             .layer(axum::middleware::from_fn(
                 did_hosting_common::server::security_headers,
             ))
-            .route("/api/health", get(routes::health::health))
+            .route(
+                "/api/health",
+                get(move || {
+                    let identity = health_identity.clone();
+                    async move { routes::health::health(identity.as_deref(), did_configured).await }
+                }),
+            )
             .merge(probes);
         let _ = ready_tx.send(());
         let mut rx = shutdown_rx.clone();

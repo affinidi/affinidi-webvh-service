@@ -230,6 +230,11 @@ enum Command {
         /// printed to stderr regardless.
         #[arg(long)]
         digest_out: Option<PathBuf>,
+        /// Export even when the witness's current DID document cannot be
+        /// read (no hosted log, no resolution): only the revocations it
+        /// remembers are checked, with a warning.
+        #[arg(long)]
+        offline: bool,
     },
     /// Open a sealed `DidSecrets` migration bundle and import the
     /// contained keys as this witness's identity.
@@ -257,6 +262,11 @@ enum Command {
         /// Overwrite existing secrets without prompting.
         #[arg(long)]
         force: bool,
+        /// Import even when the witness's current DID document cannot be
+        /// read (no hosted log, no resolution): only the revocations it
+        /// remembers are checked, with a warning.
+        #[arg(long)]
+        offline: bool,
     },
     /// Open a sealed VTA bootstrap response.
     ///
@@ -364,9 +374,10 @@ async fn main() {
             request,
             out,
             digest_out,
+            offline,
         }) => or_exit(
             "Error",
-            run_export_sealed(config, request, out, digest_out).await,
+            run_export_sealed(config, request, out, digest_out, offline).await,
         ),
         Some(Command::ImportSealed {
             bundle,
@@ -375,6 +386,7 @@ async fn main() {
             producer_pubkey,
             jwt_key,
             force,
+            offline,
         }) => or_exit(
             "Error",
             run_import_sealed(
@@ -384,7 +396,7 @@ async fn main() {
                 seed,
                 producer_pubkey,
                 jwt_key,
-                force,
+                ImportSealedFlags { force, offline },
             )
             .await,
         ),
@@ -676,6 +688,7 @@ async fn run_export_sealed(
     request: PathBuf,
     out: PathBuf,
     digest_out: Option<PathBuf>,
+    offline: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load(config_path)?;
 
@@ -689,18 +702,61 @@ async fn run_export_sealed(
         .get()
         .await?
         .ok_or("no secrets found — run setup first")?;
+    // A key the DID log revoked was deleted (the field left empty): there
+    // is nothing to export, and nothing to sign the producer assertion.
+    for (what, key) in [
+        ("signing", &secrets.signing_key),
+        ("key-agreement", &secrets.key_agreement_key),
+    ] {
+        if key.is_empty() {
+            return Err(format!(
+                "the witness's {what} key is deleted (its DID log revoked it); nothing to \
+                 export. Import a new identity first"
+            )
+            .into());
+        }
+    }
+
+    // A revoked key is never exported, nor signs the producer assertion; a
+    // remembered set that cannot be read refuses.
+    use did_hosting_common::server::revocation;
+    let revoked = {
+        let store = store::Store::open_with(&config.store, &config.fjall).await?;
+        revocation::RevokedSet::load_current(&store, &producer_did, offline).await?
+    };
+    revocation::refuse_private_if_revoked("signing key", &secrets.signing_key, &revoked)?;
+    revocation::refuse_private_if_revoked(
+        "key-agreement key",
+        &secrets.key_agreement_key,
+        &revoked,
+    )?;
 
     let info = did_hosting_common::server::vta_setup::export_sealed_did_secrets(
         &request,
         &out,
         &producer_did,
-        &producer_did,
-        secrets.signing_key.clone(),
-        secrets.key_agreement_key.clone(),
+        // A witness identity is level 1, its keys under the conventional
+        // `#key-0` / `#key-1` its setup mints.
+        vta_sdk::did_secrets::DidSecretsBundle {
+            did: producer_did.clone(),
+            secrets: vec![
+                vta_sdk::did_secrets::SecretEntry {
+                    key_id: format!("{producer_did}#key-0"),
+                    key_type: vta_sdk::keys::KeyType::Ed25519,
+                    private_key_multibase: secrets.signing_key.clone(),
+                },
+                vta_sdk::did_secrets::SecretEntry {
+                    key_id: format!("{producer_did}#key-1"),
+                    key_type: vta_sdk::keys::KeyType::X25519,
+                    private_key_multibase: secrets.key_agreement_key.clone(),
+                },
+            ],
+        },
         did_hosting_common::server::vta_setup::ExportAssertionMode::DidSigned {
             signing_key_multibase: secrets.signing_key.clone(),
             verification_method: format!("{producer_did}#key-0"),
         },
+        &revoked,
     )
     .await?;
 
@@ -749,6 +805,12 @@ async fn run_export_sealed(
     Ok(())
 }
 
+/// `import-sealed`'s `--force` and `--offline`.
+struct ImportSealedFlags {
+    force: bool,
+    offline: bool,
+}
+
 async fn run_import_sealed(
     config_path: Option<PathBuf>,
     bundle: PathBuf,
@@ -756,7 +818,7 @@ async fn run_import_sealed(
     seed: PathBuf,
     producer_pubkey: Option<String>,
     jwt_key: Option<String>,
-    force: bool,
+    ImportSealedFlags { force, offline }: ImportSealedFlags,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use affinidi_tdk::secrets_resolver::secrets::Secret;
     use did_hosting_common::server::vta_setup::{
@@ -788,6 +850,33 @@ async fn run_import_sealed(
         .map_err(|e| format!("invalid signing key in bundle: {e}"))?;
     Secret::from_multibase(&result.key_agreement_multibase, None)
         .map_err(|e| format!("invalid key-agreement key in bundle: {e}"))?;
+    // A key this witness has seen revoked is never stored again; a
+    // remembered set that cannot be read refuses. Checked against the
+    // imported identity's own DID log (a first import has no `server_did`
+    // yet), and the configured one's too when it names another DID.
+    {
+        use did_hosting_common::server::revocation;
+        let store = store::Store::open_with(&config.store, &config.fjall).await?;
+        let document = revocation::current_document(&store, &result.did, offline).await?;
+        let revoked = revocation::RevokedSet::load_for_import(
+            &store,
+            &result.did,
+            document.as_ref(),
+            config.server_did.as_deref(),
+            offline,
+        )
+        .await?;
+        revocation::refuse_private_if_revoked(
+            "signing key",
+            &result.signing_key_multibase,
+            &revoked,
+        )?;
+        revocation::refuse_private_if_revoked(
+            "key-agreement key",
+            &result.key_agreement_multibase,
+            &revoked,
+        )?;
+    }
 
     let resolved_jwt = match jwt_key {
         Some(key) => {
@@ -807,6 +896,7 @@ async fn run_import_sealed(
         jwt_signing_key: resolved_jwt,
         vta_credential: None,
         retired: Vec::new(),
+        operating_keys: Default::default(),
     };
 
     secret_store.set(&server_secrets).await?;

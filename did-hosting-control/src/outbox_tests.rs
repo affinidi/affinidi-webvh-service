@@ -598,3 +598,80 @@ async fn a_did_mutation_queues_its_sync_in_the_same_commit() {
     let p = prepare(&state, &entry).await.unwrap().unwrap();
     assert_eq!(p.msg_type, MSG_SYNC_DELETE);
 }
+
+/// A log `identity-import-log` stored offline is queued to the servers at
+/// the next start, in the transaction that clears its pending record; a
+/// start with nothing pending queues nothing.
+#[tokio::test]
+async fn an_imported_own_log_is_queued_to_the_servers_at_start() {
+    use did_hosting_common::server::identity_import_log::{
+        OWN_LOG_SYNC_PENDING_KEY, stage_own_log_sync,
+    };
+    use did_hosting_common::server::store::KS_IDENTITY;
+    let (state, _dir) = state().await;
+    let edge = "did:example:edge-own";
+    put_slot(&state, "svc", "did:webvh:Q1:h:svc", 2).await;
+
+    assert!(
+        !crate::server_push::push_own_log_if_pending(&state)
+            .await
+            .unwrap()
+    );
+
+    let identity_ks = state.store.keyspace(KS_IDENTITY).unwrap();
+    let mut batch = state.store.batch();
+    stage_own_log_sync(&mut batch, &identity_ks, "svc");
+    batch.commit().await.unwrap();
+
+    // The only edge is down: the record stays for the next start.
+    let down: crate::registry::ServiceInstance = serde_json::from_value(json!({
+        "instanceId": crate::registry::instance_id_for(edge),
+        "serviceType": "server",
+        "url": "https://edge.example",
+        "status": "unreachable",
+        "registeredAt": now_epoch(),
+        "metadata": { "did": edge },
+    }))
+    .unwrap();
+    crate::registry::register_instance(&state.registry_ks, &down)
+        .await
+        .unwrap();
+    assert!(
+        !crate::server_push::push_own_log_if_pending(&state)
+            .await
+            .unwrap()
+    );
+    assert!(
+        identity_ks
+            .get_raw(OWN_LOG_SYNC_PENDING_KEY)
+            .await
+            .unwrap()
+            .is_some(),
+        "kept while no edge is reachable"
+    );
+
+    // The edge is back.
+    register_edge(&state, edge).await;
+
+    assert!(
+        crate::server_push::push_own_log_if_pending(&state)
+            .await
+            .unwrap()
+    );
+    let (_, entry) = head(&state.store, edge)
+        .await
+        .unwrap()
+        .expect("queued at start");
+    assert_eq!(entry.subject, Some(did("svc")));
+    assert_eq!(
+        identity_ks.get_raw(OWN_LOG_SYNC_PENDING_KEY).await.unwrap(),
+        None,
+        "cleared with the queueing"
+    );
+    assert!(
+        !crate::server_push::push_own_log_if_pending(&state)
+            .await
+            .unwrap(),
+        "queued once"
+    );
+}

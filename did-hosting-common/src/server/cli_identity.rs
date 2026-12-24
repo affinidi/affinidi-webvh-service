@@ -234,3 +234,89 @@ pub async fn run_identity_scid_alias(
     eprintln!();
     Ok(())
 }
+
+/// `identity-import-log` — store a later version of the service's own DID
+/// log, offline. See [`crate::server::identity_import_log`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_import_log(
+    binary: &str,
+    store_config: &StoreConfig,
+    secrets_config: &SecretsConfig,
+    config_path: &std::path::Path,
+    server_did: Option<&str>,
+    did_log: &std::path::Path,
+    did_witness: Option<&std::path::Path>,
+    targets: crate::server::identity_import_log::ImportTargets<'_>,
+) -> CliResult {
+    use crate::server::identity_import_log::{ImportLogError, import_own_log};
+
+    let server_did = server_did.ok_or("server_did is not set — this service has no identity")?;
+    let read = |p: &std::path::Path| {
+        std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))
+    };
+    let log = read(did_log)?;
+    let witness = did_witness.map(read).transpose()?;
+
+    // A local store is locked while the service runs, so opening it proves
+    // the service is stopped. A remote one keeps no lease this could check.
+    eprintln!(
+        "  WARNING: the service must be stopped. On a remote store (Redis, DynamoDB, \
+         Firestore, Cosmos DB) nothing stops a running process from writing over this \
+         import: stop every process using the store first."
+    );
+    let store = Store::open(store_config).await?;
+    let secret_store = create_secret_store(secrets_config, config_path)?;
+    let imported = match import_own_log(
+        &store,
+        secret_store.as_ref(),
+        server_did,
+        &log,
+        witness.as_deref(),
+        targets,
+    )
+    .await
+    {
+        Ok(imported) => imported,
+        Err(e @ ImportLogError::KeyNotHeld { .. }) => {
+            return Err(format!(
+                "{e}.\n\n  Run, with the service stopped:\n    {binary} import-secrets \
+                 --vta-bundle <bundle> --force\n  with the bundle `vta/contexts/secrets` gives \
+                 for {server_did} (or `{binary} import-sealed --bundle <armor> --expect-digest \
+                 <digest> --seed <seed> --force` with the one `pnm keys bundle` seals), then \
+                 run this again."
+            )
+            .into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    eprintln!();
+    eprintln!("  Imported the DID log for {}.", imported.did);
+    eprintln!(
+        "    version        : {} (was {})",
+        imported.version, imported.previous_version
+    );
+    eprintln!("    signs with     : {}", imported.signing_kid);
+    eprintln!("    decrypts with  : {}", imported.ka_kid);
+    if imported.key_roles {
+        eprintln!("    key assurance  : level 2 or 3 (keys separated by role)");
+    }
+    if imported.revoked_dropped > 0 {
+        eprintln!(
+            "    revoked        : {} retired key(s) the log marks revoked were dropped",
+            imported.revoked_dropped
+        );
+    }
+    eprintln!();
+    eprintln!("  Start the service: it reads the new document at boot.");
+    if imported.sync_queued {
+        eprintln!("  At that start it queues the new version to every registered server and");
+        eprintln!("  watcher, which serve it once their sync is applied.");
+    } else {
+        eprintln!("  This server serves the new version itself. If the DID is also hosted by");
+        eprintln!("  a control plane, import the log there too, so it is not rolled back by");
+        eprintln!("  the next sync (this store now refuses the older version).");
+    }
+    eprintln!();
+    Ok(())
+}

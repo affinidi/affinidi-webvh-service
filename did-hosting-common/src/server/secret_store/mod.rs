@@ -92,6 +92,309 @@ pub struct ServerSecrets {
     /// byte-identical for deployments that have never rotated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired: Vec<RetiredKeys>,
+    /// Every operational and messaging key of the service's identity, each
+    /// under the verification-method id its DID document gives it: what a
+    /// key assurance level 2 identity holds beyond the pair above (its
+    /// hybrid post-quantum keys, its pre-raise keys kept for the overlap).
+    ///
+    /// The signing key and the key-agreement key are found here **by kid**
+    /// — the kid the current DID document names for each
+    /// ([`Self::signing_key_for`], [`Self::key_agreement_key_for`]) — and
+    /// fall back to `signing_key` / `key_agreement_key`, which a store
+    /// written before this field (or by a level-1 setup) holds alone. So a
+    /// raise to level 2 changes which key the service signs with by
+    /// publishing the document, once the keys are here; and every
+    /// key-agreement key here is loaded, so messaging decrypts with any of
+    /// them.
+    ///
+    /// Empty is the level-1 steady state; `skip_serializing_if` keeps the
+    /// wire format byte-identical for such a store.
+    #[serde(default, skip_serializing_if = "OperatingKeys::is_empty")]
+    pub operating_keys: OperatingKeys,
+}
+
+/// The role a held key serves for the service's identity (VTI-KEY-072). Only
+/// the two a service process may hold (VTI-KEY-114): its `attestation` and
+/// `update` keys stay in the VTA, and are never stored here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum OperatingKeyRole {
+    /// Authenticates the service: Trust Tasks, sessions (`authentication`).
+    Operational,
+    /// Key agreement for encrypted transports (`keyAgreement`).
+    Messaging,
+}
+
+impl OperatingKeyRole {
+    /// The role a key of `key_type` serves when nothing names its role (a
+    /// level-1 document, or a key the current document does not list yet).
+    pub fn of_key_type(key_type: &vta_sdk::keys::KeyType) -> Self {
+        if is_key_agreement_type(key_type) {
+            Self::Messaging
+        } else {
+            Self::Operational
+        }
+    }
+}
+
+/// Whether `key_type` is a key-agreement algorithm (X25519, ML-KEM-1024,
+/// the `MLKEM768-X25519` TSP key).
+pub fn is_key_agreement_type(key_type: &vta_sdk::keys::KeyType) -> bool {
+    use vta_sdk::keys::KeyType;
+    matches!(
+        key_type,
+        KeyType::X25519 | KeyType::MlKem1024 | KeyType::MlKem768X25519
+    )
+}
+
+/// One key of the service's identity, held under the verification-method id
+/// its DID document gives it ([`ServerSecrets::operating_keys`]).
+///
+/// The private key is wiped from memory when dropped, clones included, and
+/// `Debug` never prints it.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct OperatingKey {
+    /// The absolute verification-method id (`did:…#fragment`).
+    #[zeroize(skip)]
+    pub kid: String,
+    /// The role it serves.
+    #[zeroize(skip)]
+    pub role: OperatingKeyRole,
+    /// The algorithm, as the VTA's `keyType` vocabulary spells it: carried
+    /// from the bundle, never inferred from the key.
+    #[zeroize(skip)]
+    pub key_type: vta_sdk::keys::KeyType,
+    /// The private key as the VTA's secrets bundle carries it: multibase,
+    /// except the `MLKEM768-X25519` seed (base64url, no multicodec).
+    pub private: String,
+}
+
+impl std::fmt::Debug for OperatingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatingKey")
+            .field("kid", &self.kid)
+            .field("role", &self.role)
+            .field("key_type", &self.key_type)
+            .field("private", &"<redacted>")
+            .finish()
+    }
+}
+
+impl OperatingKey {
+    /// Whether this is a key-agreement key.
+    pub fn is_key_agreement(&self) -> bool {
+        is_key_agreement_type(&self.key_type)
+    }
+
+    /// The key as a resolver secret under its kid, decoded by its declared
+    /// key type (`vta_sdk::did_key::secret_from_entry`, the one decoder every
+    /// VTA-bundle consumer shares). An entry whose bytes are not the key
+    /// type it declares is refused.
+    pub fn to_secret(&self) -> Result<affinidi_tdk::secrets_resolver::secrets::Secret, String> {
+        let entry = vta_sdk::did_secrets::SecretEntry {
+            key_id: self.kid.clone(),
+            key_type: self.key_type.clone(),
+            private_key_multibase: self.private.clone(),
+        };
+        vta_sdk::did_key::secret_from_entry(&entry).map_err(|e| format!("{}: {e}", self.kid))
+    }
+}
+
+/// The keys of [`ServerSecrets::operating_keys`] (and
+/// [`RetiredKeys::operating_keys`]): the ones this build can read, as a
+/// `Vec<OperatingKey>` (through `Deref`), and — kept verbatim — any entry it
+/// cannot (a key type or role a newer release added).
+///
+/// An unreadable entry is never used, and never dropped either: writing the
+/// secrets back (a rotation, an expiry sweep, an import that keeps the held
+/// keys) writes it back as it was, after the readable ones, so a downgrade
+/// followed by an upgrade loses no key. Every copy is wiped when dropped,
+/// and `Debug` names only how many there are.
+#[derive(Clone, Default, Zeroize, ZeroizeOnDrop)]
+pub struct OperatingKeys {
+    keys: Vec<OperatingKey>,
+    unreadable: Vec<Zeroizing<String>>,
+}
+
+impl OperatingKeys {
+    /// Whether nothing is held, readable or not.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.unreadable.is_empty()
+    }
+
+    /// How many stored entries this build could not read.
+    pub fn unreadable_count(&self) -> usize {
+        self.unreadable.len()
+    }
+
+    /// Delete every unreadable entry whose stored public key (a
+    /// `publicKeyMultibase`, `public_key_multibase` or `public` field)
+    /// `revoked` says is revoked. Returns `(deleted, unverifiable)`, the
+    /// second counting the entries kept that name no public key, whose
+    /// revocation cannot be checked.
+    pub fn purge_unreadable(&mut self, revoked: impl Fn(&str) -> bool) -> (usize, usize) {
+        let before = self.unreadable.len();
+        let mut unverifiable = 0;
+        self.unreadable.retain(|raw| {
+            let mut value: serde_json::Value = match serde_json::from_str(raw) {
+                Ok(value) => value,
+                Err(_) => {
+                    unverifiable += 1;
+                    return true;
+                }
+            };
+            let public = ["publicKeyMultibase", "public_key_multibase", "public"]
+                .iter()
+                .find_map(|field| value.get(field).and_then(|v| v.as_str()))
+                .map(str::to_string);
+            wipe_json(&mut value);
+            match public {
+                Some(public) => !revoked(&public),
+                None => {
+                    unverifiable += 1;
+                    true
+                }
+            }
+        });
+        (before - self.unreadable.len(), unverifiable)
+    }
+
+    /// Keep `other`'s unreadable entries too (those not already kept).
+    pub fn keep_unreadable_of(&mut self, other: &OperatingKeys) {
+        for raw in &other.unreadable {
+            if !self.unreadable.iter().any(|r| **r == **raw) {
+                self.unreadable.push(raw.clone());
+            }
+        }
+    }
+}
+
+impl From<Vec<OperatingKey>> for OperatingKeys {
+    fn from(keys: Vec<OperatingKey>) -> Self {
+        Self {
+            keys,
+            unreadable: Vec::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for OperatingKeys {
+    type Target = Vec<OperatingKey>;
+    fn deref(&self) -> &Self::Target {
+        &self.keys
+    }
+}
+
+impl std::ops::DerefMut for OperatingKeys {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.keys
+    }
+}
+
+impl<'a> IntoIterator for &'a OperatingKeys {
+    type Item = &'a OperatingKey;
+    type IntoIter = std::slice::Iter<'a, OperatingKey>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.keys.iter()
+    }
+}
+
+impl std::fmt::Debug for OperatingKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut list = f.debug_list();
+        list.entries(self.keys.iter());
+        if !self.unreadable.is_empty() {
+            list.entry(&format_args!("<{} unreadable>", self.unreadable.len()));
+        }
+        list.finish()
+    }
+}
+
+/// Overwrite every string a JSON value holds before it is dropped:
+/// `serde_json::Value` does not zeroize, and these values carry private keys.
+fn wipe_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(wipe_json),
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(wipe_json);
+        }
+        _ => {}
+    }
+}
+
+impl Serialize for OperatingKeys {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq};
+        let mut seq = serializer.serialize_seq(Some(self.keys.len() + self.unreadable.len()))?;
+        for key in &self.keys {
+            seq.serialize_element(key)?;
+        }
+        for raw in &self.unreadable {
+            let mut value: serde_json::Value =
+                serde_json::from_str(raw).map_err(|e| S::Error::custom(e.to_string()))?;
+            let written = seq.serialize_element(&value);
+            wipe_json(&mut value);
+            written?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for OperatingKeys {
+    /// Reads every entry it can; an entry whose key type or role this build
+    /// does not know is kept verbatim (with a warning naming the kid, never
+    /// the key), not used.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+        let mut out = Self::default();
+        for mut value in raw {
+            match OperatingKey::deserialize(&value) {
+                Ok(key) => out.keys.push(key),
+                Err(e) => {
+                    let kid = value
+                        .get("kid")
+                        .and_then(|k| k.as_str())
+                        .unwrap_or("<no kid>")
+                        .to_string();
+                    tracing::warn!(
+                        kid = %kid,
+                        "a stored key this build cannot read is kept, unused: {e}"
+                    );
+                    out.unreadable.push(Zeroizing::new(
+                        serde_json::to_string(&value).map_err(serde::de::Error::custom)?,
+                    ));
+                }
+            }
+            wipe_json(&mut value);
+        }
+        Ok(out)
+    }
+}
+
+impl ServerSecrets {
+    /// The private key (multibase) the service signs with under `kid`: the
+    /// held Ed25519 key with that kid, else the legacy `signing_key`. Either
+    /// is then held to the key the DID document lists under `kid`
+    /// (`identity::signing_secret_matches`), so a fallback that is not that
+    /// key refuses rather than signs. Only Ed25519 signs Trust Tasks.
+    pub fn signing_key_for(&self, kid: &str) -> &str {
+        self.operating_keys
+            .iter()
+            .find(|k| k.kid == kid && k.key_type == vta_sdk::keys::KeyType::Ed25519)
+            .map_or(self.signing_key.as_str(), |k| k.private.as_str())
+    }
+
+    /// The private key (multibase) the service decrypts with under `kid`:
+    /// the held X25519 key with that kid, else the legacy
+    /// `key_agreement_key`.
+    pub fn key_agreement_key_for(&self, kid: &str) -> &str {
+        self.operating_keys
+            .iter()
+            .find(|k| k.kid == kid && k.key_type == vta_sdk::keys::KeyType::X25519)
+            .map_or(self.key_agreement_key.as_str(), |k| k.private.as_str())
+    }
 }
 
 /// Key material for one retired identity generation, tagged with the key IDs
@@ -117,6 +420,18 @@ pub struct RetiredKeys {
     pub signing_kid: String,
     /// Ed25519 private key for DID signing (multibase-encoded).
     pub signing_key: String,
+    /// The generation's other key-agreement keys (its ML-KEM keys, say),
+    /// under their own kids: decrypted with until the generation expires,
+    /// like `key_agreement_key`. Empty for a generation that held none.
+    #[serde(default, skip_serializing_if = "OperatingKeys::is_empty")]
+    pub operating_keys: OperatingKeys,
+    /// When set, the Unix second after which the entry is dropped even
+    /// though no generation names it: keys an import replaced offline (its
+    /// generation is reconciled in place at the next start, so no generation
+    /// expires them). `None` — every entry a rotation retires — lives as long
+    /// as the generation that names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 impl std::fmt::Debug for RetiredKeys {
@@ -126,6 +441,8 @@ impl std::fmt::Debug for RetiredKeys {
             .field("key_agreement_key", &"<redacted>")
             .field("signing_kid", &self.signing_kid)
             .field("signing_key", &"<redacted>")
+            .field("operating_keys", &self.operating_keys)
+            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
@@ -143,6 +460,7 @@ impl std::fmt::Debug for ServerSecrets {
                 &self.vta_credential.as_ref().map(|_| "<redacted>"),
             )
             .field("retired", &self.retired)
+            .field("operating_keys", &self.operating_keys)
             .finish()
     }
 }

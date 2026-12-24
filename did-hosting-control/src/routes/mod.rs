@@ -5,7 +5,8 @@
 //! (`messaging::dispatch_trust_task_doc`), so there is no REST management
 //! surface beside it. What else stays plain HTTP:
 //!
-//! - `GET /api/health`, the unauthenticated liveness probe;
+//! - `GET /api/health`, the unauthenticated health check (liveness is
+//!   `/livez`);
 //! - `GET /api/sign-in/readiness`, whether this server's DID lists the
 //!   services wallet sign-in needs (`crate::sign_in_readiness`), read by the
 //!   login page;

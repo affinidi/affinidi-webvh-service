@@ -24,6 +24,67 @@ fn write_plain_bootstrap_request_for_test(
     std::fs::write(seed_path, seed_bytes).expect("write seed");
 }
 
+/// A post-quantum (v2, X-Wing) `BootstrapRequest` and its seed file, the
+/// suite recorded beside the seed.
+fn write_v2_bootstrap_request_for_test(request_path: &Path, seed_path: &Path) {
+    use rand::RngExt;
+    use vta_sdk::sealed_transfer::{BootstrapRequest, generate_ed25519_keypair};
+
+    let (seed, _) = generate_ed25519_keypair();
+    let mut nonce = [0u8; 16];
+    rand::rng().fill(&mut nonce);
+    let request = BootstrapRequest::new_v2(&seed, nonce, None);
+    std::fs::write(
+        request_path,
+        serde_json::to_string_pretty(&request).expect("serialize request"),
+    )
+    .expect("write request");
+    let file = encode_seed_file(&BootstrapSeed::new(*seed, Some(SealedSuite::V2XWing)));
+    std::fs::write(seed_path, file.as_slice()).expect("write seed");
+}
+
+/// A service's keys as `export-sealed` bundles them: the signing and
+/// key-agreement keys under their document kids, and — with `pq` — an
+/// ML-DSA-65 operational and an ML-KEM-1024 messaging key.
+fn export_bundle_for_test(did: &str, pq: bool) -> vta_sdk::did_secrets::DidSecretsBundle {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+    use vta_sdk::keys::KeyType;
+    let entry = |frag: &str, key_type, s: Secret| SecretEntry {
+        key_id: format!("{did}#{frag}"),
+        key_type,
+        private_key_multibase: s.get_private_keymultibase().unwrap(),
+    };
+    let mut secrets = vec![
+        entry(
+            "op-ed",
+            KeyType::Ed25519,
+            Secret::generate_ed25519(None, None),
+        ),
+        entry(
+            "msg-x",
+            KeyType::X25519,
+            Secret::generate_x25519(None, None).unwrap(),
+        ),
+    ];
+    if pq {
+        secrets.push(entry(
+            "op-pq",
+            KeyType::MlDsa65,
+            Secret::generate_ml_dsa_65(None, None),
+        ));
+        secrets.push(entry(
+            "msg-pq",
+            KeyType::MlKem1024,
+            Secret::generate_ml_kem_1024(None, None),
+        ));
+    }
+    DidSecretsBundle {
+        did: did.to_string(),
+        secrets,
+    }
+}
+
 #[tokio::test]
 async fn offline_request_produces_valid_bootstrap_request_and_in_memory_seed() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -488,17 +549,39 @@ async fn sealed_did_secrets_export_open_roundtrip_pinned_only() {
 
     let producer_did = "did:webvh:QmPROD:producer.example.com".to_string();
     let exported_did = "did:webvh:QmEXP:example.com:services/export".to_string();
-    let signing_mb = "z3uFakeEd25519SigningKey".to_string();
-    let ka_mb = "z3uFakeX25519KaKey".to_string();
+    let bundle = export_bundle_for_test(&exported_did, false);
+    let signing_mb = bundle.secrets[0].private_key_multibase.clone();
+    let ka_mb = bundle.secrets[1].private_key_multibase.clone();
+
+    // A revoked key in the bundle refuses the export: the last check
+    // before a key leaves the service.
+    let mut revoked = crate::server::revocation::RevokedSet::default();
+    revoked.add([
+        affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(&ka_mb, None)
+            .unwrap()
+            .get_public_keymultibase()
+            .unwrap(),
+    ]);
+    let err = export_sealed_did_secrets(
+        &request_path,
+        &bundle_path,
+        &producer_did,
+        bundle.clone(),
+        ExportAssertionMode::PinnedOnly,
+        &revoked,
+    )
+    .await
+    .expect_err("a revoked key is never exported");
+    assert!(err.to_string().contains("revoked"), "{err}");
+    assert!(!bundle_path.exists(), "nothing written");
 
     let export = export_sealed_did_secrets(
         &request_path,
         &bundle_path,
         &producer_did,
-        &exported_did,
-        signing_mb.clone(),
-        ka_mb.clone(),
+        bundle,
         ExportAssertionMode::PinnedOnly,
+        &crate::server::revocation::RevokedSet::default(),
     )
     .await
     .expect("export");
@@ -514,6 +597,12 @@ async fn sealed_did_secrets_export_open_roundtrip_pinned_only() {
     assert_eq!(opened.did, exported_did);
     assert_eq!(opened.signing_key_multibase, signing_mb);
     assert_eq!(opened.key_agreement_multibase, ka_mb);
+    assert_eq!(opened.operating_keys.len(), 2);
+    assert_eq!(
+        opened.operating_keys[0].kid,
+        format!("{exported_did}#op-ed"),
+        "the real kid, never #key-0"
+    );
     assert_eq!(opened.producer_did, producer_did);
     assert!(
         !opened.assertion_verified,
@@ -531,44 +620,85 @@ async fn sealed_did_secrets_export_open_roundtrip_pinned_only() {
     );
 }
 
-/// `import-sealed` opens v1 only, so a seed whose request asked for
-/// post-quantum sealing refuses the bundle rather than accept DID private
-/// keys sealed under the classical suite alone. A seed recorded as v1
-/// still opens it.
+/// Post-quantum keys are sealed only under a post-quantum suite: a v1
+/// request refuses them; a v2 request carries every one, signed and
+/// verified under the v2 domain tag; and a seed whose request asked for v2
+/// refuses a bundle sealed v1 (a downgrade), while a v1 seed opens it.
 #[tokio::test]
-async fn sealed_did_secrets_open_refuses_a_seed_that_asked_for_v2() {
+async fn sealed_did_secrets_carry_post_quantum_keys_only_post_quantum() {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
     let tmp = tempfile::tempdir().expect("tempdir");
     let request_path = tmp.path().join("bootstrap-request.json");
     let seed_path = tmp.path().join("seed.bin");
     let bundle_path = tmp.path().join("sealed.txt");
-    write_plain_bootstrap_request_for_test(&request_path, &seed_path, None);
+    let producer = "did:webvh:QmPROD:producer.example.com";
+    let did = "did:webvh:QmEXP:example.com:services/export";
 
+    write_plain_bootstrap_request_for_test(&request_path, &seed_path, None);
+    let err = export_sealed_did_secrets(
+        &request_path,
+        &bundle_path,
+        producer,
+        export_bundle_for_test(did, true),
+        ExportAssertionMode::PinnedOnly,
+        &crate::server::revocation::RevokedSet::default(),
+    )
+    .await
+    .expect_err("PQ keys under v1");
+    assert!(err.to_string().contains("post-quantum"), "{err}");
+
+    // v2: every key, the signature verified.
+    write_v2_bootstrap_request_for_test(&request_path, &seed_path);
+    let signer = Secret::generate_ed25519(None, None);
+    let (_, raw) = multibase::decode(signer.get_public_keymultibase().unwrap()).unwrap();
+    let signer_pub: [u8; 32] = raw[2..].try_into().unwrap();
+    let bundle = export_bundle_for_test(did, true);
+    let kids: Vec<String> = bundle.secrets.iter().map(|e| e.key_id.clone()).collect();
     let export = export_sealed_did_secrets(
         &request_path,
         &bundle_path,
-        "did:webvh:QmPROD:producer.example.com",
-        "did:webvh:QmEXP:example.com:services/export",
-        "z3uFakeEd25519SigningKey".to_string(),
-        "z3uFakeX25519KaKey".to_string(),
-        ExportAssertionMode::PinnedOnly,
+        producer,
+        bundle,
+        ExportAssertionMode::DidSigned {
+            signing_key_multibase: signer.get_private_keymultibase().unwrap(),
+            verification_method: format!("{producer}#op-ed"),
+        },
+        &crate::server::revocation::RevokedSet::default(),
     )
     .await
-    .expect("export");
+    .expect("v2 export");
+    let armor = std::fs::read_to_string(&bundle_path).expect("read bundle");
+    let opened = open_sealed_did_secrets(&armor, &export.digest, &seed_path, Some(&signer_pub))
+        .expect("a v2 seed opens its v2 bundle");
+    assert!(opened.assertion_verified);
+    let opened_kids: Vec<String> = opened
+        .operating_keys
+        .iter()
+        .map(|k| k.kid.clone())
+        .collect();
+    assert_eq!(opened_kids, kids, "every key round-trips");
+
+    // A v1 bundle to a seed that asked for v2: refused.
+    write_plain_bootstrap_request_for_test(&request_path, &seed_path, None);
+    let export = export_sealed_did_secrets(
+        &request_path,
+        &bundle_path,
+        producer,
+        export_bundle_for_test(did, false),
+        ExportAssertionMode::PinnedOnly,
+        &crate::server::revocation::RevokedSet::default(),
+    )
+    .await
+    .expect("v1 export");
     let armor = std::fs::read_to_string(&bundle_path).expect("read bundle");
     let seed: [u8; 32] = std::fs::read(&seed_path)
         .expect("read seed")
         .try_into()
         .expect("32-byte seed");
-
     let v2 = encode_seed_file(&BootstrapSeed::new(seed, Some(SealedSuite::V2XWing)));
     std::fs::write(&seed_path, v2.as_slice()).expect("write v2 seed");
-    let err = open_sealed_did_secrets(&armor, &export.digest, &seed_path, None)
+    open_sealed_did_secrets(&armor, &export.digest, &seed_path, None)
         .expect_err("a v2 seed must refuse a v1 DID-secrets bundle");
-    assert!(
-        err.to_string()
-            .contains("post-quantum DID-secrets export is not supported yet"),
-        "{err}"
-    );
 
     let v1 = encode_seed_file(&BootstrapSeed::new(seed, Some(SealedSuite::V1X25519)));
     std::fs::write(&seed_path, v1.as_slice()).expect("write v1 seed");
@@ -661,19 +791,17 @@ async fn sealed_did_secrets_export_open_roundtrip_did_signed() {
 
     let producer_did = "did:webvh:QmPROD:producer.example.com".to_string();
     let exported_did = "did:webvh:QmEXP:example.com:services/export".to_string();
-    let ka_mb = "z3uFakeX25519KaKey".to_string();
 
     let export = export_sealed_did_secrets(
         &request_path,
         &bundle_path,
         &producer_did,
-        &exported_did,
-        signer_priv.clone(),
-        ka_mb.clone(),
+        export_bundle_for_test(&exported_did, false),
         ExportAssertionMode::DidSigned {
             signing_key_multibase: signer_priv.clone(),
             verification_method: format!("{producer_did}#key-0"),
         },
+        &crate::server::revocation::RevokedSet::default(),
     )
     .await
     .expect("export");

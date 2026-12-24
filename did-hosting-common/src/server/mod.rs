@@ -33,9 +33,11 @@ pub mod error;
 pub mod health;
 pub mod identity;
 pub mod identity_drain;
+pub mod identity_import_log;
 pub mod identity_rotate;
 pub mod identity_scid_alias;
 pub mod init;
+pub mod key_import;
 pub mod listener;
 pub mod log_limit;
 #[cfg(feature = "metrics")]
@@ -52,6 +54,7 @@ pub mod probes;
 pub mod problem_report;
 pub mod rate_limit;
 pub mod replay;
+pub mod revocation;
 pub mod scid_floors;
 pub mod secret_store;
 #[cfg(feature = "setup-wizard")]

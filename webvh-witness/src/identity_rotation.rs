@@ -258,15 +258,7 @@ pub async fn expire_due(state: &AppState) {
         return;
     };
 
-    let secret_store = match create_secret_store(&state.config) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!("identity sweep: could not open the secret store: {e}");
-            return;
-        }
-    };
-
-    let reaped = identity::run_sweep_once(identity, &state.store, secret_store.as_ref()).await;
+    let reaped = identity::run_sweep_once(identity, &state.store).await;
     if reaped > 0
         && let Err(e) = rebuild_listener(state).await
     {

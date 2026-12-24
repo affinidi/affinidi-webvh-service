@@ -73,7 +73,7 @@ mod fallback_paths {
     info(
         title = "Affinidi DID Hosting — edge HTTP surface",
         description = "HTTP surface of the did-hosting-server edge node: public, \
-            unauthenticated DID resolution, a liveness probe, and the HTTPS binding of the \
+            unauthenticated DID resolution, a health check, and the HTTPS binding of the \
             Trust Task listener. The edge is written to only by its control plane's signed \
             Trust Tasks, which arrive over TSP, DIDComm or this binding alike.",
         version = env!("CARGO_PKG_VERSION"),

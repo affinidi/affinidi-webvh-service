@@ -317,7 +317,15 @@ async fn main() {
         ),
         Some(Command::Admin(cmd)) => cli::exit_on_error("Error", cmd.run(load()).await),
         Some(Command::Stats(cmd)) => cli::exit_on_error("Error", cmd.run(load()).await),
-        Some(Command::Identity(cmd)) => cli::exit_on_error("Error", cmd.run(load()).await),
+        Some(Command::Identity(cmd)) => cli::exit_on_error(
+            "Error",
+            cmd.run_with(
+                SERVICE,
+                load(),
+                Some(&did_hosting_server::control_register::EdgeHistory),
+            )
+            .await,
+        ),
         Some(Command::Tsp(cmd)) => cli::exit_on_error("Error", cmd.run(load()).await),
         Some(Command::Did(cmd)) => {
             cli::exit_on_error("Error", cmd.run(SERVICE.binary(), load()).await)
@@ -500,6 +508,16 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
         &main_store,
     )
     .await;
+    // Revoked keys out of the secret store now, not at the first reload.
+    did_hosting_common::server::identity::enforce_revocations_at_boot(
+        identity.as_deref(),
+        &main_store,
+        did_hosting_common::server::secret_store::create_secret_store(
+            &config.secrets,
+            &config.config_path,
+        ),
+    )
+    .await;
 
     // ── Phase 2: Build service routers ────────────────────────────────
 
@@ -644,6 +662,7 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
     let probe = daemon_readiness_probe(&config, &main_store, &witness_store, &dids_ks)?;
     let health_ks = dids_ks.clone();
     let health_did = config.server_did.clone();
+    let health_identity = identity.clone();
     let app = combined
         .layer(
             TraceLayer::new_for_http()
@@ -669,8 +688,12 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
         .route(
             "/health",
             get(move || {
-                let (ks, did) = (health_ks.clone(), health_did.clone());
-                async move { daemon_health(&ks, did.as_deref()).await }
+                let (ks, did, identity) = (
+                    health_ks.clone(),
+                    health_did.clone(),
+                    health_identity.clone(),
+                );
+                async move { daemon_health(&ks, did.as_deref(), identity.as_deref()).await }
             }),
         )
         .merge(did_hosting_common::server::probes::router(probe));
@@ -1345,15 +1368,19 @@ async fn run_health(
 // Health & banner
 // ===========================================================================
 
-/// `GET /health`: the daemon's liveness probe, held to the same check as the
+/// `GET /health`: the daemon's health check (liveness is `/livez`), held to the same check as the
 /// standalone services' `/api/health` — healthy only while the daemon's own
 /// DID is served from its store. `503` with `"status": "degraded"` otherwise.
 /// Deliberately generic: no configuration or DID detail.
 async fn daemon_health(
     dids_ks: &KeyspaceHandle,
     server_did: Option<&str>,
+    identity: Option<&ServiceIdentity>,
 ) -> (StatusCode, axum::Json<serde_json::Value>) {
-    let ok = did_hosting_common::server::health::own_did_served_locally(dids_ks, server_did).await;
+    // Degraded too while signing is suspended for a revoked key, the
+    // key-agreement key is missing, or a configured DID loaded no identity.
+    let ok = did_hosting_common::server::health::own_did_served_locally(dids_ks, server_did).await
+        && ServiceIdentity::healthy(identity, server_did.is_some());
     let status = if ok {
         StatusCode::OK
     } else {

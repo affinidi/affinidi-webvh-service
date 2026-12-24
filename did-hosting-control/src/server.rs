@@ -513,6 +513,12 @@ pub async fn startup(state: &AppState) -> Result<(), AppError> {
         .await
         .map_err(|e| AppError::Config(format!("wallet sign-in (auth/oob): {e}")))?;
     crate::sign_in_readiness::spawn(state);
+    // A log `identity-import-log` stored while the service was stopped:
+    // queued to the servers now. A failure leaves it recorded for the next
+    // start; it never stops this one.
+    if let Err(e) = crate::server_push::push_own_log_if_pending(state).await {
+        tracing::warn!(error = %e, "own DID log: the imported version is not yet queued to the servers");
+    }
     Ok(())
 }
 
@@ -895,6 +901,13 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         },
         &secrets,
         &store,
+    )
+    .await;
+    // Revoked keys out of the secret store now, not at the first reload.
+    identity::enforce_revocations_at_boot(
+        identity.as_deref(),
+        &store,
+        crate::secret_store::create_secret_store(&config),
     )
     .await;
     // No unsigned mode: a control plane that cannot sign refuses to start.

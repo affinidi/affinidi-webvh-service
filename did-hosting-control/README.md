@@ -353,7 +353,7 @@ The control plane has no REST management API. Its HTTP surface is:
 | Method | Path | Description |
 | ------ | ---- | ----------- |
 | `POST` | `/api/trust-tasks` | The HTTPS binding of the Trust Task listener: the same dispatch TSP and DIDComm reach. Every management operation arrives here, authorised on the document's own proof. |
-| `GET` | `/api/health` | Unauthenticated liveness probe |
+| `GET` | `/api/health` | Unauthenticated health check, not liveness; `503` while the own DID is not served locally or the identity is degraded |
 | `GET` | `/livez` | Kubernetes liveness: always `200 {"status":"ok"}`, no checks |
 | `GET` | `/readyz` | Kubernetes readiness: `503` while the store is unavailable; see [docs/deployment.md](../docs/deployment.md#health-checks) |
 | `GET` | `/api/sign-in/readiness` | Whether this service's DID lists the services wallet sign-in needs (read by the login page) |

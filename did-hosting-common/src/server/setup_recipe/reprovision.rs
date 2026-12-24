@@ -175,6 +175,7 @@ pub async fn run_uninstall_unchecked(
             jwt_signing_key: String::new(),
             vta_credential: None,
             retired: Vec::new(),
+            operating_keys: Default::default(),
         };
         if let Err(e) = store.set(&blank).await {
             eprintln!("  Warning: could not clear ServerSecrets ({e})");

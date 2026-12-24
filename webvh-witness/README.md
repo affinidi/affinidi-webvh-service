@@ -259,7 +259,9 @@ needs) is dropped the same way, before its proof is checked, so a stranger
 costs the witness no DID resolution. Every other reply is signed by the
 witness.
 
-`GET /api/health` stays a plain, unauthenticated liveness probe. It is
+`GET /api/health` is a plain, unauthenticated health check, not liveness: it
+answers `503` while the witness's identity is degraded, which a restart does
+not cure. It is
 added by the standalone binary, with `GET /livez` (always `200`, no checks)
 and `GET /readyz` (`503` while the witness store is unavailable; see
 [docs/deployment.md](../docs/deployment.md#health-checks)); the daemon's

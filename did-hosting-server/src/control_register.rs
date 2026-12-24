@@ -1253,6 +1253,42 @@ pub enum SyncApplied {
     Unchanged,
 }
 
+/// This edge's high-water marks, applied to the service's own log when
+/// `identity-import-log` replaces it offline: the import is refused where a
+/// sync of the same log would be, and records the mark in the batch that
+/// stores the log, so a later sync or restore carrying the older log is
+/// refused like any rollback.
+pub struct EdgeHistory;
+
+impl did_hosting_common::server::identity_import_log::OwnLogHistory for EdgeHistory {
+    fn verify<'a>(
+        &'a self,
+        dids_ks: &'a KeyspaceHandle,
+        mnemonic: &'a str,
+        did_id: &'a str,
+        log: &'a str,
+    ) -> did_hosting_common::server::secret_store::BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            verify_history(dids_ks, mnemonic, did_id, log, "webvh")
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn stage(
+        &self,
+        batch: &mut crate::store::WriteBatch,
+        dids_ks: &KeyspaceHandle,
+        identity: &str,
+        mnemonic: &str,
+        did_id: &str,
+        log: &str,
+    ) -> Result<(), String> {
+        stage_high_water(batch, dids_ks, identity, mnemonic, did_id, "webvh", log)
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod high_water_tests {
     use super::*;
@@ -1378,5 +1414,170 @@ mod high_water_tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A secret store holding fixed secrets.
+    struct FixedSecrets(did_hosting_common::server::secret_store::ServerSecrets);
+
+    impl did_hosting_common::server::secret_store::SecretStore for FixedSecrets {
+        fn get(
+            &self,
+        ) -> did_hosting_common::server::secret_store::BoxFuture<
+            '_,
+            Result<
+                Option<did_hosting_common::server::secret_store::ServerSecrets>,
+                did_hosting_common::server::error::AppError,
+            >,
+        > {
+            let secrets = self.0.clone();
+            Box::pin(async move { Ok(Some(secrets)) })
+        }
+        fn set(
+            &self,
+            _: &did_hosting_common::server::secret_store::ServerSecrets,
+        ) -> did_hosting_common::server::secret_store::BoxFuture<
+            '_,
+            Result<(), did_hosting_common::server::error::AppError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+        fn get_bootstrap_seed(
+            &self,
+        ) -> did_hosting_common::server::secret_store::BoxFuture<
+            '_,
+            Result<
+                Option<did_hosting_common::server::vta_setup::BootstrapSeed>,
+                did_hosting_common::server::error::AppError,
+            >,
+        > {
+            Box::pin(async { Ok(None) })
+        }
+        fn set_bootstrap_seed(
+            &self,
+            _: &[u8; 32],
+            _: did_hosting_common::server::vta_setup::SealedSuite,
+        ) -> did_hosting_common::server::secret_store::BoxFuture<
+            '_,
+            Result<(), did_hosting_common::server::error::AppError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+        fn clear_bootstrap_seed(
+            &self,
+        ) -> did_hosting_common::server::secret_store::BoxFuture<
+            '_,
+            Result<(), did_hosting_common::server::error::AppError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// `identity-import-log` on an edge records the high-water mark with the
+    /// new log: a sync, or a restore, carrying the older log is then refused,
+    /// and so is an import that would roll back a history the edge served.
+    #[tokio::test]
+    async fn an_imported_own_log_is_never_rolled_back_by_a_sync_or_restore() {
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+        use did_hosting_common::did::{DidDocumentOptions, build_did_document};
+        use did_hosting_common::server::identity_import_log::{
+            ImportLogError, ImportTargets, import_own_log,
+        };
+        let (_dir, store, ks) = store().await;
+        let update = Secret::generate_ed25519(None, None);
+        let ka = Secret::generate_x25519(None, None).unwrap();
+        let ka_pub = ka.get_public_keymultibase().unwrap();
+        let doc = build_did_document(
+            "example.com",
+            "svc",
+            &update.get_public_keymultibase().unwrap(),
+            &DidDocumentOptions {
+                key_agreement_multibase: Some(&ka_pub),
+                ..DidDocumentOptions::default()
+            },
+        );
+        let (_scid, v1) = did_hosting_common::did::create_log_entry(&doc, &update)
+            .await
+            .unwrap();
+        let head = did_hosting_common::server::own_did_entry::own_log_head(&v1, &update).unwrap();
+        let did = head.document["id"].as_str().unwrap().to_string();
+        let mut aka = head.document.clone();
+        aka["alsoKnownAs"] = serde_json::json!(["https://example.com/a"]);
+        let (v2, _) = did_hosting_common::server::own_did_entry::append_own_document_entry(
+            &v1, &update, &aka,
+        )
+        .await
+        .unwrap();
+
+        // Hosted at v1, as `bootstrap-did` leaves it: the log, its record and
+        // its mark.
+        let mnemonic = "svc";
+        let identity = verify_history(&ks, mnemonic, &did, &v1, "webvh")
+            .await
+            .unwrap();
+        let mut batch = store.batch();
+        batch.insert_raw(&ks, content_log_key(mnemonic), v1.as_bytes().to_vec());
+        let record: DidRecord = serde_json::from_value(serde_json::json!({
+            "owner": "did:key:zOwner", "mnemonic": mnemonic, "created_at": 1,
+            "updated_at": 1, "version_count": 1, "did_id": did, "content_size": v1.len(),
+            "disabled": false, "deleted_at": null, "method": "webvh", "domain": "example.com",
+        }))
+        .unwrap();
+        batch.insert(&ks, did_key(mnemonic), &record).unwrap();
+        stage_high_water(&mut batch, &ks, &identity, mnemonic, &did, "webvh", &v1).unwrap();
+        batch.commit().await.unwrap();
+
+        let secrets = FixedSecrets(did_hosting_common::server::secret_store::ServerSecrets {
+            signing_key: update.get_private_keymultibase().unwrap(),
+            key_agreement_key: ka.get_private_keymultibase().unwrap(),
+            jwt_signing_key: String::new(),
+            vta_credential: None,
+            retired: Vec::new(),
+            operating_keys: Default::default(),
+        });
+        let targets = ImportTargets {
+            history: Some(&EdgeHistory),
+            queue_sync: false,
+        };
+        import_own_log(&store, &secrets, &did, &v2, None, targets)
+            .await
+            .expect("an extension is imported");
+
+        // A sync carrying v1 (verify_history is the sync's step 3).
+        let err = verify_history(&ks, mnemonic, &did, &v1, "webvh")
+            .await
+            .expect_err("a rollback by sync");
+        assert_eq!(err.validation_kind(), ValidationKind::HistoryRewrite);
+        verify_history(&ks, mnemonic, &did, &v2, "webvh")
+            .await
+            .expect("the imported log itself is admitted");
+        // A restore carrying v1's mark is not written over the new one.
+        let old_mark = HighWaterMark::of_log("webvh", &v1).unwrap().to_bytes();
+        assert!(
+            !high_water_to_restore(&ks, &identity, &old_mark)
+                .await
+                .unwrap()
+        );
+
+        // The mark refuses an import that rolls back what the edge served,
+        // even where the held log was put back behind it.
+        let (v3, _) = did_hosting_common::server::own_did_entry::append_own_document_entry(
+            &v2, &update, &aka,
+        )
+        .await
+        .unwrap();
+        let mut batch = store.batch();
+        stage_high_water(&mut batch, &ks, &identity, mnemonic, &did, "webvh", &v3).unwrap();
+        batch.commit().await.unwrap();
+        let mut aka_b = aka.clone();
+        aka_b["alsoKnownAs"] = serde_json::json!(["https://example.com/b"]);
+        let (v3b, _) = did_hosting_common::server::own_did_entry::append_own_document_entry(
+            &v2, &update, &aka_b,
+        )
+        .await
+        .unwrap();
+        let err = import_own_log(&store, &secrets, &did, &v3b, None, targets)
+            .await
+            .expect_err("a fork of the served history");
+        assert!(matches!(err, ImportLogError::HistoryRewrite(_)), "{err}");
     }
 }

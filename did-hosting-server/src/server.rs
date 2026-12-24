@@ -536,6 +536,13 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         &store,
     )
     .await;
+    // Revoked keys out of the secret store now, not at the first reload.
+    identity::enforce_revocations_at_boot(
+        identity.as_deref(),
+        &store,
+        crate::secret_store::create_secret_store(&config),
+    )
+    .await;
     // The control plane is authorised here by configuration, not by an ACL
     // entry, so its did:scid floor is kept on that ground (VTI-KEY-162).
     if let (Some(keeper), Some(control_did)) = (

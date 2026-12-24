@@ -38,6 +38,7 @@ fn sample() -> ServerSecrets {
         jwt_signing_key: "z6Mkjwt_test".into(),
         vta_credential: Some("test-vta-blob".into()),
         retired: Vec::new(),
+        operating_keys: Default::default(),
     }
 }
 
@@ -728,6 +729,8 @@ fn zeroize_clears_every_key() {
         key_agreement_key: "z6LSretired".into(),
         signing_kid: "did:example:a#key-1".into(),
         signing_key: "z6Mkretired".into(),
+        operating_keys: Default::default(),
+        expires_at: None,
     });
     let mut env = StoredSecrets {
         secrets: Some(keys),
