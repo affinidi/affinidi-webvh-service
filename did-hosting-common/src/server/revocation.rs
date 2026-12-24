@@ -546,6 +546,47 @@ pub fn purge(secrets: &mut ServerSecrets, set: &RevokedSet) -> PurgeReport {
     report
 }
 
+/// The public key of every readable key `secrets` holds — the current pair,
+/// every retired entry's keys and every operating key — as a set: what a
+/// withdrawal ([`crate::server::key_pull`]) remembers as revoked and
+/// [`purge`]s, so none of them is ever used or stored again. A key that
+/// cannot be decoded names no public key and is left out; nothing loads it.
+pub fn held_keys(secrets: &ServerSecrets) -> RevokedSet {
+    let public_of = |private: &str| {
+        Secret::from_multibase(private, None).and_then(|s| s.get_public_keymultibase())
+    };
+    let mut set = RevokedSet::default();
+    let privates = [
+        secrets.signing_key.as_str(),
+        secrets.key_agreement_key.as_str(),
+    ]
+    .into_iter()
+    .chain(
+        secrets
+            .retired
+            .iter()
+            .flat_map(|r| [r.signing_key.as_str(), r.key_agreement_key.as_str()]),
+    );
+    for private in privates.filter(|p| !p.is_empty()) {
+        if let Ok(public) = public_of(private) {
+            set.add([public]);
+        }
+    }
+    for key in secrets
+        .operating_keys
+        .iter()
+        .chain(secrets.retired.iter().flat_map(|r| r.operating_keys.iter()))
+    {
+        if let Ok(public) = key
+            .to_secret()
+            .and_then(|s| s.get_public_keymultibase().map_err(|e| e.to_string()))
+        {
+            set.add([public]);
+        }
+    }
+    set
+}
+
 /// [`purge`] over a set of operating keys, the unreadable ones included.
 fn purge_operating(keys: &mut OperatingKeys, set: &RevokedSet, report: &mut PurgeReport) {
     let before = keys.len();

@@ -671,40 +671,40 @@ impl KeysCommand {
     }
 }
 
-/// What an import knows of the identity `did`: its current DID document
-/// (from this service's hosted log, else resolved), the update-key material
-/// of its hosted log (or why it could not be read), and every revocation the
-/// service remembers. A remembered set that cannot be read refuses the
-/// import: a key revoked before must never be stored again.
-async fn import_context_for<C: ServiceConfig>(
+/// Install a VTA secrets bundle through the one install path
+/// ([`super::key_import::install_bundle`]): the identity's current DID
+/// document (from this service's hosted log, else resolved), then the
+/// store's revocations and hosted log, the plan, and the write — the same
+/// path the runtime pull takes. Says what it stored.
+async fn install_bundle_cli<C: ServiceConfig>(
     config: &C,
-    did: &str,
-    offline: bool,
-) -> Result<
-    (
-        Option<serde_json::Value>,
-        Result<super::identity_import_log::UpdateKeyMaterial, String>,
-        super::revocation::RevokedSet,
-    ),
-    String,
-> {
-    let document = current_document(config, did, offline).await?;
+    secret_store: &dyn super::secret_store::SecretStore,
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+    existing: Option<&super::secret_store::ServerSecrets>,
+    flags: &super::key_import::ImportFlags,
+) -> CliResult {
+    let did = bundle.did.as_str();
+    let document = current_document(config, did, flags.offline).await?;
     if document.is_none() {
         eprintln!(
             "  Could not resolve {did} — taking the bundle's lead keys; the service checks \
              them against its DID document at start"
         );
     }
-    let revoked_seen = read_revoked_seen(config, Some(did), document.as_ref(), offline)
+    let store = super::store::Store::open(config.store())
         .await
-        .map_err(|e| {
-            format!(
-                "the revoked keys this service has seen cannot be read ({e}). Nothing was \
-                 written: an import could otherwise store a key revoked before"
-            )
-        })?;
-    let hosted_log = read_hosted_update_keys(config, did).await;
-    Ok((document, hosted_log, revoked_seen))
+        .map_err(|e| format!("the store cannot be opened: {e}"))?;
+    let target = super::key_import::InstallTarget {
+        document: document.as_ref(),
+        server_did: config.server_did(),
+        now: super::auth::session::now_epoch(),
+        retain_secs: config.identity().rotation_grace_secs(),
+    };
+    let plan =
+        super::key_import::install_bundle(&store, secret_store, bundle, target, existing, flags)
+            .await?;
+    report_import_plan(&plan);
+    Ok(())
 }
 
 /// Everything this service knows revoked for the identity `did` whose keys
@@ -735,28 +735,6 @@ async fn read_revoked_seen<C: ServiceConfig>(
     .map_err(|e| e.to_string())
 }
 
-/// The update-key material of the log this store hosts for `did`.
-async fn read_hosted_update_keys<C: ServiceConfig>(
-    config: &C,
-    did: &str,
-) -> Result<super::identity_import_log::UpdateKeyMaterial, String> {
-    let store = super::store::Store::open(config.store())
-        .await
-        .map_err(|e| format!("the store cannot be opened: {e}"))?;
-    let mnemonic = super::identity::mnemonic_from_did(did)
-        .ok_or_else(|| format!("{did} is not a did:webvh identifier this service hosts"))?;
-    let bytes = store
-        .keyspace(super::store::KS_DIDS)
-        .map_err(|e| format!("the DID keyspace: {e}"))?
-        .get_raw(crate::did_ops::content_log_key(&mnemonic))
-        .await
-        .map_err(|e| format!("the hosted DID log: {e}"))?
-        .ok_or_else(|| "this store hosts no DID log for it".to_string())?;
-    let log =
-        String::from_utf8(bytes).map_err(|_| "the hosted DID log is not UTF-8".to_string())?;
-    super::identity_import_log::UpdateKeyMaterial::of_log(&log)
-}
-
 /// The secrets held now. Unreadable ones refuse the import, unless
 /// `--discard-unreadable` says to replace them anyway (then nothing they
 /// held is carried over). `--force` alone only overwrites readable secrets.
@@ -781,19 +759,14 @@ async fn read_existing_secrets(
     }
 }
 
-/// Store an import's plan, and say what it did.
-async fn store_import_plan(
-    secret_store: &dyn super::secret_store::SecretStore,
-    plan: super::key_import::ImportPlan,
-) -> CliResult {
+/// Say what an import stored.
+fn report_import_plan(plan: &super::key_import::ImportPlan) {
     for note in &plan.notes {
         eprintln!("  {note}");
     }
     for key in plan.secrets.operating_keys.iter() {
         eprintln!("    {:?} {:?}  {}", key.role, key.key_type, key.kid);
     }
-    secret_store.set(&plan.secrets).await?;
-    Ok(())
 }
 
 async fn import_secrets<C: ServiceConfig>(
@@ -804,7 +777,7 @@ async fn import_secrets<C: ServiceConfig>(
     flags: super::key_import::ImportFlags,
     force: bool,
 ) -> CliResult {
-    use super::key_import::{ImportContext, plan_bundle_import, plan_pair_import};
+    use super::key_import::plan_pair_import;
     use super::secret_store::{create_secret_store, is_plaintext_backend};
     use vta_sdk::did_secrets::DidSecretsBundle;
 
@@ -815,7 +788,7 @@ async fn import_secrets<C: ServiceConfig>(
         return Err("secrets already exist — use --force to overwrite".into());
     }
 
-    let plan = if let Some(ref bundle_str) = vta_bundle {
+    if let Some(ref bundle_str) = vta_bundle {
         // vta-sdk 0.5 dropped DidSecretsBundle::decode — operators still
         // paste a base64url blob, so deserialize inline:
         // base64url → JSON → bundle.
@@ -830,17 +803,14 @@ async fn import_secrets<C: ServiceConfig>(
             .map_err(|e| format!("failed to decode VTA secrets bundle: {e}"))?;
         eprintln!("  VTA bundle decoded for DID: {}", bundle.did);
         eprintln!("  Found {} secret(s)", bundle.secrets.len());
-        let (document, hosted_log, revoked_seen) =
-            import_context_for(config, &bundle.did, flags.offline).await?;
-        let ctx = ImportContext {
-            server_did: config.server_did(),
-            document: document.as_ref(),
-            hosted_log,
-            revoked_seen,
-            now: super::auth::session::now_epoch(),
-            retain_secs: config.identity().rotation_grace_secs(),
-        };
-        plan_bundle_import(&bundle, &ctx, existing.as_ref(), &flags)?
+        install_bundle_cli(
+            config,
+            secret_store.as_ref(),
+            &bundle,
+            existing.as_ref(),
+            &flags,
+        )
+        .await?;
     } else if let Some(signing) = signing_key {
         let ka = ka_key.ok_or("--ka-key is required when using --signing-key")?;
         let document = match config.server_did() {
@@ -860,12 +830,12 @@ async fn import_secrets<C: ServiceConfig>(
                      was written: an import could otherwise store a key revoked before"
             )
         })?;
-        plan_pair_import(signing, ka, existing.as_ref(), &flags, &revoked)?
+        let plan = plan_pair_import(signing, ka, existing.as_ref(), &flags, &revoked)?;
+        secret_store.set(&plan.secrets).await?;
+        report_import_plan(&plan);
     } else {
         return Err("provide either --vta-bundle or --signing-key + --ka-key".into());
-    };
-
-    store_import_plan(secret_store.as_ref(), plan).await?;
+    }
 
     eprintln!();
     eprintln!("  Secrets imported successfully!");
@@ -1060,7 +1030,6 @@ async fn import_sealed<C: ServiceConfig>(
     flags: super::key_import::ImportFlags,
     force: bool,
 ) -> CliResult {
-    use super::key_import::{ImportContext, plan_bundle_import};
     use super::secret_store::create_secret_store;
     use super::vta_setup::open_sealed_did_secrets;
 
@@ -1083,20 +1052,16 @@ async fn import_sealed<C: ServiceConfig>(
     let result =
         open_sealed_did_secrets(&armor, expect_digest, seed, expected_pubkey_bytes.as_ref())?;
 
-    // By role and kid against the identity's DID document, as
-    // `import-secrets --vta-bundle` reads a bundle.
-    let (document, hosted_log, revoked_seen) =
-        import_context_for(config, &result.bundle.did, flags.offline).await?;
-    let ctx = ImportContext {
-        server_did: config.server_did(),
-        document: document.as_ref(),
-        hosted_log,
-        revoked_seen,
-        now: super::auth::session::now_epoch(),
-        retain_secs: config.identity().rotation_grace_secs(),
-    };
-    let plan = plan_bundle_import(&result.bundle, &ctx, existing.as_ref(), &flags)?;
-    store_import_plan(secret_store.as_ref(), plan).await?;
+    // By role and kid against the identity's DID document, through the same
+    // install path `import-secrets --vta-bundle` and the runtime pull take.
+    install_bundle_cli(
+        config,
+        secret_store.as_ref(),
+        &result.bundle,
+        existing.as_ref(),
+        &flags,
+    )
+    .await?;
 
     eprintln!();
     eprintln!("  Sealed bundle opened and imported.");

@@ -340,10 +340,49 @@ const EXEMPT: &[Exemption] = &[
         "reads what an import replaces; plan_*_import purges it",
     ),
     (
-        "did-hosting-common/src/server/cli.rs::store_import_plan",
-        "fn store_import_plan(secret_store:&dyn",
+        "did-hosting-common/src/server/cli.rs::report_import_plan",
+        "fn report_import_plan(plan:&super::key_import::ImportPlan)",
         1,
-        "writes a plan plan_*_import has refused revoked keys of and purged",
+        "prints the kids of a plan plan_*_import has refused revoked keys of and purged",
+    ),
+    (
+        "did-hosting-common/src/server/cli.rs::install_bundle_cli",
+        "fn install_bundle_cli<C:ServiceConfig>(config:&C",
+        1,
+        "hands a bundle and the held secrets to install_bundle, which loads the RevokedSet",
+    ),
+    (
+        "did-hosting-common/src/server/key_import.rs::holds_every_key",
+        "fn holds_every_key(held:&ServerSecrets",
+        1,
+        "compares a bundle's keys with the held ones; stores and uses neither",
+    ),
+    // -- the runtime key pull: helpers of install_bundle and withdraw ---------
+    (
+        "did-hosting-common/src/server/key_pull.rs::fetch_over_sdk",
+        "fn fetch_over_sdk(credential:&CredentialBundle",
+        1,
+        "authenticates to the VTA with the VTA credential, which is no key of the identity",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::read_credential",
+        "fn read_credential(secret_store:&dyn SecretStore",
+        1,
+        "reads only the VTA credential, which is no key of the identity",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::non_classical_keys",
+        "fn non_classical_keys(body:&ContextSecretsResultBody)",
+        1,
+        "decodes a fetched bundle's key codecs to refuse it; install_bundle refuses its \
+         revoked keys",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::install",
+        "fn install(ctx:&PullContext<'_>",
+        1,
+        "reads what an install replaces and hands it to install_bundle, which loads the \
+         RevokedSet; plan_bundle_import refuses and purges revoked keys",
     ),
     (
         "did-hosting-common/src/server/key_import.rs::holds_identity",

@@ -461,6 +461,19 @@ pub struct ServiceIdentity {
     /// set. A connection takes a list only if it is newer than the last one
     /// it took, so an older list never lands over a newer one.
     kids_version: std::sync::atomic::AtomicU64,
+
+    /// Set when the VTA answered a key fetch with a proof-verified refusal
+    /// saying this service's keys are withdrawn
+    /// ([`crate::server::key_pull`]): its keys are destroyed, signing is
+    /// suspended for good, and the messaging listener is stopped and never
+    /// rebuilt (`didcomm_profile::rebuild_own_listener`). Sticky: only a
+    /// restart onto a newly imported identity clears it.
+    withdrawn: std::sync::atomic::AtomicBool,
+
+    /// The runtime pull of this identity's keys from its VTA, when the
+    /// service runs one ([`Self::attach_key_pull`]): every reload tells it
+    /// what the document lists that is not held.
+    key_pull: std::sync::OnceLock<Arc<super::key_pull::KeyPull>>,
 }
 
 /// A listener connection [`ServiceIdentity::apply_tsp_decryption_kids`]
@@ -597,6 +610,43 @@ impl ServiceIdentity {
             keys.join(" and ")
         );
         self.suspend(reason, None, true).await;
+    }
+
+    /// Hold the rotation lock: for a write of the secret store beside the
+    /// live identity (the runtime key pull's install and withdrawal), which
+    /// must not interleave with a reload's own write — the secret store has
+    /// no compare-and-swap, and `set` replaces the whole blob.
+    pub async fn rotation_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.rotation.lock().await
+    }
+
+    /// Stop operating as this DID: the VTA has said, by a refusal whose proof
+    /// verifies against its DID, that the keys are withdrawn. Signing is
+    /// suspended as for a revoked current key (no document resumes it), and
+    /// the messaging listener is never rebuilt again
+    /// ([`Self::withdrawn`]). The caller has already destroyed the keys.
+    pub async fn withdraw(&self, reason: String) {
+        self.withdrawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.suspend(reason, None, true).await;
+    }
+
+    /// Run `pull` for this identity: every reload from now on tells it which
+    /// keys the DID document lists that are not held
+    /// ([`super::key_pull::KeyPull::note_reload`]). Once; a second pull is
+    /// ignored.
+    pub fn attach_key_pull(&self, pull: Arc<super::key_pull::KeyPull>) {
+        let _ = self.key_pull.set(pull);
+    }
+
+    /// The runtime key pull attached to this identity, if any.
+    pub fn key_pull(&self) -> Option<&Arc<super::key_pull::KeyPull>> {
+        self.key_pull.get()
+    }
+
+    /// Whether the service's keys were withdrawn ([`Self::withdraw`]).
+    pub fn withdrawn(&self) -> bool {
+        self.withdrawn.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether a health probe may report this service healthy. Not while
@@ -1160,6 +1210,8 @@ impl ServiceIdentity {
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
             kids_version: std::sync::atomic::AtomicU64::new(0),
+            withdrawn: std::sync::atomic::AtomicBool::new(false),
+            key_pull: std::sync::OnceLock::new(),
         }))
     }
 
@@ -1237,6 +1289,8 @@ impl ServiceIdentity {
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
             kids_version: std::sync::atomic::AtomicU64::new(0),
+            withdrawn: std::sync::atomic::AtomicBool::new(false),
+            key_pull: std::sync::OnceLock::new(),
         }))
     }
 
@@ -1266,6 +1320,8 @@ impl ServiceIdentity {
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
             kids_version: std::sync::atomic::AtomicU64::new(0),
+            withdrawn: std::sync::atomic::AtomicBool::new(false),
+            key_pull: std::sync::OnceLock::new(),
         })
     }
 }
@@ -3204,6 +3260,8 @@ pub async fn load_identity(
         advertised: std::sync::Mutex::new(Vec::new()),
         messaging: std::sync::Mutex::new(Default::default()),
         kids_version: std::sync::atomic::AtomicU64::new(0),
+        withdrawn: std::sync::atomic::AtomicBool::new(false),
+        key_pull: std::sync::OnceLock::new(),
     });
     // A key the document advertises but this service does not hold: degraded,
     // loudly, rather than advertising what cannot be served. Only against a
@@ -3440,6 +3498,11 @@ pub async fn reload_service_identity(
     // first eviction and now could have cached the document from before.
     identity.did_resolver.remove(&identity.did).await;
     identity.apply_tsp_decryption_kids().await;
+    // What the document lists that is not held, for the runtime key pull to
+    // fetch on its own tick: nothing here waits on the network.
+    if let Some(pull) = identity.key_pull() {
+        pull.note_reload(identity, outcome.as_ref().ok());
+    }
     outcome
 }
 

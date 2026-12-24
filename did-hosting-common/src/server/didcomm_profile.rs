@@ -652,6 +652,19 @@ pub async fn rebuild_own_listener(
     // Taken before the secrets are read: a suspend or resume racing this
     // build leaves the listener marked stale, and it is rebuilt again.
     let mark = identity.signing_state_mark();
+    // Keys withdrawn by the VTA (`key_pull`): the listener is stopped, never
+    // rebuilt — not even with the decrypt-only keys, which are destroyed.
+    if identity.withdrawn() {
+        if let Err(e) = svc.remove_listener(listener_id).await {
+            warn!("failed to remove the listener of a withdrawn identity: {e}");
+        }
+        warn!(
+            security_alert = true,
+            "messaging listener stopped: this service's keys are withdrawn by its VTA"
+        );
+        identity.note_listener_built(mark);
+        return Ok(crate::server::identity::ProtocolSet::default());
+    }
     let (listener, transports) =
         build_own_listener(listener_id, identity, mediator_did, store).await?;
 

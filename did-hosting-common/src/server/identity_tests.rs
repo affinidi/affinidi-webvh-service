@@ -113,6 +113,8 @@ async fn identity_with(
         advertised: std::sync::Mutex::new(Vec::new()),
         messaging: std::sync::Mutex::new(Default::default()),
         kids_version: std::sync::atomic::AtomicU64::new(0),
+        withdrawn: std::sync::atomic::AtomicBool::new(false),
+        key_pull: std::sync::OnceLock::new(),
     })
 }
 

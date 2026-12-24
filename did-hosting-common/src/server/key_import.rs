@@ -37,7 +37,8 @@ use super::identity::{
     separates_keys_by_role, signing_secret_matches,
 };
 use super::identity_import_log::UpdateKeyMaterial;
-use super::secret_store::{OperatingKey, OperatingKeys, RetiredKeys, ServerSecrets};
+use super::secret_store::{OperatingKey, OperatingKeys, RetiredKeys, SecretStore, ServerSecrets};
+use super::store::Store;
 use crate::server::revocation::{self, RevokedSet};
 
 /// What the operator asked of an import.
@@ -88,6 +89,110 @@ pub struct ImportContext<'a> {
 pub struct ImportPlan {
     pub secrets: ServerSecrets,
     pub notes: Vec<String>,
+}
+
+/// The update-key material of the log `store` hosts for `did`, or why it
+/// cannot be read.
+pub async fn hosted_update_keys(store: &Store, did: &str) -> Result<UpdateKeyMaterial, String> {
+    let mnemonic = super::identity::mnemonic_from_did(did)
+        .ok_or_else(|| format!("{did} is not a did:webvh identifier this service hosts"))?;
+    let bytes = store
+        .keyspace(super::store::KS_DIDS)
+        .map_err(|e| format!("the DID keyspace: {e}"))?
+        .get_raw(crate::did_ops::content_log_key(&mnemonic))
+        .await
+        .map_err(|e| format!("the hosted DID log: {e}"))?
+        .ok_or_else(|| "this store hosts no DID log for it".to_string())?;
+    let log =
+        String::from_utf8(bytes).map_err(|_| "the hosted DID log is not UTF-8".to_string())?;
+    UpdateKeyMaterial::of_log(&log)
+}
+
+/// What [`install_bundle`] checks a bundle against, besides the store.
+#[derive(Debug, Clone, Copy)]
+pub struct InstallTarget<'a> {
+    /// The identity's current DID document, when read.
+    pub document: Option<&'a serde_json::Value>,
+    /// The configured `server_did`, if any.
+    pub server_did: Option<&'a str>,
+    /// The current Unix second.
+    pub now: u64,
+    /// How long keys this import retires are kept.
+    pub retain_secs: u64,
+}
+
+/// Install `bundle` over `existing` (the secrets held now): the context read
+/// from `store` (the revocations it remembers and the hosted log's update
+/// keys), the plan ([`plan_bundle_import`]:
+/// whose keys, which keys, the revocation gate), then one write of the whole
+/// blob. Returns the plan written, for its notes.
+///
+/// The one install path for a VTA secrets bundle: `import-secrets
+/// --vta-bundle`, `import-sealed` and the runtime pull
+/// ([`crate::server::key_pull`]) differ only in where the bundle and the
+/// document come from. A caller that runs beside a live identity holds its
+/// rotation lock across this ([`super::identity::ServiceIdentity::rotation_guard`]),
+/// since the secret store has no compare-and-swap.
+pub async fn install_bundle(
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+    target: InstallTarget<'_>,
+    existing: Option<&ServerSecrets>,
+    flags: &ImportFlags,
+) -> Result<ImportPlan, String> {
+    // Everything known revoked for the bundle's identity: every revocation
+    // the service remembers, what its hosted log and `document` state, and —
+    // when the configured `server_did` names another DID — that one's too. A
+    // remembered set that cannot be read, or a hosted log that does not
+    // validate, refuses: an import could otherwise store a key revoked
+    // before.
+    let revoked_seen = RevokedSet::load_for_import(
+        store,
+        &bundle.did,
+        target.document,
+        target.server_did,
+        flags.offline,
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "the revoked keys this service has seen cannot be read ({e}). Nothing was \
+             written: an import could otherwise store a key revoked before"
+        )
+    })?;
+    let ctx = ImportContext {
+        server_did: target.server_did,
+        document: target.document,
+        hosted_log: hosted_update_keys(store, &bundle.did).await,
+        now: target.now,
+        retain_secs: target.retain_secs,
+        revoked_seen,
+    };
+    let plan = plan_bundle_import(bundle, &ctx, existing, flags)?;
+    secret_store
+        .set(&plan.secrets)
+        .await
+        .map_err(|e| format!("the secret store could not be written: {e}"))?;
+    Ok(plan)
+}
+
+/// Whether `held` already holds every key `bundle` carries, under any kid:
+/// a fetch that would install nothing new (the runtime pull's interval, or
+/// a VTA that has not released the missing key yet). Compares key material
+/// only, and uses none.
+pub fn holds_every_key(
+    held: &ServerSecrets,
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+) -> bool {
+    let held_privates: Vec<&str> = [held.signing_key.as_str(), held.key_agreement_key.as_str()]
+        .into_iter()
+        .chain(held.operating_keys.iter().map(|k| k.private.as_str()))
+        .collect();
+    bundle
+        .secrets
+        .iter()
+        .all(|e| held_privates.contains(&e.private_key_multibase.as_str()))
 }
 
 /// Plan the import of `bundle` over `existing` (the secrets held now).

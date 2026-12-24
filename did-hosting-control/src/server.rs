@@ -282,6 +282,11 @@ impl AppState {
         let trust_tasks_verifier =
             did_hosting_common::server::trust_tasks::build_verifier(did_resolver.as_ref());
         let jwt_keys = secrets.and_then(init::init_jwt_keys);
+        // The runtime pull of the identity's keys from its VTA, which every
+        // reload feeds and the `identity-key-pull` tick runs.
+        if let Some(identity) = identity.as_deref() {
+            did_hosting_common::server::key_pull::attach(identity, &config.identity, &config.vta);
+        }
 
         let webauthn = config.public_url.as_ref().and_then(|url| {
             match did_hosting_common::server::passkey::build_webauthn(url) {
@@ -447,6 +452,9 @@ pub mod tasks {
     /// The service re-resolves its own DID document (a backstop for changes
     /// that did not come through its own publish).
     pub const IDENTITY_RELOAD: &str = "identity-reload";
+    /// The service fetches from its VTA the keys its DID document lists and
+    /// it does not hold (`did_hosting_common::server::key_pull`).
+    pub const IDENTITY_KEY_PULL: &str = "identity-key-pull";
     /// Registered instances are pinged and their status re-evaluated.
     pub const REGISTRY_HEALTH_CHECK: &str = "registry-health-check";
     /// The GeoIP database is reloaded when its file changes.
@@ -465,10 +473,11 @@ pub mod tasks {
     /// Every storage tick ([`super::storage_tasks`]).
     pub const STORAGE: [&str; 3] = [SESSION_CLEANUP, STATS_FLUSH, DID_COUNT_RECONCILE];
     /// Every background tick ([`super::background_tasks`]).
-    pub const PERIODIC: [&str; 7] = [
+    pub const PERIODIC: [&str; 8] = [
         DOMAIN_PURGE_SWEEP,
         IDENTITY_EXPIRY,
         IDENTITY_RELOAD,
+        IDENTITY_KEY_PULL,
         REGISTRY_HEALTH_CHECK,
         GEOIP_RELOAD,
         ACCOUNT_LIFECYCLE,
@@ -710,6 +719,25 @@ pub fn background_tasks(state: &AppState) -> Vec<PeriodicTask> {
         )
     };
 
+    // The runtime key pull: a fetch only when a reload found keys missing
+    // (or on `[identity.key_pull] interval_secs`), bounded by its timeout.
+    let key_pull = {
+        let pulls = state
+            .identity
+            .as_ref()
+            .is_some_and(|i| i.key_pull().is_some());
+        let state = state.clone();
+        PeriodicTask::new(
+            tasks::IDENTITY_KEY_PULL,
+            did_hosting_common::server::key_pull::TICK_INTERVAL,
+            move |_| {
+                let state = state.clone();
+                async move { crate::identity_rotation::pull_keys(&state).await }
+            },
+        )
+        .enabled_if(pulls)
+    };
+
     let health = {
         let state = state.clone();
         let interval_secs = state.config.registry.health_check_interval.max(10);
@@ -774,6 +802,7 @@ pub fn background_tasks(state: &AppState) -> Vec<PeriodicTask> {
         purge,
         expiry,
         reload,
+        key_pull,
         health,
         state.oob.geoip().reload_task(),
         accounts,

@@ -691,6 +691,47 @@ every path that uses a held key goes through it:
 
 ---
 
+## 7. Fetching the keys from the VTA at runtime
+
+A control plane, daemon or server provisioned online holds a VTA credential
+(`ServerSecrets.vta_credential`: the context-scoped admin its setup minted).
+When a reload finds keys its DID document lists and it does not hold — a
+rotation it refused for want of the new key, a coverage gap, a signing key the
+document lists and the secret store lacks — it asks its VTA for them with
+`vta/contexts/secrets/1.0` instead of waiting for an `import-secrets`. The
+fetch runs on its own tick (`identity-key-pull` on the control plane; the
+identity sweep on a server), never inside the reload, on the transport the
+VTA's DID document advertises (TSP, then DIDComm, then REST).
+
+```toml
+[vta]
+context_id = "my-service"        # the context whose DID is this service's
+
+[identity.key_pull]
+enabled = true                   # default; nothing happens without a credential
+interval_secs = 0                # default: fetch only when keys are missing
+timeout_secs = 30                # one fetch, connection included
+max_attempts = 6                 # per set of missing keys
+backoff_secs = 30                # doubled after each failure…
+backoff_max_secs = 3600          # …up to this
+```
+
+What it does with the answer:
+
+| Answer | What the service does |
+|---|---|
+| A bundle of classical keys (Ed25519, X25519, P-256) | Installs it through the same path as `import-secrets --vta-bundle` (checked against the current document and the hosted log, revoked keys refused, the document no older than the version the service follows), then reloads. Look for `keys fetched from the VTA and installed`, then `service identity rotated`. |
+| A bundle with **any** post-quantum key | Installs nothing, and logs a security alert. 1.0 carries keys in the clear, so post-quantum keys come offline: `import-sealed` (§6), or wait for `vta/contexts/secrets/2.0`. Health stays degraded while the document advertises keys the service does not hold. |
+| A refusal `vta/contexts/secrets:failedPrecondition` whose proof verifies against the VTA's DID | The keys are withdrawn: the service destroys every key it holds (remembered as revoked, purged from the secret store), suspends signing for good and stops its messaging listener. Health reports degraded. Recovery is a new identity: import it, then restart. |
+| The same refusal without a verified proof | Logged as a security alert and ignored. |
+| No answer, or any other refusal | Retried after the backoff, at most `max_attempts` times for the same missing keys. |
+
+The credential is a context-scoped admin with `key-export` over its own context
+(what online setup mints). A VTA that refuses with `permissionDenied` names the
+`pnm acl` command that grants it.
+
+---
+
 ## Rollback
 
 Nothing here changes the DID document or the wire protocol; it changes which keys

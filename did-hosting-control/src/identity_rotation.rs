@@ -242,6 +242,48 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
     Ok(())
 }
 
+/// One tick of the runtime key pull: when a reload found keys the DID
+/// document lists and the secret store does not hold, fetch them from the
+/// VTA and install them through the one install path, then reload; after a
+/// verified withdrawal, stop the listener (its rebuild removes it and adds
+/// nothing back). See [`did_hosting_common::server::key_pull`].
+pub async fn pull_keys(state: &AppState) {
+    use did_hosting_common::server::key_pull::{PullContext, PullOutcome};
+    let Some(identity) = state.identity.as_ref() else {
+        return;
+    };
+    let Some(pull) = identity.key_pull() else {
+        return;
+    };
+    let secret_store = match create_secret_store(&state.config) {
+        Ok(store) => store,
+        Err(e) => {
+            warn!("the runtime key pull cannot open the secret store: {e}");
+            return;
+        }
+    };
+    let ctx = PullContext {
+        identity,
+        store: &state.store,
+        secret_store: secret_store.as_ref(),
+        server_did: state.config.server_did.as_deref(),
+        retain_secs: state.config.identity.rotation_grace_secs(),
+    };
+    match pull.tick(&ctx).await {
+        PullOutcome::Installed { .. } => {
+            if let Err(e) = reload_now(state).await {
+                error!("identity reload after the key pull failed: {e}");
+            }
+        }
+        PullOutcome::Withdrawn => {
+            if let Err(e) = rebuild_listener(state).await {
+                error!("stopping the listener of a withdrawn identity failed: {e}");
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Rebuild the DIDComm listener against the current live set.
 ///
 /// Needed when what the listener carries changes (its mediator, its

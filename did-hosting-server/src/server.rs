@@ -582,6 +582,11 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         Arc::new(collector)
     };
 
+    // The runtime pull of the identity's keys from its VTA, which every
+    // reload feeds and the identity sweep's tick runs.
+    if let Some(identity) = identity.as_deref() {
+        did_hosting_common::server::key_pull::attach(identity, &config.identity, &config.vta);
+    }
     let mut state = AppState::new(store.clone(), config)?.with_identity(identity);
     state.stats_collector = Some(stats_collector.clone());
     // Every change an edge serves arrives as a directive it applies in this
