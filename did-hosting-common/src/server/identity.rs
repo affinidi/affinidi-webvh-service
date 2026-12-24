@@ -151,6 +151,29 @@ pub struct IdentityGeneration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub older_log_accepted: Option<OlderLogAcceptance>,
 
+    /// Every key-agreement method the document lists (`keyAgreement`), by
+    /// absolute kid, with its `publicKeyMultibase`: the X25519 key, and at a
+    /// hybrid posture its ML-KEM-1024 (DIDComm `env=pq-hybrid`) and
+    /// `MLKEM768-X25519` (TSP `encryptionKey`) siblings. Sorted by kid.
+    ///
+    /// Tracked because `ka_kid` and `ka_public_multibase` name only the
+    /// X25519 key: a rotation that changes only the post-quantum keys would
+    /// otherwise read as "unchanged", and the service would go on holding
+    /// keys its document no longer lists while lacking the ones it now does.
+    /// A change here is a [`ReloadOutcome::KeySetChanged`]. Empty for a
+    /// generation recorded before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_agreement_set: Vec<MethodRef>,
+
+    /// The post-quantum (ML-DSA) operational keys the document lists under
+    /// `authentication`, by absolute kid: the ML-DSA-65 sibling of the
+    /// Ed25519 operational key at a hybrid posture. Loaded beside the signing
+    /// key so TSP can sign hybrid; an ML-DSA key not listed here is never
+    /// loaded. Sorted by kid; empty when none (or recorded before this field
+    /// existed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pq_signing_set: Vec<MethodRef>,
+
     /// The mediator this generation's listener connects to. Taken from
     /// config, not the document — the document advertises where *peers*
     /// should deliver, which must agree, but the two are set separately.
@@ -167,6 +190,27 @@ pub struct IdentityGeneration {
     /// on the current generation — it never expires while it is current.
     #[serde(default)]
     pub expires_at: Option<u64>,
+}
+
+/// A verification method of the service's own DID document, as a generation
+/// records it: its absolute kid and the `publicKeyMultibase` the document gave
+/// it (`None` when it gave none).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MethodRef {
+    pub kid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_multibase: Option<String>,
+}
+
+/// A key the service's own DID document makes peers rely on, which the
+/// service must therefore hold: what the coverage check holds the live keys
+/// to ([`ServiceIdentity::check_coverage`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequiredKey {
+    /// The absolute kid.
+    pub kid: String,
+    /// Why the document makes peers rely on it.
+    pub why: &'static str,
 }
 
 impl IdentityGeneration {
@@ -191,6 +235,16 @@ impl IdentityGeneration {
             || self.key_roles != other.key_roles
             || self.signing_public_differs_from(other)
             || self.key_material_differs_from(other)
+            || self.key_set_differs_from(other)
+    }
+
+    /// Whether the key-agreement set or the post-quantum signing set changed:
+    /// a key added, removed, or re-keyed under its kid. Compared whole, so a
+    /// rotation of only the ML-KEM or `MLKEM768-X25519` key, with the X25519
+    /// key unchanged, is a change ([`ReloadOutcome::KeySetChanged`]).
+    pub fn key_set_differs_from(&self, other: &Self) -> bool {
+        self.key_agreement_set != other.key_agreement_set
+            || self.pq_signing_set != other.pq_signing_set
     }
 
     /// Whether the signing key recorded for the generation changed, or is now
@@ -246,11 +300,11 @@ struct LiveSet {
 
     /// Key material for every live generation, kid-tagged.
     ///
-    /// This is what goes into the listener's `TDKProfile`. It matters that it
-    /// is a durable vector rather than something injected into a shared
-    /// resolver: on every reconnect the framework re-seeds its resolver from
-    /// `ListenerConfig.profile.secrets()`, so anything not in here silently
-    /// vanishes on the first reconnect.
+    /// The record of what the identity's secrets resolver holds: every
+    /// change here is mirrored there, and the service's own listeners share
+    /// that resolver (`didcomm_profile::listener_tdk_config`) rather than
+    /// carry a copy in their profile, so a key dropped here is gone from the
+    /// running connection too, and no reconnect re-seeds it.
     secrets: Vec<Secret>,
 
     /// The kids of the key-agreement keys each live generation answers to
@@ -270,6 +324,12 @@ struct LiveSet {
     /// none is ever handed out to sign ([`ServiceIdentity::secret`]), and
     /// none is in any DID document.
     held_over: Vec<(String, u64)>,
+
+    /// The kids of the current generation's post-quantum (ML-DSA)
+    /// operational keys loaded beside its signing key
+    /// ([`pq_signing_keys`]). Signing keys: withheld with the signing key
+    /// while signing is suspended, never carried into a retired generation.
+    signing_extra: Vec<String>,
 }
 
 impl LiveSet {
@@ -281,6 +341,7 @@ impl LiveSet {
             extra_kids: Default::default(),
             current_extra: Vec::new(),
             held_over: Vec::new(),
+            signing_extra: Vec::new(),
         }
     }
 
@@ -369,7 +430,34 @@ pub struct ServiceIdentity {
     /// holds the key clears it. Health reports degraded while set; no
     /// DIDComm or TSP message addressed to the service can be decrypted.
     ka_missing: std::sync::atomic::AtomicBool,
+
+    /// What the DID document advertises that the service holds no key for
+    /// ([`Self::check_coverage`]): one line per missing key, naming it and
+    /// why peers rely on it. Health reports degraded while any is listed.
+    /// Recomputed at load and on every reload that reads the document, so a
+    /// reload that loads the key clears it.
+    coverage_gaps: std::sync::Mutex<Vec<String>>,
+
+    /// The messaging connections (an ATM and its profile, one per listener
+    /// connection the service has seen) whose TSP decryption keys this
+    /// identity names ([`Self::apply_tsp_decryption_kids`]). Registered from
+    /// the listener's own handler context ([`Self::attach_messaging`]), the
+    /// only place the messaging framework hands the ATM out; a connection
+    /// whose profile is gone is dropped on the next push.
+    messaging: std::sync::Mutex<Vec<MessagingTarget>>,
 }
+
+/// A listener connection [`ServiceIdentity::apply_tsp_decryption_kids`]
+/// pushes to.
+#[derive(Clone)]
+struct MessagingTarget {
+    atm: affinidi_messaging_sdk::ATM,
+    profile: Arc<affinidi_messaging_sdk::profiles::ATMProfile>,
+}
+
+/// At most this many listener connections are remembered: one main listener
+/// and a drain per retiring mediator, each replaced on a rebuild.
+const MAX_MESSAGING_TARGETS: usize = 8;
 
 /// A claim on the listener rebuild a change of suspension state calls for
 /// ([`ServiceIdentity::claim_listener_rebuild`]). Give it back with
@@ -426,6 +514,10 @@ impl ServiceIdentity {
                     | ReloadOutcome::Established { .. }
                     | ReloadOutcome::Rotated { .. }
                     | ReloadOutcome::RotatedWithoutOverlap { .. }
+                    | ReloadOutcome::KeySetChanged {
+                        metadata_changed: true,
+                        ..
+                    }
             )
         ) {
             return None;
@@ -485,12 +577,18 @@ impl ServiceIdentity {
     /// Whether a health probe may report this service healthy. Not while
     /// signing is suspended because a current key is revoked, nor while the
     /// current key-agreement key is missing ([`Self::key_agreement_missing`]),
+    /// nor while the DID document advertises a key the service does not hold
+    /// ([`Self::coverage_gaps`]),
     /// nor when a `server_did` is configured (`did_configured`) but no
     /// identity loaded — after a revoked current key was deleted, a restart
     /// loads none, and that service must not read as healthy.
     pub fn healthy(identity: Option<&Self>, did_configured: bool) -> bool {
         match identity {
-            Some(i) => !i.suspended_for_revocation() && !i.key_agreement_missing(),
+            Some(i) => {
+                !i.suspended_for_revocation()
+                    && !i.key_agreement_missing()
+                    && i.coverage_gaps().is_empty()
+            }
             None => !did_configured,
         }
     }
@@ -544,8 +642,18 @@ impl ServiceIdentity {
                 revoked,
             });
         }
-        let kid = self.current().signing_kid;
-        self.secrets_resolver.remove_secret(&kid).await;
+        for kid in self.signing_kids() {
+            self.secrets_resolver.remove_secret(&kid).await;
+        }
+    }
+
+    /// The kids of every key the current generation signs with: its signing
+    /// key and its post-quantum operational keys.
+    fn signing_kids(&self) -> Vec<String> {
+        let live = self.live.read().expect("identity lock");
+        std::iter::once(live.generations[0].signing_kid.clone())
+            .chain(live.signing_extra.iter().cloned())
+            .collect()
     }
 
     /// Sign again, on a document at `version` that lists the signing key —
@@ -590,9 +698,10 @@ impl ServiceIdentity {
             self.signing_state
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let kid = self.current().signing_kid;
-        if let Some(secret) = self.secret(&kid) {
-            self.secrets_resolver.insert(secret).await;
+        for kid in self.signing_kids() {
+            if let Some(secret) = self.secret(&kid) {
+                self.secrets_resolver.insert(secret).await;
+            }
         }
         info!(did = %self.did, "signing resumed: the DID document lists the signing key");
         true
@@ -615,9 +724,12 @@ impl ServiceIdentity {
         if self.signing_suspension().is_none() {
             return secrets;
         }
-        // Suspended: the signing key is retired, so no profile carries it.
-        let kid = self.current().signing_kid;
-        secrets.into_iter().filter(|s| s.id != kid).collect()
+        // Suspended: the signing keys are retired, so no profile carries them.
+        let signing = self.signing_kids();
+        secrets
+            .into_iter()
+            .filter(|s| !signing.contains(&s.id))
+            .collect()
     }
 
     /// The live secret with key id `kid`, if any — one copy rather than
@@ -647,6 +759,215 @@ impl ServiceIdentity {
     /// The mediator the live listener connects to.
     pub fn mediator_did(&self) -> Option<String> {
         self.current().mediator_did
+    }
+
+    /// What the DID document advertises that the service holds no key for:
+    /// one line per missing key ([`Self::check_coverage`]). Empty when every
+    /// advertised key is held.
+    pub fn coverage_gaps(&self) -> Vec<String> {
+        self.coverage_gaps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Hold the live keys to what the DID document makes peers rely on
+    /// (`required`, [`required_keys`]): every required kid must have a live
+    /// secret. A gap is never silent: health reports degraded
+    /// ([`Self::healthy`]) and a security alert names each missing key and
+    /// the fix, once per change. Recomputed whole, so a later call that finds
+    /// the key loaded clears it.
+    pub fn check_coverage(&self, required: &[RequiredKey]) {
+        let gaps: Vec<String> = {
+            let live = self.live.read().expect("identity lock");
+            required
+                .iter()
+                .filter(|r| !live.secrets.iter().any(|s| s.id == r.kid))
+                .map(|r| format!("{} ({})", r.kid, r.why))
+                .collect()
+        };
+        let mut held = self.coverage_gaps.lock().unwrap_or_else(|p| p.into_inner());
+        if *held == gaps {
+            return;
+        }
+        if gaps.is_empty() {
+            info!(
+                did = %self.did,
+                "every key the DID document advertises is held again; coverage restored"
+            );
+        } else {
+            error!(
+                did = %self.did,
+                security_alert = true,
+                missing = ?gaps,
+                "the DID document advertises key(s) this service does not hold: peers that rely \
+                 on them cannot reach it, and health reports degraded. Import the identity's keys \
+                 by role (`import-secrets` with the VTA's bundle for the current DID document), \
+                 then publish the DID or restart; or publish a document that does not advertise \
+                 them"
+            );
+        }
+        *held = gaps;
+    }
+
+    /// The key ids TSP receive must be told to decrypt with beyond the keys
+    /// the current DID document lists under `keyAgreement`: every held
+    /// X25519 and `MLKEM768-X25519` key the document does not list — a
+    /// retired generation's key and a held-over key in their grace period,
+    /// and a staged key held ahead of the document that will publish it.
+    /// Sorted, deduplicated.
+    ///
+    /// Read only from the live set, which holds no key that failed the
+    /// revocation gate (`secrets_for`, `held_over_secrets`,
+    /// `drop_revoked_live`): a revoked key is never named. Only kids of
+    /// this service's own DID (`<did>#fragment`), as the SDK requires.
+    pub fn tsp_decryption_kids(&self) -> Vec<String> {
+        use affinidi_tdk::secrets_resolver::secrets::KeyType;
+        let live = self.live.read().expect("identity lock");
+        let listed: Vec<&str> = live.generations[0]
+            .key_agreement_set
+            .iter()
+            .map(|m| m.kid.as_str())
+            .chain(
+                // A generation recorded before the set existed lists at
+                // least its own key-agreement key.
+                live.generations[0]
+                    .key_agreement_set
+                    .is_empty()
+                    .then_some(live.generations[0].ka_kid.as_str()),
+            )
+            .collect();
+        let own = format!("{}#", self.did);
+        let mut kids: Vec<String> = live
+            .secrets
+            .iter()
+            .filter(|s| matches!(s.get_key_type(), KeyType::X25519 | KeyType::MlKem768X25519))
+            .filter(|s| s.id.starts_with(&own) && s.id.len() > own.len())
+            .filter(|s| !listed.contains(&s.id.as_str()))
+            .map(|s| s.id.clone())
+            .collect();
+        kids.sort();
+        kids.dedup();
+        kids
+    }
+
+    /// Remember a listener connection (from its handler context: the only
+    /// place the messaging framework hands its ATM out) and name this
+    /// identity's TSP decryption keys on it ([`Self::tsp_decryption_kids`]),
+    /// once per connection. Every later reload, rotation, expiry and
+    /// revocation pushes the recomputed list to it
+    /// ([`Self::apply_tsp_decryption_kids`]). A profile of another DID is
+    /// ignored.
+    pub async fn attach_messaging(
+        &self,
+        atm: &affinidi_messaging_sdk::ATM,
+        profile: &Arc<affinidi_messaging_sdk::profiles::ATMProfile>,
+    ) {
+        if profile.inner.did != self.did {
+            return;
+        }
+        let target = MessagingTarget {
+            atm: atm.clone(),
+            profile: profile.clone(),
+        };
+        {
+            let mut targets = self.messaging.lock().unwrap_or_else(|p| p.into_inner());
+            if targets
+                .iter()
+                .any(|t| Arc::ptr_eq(&t.profile.inner, &profile.inner))
+            {
+                return;
+            }
+            if targets.len() >= MAX_MESSAGING_TARGETS {
+                targets.remove(0);
+            }
+            targets.push(target.clone());
+        }
+        let kids = self.tsp_decryption_kids();
+        if !self.push_tsp_decryption_kids(&target, kids).await {
+            self.forget_target(&target);
+        }
+    }
+
+    /// Name the recomputed TSP decryption keys ([`Self::tsp_decryption_kids`])
+    /// on every listener connection this identity has seen, an empty list
+    /// when none is held. Called after every reload, rotation, expiry sweep
+    /// and revocation enforcement, so a key that left the live set (expired,
+    /// retired early, revoked) stops being named at once. A connection whose
+    /// profile is gone (its listener was rebuilt) is forgotten.
+    pub async fn apply_tsp_decryption_kids(&self) {
+        let targets: Vec<MessagingTarget> = self
+            .messaging
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if targets.is_empty() {
+            return;
+        }
+        let kids = self.tsp_decryption_kids();
+        for target in &targets {
+            if !self.push_tsp_decryption_kids(target, kids.clone()).await {
+                self.forget_target(target);
+            }
+        }
+    }
+
+    /// Whether `kids` were set on `target` (false: its profile is gone).
+    async fn push_tsp_decryption_kids(&self, target: &MessagingTarget, kids: Vec<String>) -> bool {
+        let named = kids.len();
+        match target
+            .atm
+            .profile_set_tsp_decryption_kids(&target.profile, kids)
+            .await
+        {
+            Ok(()) => {
+                debug!(did = %self.did, named, "TSP decryption keys named");
+                true
+            }
+            Err(e) => {
+                debug!(
+                    did = %self.did,
+                    "a listener connection no longer takes TSP decryption keys ({e}); forgotten"
+                );
+                false
+            }
+        }
+    }
+
+    fn forget_target(&self, target: &MessagingTarget) {
+        self.messaging
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|t| !Arc::ptr_eq(&t.profile.inner, &target.profile.inner));
+    }
+
+    /// Make the secrets resolver hold exactly the keys [`Self::secrets`]
+    /// gives (the live set, less the signing keys while suspended): remove
+    /// every kid in `previously` (what the live set held before a change)
+    /// that is no longer there, and insert the rest. The listener shares this
+    /// resolver, so the running connection decrypts and signs with the new
+    /// set at once, on the same websocket.
+    async fn resync_resolver(&self, previously: &[String]) {
+        let now = self.secrets();
+        for kid in previously {
+            if !now.iter().any(|s| &s.id == kid) {
+                self.secrets_resolver.remove_secret(kid).await;
+            }
+        }
+        for secret in now {
+            self.secrets_resolver.insert(secret).await;
+        }
+    }
+
+    /// The kids the live set holds now.
+    fn live_kids(&self) -> Vec<String> {
+        self.live
+            .read()
+            .expect("identity lock")
+            .secrets
+            .iter()
+            .map(|s| s.id.clone())
+            .collect()
     }
 
     /// [`Self::from_signing_secret`] with a freshly generated Ed25519 key named
@@ -681,6 +1002,8 @@ impl ServiceIdentity {
             key_roles: false,
             doc_version: None,
             older_log_accepted: None,
+            key_agreement_set: Vec::new(),
+            pq_signing_set: Vec::new(),
             mediator_did: None,
             protocols: ProtocolSet::default(),
             created_at: now_epoch(),
@@ -698,6 +1021,8 @@ impl ServiceIdentity {
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
+            coverage_gaps: std::sync::Mutex::new(Vec::new()),
+            messaging: std::sync::Mutex::new(Vec::new()),
         }))
     }
 
@@ -749,6 +1074,8 @@ impl ServiceIdentity {
             key_roles: false,
             doc_version: None,
             older_log_accepted: None,
+            key_agreement_set: Vec::new(),
+            pq_signing_set: Vec::new(),
             mediator_did: Some(mediator_did.to_string()),
             protocols,
             created_at: now_epoch(),
@@ -769,6 +1096,8 @@ impl ServiceIdentity {
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
+            coverage_gaps: std::sync::Mutex::new(Vec::new()),
+            messaging: std::sync::Mutex::new(Vec::new()),
         }))
     }
 
@@ -794,6 +1123,8 @@ impl ServiceIdentity {
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
+            coverage_gaps: std::sync::Mutex::new(Vec::new()),
+            messaging: std::sync::Mutex::new(Vec::new()),
         })
     }
 }
@@ -881,6 +1212,14 @@ pub struct ResolvedIdentityDoc {
     /// refused at every use, decryption included: never loaded, held over or
     /// given a grace period ([`super::revocation::revoked_keys`]).
     pub revoked_keys: Vec<String>,
+    /// [`IdentityGeneration::key_agreement_set`], as this document gives it.
+    pub key_agreement_set: Vec<MethodRef>,
+    /// [`IdentityGeneration::pq_signing_set`], as this document gives it.
+    pub pq_signing_set: Vec<MethodRef>,
+    /// The keys this document makes peers rely on beyond the X25519 key
+    /// (which `ka_kid` names): what [`ServiceIdentity::check_coverage`]
+    /// requires the service to hold ([`required_keys`]).
+    pub required: Vec<RequiredKey>,
 }
 
 /// Resolve the service's own DID document.
@@ -1041,9 +1380,222 @@ pub fn kids_from_document_checked(
         separates_keys_by_role: separates_keys_by_role(current),
         version: None,
         revoked_keys: super::revocation::revoked_keys(current),
+        key_agreement_set: key_agreement_set(did, current),
+        pq_signing_set: pq_signing_set(did, current),
+        required: required_keys(did, current),
         signing_kid,
         ka_kid,
     }))
+}
+
+/// The `accept` profile a DIDComm service publishes to receive the hybrid
+/// ML-KEM envelope.
+const PQ_HYBRID_ACCEPT: &str = "didcomm/v2;env=pq-hybrid";
+
+/// The ids `document` lists under `relationship`, absolute, in document
+/// order (a reference or an embedded method's `id`).
+fn relationship_ids(did: &str, document: &serde_json::Value, relationship: &str) -> Vec<String> {
+    document
+        .get(relationship)
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            e.as_str()
+                .or_else(|| e.get("id").and_then(|i| i.as_str()))
+                .map(|id| absolute_kid(did, id))
+        })
+        .collect()
+}
+
+/// The method `kid` of `document`, listed under `verificationMethod` or
+/// embedded in `relationship`.
+fn listed_method<'a>(
+    did: &str,
+    document: &'a serde_json::Value,
+    relationship: &str,
+    kid: &str,
+) -> Option<&'a serde_json::Value> {
+    method_of(did, document, kid).or_else(|| {
+        document
+            .get(relationship)
+            .and_then(|v| v.as_array())?
+            .iter()
+            .filter(|e| e.is_object())
+            .find(|e| {
+                e.get("id")
+                    .and_then(|i| i.as_str())
+                    .is_some_and(|id| absolute_kid(did, id) == kid)
+            })
+    })
+}
+
+/// [`MethodRef`]s of the methods `document` lists under `relationship` that
+/// `keep` admits (by the method's key type, when its `publicKeyMultibase`
+/// names one), sorted by kid.
+fn method_refs(
+    did: &str,
+    document: &serde_json::Value,
+    relationship: &str,
+    keep: impl Fn(Option<vta_sdk::keys::KeyType>) -> bool,
+) -> Vec<MethodRef> {
+    let mut out: Vec<MethodRef> = relationship_ids(did, document, relationship)
+        .into_iter()
+        .filter_map(|kid| {
+            let public = listed_method(did, document, relationship, &kid)
+                .and_then(|m| m.get("publicKeyMultibase"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let key_type = public
+                .as_deref()
+                .and_then(vta_sdk::keys::KeyType::from_public_multibase);
+            keep(key_type).then_some(MethodRef {
+                kid,
+                public_multibase: public,
+            })
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Every method `document` lists under `keyAgreement`
+/// ([`IdentityGeneration::key_agreement_set`]).
+fn key_agreement_set(did: &str, document: &serde_json::Value) -> Vec<MethodRef> {
+    method_refs(did, document, "keyAgreement", |_| true)
+}
+
+/// The ML-DSA methods `document` lists under `authentication` — at key
+/// assurance level 2 or 3 only those it binds to `operational`, never an
+/// attestation key ([`IdentityGeneration::pq_signing_set`]).
+fn pq_signing_set(did: &str, document: &serde_json::Value) -> Vec<MethodRef> {
+    use vta_sdk::keys::KeyType;
+    let roles = document.get("keyRoles").is_some_and(|r| r.is_object());
+    let operational = role_members(did, document, "operational");
+    method_refs(did, document, "authentication", |t| {
+        matches!(
+            t,
+            Some(KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87)
+        )
+    })
+    .into_iter()
+    .filter(|m| !roles || operational.contains(&m.kid))
+    .collect()
+}
+
+/// Whether the method `kid` (under `relationship`) is marked `revoked`.
+fn method_revoked(did: &str, document: &serde_json::Value, relationship: &str, kid: &str) -> bool {
+    listed_method(did, document, relationship, kid)
+        .and_then(|m| m.get("revoked"))
+        .is_some_and(|r| !r.is_null())
+}
+
+/// The keys `document` makes peers rely on beyond the X25519 key, which the
+/// service must hold to serve what it advertises:
+///
+/// - every ML-KEM-1024 `keyAgreement` key, when a `DIDCommMessaging` service
+///   accepts `didcomm/v2;env=pq-hybrid` (a sender then seals to it);
+/// - the key a `TSPTransport` service names as its `encryptionKey`, or, when
+///   it names none, the first `MLKEM768-X25519` `keyAgreement` key (the one a
+///   sender picks, ahead of any X25519 key);
+/// - every ML-DSA operational key it lists under `authentication` (TSP signs
+///   with it at a hybrid posture).
+///
+/// A method the document marks revoked is never required: it is refused at
+/// every use. Deduplicated by kid, first reason kept.
+pub fn required_keys(did: &str, document: &serde_json::Value) -> Vec<RequiredKey> {
+    use vta_sdk::keys::KeyType;
+    let mut out: Vec<RequiredKey> = Vec::new();
+    let mut require = |kid: String, why: &'static str| {
+        if !method_revoked(did, document, "keyAgreement", &kid)
+            && !method_revoked(did, document, "authentication", &kid)
+            && !out.iter().any(|r| r.kid == kid)
+        {
+            out.push(RequiredKey { kid, why });
+        }
+    };
+    let services: Vec<&serde_json::Value> = document
+        .get("service")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .collect();
+    let has_type = |service: &serde_json::Value, wanted: &str| match service.get("type") {
+        Some(serde_json::Value::String(t)) => t == wanted,
+        Some(serde_json::Value::Array(ts)) => ts.iter().any(|t| t.as_str() == Some(wanted)),
+        _ => false,
+    };
+    let key_agreement: Vec<(String, Option<KeyType>)> =
+        relationship_ids(did, document, "keyAgreement")
+            .into_iter()
+            .map(|kid| {
+                let key_type = listed_method(did, document, "keyAgreement", &kid)
+                    .and_then(|m| m.get("publicKeyMultibase"))
+                    .and_then(|v| v.as_str())
+                    .and_then(KeyType::from_public_multibase);
+                (kid, key_type)
+            })
+            .collect();
+
+    let accepts_pq_hybrid = services
+        .iter()
+        .filter(|s| has_type(s, "DIDCommMessaging"))
+        .any(|s| accepts(s.get("serviceEndpoint"), PQ_HYBRID_ACCEPT));
+    if accepts_pq_hybrid {
+        for (kid, key_type) in &key_agreement {
+            if *key_type == Some(KeyType::MlKem1024) {
+                require(
+                    kid.clone(),
+                    "the DIDCommMessaging service accepts didcomm/v2;env=pq-hybrid, so senders \
+                     seal to this ML-KEM-1024 key",
+                );
+            }
+        }
+    }
+
+    if let Some(tsp) = services.iter().find(|s| has_type(s, "TSPTransport")) {
+        match tsp.get("encryptionKey").and_then(|v| v.as_str()) {
+            Some(named) => require(
+                absolute_kid(did, named),
+                "the TSPTransport service names it as its encryptionKey, so TSP senders seal to it",
+            ),
+            None => {
+                if let Some((kid, _)) = key_agreement
+                    .iter()
+                    .find(|(_, t)| *t == Some(KeyType::MlKem768X25519))
+                {
+                    require(
+                        kid.clone(),
+                        "it is the first MLKEM768-X25519 keyAgreement key, which TSP senders \
+                         seal to",
+                    );
+                }
+            }
+        }
+    }
+
+    for method in pq_signing_set(did, document) {
+        require(
+            method.kid,
+            "it is an ML-DSA operational key listed for authentication, which TSP signs with at \
+             a hybrid posture",
+        );
+    }
+    out
+}
+
+/// Whether a `serviceEndpoint` (a string, an object or an array of either)
+/// lists `profile` in an `accept`.
+fn accepts(endpoint: Option<&serde_json::Value>, profile: &str) -> bool {
+    match endpoint {
+        Some(serde_json::Value::Array(items)) => items.iter().any(|i| accepts(Some(i), profile)),
+        Some(serde_json::Value::Object(map)) => map
+            .get("accept")
+            .and_then(|a| a.as_array())
+            .is_some_and(|a| a.iter().any(|p| p.as_str() == Some(profile))),
+        _ => false,
+    }
 }
 
 /// Drop every live key a document marks revoked — from the live set, the
@@ -1064,6 +1616,7 @@ pub(crate) async fn drop_revoked_live(identity: &ServiceIdentity, revoked: &Revo
             .collect();
         live.secrets.retain(|s| !doomed.contains(&s.id));
         live.held_over.retain(|(k, _)| !doomed.contains(k));
+        live.signing_extra.retain(|k| !doomed.contains(k));
         live.current_extra
             .retain(|k| !k.to_secret().is_ok_and(|s| revoked.contains_secret(&s)));
         doomed
@@ -1902,6 +2455,18 @@ fn secrets_for(
             Err(e) => warn!("failed to decode a held key-agreement key: {e}"),
         }
     }
+    // The current generation's post-quantum operational keys the document
+    // lists (its ML-DSA-65, at a hybrid posture): TSP signs with them beside
+    // the Ed25519 key. A retired generation signs nothing.
+    for key in pq_signing_keys(generation, secrets, revoked) {
+        if out.iter().any(|s| s.id == key.kid) {
+            continue;
+        }
+        match key.to_secret() {
+            Ok(secret) => out.push(secret),
+            Err(e) => warn!("failed to decode a held post-quantum operational key: {e}"),
+        }
+    }
 
     out.retain(|secret| {
         let refused = revoked.contains_secret(secret);
@@ -2023,6 +2588,57 @@ fn extra_ka_keys<'a>(
         .collect()
 }
 
+/// The post-quantum (ML-DSA) operational keys the current `generation`
+/// signs with beside its Ed25519 key: those [`ServerSecrets::operating_keys`]
+/// holds under a kid the generation's document lists for `authentication`
+/// ([`IdentityGeneration::pq_signing_set`]), with the public key it lists
+/// when it gives one. Nothing for a retired generation (it never signs), for
+/// a key in `revoked`, or for one that cannot be decoded to check.
+fn pq_signing_keys<'a>(
+    generation: &IdentityGeneration,
+    secrets: &'a ServerSecrets,
+    revoked: &RevokedSet,
+) -> Vec<&'a super::secret_store::OperatingKey> {
+    use vta_sdk::keys::KeyType;
+    if generation.retired_at.is_some() {
+        return Vec::new();
+    }
+    secrets
+        .operating_keys
+        .iter()
+        .filter(|k| {
+            matches!(
+                k.key_type,
+                KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87
+            )
+        })
+        .filter(|k| {
+            generation.pq_signing_set.iter().any(|m| {
+                m.kid == k.kid
+                    && k.to_secret().is_ok_and(|s| {
+                        !revoked.contains_secret(&s)
+                            && m.public_multibase.as_deref().is_none_or(|listed| {
+                                s.get_public_keymultibase()
+                                    .is_ok_and(|p| super::revocation::same_multikey(&p, listed))
+                            })
+                    })
+            })
+        })
+        .collect()
+}
+
+/// The kids of [`pq_signing_keys`] for `generation`.
+fn pq_signing_kids_for(
+    generation: &IdentityGeneration,
+    secrets: &ServerSecrets,
+    revoked: &RevokedSet,
+) -> Vec<String> {
+    pq_signing_keys(generation, secrets, revoked)
+        .into_iter()
+        .map(|k| k.kid.clone())
+        .collect()
+}
+
 /// The kids of [`extra_ka_keys`] for `generation`.
 fn extra_kids_for(
     generation: &IdentityGeneration,
@@ -2134,6 +2750,8 @@ pub async fn load_identity(
     // which holds when the document has since dropped the method or cannot
     // be read. Never loaded, from any generation, extra or held-over key.
     let document_read = resolved.is_some();
+    // What the document makes peers rely on, checked once the keys are loaded.
+    let required = resolved.as_ref().map(|d| d.required.clone());
     let stated = RevokedSet::from_keys(
         resolved
             .as_ref()
@@ -2204,6 +2822,8 @@ pub async fn load_identity(
                     key_roles: false,
                     doc_version: None,
                     older_log_accepted: None,
+                    key_agreement_set: Vec::new(),
+                    pq_signing_set: Vec::new(),
                     mediator_did: mediator_did.map(str::to_string),
                     protocols,
                     created_at: now,
@@ -2324,6 +2944,7 @@ pub async fn load_identity(
         .into_iter()
         .cloned()
         .collect();
+    let signing_extra = pq_signing_kids_for(&generations[0], secrets, revoked_list);
     let mut held_over = Vec::new();
     // Only against a document read: a held-over key is honoured for peers
     // holding a document that named it, and that document is what says
@@ -2367,7 +2988,7 @@ pub async fn load_identity(
         );
     }
 
-    Some(Arc::new(ServiceIdentity {
+    let identity = Arc::new(ServiceIdentity {
         did: did.to_string(),
         did_resolver,
         secrets_resolver: Arc::new(secrets_resolver),
@@ -2378,13 +2999,23 @@ pub async fn load_identity(
             extra_kids,
             current_extra,
             held_over,
+            signing_extra,
         }),
         rotation: tokio::sync::Mutex::new(()),
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
         ka_missing: std::sync::atomic::AtomicBool::new(ka_missing),
-    }))
+        coverage_gaps: std::sync::Mutex::new(Vec::new()),
+        messaging: std::sync::Mutex::new(Vec::new()),
+    });
+    // A key the document advertises but this service does not hold: degraded,
+    // loudly, rather than advertising what cannot be served. Only against a
+    // document read; a stored generation says nothing about the services.
+    if let Some(required) = required {
+        identity.check_coverage(&required);
+    }
+    Some(identity)
 }
 
 /// Determine the current generation from the DID document, falling back to the
@@ -2444,6 +3075,8 @@ async fn resolve_current_generation(
             older_log_accepted: stored
                 .filter(|g| g.did == did)
                 .and_then(|g| g.older_log_accepted.clone()),
+            key_agreement_set: doc.key_agreement_set,
+            pq_signing_set: doc.pq_signing_set,
             mediator_did: mediator_did.map(str::to_string),
             protocols,
             created_at,
@@ -2542,6 +3175,25 @@ pub enum ReloadOutcome {
     /// rotate. The caller should still rebuild the listener, since the
     /// transports it carries may have changed.
     MetadataUpdated { generation: u64 },
+    /// The document's key-agreement set or post-quantum signing set changed
+    /// while its X25519 and signing keys did not — a rotation of only the
+    /// ML-KEM-1024 or `MLKEM768-X25519` key, or of the ML-DSA operational
+    /// key. **Not a generation rotation**: the X25519 kid, which a
+    /// generation is keyed by, did not move. The current generation is
+    /// updated in place and its keys reloaded from the secret store into the
+    /// shared secrets resolver, so the running listener decrypts and signs
+    /// with the new set on the same websocket, with no rebuild.
+    ///
+    /// A key-agreement key that leaves (the store no longer holds it) is
+    /// held over to decrypt only, for the grace period, unless it is
+    /// revoked: `held_over` counts them. `metadata_changed`: protocols or
+    /// the mediator changed too, and the caller rebuilds the listener for
+    /// that, as for [`Self::MetadataUpdated`].
+    KeySetChanged {
+        generation: u64,
+        metadata_changed: bool,
+        held_over: usize,
+    },
 }
 
 /// Re-read the service's own DID document and rotate the identity if it changed.
@@ -2555,10 +3207,38 @@ pub enum ReloadOutcome {
 /// holds the new keys from — the secret store has no compare-and-swap, so this
 /// is the only way the old private key is guaranteed to survive a crash.
 ///
-/// The caller is responsible for rebuilding the listener afterwards (the
-/// profile's secrets vector changed); see
-/// `didcomm_profile::build_tdk_profile_for_identity`.
+/// Keys loaded or dropped reach the running listener through the secrets
+/// resolver it shares; the caller rebuilds the listener only when what it
+/// carries changed (transports, mediator, a rotation or first establish):
+/// see [`ReloadOutcome`] and `didcomm_profile::rebuild_own_listener`.
+///
+/// Whatever the outcome, the TSP decryption keys are named afresh on every
+/// listener connection afterwards ([`ServiceIdentity::apply_tsp_decryption_kids`]),
+/// and a document followed holds the live keys to what it advertises
+/// ([`ServiceIdentity::check_coverage`]).
 pub async fn reload_service_identity(
+    identity: &ServiceIdentity,
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    mediator_did: Option<&str>,
+    protocols: ProtocolSet,
+    grace_secs: u64,
+) -> Result<ReloadOutcome, AppError> {
+    let outcome = reload_service_identity_locked(
+        identity,
+        store,
+        secret_store,
+        mediator_did,
+        protocols,
+        grace_secs,
+    )
+    .await;
+    identity.apply_tsp_decryption_kids().await;
+    outcome
+}
+
+/// [`reload_service_identity`], under the rotation lock.
+async fn reload_service_identity_locked(
     identity: &ServiceIdentity,
     store: &Store,
     secret_store: &dyn SecretStore,
@@ -2806,6 +3486,9 @@ async fn reload_against(
     .await;
     // And no revoked key came in with the new generation (an extra, say).
     drop_revoked_live(identity, &revoked).await;
+    // Whatever changed or was refused: does the service hold every key this
+    // document advertises?
+    identity.check_coverage(&doc.required);
     outcome
 }
 
@@ -2931,6 +3614,7 @@ pub async fn enforce_revocations_at_boot(
         }
         Err(e) => Err(e),
     };
+    identity.apply_tsp_decryption_kids().await;
     if let Err(e) = result {
         warn!(
             did = %identity.did,
@@ -3037,6 +3721,8 @@ async fn reload_screened(
         older_log_accepted: Some(&current)
             .filter(|g| g.did == identity.did)
             .and_then(|g| g.older_log_accepted.clone()),
+        key_agreement_set: doc.key_agreement_set.clone(),
+        pq_signing_set: doc.pq_signing_set.clone(),
         mediator_did: mediator_did.map(str::to_string),
         protocols,
         created_at: now,
@@ -3110,6 +3796,19 @@ async fn reload_screened(
     let key_changed = current.signing_kid != candidate.signing_kid
         || current.ka_kid != candidate.ka_kid
         || current.key_material_differs_from(&candidate);
+    if !key_changed && current.key_set_differs_from(&candidate) {
+        return reload_key_set(
+            identity,
+            store,
+            secret_store,
+            &identity_ks,
+            &current,
+            &candidate,
+            grace_secs,
+            revoked,
+        )
+        .await;
+    }
     if !key_changed {
         // Keep the current id — this is the same generation — and update in
         // place, preserving any live retired generations and the key material.
@@ -3246,6 +3945,8 @@ async fn reload_screened(
         .into_iter()
         .cloned()
         .collect();
+    let new_signing_extra = pq_signing_kids_for(&candidate, &secrets, revoked);
+    let previously = identity.live_kids();
     // The outgoing signing key stops signing now: a retired generation is kept
     // to decrypt, never to sign. Its private half is in `secrets.retired` for
     // the record; it leaves the resolver and the live set here.
@@ -3312,6 +4013,7 @@ async fn reload_screened(
         live.secrets = all;
         live.extra_kids = extra_kids;
         live.current_extra = new_current_extra;
+        live.signing_extra = new_signing_extra;
     }
 
     if grace_secs == 0 {
@@ -3319,6 +4021,9 @@ async fn reload_screened(
         // compromised key, and the operator opted into the breakage.
         drop_generation_secrets(identity, &retiring).await;
     }
+    // The resolver the listener shares holds exactly the new live set: the
+    // outgoing generation's post-quantum signing keys leave with it.
+    identity.resync_resolver(&previously).await;
 
     info!(
         new_generation = candidate.id,
@@ -3332,6 +4037,182 @@ async fn reload_screened(
         new_generation: candidate.id,
         retired_generation: retiring.id,
         expires_at,
+    })
+}
+
+/// [`ReloadOutcome::KeySetChanged`]: the current generation, updated in place
+/// to `candidate` (same id), with its keys reloaded from the secret store.
+///
+/// The X25519 and signing keys are unchanged (the caller checked), so no
+/// generation retires. What changes is which other keys are held: the
+/// store is re-read (a CLI in another process wrote the new keys), the
+/// current generation's extra key-agreement keys and post-quantum
+/// operational keys are reloaded from it, and the held-over keys an import
+/// filed are picked up. A key-agreement key that leaves memory — held before,
+/// in the store no longer, and not already held over — is held over to
+/// decrypt only until the grace period ends, unless it is revoked or there is
+/// no grace period. Every key goes through the revocation gate
+/// ([`secrets_for`], [`held_over_secrets`]).
+///
+/// The secrets resolver is the one the listener shares, so the running
+/// connection picks up the new set at once (no rebuild, no dropped
+/// websocket); the caller names the TSP decryption keys afterwards.
+#[allow(clippy::too_many_arguments)]
+async fn reload_key_set(
+    identity: &ServiceIdentity,
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    identity_ks: &KeyspaceHandle,
+    current: &IdentityGeneration,
+    candidate: &IdentityGeneration,
+    grace_secs: u64,
+    revoked: &RevokedSet,
+) -> Result<ReloadOutcome, AppError> {
+    let Some(mut secrets) = secret_store.get().await? else {
+        return Ok(ReloadOutcome::Refused {
+            reason: "secret store holds no server secrets".into(),
+        });
+    };
+    let now = now_epoch();
+
+    // The key-agreement keys leaving memory: held as extras, but the store
+    // holds them no longer (by kid and key), and no held-over entry keeps
+    // them. A revoked key is never kept.
+    let leaving: Vec<super::secret_store::OperatingKey> = {
+        let live = identity.live.read().expect("identity lock");
+        live.current_extra
+            .iter()
+            .filter(|k| {
+                !secrets
+                    .operating_keys
+                    .iter()
+                    .any(|n| n.kid == k.kid && n.private == k.private)
+                    && !secrets.retired.iter().any(|r| {
+                        r.operating_keys
+                            .iter()
+                            .any(|o| o.kid == k.kid && o.private == k.private)
+                    })
+            })
+            .filter(|k| k.to_secret().is_ok_and(|s| !revoked.contains_secret(&s)))
+            .cloned()
+            .collect()
+    };
+
+    // No revoked key stays anywhere in the store, and expired retired
+    // material goes with this write, which this service owns.
+    let purged = super::revocation::purge(&mut secrets, revoked);
+    prune_retired(identity, store, &mut secrets, now).await;
+    let held_over = if grace_secs > 0 && !leaving.is_empty() {
+        // Filed under the first leaving key's own kid, which no generation
+        // is keyed by (a generation's is its X25519 kid), so only its expiry
+        // ends it ([`drop_expired_retired`]).
+        let kid = leaving[0].kid.clone();
+        let expires_at = now.saturating_add(grace_secs);
+        match secrets.retired.iter_mut().find(|r| r.ka_kid == kid) {
+            Some(entry) => {
+                for key in &leaving {
+                    entry.operating_keys.retain(|o| o.kid != key.kid);
+                    entry.operating_keys.push(key.clone());
+                }
+                entry.expires_at = Some(entry.expires_at.unwrap_or(0).max(expires_at));
+            }
+            None => secrets.retired.push(RetiredKeys {
+                ka_kid: kid,
+                key_agreement_key: String::new(),
+                signing_kid: String::new(),
+                signing_key: String::new(),
+                operating_keys: leaving.clone().into(),
+                expires_at: Some(expires_at),
+            }),
+        }
+        leaving.len()
+    } else {
+        if !leaving.is_empty() {
+            warn!(
+                did = %identity.did,
+                dropped = leaving.len(),
+                "key-agreement key(s) the DID document dropped leave at once: no grace period"
+            );
+        }
+        0
+    };
+    if held_over > 0 || purged.changed() {
+        secret_store.set(&secrets).await?;
+    }
+
+    let metadata_changed =
+        current.mediator_did != candidate.mediator_did || current.protocols != candidate.protocols;
+    let updated = IdentityGeneration {
+        id: current.id,
+        created_at: current.created_at,
+        ..candidate.clone()
+    };
+    save_current_generation(store, identity_ks, &updated).await?;
+
+    // Rebuild the live set around the updated current generation: its keys
+    // from the store, the retired generations' keys as they are, the held-over
+    // keys carried, and those the store now files (an import's, and the ones
+    // just held over).
+    let previously = identity.live_kids();
+    let current_secrets = secrets_for(&updated, &secrets, revoked);
+    let extra = extra_kids_for(&updated, &secrets, revoked);
+    let current_extra: Vec<_> = extra_ka_keys(&updated, &secrets, revoked)
+        .into_iter()
+        .cloned()
+        .collect();
+    let signing_extra = pq_signing_kids_for(&updated, &secrets, revoked);
+    let filed = held_over_secrets(&secrets, now, revoked);
+    {
+        let mut live = identity.live.write().expect("identity lock");
+        let mut all = current_secrets;
+        let retained: std::collections::HashSet<String> = live
+            .generations
+            .iter()
+            .skip(1)
+            .flat_map(|g| {
+                std::iter::once(g.ka_kid.clone())
+                    .chain(live.extra_kids.get(&g.id).into_iter().flatten().cloned())
+            })
+            .collect();
+        let kept: Vec<Secret> = live
+            .secrets
+            .iter()
+            .filter(|s| retained.contains(&s.id) && !all.iter().any(|n| n.id == s.id))
+            .cloned()
+            .collect();
+        all.extend(kept);
+        let mut held = live.carry_held_over(&mut all);
+        for (secret, expires_at) in filed {
+            if all.iter().any(|s| s.id == secret.id) {
+                continue;
+            }
+            held.push((secret.id.clone(), expires_at));
+            all.push(secret);
+        }
+        if let Some(first) = live.generations.first_mut() {
+            *first = updated.clone();
+        }
+        live.extra_kids.insert(updated.id, extra);
+        live.current_extra = current_extra;
+        live.signing_extra = signing_extra;
+        live.held_over = held;
+        live.secrets = all;
+    }
+    identity.resync_resolver(&previously).await;
+
+    info!(
+        did = %identity.did,
+        generation = updated.id,
+        held_over,
+        key_agreement_keys = updated.key_agreement_set.len(),
+        pq_signing_keys = updated.pq_signing_set.len(),
+        "the DID document's key-agreement or post-quantum signing keys changed; reloaded in \
+         place (no rotation, no listener rebuild)"
+    );
+    Ok(ReloadOutcome::KeySetChanged {
+        generation: updated.id,
+        metadata_changed,
+        held_over,
     })
 }
 
@@ -3393,24 +4274,29 @@ async fn establish_generation(
         .remove_secret(&placeholder.signing_kid)
         .await;
 
+    let previously = identity.live_kids();
     let new_secrets = secrets_for(generation, &secrets, revoked);
     for secret in &new_secrets {
         identity.secrets_resolver.insert(secret.clone()).await;
     }
 
-    let mut live = identity.live.write().expect("identity lock");
-    let mut new_secrets = new_secrets;
-    let held_over = live.carry_held_over(&mut new_secrets);
-    live.held_over = held_over;
-    live.generations = vec![generation.clone()];
-    live.secrets = new_secrets;
-    live.extra_kids = [(generation.id, extra_kids_for(generation, &secrets, revoked))]
-        .into_iter()
-        .collect();
-    live.current_extra = extra_ka_keys(generation, &secrets, revoked)
-        .into_iter()
-        .cloned()
-        .collect();
+    {
+        let mut live = identity.live.write().expect("identity lock");
+        let mut new_secrets = new_secrets;
+        let held_over = live.carry_held_over(&mut new_secrets);
+        live.held_over = held_over;
+        live.generations = vec![generation.clone()];
+        live.secrets = new_secrets;
+        live.extra_kids = [(generation.id, extra_kids_for(generation, &secrets, revoked))]
+            .into_iter()
+            .collect();
+        live.current_extra = extra_ka_keys(generation, &secrets, revoked)
+            .into_iter()
+            .cloned()
+            .collect();
+        live.signing_extra = pq_signing_kids_for(generation, &secrets, revoked);
+    }
+    identity.resync_resolver(&previously).await;
 
     Ok(())
 }
@@ -3545,7 +4431,20 @@ pub const DEFAULT_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// may be writing it, and the store has no compare-and-swap), so that is
 /// held by the signature rather than by care. Expired retired material is
 /// pruned by the next write this service owns.
+///
+/// When anything left, the TSP decryption keys are named afresh
+/// ([`ServiceIdentity::apply_tsp_decryption_kids`]), so an expired key stops
+/// being named at once.
 pub async fn run_sweep_once(identity: &ServiceIdentity, store: &Store) -> u64 {
+    let left = sweep_once_locked(identity, store).await;
+    if left > 0 {
+        identity.apply_tsp_decryption_kids().await;
+    }
+    left
+}
+
+/// [`run_sweep_once`], under the rotation lock.
+async fn sweep_once_locked(identity: &ServiceIdentity, store: &Store) -> u64 {
     // Under the rotation lock, so a sweep never interleaves with a rotation's
     // change to the live set. It reads the secret store not at all, and
     // writes it never.
@@ -3689,7 +4588,10 @@ pub async fn retire_generation_now(
         ));
     }
 
-    expire_generation(identity, store, Some(secret_store), generation).await
+    expire_generation(identity, store, Some(secret_store), generation).await?;
+    drop(_guard);
+    identity.apply_tsp_decryption_kids().await;
+    Ok(())
 }
 
 /// Drop a generation: from the secrets resolver, the live set, the store, and

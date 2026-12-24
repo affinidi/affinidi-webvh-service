@@ -109,6 +109,8 @@ async fn identity_with(
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
         ka_missing: std::sync::atomic::AtomicBool::new(false),
+        coverage_gaps: std::sync::Mutex::new(Vec::new()),
+        messaging: std::sync::Mutex::new(Vec::new()),
     })
 }
 
@@ -136,6 +138,8 @@ fn generation(id: u64, ka_kid: &str) -> IdentityGeneration {
         key_roles: false,
         doc_version: None,
         older_log_accepted: None,
+        key_agreement_set: Vec::new(),
+        pq_signing_set: Vec::new(),
         mediator_did: Some("did:web:mediator.example".into()),
         protocols: ProtocolSet {
             didcomm: true,
@@ -1280,6 +1284,9 @@ async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_o
         signing_public_multibase: public,
         separates_keys_by_role: false,
         version: Some(version),
+        key_agreement_set: Vec::new(),
+        pq_signing_set: Vec::new(),
+        required: Vec::new(),
         revoked_keys: Vec::new(),
     };
     let reload = async |doc: &ResolvedIdentityDoc| {
@@ -3305,6 +3312,9 @@ async fn a_revoked_outgoing_key_gets_no_grace_period() {
             signing_public_multibase: current.signing_public_multibase.clone(),
             separates_keys_by_role: false,
             version: Some(2),
+            key_agreement_set: Vec::new(),
+            pq_signing_set: Vec::new(),
+            required: Vec::new(),
             revoked_keys: if revoke {
                 vec![old_ka.get_public_keymultibase().unwrap()]
             } else {
@@ -3584,6 +3594,9 @@ async fn a_revoked_retired_key_is_deleted_by_an_unchanged_reload() {
         signing_public_multibase: current.signing_public_multibase.clone(),
         separates_keys_by_role: false,
         version: Some(1),
+        key_agreement_set: Vec::new(),
+        pq_signing_set: Vec::new(),
+        required: Vec::new(),
         revoked_keys: revoked,
     };
     let reload = async |doc: &ResolvedIdentityDoc| {
@@ -3668,6 +3681,9 @@ async fn a_revoked_signing_key_does_not_cost_the_key_agreement_key_its_grace() {
         signing_public_multibase: Some(new_signing.get_public_keymultibase().unwrap()),
         separates_keys_by_role: false,
         version: Some(2),
+        key_agreement_set: Vec::new(),
+        pq_signing_set: Vec::new(),
+        required: Vec::new(),
         revoked_keys: vec![signing.get_public_keymultibase().unwrap()],
     };
     let outcome = reload_against(
@@ -3817,6 +3833,9 @@ impl RevokedFixture {
             signing_public_multibase: self.current.signing_public_multibase.clone(),
             separates_keys_by_role: false,
             version: Some(1),
+            key_agreement_set: Vec::new(),
+            pq_signing_set: Vec::new(),
+            required: Vec::new(),
             revoked_keys: revoked,
         }
     }
@@ -4302,4 +4321,556 @@ async fn pruning_keeps_material_a_stored_unloaded_generation_names() {
     assert!(kids.contains(&cli.ka_kid.as_str()), "{kids:?}");
     assert!(kids.contains(&fx.old.ka_kid.as_str()), "{kids:?}");
     assert!(!kids.iter().any(|k| k.ends_with("#orphan")), "{kids:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The key-agreement set, post-quantum signing keys, TSP decryption keys and
+// coverage of what the document advertises
+// ---------------------------------------------------------------------------
+
+/// An operating key of `key_type` under `kid`, stored as the VTA's bundle
+/// carries it.
+fn held(
+    kid: &str,
+    role: OperatingKeyRole,
+    key_type: vta_sdk::keys::KeyType,
+    private: String,
+) -> crate::server::secret_store::OperatingKey {
+    crate::server::secret_store::OperatingKey {
+        kid: kid.to_string(),
+        role,
+        key_type,
+        private,
+    }
+}
+
+/// An `MLKEM768-X25519` (X-Wing) TSP key under `kid`, and its private key as
+/// a bundle stores it (the unprefixed seed, base64url).
+fn xwing(kid: &str, seed: u8) -> (Secret, String) {
+    let seed = [seed; 32];
+    (
+        Secret::generate_mlkem768_x25519(Some(kid), Some(&seed)),
+        multibase::encode(multibase::Base::Base64Url, seed),
+    )
+}
+
+fn method(secret: &Secret) -> MethodRef {
+    MethodRef {
+        kid: secret.id.clone(),
+        public_multibase: Some(secret.get_public_keymultibase().unwrap()),
+    }
+}
+
+fn sorted(mut methods: Vec<MethodRef>) -> Vec<MethodRef> {
+    methods.sort();
+    methods
+}
+
+/// A service at a hybrid posture: Ed25519 + ML-DSA-65 operational keys,
+/// X25519 + ML-KEM-1024 + `MLKEM768-X25519` messaging keys, loaded from a
+/// stored generation (as a restart does when the document cannot be read).
+#[cfg(feature = "store-fjall")]
+struct PqFixture {
+    store: Store,
+    current: IdentityGeneration,
+    signing: Secret,
+    ka: Secret,
+    kem: Secret,
+    xwing: Secret,
+    op_pq: Secret,
+    secret_store: MockSecretStore,
+    identity: Arc<ServiceIdentity>,
+}
+
+#[cfg(feature = "store-fjall")]
+impl PqFixture {
+    async fn new() -> Self {
+        use vta_sdk::keys::KeyType;
+        let store = fjall_store().await;
+        let ks = store.keyspace(KS_IDENTITY).unwrap();
+        let (mut current, signing, ka) = keyed_generation(1, "cur");
+        let kem = Secret::generate_ml_kem_1024(Some(&format!("{DID}#kem-a")), None);
+        let (xwing, xwing_private) = xwing(&format!("{DID}#xwing-a"), 1);
+        let op_pq = Secret::generate_ml_dsa_65(Some(&format!("{DID}#op-pq")), None);
+        current.signing_public_multibase = Some(signing.get_public_keymultibase().unwrap());
+        current.ka_public_multibase = Some(ka.get_public_keymultibase().unwrap());
+        current.key_agreement_set = sorted(vec![method(&ka), method(&kem), method(&xwing)]);
+        current.pq_signing_set = vec![method(&op_pq)];
+        current.key_roles = true;
+        save_current_generation(&store, &ks, &current)
+            .await
+            .unwrap();
+        let mut secrets = server_secrets(&signing, &ka, Vec::new());
+        secrets.operating_keys = vec![
+            held(
+                &kem.id,
+                OperatingKeyRole::Messaging,
+                KeyType::MlKem1024,
+                kem.get_private_keymultibase().unwrap(),
+            ),
+            held(
+                &xwing.id,
+                OperatingKeyRole::Messaging,
+                KeyType::MlKem768X25519,
+                xwing_private,
+            ),
+            held(
+                &op_pq.id,
+                OperatingKeyRole::Operational,
+                KeyType::MlDsa65,
+                op_pq.get_private_keymultibase().unwrap(),
+            ),
+        ]
+        .into();
+        let identity = load_identity(
+            Some(DID),
+            current.mediator_did.as_deref(),
+            current.protocols,
+            &secrets,
+            &store,
+        )
+        .await
+        .expect("the stored generation loads");
+        Self {
+            store,
+            current,
+            signing,
+            ka,
+            kem,
+            xwing,
+            op_pq,
+            secret_store: MockSecretStore::new(secrets),
+            identity,
+        }
+    }
+
+    /// The document of the current generation, with `key_agreement_set`.
+    fn doc(&self, key_agreement_set: Vec<MethodRef>, revoked: Vec<String>) -> ResolvedIdentityDoc {
+        ResolvedIdentityDoc {
+            signing_kid: self.current.signing_kid.clone(),
+            ka_kid: self.current.ka_kid.clone(),
+            ka_public_multibase: self.current.ka_public_multibase.clone(),
+            signing_public_multibase: self.current.signing_public_multibase.clone(),
+            separates_keys_by_role: true,
+            version: Some(2),
+            key_agreement_set: sorted(key_agreement_set),
+            pq_signing_set: self.current.pq_signing_set.clone(),
+            required: Vec::new(),
+            revoked_keys: revoked,
+        }
+    }
+
+    async fn reload(&self, doc: &ResolvedIdentityDoc) -> ReloadOutcome {
+        reload_against(
+            &self.identity,
+            &self.store,
+            &self.secret_store,
+            self.current.mediator_did.as_deref(),
+            self.current.protocols,
+            3600,
+            doc,
+        )
+        .await
+        .expect("reload")
+    }
+
+    async fn resolves(&self, kid: &str) -> bool {
+        self.identity
+            .secrets_resolver
+            .get_secret(kid)
+            .await
+            .is_some()
+    }
+}
+
+/// The key-agreement set is compared whole: a document that changes only an
+/// ML-KEM key, X25519 unchanged, is a change of identity facts, not
+/// "unchanged".
+#[test]
+fn a_change_of_only_a_post_quantum_key_agreement_key_reads_as_a_difference() {
+    let ka = Secret::generate_x25519(Some(&format!("{DID}#x")), None).unwrap();
+    let kem_a = Secret::generate_ml_kem_1024(Some(&format!("{DID}#kem")), None);
+    let kem_b = Secret::generate_ml_kem_1024(Some(&format!("{DID}#kem")), None);
+    let mut a = generation(1, &ka.id);
+    a.ka_public_multibase = Some(ka.get_public_keymultibase().unwrap());
+    a.key_agreement_set = sorted(vec![method(&ka), method(&kem_a)]);
+    let mut b = a.clone();
+    b.key_agreement_set = sorted(vec![method(&ka), method(&kem_b)]);
+    assert!(
+        !a.key_material_differs_from(&b),
+        "the X25519 key is the same"
+    );
+    assert!(a.key_set_differs_from(&b));
+    assert!(a.differs_from(&b), "a PQ-only rotation is not `unchanged`");
+    assert!(!a.differs_from(&a.clone()));
+}
+
+/// W1: a rotation of only the post-quantum key-agreement keys is detected
+/// and reloaded in place, without a generation rotation: the new keys load
+/// into the resolver the listener shares, the outgoing ones are held over to
+/// decrypt for the grace period, and TSP is told to decrypt with the
+/// held-over X-Wing key (the document no longer lists it).
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_post_quantum_only_rotation_is_detected_and_reloads_in_place() {
+    use vta_sdk::keys::KeyType;
+    let fx = PqFixture::new().await;
+    assert!(fx.resolves(&fx.kem.id).await && fx.resolves(&fx.xwing.id).await);
+    assert!(
+        fx.identity.tsp_decryption_kids().is_empty(),
+        "every held key is listed"
+    );
+
+    // The VTA re-keys ML-KEM and X-Wing onto new kids; X25519 stays.
+    let kem_b = Secret::generate_ml_kem_1024(Some(&format!("{DID}#kem-b")), None);
+    let (xwing_b, xwing_b_private) = xwing(&format!("{DID}#xwing-b"), 2);
+    let mut secrets = fx.secret_store.snapshot();
+    secrets.operating_keys = vec![
+        held(
+            &kem_b.id,
+            OperatingKeyRole::Messaging,
+            KeyType::MlKem1024,
+            kem_b.get_private_keymultibase().unwrap(),
+        ),
+        held(
+            &xwing_b.id,
+            OperatingKeyRole::Messaging,
+            KeyType::MlKem768X25519,
+            xwing_b_private,
+        ),
+        held(
+            &fx.op_pq.id,
+            OperatingKeyRole::Operational,
+            KeyType::MlDsa65,
+            fx.op_pq.get_private_keymultibase().unwrap(),
+        ),
+    ]
+    .into();
+    fx.secret_store.set(&secrets).await.unwrap();
+    let doc = fx.doc(
+        vec![method(&fx.ka), method(&kem_b), method(&xwing_b)],
+        Vec::new(),
+    );
+
+    let outcome = fx.reload(&doc).await;
+    assert_eq!(
+        outcome,
+        ReloadOutcome::KeySetChanged {
+            generation: fx.current.id,
+            metadata_changed: false,
+            held_over: 2,
+        },
+        "no generation rotation: the X25519 kid did not move"
+    );
+    assert_eq!(fx.identity.current().id, fx.current.id);
+    assert_eq!(
+        fx.identity.current().key_agreement_set,
+        doc.key_agreement_set
+    );
+    assert_eq!(fx.identity.generations().len(), 1);
+    for kid in [&fx.ka.id, &kem_b.id, &xwing_b.id, &fx.kem.id, &fx.xwing.id] {
+        assert!(fx.resolves(kid).await, "{kid} decrypts");
+    }
+    // Held over in the store too, so a restart keeps decrypting.
+    let stored = fx.secret_store.snapshot();
+    let entry = stored
+        .retired
+        .iter()
+        .find(|r| r.operating_keys.iter().any(|k| k.kid == fx.xwing.id))
+        .expect("the outgoing keys are filed");
+    assert!(entry.expires_at.is_some_and(|at| at > now_epoch()));
+    assert!(entry.operating_keys.iter().any(|k| k.kid == fx.kem.id));
+    // TSP: only X25519 and X-Wing keys the document does not list.
+    assert_eq!(fx.identity.tsp_decryption_kids(), vec![fx.xwing.id.clone()]);
+
+    // The same document again changes nothing.
+    assert_eq!(fx.reload(&doc).await, ReloadOutcome::Unchanged);
+
+    // Revoked: the held-over key stops decrypting at once, TSP stops naming
+    // it, and the store no longer holds it.
+    let revoked = fx.xwing.get_public_keymultibase().unwrap();
+    let doc = fx.doc(
+        vec![method(&fx.ka), method(&kem_b), method(&xwing_b)],
+        vec![revoked.clone()],
+    );
+    fx.reload(&doc).await;
+    assert!(
+        !fx.resolves(&fx.xwing.id).await,
+        "a revoked key never decrypts"
+    );
+    assert!(fx.identity.tsp_decryption_kids().is_empty());
+    assert!(
+        !fx.secret_store
+            .snapshot()
+            .retired
+            .iter()
+            .flat_map(|r| r.operating_keys.iter())
+            .any(|k| k.kid == fx.xwing.id),
+        "deleted from the store"
+    );
+    assert!(
+        fx.resolves(&fx.kem.id).await,
+        "the other held-over key stays"
+    );
+}
+
+/// A staged key (held ahead of the document that will publish it) and a
+/// retired generation's key are named for TSP; a revoked key never is, and
+/// neither is an ML-KEM-1024 key (DIDComm only) or a key of another DID.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn tsp_decryption_kids_name_held_keys_the_document_does_not_list() {
+    let fx = PqFixture::new().await;
+    let (staged, _) = xwing(&format!("{DID}#xwing-next"), 3);
+    let retired_x = Secret::generate_x25519(Some(&format!("{DID}#z6LSold")), None).unwrap();
+    let foreign = Secret::generate_x25519(Some("did:example:other#x"), None).unwrap();
+    {
+        let mut live = fx.identity.live.write().unwrap();
+        let mut old = generation(0, &retired_x.id);
+        old.retired_at = Some(1);
+        old.expires_at = Some(u64::MAX);
+        live.generations.push(old);
+        live.secrets
+            .extend([staged.clone(), retired_x.clone(), foreign]);
+    }
+    let mut want = vec![staged.id.clone(), retired_x.id.clone()];
+    want.sort();
+    assert_eq!(fx.identity.tsp_decryption_kids(), want);
+
+    drop_revoked_live(
+        &fx.identity,
+        &RevokedSet::from_keys([staged.get_public_keymultibase().unwrap()]),
+    )
+    .await;
+    assert_eq!(
+        fx.identity.tsp_decryption_kids(),
+        vec![retired_x.id.clone()]
+    );
+}
+
+/// The ML-DSA-65 operational key the document lists loads beside the
+/// Ed25519 signing key (TSP signs hybrid with it); one it does not list, a
+/// revoked one, one under another public key and a retired generation's never
+/// do. Suspending signing withholds it with the signing key.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_ml_dsa_65_operational_key_is_loaded_and_suspended_with_signing() {
+    let fx = PqFixture::new().await;
+    assert!(fx.resolves(&fx.op_pq.id).await, "loaded at boot");
+    assert!(fx.identity.secrets().iter().any(|s| s.id == fx.op_pq.id));
+
+    let secrets = fx.secret_store.snapshot();
+    let ids = |g: &IdentityGeneration, revoked: &RevokedSet| -> Vec<String> {
+        secrets_for(g, &secrets, revoked)
+            .iter()
+            .map(|s| s.id.clone())
+            .collect()
+    };
+    assert!(ids(&fx.current, &RevokedSet::default()).contains(&fx.op_pq.id));
+    let mut unlisted = fx.current.clone();
+    unlisted.pq_signing_set.clear();
+    assert!(!ids(&unlisted, &RevokedSet::default()).contains(&fx.op_pq.id));
+    let mut other_key = fx.current.clone();
+    other_key.pq_signing_set[0].public_multibase = Some(
+        Secret::generate_ml_dsa_65(None, None)
+            .get_public_keymultibase()
+            .unwrap(),
+    );
+    assert!(!ids(&other_key, &RevokedSet::default()).contains(&fx.op_pq.id));
+    let revoked = RevokedSet::from_keys([fx.op_pq.get_public_keymultibase().unwrap()]);
+    assert!(!ids(&fx.current, &revoked).contains(&fx.op_pq.id));
+    let mut retired = fx.current.clone();
+    retired.retired_at = Some(1);
+    assert!(secrets_for(&retired, &secrets, &RevokedSet::default()).is_empty());
+
+    fx.identity.suspend_signing("test".into(), Some(3)).await;
+    assert!(!fx.resolves(&fx.op_pq.id).await, "withheld while suspended");
+    assert!(!fx.resolves(&fx.signing.id).await);
+    assert!(!fx.identity.secrets().iter().any(|s| s.id == fx.op_pq.id));
+    assert!(fx.identity.resume_signing(Some(3)).await);
+    assert!(fx.resolves(&fx.op_pq.id).await, "restored on resume");
+}
+
+/// The document's advertised keys, read off its services and roles.
+#[test]
+fn required_keys_follow_what_the_document_advertises() {
+    let kid = |f: &str| format!("{DID}#{f}");
+    let pk = |s: &Secret| s.get_public_keymultibase().unwrap();
+    let x = Secret::generate_x25519(None, None).unwrap();
+    let kem = Secret::generate_ml_kem_1024(None, None);
+    let kem_revoked = Secret::generate_ml_kem_1024(None, None);
+    let (xw, _) = xwing("x", 4);
+    let op = Secret::generate_ml_dsa_65(None, None);
+    let att = Secret::generate_ml_dsa_44(None, None);
+    let vm = |f: &str, s: &Secret| {
+        serde_json::json!({ "id": kid(f), "type": "Multikey", "controller": DID,
+                            "publicKeyMultibase": pk(s) })
+    };
+    let mut revoked_vm = vm("kem-old", &kem_revoked);
+    revoked_vm["revoked"] = serde_json::json!("2026-12-01T00:00:00Z");
+    let document = serde_json::json!({
+        "id": DID,
+        "verificationMethod": [vm("x", &x), vm("kem", &kem), revoked_vm, vm("xw", &xw),
+                               vm("op", &op), vm("att", &att)],
+        "authentication": [kid("op")],
+        "assertionMethod": [kid("att")],
+        "keyAgreement": [kid("x"), kid("kem"), kid("kem-old"), kid("xw")],
+        "keyRoles": { "operational": [kid("op")], "attestation": [kid("att")],
+                      "messaging": [kid("x"), kid("kem"), kid("xw")] },
+        "service": [
+            { "id": "#didcomm", "type": "DIDCommMessaging",
+              "serviceEndpoint": [{ "uri": "did:web:mediator.example",
+                                    "accept": ["didcomm/v2", "didcomm/v2;env=pq-hybrid"] }] },
+            { "id": "#tsp", "type": "TSPTransport", "serviceEndpoint": "did:web:mediator.example",
+              "encryptionKey": "#xw" },
+        ],
+    });
+    let required: Vec<String> = required_keys(DID, &document)
+        .into_iter()
+        .map(|r| r.kid)
+        .collect();
+    assert_eq!(required, vec![kid("kem"), kid("xw"), kid("op")]);
+
+    // Plain DIDComm accepts no ML-KEM key; a TSP service naming none seals to
+    // the first X-Wing key.
+    let mut plain = document.clone();
+    plain["service"][0]["serviceEndpoint"][0]["accept"] = serde_json::json!(["didcomm/v2"]);
+    plain["service"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("encryptionKey");
+    let required: Vec<String> = required_keys(DID, &plain)
+        .into_iter()
+        .map(|r| r.kid)
+        .collect();
+    assert_eq!(required, vec![kid("xw"), kid("op")]);
+
+    let resolved = kids_from_document(DID, &document).expect("names keys");
+    assert_eq!(resolved.key_agreement_set.len(), 4);
+    assert_eq!(
+        resolved.pq_signing_set.len(),
+        1,
+        "never the attestation key"
+    );
+    assert_eq!(resolved.pq_signing_set[0].kid, kid("op"));
+}
+
+/// W1: a key the document advertises but the service does not hold degrades
+/// health, and a reload that loads it restores it.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn advertising_a_key_that_is_not_held_degrades_health() {
+    let fx = PqFixture::new().await;
+    assert!(ServiceIdentity::healthy(Some(&fx.identity), true));
+    let missing = format!("{DID}#kem-unheld");
+    let mut doc = fx.doc(
+        vec![method(&fx.ka), method(&fx.kem), method(&fx.xwing)],
+        Vec::new(),
+    );
+    doc.required = vec![
+        RequiredKey {
+            kid: fx.kem.id.clone(),
+            why: "held",
+        },
+        RequiredKey {
+            kid: missing.clone(),
+            why: "the DIDCommMessaging service accepts didcomm/v2;env=pq-hybrid",
+        },
+    ];
+    fx.reload(&doc).await;
+    assert!(!ServiceIdentity::healthy(Some(&fx.identity), true));
+    let gaps = fx.identity.coverage_gaps();
+    assert_eq!(gaps.len(), 1);
+    assert!(gaps[0].starts_with(&missing), "{gaps:?}");
+
+    doc.required.pop();
+    fx.reload(&doc).await;
+    assert!(fx.identity.coverage_gaps().is_empty());
+    assert!(ServiceIdentity::healthy(Some(&fx.identity), true));
+}
+
+/// The listener shares the identity's secrets resolver: a key the identity
+/// drops is gone from the connection's resolver at once, with no rebuild and
+/// no copy for a reconnect to put back.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_listener_shares_the_identitys_secrets_resolver() {
+    use affinidi_secrets_resolver::SecretsResolver;
+    let fx = PqFixture::new().await;
+    let config = crate::server::didcomm_profile::listener_tdk_config(&fx.identity).unwrap();
+    let shared = affinidi_tdk_common::TDKSharedState::new(config)
+        .await
+        .unwrap();
+    assert!(
+        shared
+            .secrets_resolver()
+            .get_secret(&fx.kem.id)
+            .await
+            .is_some()
+    );
+    drop_revoked_live(
+        &fx.identity,
+        &RevokedSet::from_keys([fx.kem.get_public_keymultibase().unwrap()]),
+    )
+    .await;
+    assert!(
+        shared
+            .secrets_resolver()
+            .get_secret(&fx.kem.id)
+            .await
+            .is_none(),
+        "a refused key answers not found, so a receive skips it"
+    );
+}
+
+/// A listener connection is remembered once, and forgotten when its profile
+/// is gone; a profile of another DID is never taken.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn tsp_decryption_kids_reach_every_live_connection_and_forget_dead_ones() {
+    use affinidi_messaging_sdk::{ATM, config::ATMConfigBuilder, profiles::ATMProfile};
+    let fx = PqFixture::new().await;
+    let tdk = Arc::new(
+        affinidi_tdk_common::TDKSharedState::new(
+            affinidi_tdk_common::config::TDKConfig::headless().unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    let atm = ATM::new(ATMConfigBuilder::default().build().unwrap(), tdk)
+        .await
+        .unwrap();
+    let targets = |i: &ServiceIdentity| i.messaging.lock().unwrap().len();
+
+    let unregistered = ATMProfile::new(&atm, Some("t".into()), DID.into(), None)
+        .await
+        .unwrap();
+    fx.identity
+        .attach_messaging(&atm, &Arc::new(unregistered.clone()))
+        .await;
+    assert_eq!(targets(&fx.identity), 0, "a profile the ATM does not hold");
+
+    let added = atm.profile_add(&unregistered, false).await.unwrap();
+    fx.identity.attach_messaging(&atm, &added).await;
+    fx.identity.attach_messaging(&atm, &added).await;
+    assert_eq!(targets(&fx.identity), 1, "once per connection");
+
+    let other = ATMProfile::new(&atm, Some("o".into()), "did:example:other".into(), None)
+        .await
+        .unwrap();
+    let other = atm.profile_add(&other, false).await.unwrap();
+    fx.identity.attach_messaging(&atm, &other).await;
+    assert_eq!(
+        targets(&fx.identity),
+        1,
+        "another DID's profile is not ours"
+    );
+
+    atm.profile_remove("t").await.unwrap();
+    fx.identity.apply_tsp_decryption_kids().await;
+    assert_eq!(
+        targets(&fx.identity),
+        0,
+        "a rebuilt listener's old ATM is forgotten"
+    );
 }

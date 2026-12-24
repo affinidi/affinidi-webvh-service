@@ -250,6 +250,19 @@ const EXEMPT: &[Exemption] = &[
         "names the kids extra_ka_keys returns, filtered by the RevokedSet it is given",
     ),
     (
+        "did-hosting-common/src/server/identity.rs::pq_signing_kids_for",
+        "fn pq_signing_kids_for(generation:&IdentityGeneration,secrets:&ServerSecrets,revoked:&RevokedSet",
+        1,
+        "names the kids pq_signing_keys returns, filtered by the RevokedSet it is given",
+    ),
+    (
+        "did-hosting-common/src/server/identity.rs::reload_service_identity",
+        "fn reload_service_identity(identity:&ServiceIdentity",
+        1,
+        "hands the secret store to reload_service_identity_locked, which loads the \
+         RevokedSet, and then names TSP keys from the live set it filtered",
+    ),
+    (
         "did-hosting-common/src/server/identity.rs::establish_generation",
         "fn establish_generation(identity:&ServiceIdentity",
         1,

@@ -26,6 +26,9 @@ use crate::trust_tasks::{Via, dispatch_inbound_document};
 
 /// Build the DIDComm router for the witness service.
 pub fn build_witness_router(state: AppState) -> Result<Router, DIDCommServiceError> {
+    // Every inbound message hands its listener connection to the identity, so
+    // the held keys TSP decrypts with are named on that connection's ATM.
+    let identity = state.identity.clone();
     Ok(Router::new()
         .extension(state)
         .route(TRUST_PING_TYPE, handler_fn(trust_ping_handler))?
@@ -40,7 +43,8 @@ pub fn build_witness_router(state: AppState) -> Result<Router, DIDCommServiceErr
                 .require_encrypted(true)
                 .require_sender_did(true),
         )
-        .layer(RequestLogging))
+        .layer(RequestLogging)
+        .layer(did_hosting_common::server::didcomm_profile::attach_messaging_layer(identity)))
 }
 
 /// Inbound trust-task document carried in a DIDComm envelope. The reply is

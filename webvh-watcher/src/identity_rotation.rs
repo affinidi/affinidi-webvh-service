@@ -84,6 +84,27 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
             );
             rebuild_listener(state).await?;
         }
+        ReloadOutcome::KeySetChanged {
+            generation,
+            metadata_changed,
+            held_over,
+        } => {
+            // The key-agreement or post-quantum signing keys changed while the
+            // X25519 and signing keys did not (a rotation of only the ML-KEM or
+            // MLKEM768-X25519 key, say). Reloaded in place into the secrets
+            // resolver the listener shares, and the TSP decryption keys named
+            // again, so the connection keeps its websocket. Rebuilt only when
+            // the transports or the mediator changed too.
+            info!(
+                generation,
+                held_over,
+                metadata_changed,
+                "watcher identity key set reloaded in place (no rotation)"
+            );
+            if metadata_changed {
+                rebuild_listener(state).await?;
+            }
+        }
         ReloadOutcome::Established { generation } => {
             // The first real look at our own DID document: the listener (if
             // any) was built on guessed kids, so rebuild it on the real ones.

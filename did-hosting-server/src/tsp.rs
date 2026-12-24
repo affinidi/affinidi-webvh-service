@@ -79,10 +79,16 @@ pub async fn run_tsp_trust_task(
 impl TspHandler for ServerTspHandler {
     async fn handle(
         &self,
-        _ctx: HandlerContext,
+        ctx: HandlerContext,
         payload: Vec<u8>,
         sender_vid: String,
     ) -> Result<Option<TspResponse>, DIDCommServiceError> {
+        // This connection's ATM names the held keys TSP decrypts with.
+        did_hosting_common::server::didcomm_profile::attach_messaging(
+            self.state.identity.as_deref(),
+            &ctx,
+        )
+        .await;
         // Read the binding envelope off first, if this frame is in it. A
         // conformant peer (the VTA) wraps; a not-yet-upgraded sibling sends the
         // bare document. `tsp_binding` explains why both are accepted, and
@@ -100,6 +106,11 @@ impl TspHandler for ServerTspHandler {
         sender_vid: String,
         thread_digest: [u8; 32],
     ) {
+        did_hosting_common::server::didcomm_profile::attach_messaging(
+            self.state.identity.as_deref(),
+            &ctx,
+        )
+        .await;
         did_hosting_common::server::tsp_relationship::answer_inbound_control(
             &ctx,
             &control,

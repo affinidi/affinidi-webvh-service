@@ -64,10 +64,16 @@ pub async fn run_tsp_trust_task(
 impl TspHandler for WatcherTspHandler {
     async fn handle(
         &self,
-        _ctx: HandlerContext,
+        ctx: HandlerContext,
         payload: Vec<u8>,
         sender_vid: String,
     ) -> Result<Option<TspResponse>, DIDCommServiceError> {
+        // This connection's ATM names the held keys TSP decrypts with.
+        did_hosting_common::server::didcomm_profile::attach_messaging(
+            self.state.identity.as_deref(),
+            &ctx,
+        )
+        .await;
         match run_tsp_trust_task(&self.state, &sender_vid, &payload).await? {
             Some(frame) => Ok(Some(TspResponse::new(frame))),
             None => Ok(None),
@@ -81,6 +87,11 @@ impl TspHandler for WatcherTspHandler {
         sender_vid: String,
         thread_digest: [u8; 32],
     ) {
+        did_hosting_common::server::didcomm_profile::attach_messaging(
+            self.state.identity.as_deref(),
+            &ctx,
+        )
+        .await;
         did_hosting_common::server::tsp_relationship::answer_inbound_control(
             &ctx,
             &control,

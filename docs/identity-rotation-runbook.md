@@ -501,11 +501,63 @@ Who serves the new version:
 
 Trust Task proofs stay `eddsa-jcs-2022`. When the document lists both an
 ML-DSA and an Ed25519 operational key, the service signs with the Ed25519 one.
-It loads every messaging key, the ML-KEM-1024 one included, for decryption.
+It loads every messaging key for decryption: X25519, ML-KEM-1024 (DIDComm
+`env=pq-hybrid`) and `MLKEM768-X25519` (X-Wing, TSP). The ML-DSA-65
+operational key the document lists under `authentication` (and
+`keyRoles.operational`) is loaded too, so TSP signs hybrid; it is withheld
+with the signing key whenever signing is suspended.
 
-**Do not set `dids posture hybrid` yet.** It is unsafe until post-quantum
-messaging lands in the service. A peer that encrypts only to the ML-KEM key
-reaches no transport the service speaks.
+**Post-quantum messaging.** Before `dids posture hybrid`, check that the
+service holds every key the document will advertise. At boot and at every
+reload the service compares what it holds with what its document
+advertises:
+
+- a `DIDCommMessaging` service accepting `didcomm/v2;env=pq-hybrid` needs the
+  secret of every ML-KEM-1024 `keyAgreement` key;
+- a `TSPTransport` service needs the secret of the key its `encryptionKey`
+  names, or of the first `MLKEM768-X25519` `keyAgreement` key;
+- every ML-DSA operational key needs its secret.
+
+A key it does not hold degrades health (`/readyz`, `identity/list/0.1`) and
+logs, with `security_alert = true`:
+
+```
+the DID document advertises keys this service does not hold: … Store them: run,
+with the service stopped, `import-secrets --vta-bundle <bundle> --force` with the
+VTA's bundle for this DID, then publish the document (`identity-import-log`) or
+restart.
+```
+
+A revoked method is never required. Health comes back at the next reload
+that finds the key held.
+
+**Rotating only the post-quantum keys.** When the VTA re-keys the ML-KEM-1024
+or `MLKEM768-X25519` key (or the ML-DSA operational key) and the X25519 and
+Ed25519 keys stay, the service does not rotate a generation. It reports
+`KeySetChanged`, reloads the new keys from the secret store into the
+resolver the listener shares, and keeps the websocket. A key-agreement key
+the document no longer lists, and the store no longer holds, is held over to
+decrypt only for `[identity] rotation_grace_period`, unless it is revoked. Run
+step 2 (store the new keys) before step 3 (publish the document), as for any
+rotation. The log line:
+
+```
+the DID document's key-agreement or post-quantum signing keys changed; reloaded in place
+(no rotation, no listener rebuild) generation=… held_over=…
+```
+
+**TSP decryption with held keys.** TSP receive tries every X25519 and
+`MLKEM768-X25519` key the document lists. A held key the document does not
+list (held over after a re-key, staged ahead of its document, a retired
+generation's) is named to the messaging SDK
+(`profile_set_tsp_decryption_kids`), so a peer that sealed to it while its
+cached document still listed it is still read. The list is computed from the
+live set only, so a revoked key is never named, and it is set again after
+every reload, sweep, early retirement and revocation purge. The messaging
+framework hands the service its connection only with an inbound message, so
+on a new or rebuilt listener the list is set when the first DIDComm message
+or TSP frame arrives. Until then, a frame sealed to a key the document no
+longer lists is not read.
 
 **A short overlap for the old messaging key.** `identity-import-log` runs
 against a stopped service, and boot adopts the new document in place. The
@@ -652,4 +704,7 @@ CI has no real mediator, so these are covered by unit tests and construction
 only — they are the highest-value things to watch in a live test:
 
 - the listener rebuild against a real mediator (§1);
+- post-quantum messaging against a real mediator: a DIDComm `env=pq-hybrid`
+  message and a TSP X-Wing frame decrypted, before and after a
+  post-quantum-only rotation (§6), with the websocket kept;
 - two-mediator coexistence and the drain (§3).

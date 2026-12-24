@@ -557,6 +557,8 @@ pub async fn rotate_keys(
         // The entry this rotation appends is the newest version seen.
         doc_version: current.doc_version.max(u64::try_from(version_count).ok()),
         older_log_accepted: current.older_log_accepted.clone(),
+        key_agreement_set: Vec::new(),
+        pq_signing_set: Vec::new(),
         mediator_did: current.mediator_did.clone(),
         protocols: current.protocols,
         created_at: now,
