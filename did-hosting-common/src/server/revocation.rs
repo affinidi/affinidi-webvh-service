@@ -109,22 +109,28 @@ impl RevokedSet {
         Self::load(store, document, log.as_deref()).await
     }
 
-    /// [`Self::load_for`] `did`, with its current DID document: the hosted
-    /// log's last entry when this store hosts it, else resolved (bounded to
-    /// ten seconds). For the CLI doors of a service that holds `did`'s keys.
-    pub async fn load_current(store: &Store, did: &str) -> Result<Self, AppError> {
-        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
-        let document = match DIDCacheClient::new(DIDCacheConfigBuilder::default().build()).await {
-            Ok(client) => tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                super::identity::own_document(store, did, &client),
-            )
-            .await
-            .ok()
-            .flatten(),
-            Err(_) => None,
-        };
-        Self::load_for(store, Some(did), document.as_ref()).await
+    /// [`Self::load_for`] `did`, with what its current DID document states.
+    /// For the CLI doors of a service that holds `did`'s keys.
+    ///
+    /// When this store hosts `did`'s log, that log is enough: every entry,
+    /// the current one included, is read (and one that does not validate is
+    /// an error). Otherwise the document is resolved, within ten seconds,
+    /// and a resolution that fails or times out refuses
+    /// ([`require_resolved`]) — a revocation published since the service
+    /// last saw the document would otherwise pass unseen — unless `offline`
+    /// (the command's `--offline`) accepts the remembered set alone, with a
+    /// warning.
+    pub async fn load_current(store: &Store, did: &str, offline: bool) -> Result<Self, AppError> {
+        if hosted_log(store, did).await?.is_some() {
+            return Self::load_for(store, Some(did), None).await;
+        }
+        match resolve_document(did).await {
+            Ok(document) => Self::load_for(store, Some(did), Some(&document)).await,
+            Err(why) => {
+                require_resolved(did, &why, offline)?;
+                Self::load_for(store, Some(did), None).await
+            }
+        }
     }
 
     /// Add `keys` (any encoding).
@@ -188,6 +194,58 @@ pub fn canonical(multikey: &str) -> String {
         Ok((codec, bytes)) => affinidi_encoding::encode_multikey_canonical(codec, &bytes),
         Err(_) => multikey.to_string(),
     }
+}
+
+/// Whether `store` holds a log for `did` (readable or not: an unreadable one
+/// is an error from [`RevokedSet::load_for`], never a reason to resolve).
+pub async fn hosts_log(store: &Store, did: &str) -> Result<bool, AppError> {
+    let Some(mnemonic) = super::identity::mnemonic_from_did(did) else {
+        return Ok(false);
+    };
+    Ok(store
+        .keyspace(KS_DIDS)?
+        .get_raw(crate::did_ops::content_log_key(&mnemonic))
+        .await?
+        .is_some())
+}
+
+/// `did`'s DID document, resolved within ten seconds, or why it was not.
+async fn resolve_document(did: &str) -> Result<serde_json::Value, String> {
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .map_err(|e| format!("no DID resolver: {e}"))?;
+    let resolved = tokio::time::timeout(std::time::Duration::from_secs(10), client.resolve(did))
+        .await
+        .map_err(|_| "timed out after 10 s".to_string())?
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&resolved.doc).map_err(|e| e.to_string())
+}
+
+/// The rule for a CLI door whose identity's current DID document could not
+/// be read (`why`) from a log this store hosts nor by resolving it: refuse,
+/// naming `--offline`, unless `offline` — then warn that only the
+/// revocations this service remembers are checked.
+pub fn require_resolved(did: &str, why: &str, offline: bool) -> Result<(), AppError> {
+    if offline {
+        eprintln!(
+            "  WARNING: --offline: {did}'s current DID document could not be read ({why}); only \
+             the revocations this service remembers are checked. A key revoked since it last \
+             read its DID log is not refused."
+        );
+        warn!(
+            did = did,
+            security_alert = true,
+            "--offline: the current DID document could not be read ({why}); checking only the \
+             remembered revocations"
+        );
+        return Ok(());
+    }
+    Err(AppError::Config(format!(
+        "{did}'s current DID document could not be read ({why}), and this store hosts no log \
+         for it: the keys it revokes cannot be known, so nothing was done. Retry when it \
+         resolves, or pass --offline to check only the revocations this service remembers"
+    )))
 }
 
 /// The log this store hosts for `did`: `None` when it hosts none, an error

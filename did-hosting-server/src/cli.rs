@@ -223,12 +223,22 @@ pub enum DidCommand {
         /// which names one of the witnesses that server hosts.
         #[arg(long)]
         witness_did: Option<String>,
+        /// Mint even when the service's current DID document cannot be read
+        /// (no hosted log, no resolution): only the revocations it remembers
+        /// are checked against its keys, with a warning
+        #[arg(long)]
+        offline: bool,
     },
     /// Recreate a DID at a given path (deletes existing, creates new, updates config)
     RecreateDid {
         /// DID path/mnemonic to recreate (e.g. "webvh/server1")
         #[arg(long, visible_alias = "mnemonic")]
         path: String,
+        /// Mint even when the service's current DID document cannot be read
+        /// (no hosted log, no resolution): only the revocations it remembers
+        /// are checked against its keys, with a warning
+        #[arg(long)]
+        offline: bool,
     },
     /// Recover a soft-deleted DID
     RecoverDid {
@@ -284,6 +294,7 @@ impl DidCommand {
                 witness_url,
                 witness_id,
                 witness_did,
+                offline,
             } => {
                 bootstrap_did(
                     &config,
@@ -292,10 +303,13 @@ impl DidCommand {
                     did_log,
                     did_witness,
                     witness_url.zip(witness_id).zip(witness_did),
+                    offline,
                 )
                 .await
             }
-            Self::RecreateDid { path } => recreate_did(&config, binary, path).await,
+            Self::RecreateDid { path, offline } => {
+                recreate_did(&config, binary, path, offline).await
+            }
             Self::RecoverDid { path } => recover_did(config.store(), &path).await,
             Self::LoadDid {
                 path,
@@ -324,10 +338,15 @@ fn read_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
 
 /// The service's signing and key-agreement secrets, and the mediator its
 /// DID should advertise: what minting a DID for it needs.
+///
+/// `mnemonic` is the path being minted, and `offline` the command's
+/// `--offline` ([`did_hosting_common::server::revocation::RevokedSet::load_current`]).
 async fn minting_inputs<C: ServiceConfig>(
     config: &C,
     store: &did_hosting_common::server::store::Store,
     binary: &str,
+    mnemonic: &str,
+    offline: bool,
 ) -> Result<
     (
         affinidi_tdk::secrets_resolver::secrets::Secret,
@@ -353,7 +372,18 @@ async fn minting_inputs<C: ServiceConfig>(
     {
         use did_hosting_common::server::revocation;
         let revoked = match config.server_did() {
-            Some(did) => revocation::RevokedSet::load_current(store, did).await?,
+            // The service's own DID minted afresh at its own path, with no
+            // log for it here (a first bootstrap, or `recreate-did`, which
+            // removed it): nothing published for it is left to read, and
+            // the revocations the service remembers still hold.
+            Some(did)
+                if did_hosting_common::server::identity::mnemonic_from_did(did).as_deref()
+                    == Some(mnemonic)
+                    && !revocation::hosts_log(store, did).await? =>
+            {
+                revocation::RevokedSet::load_for(store, Some(did), None).await?
+            }
+            Some(did) => revocation::RevokedSet::load_current(store, did, offline).await?,
             None => revocation::RevokedSet::load_for(store, None, None).await?,
         };
         revocation::refuse_secret_if_revoked("signing key", &signing, &revoked)?;
@@ -378,6 +408,7 @@ async fn bootstrap_did<C: ServiceConfig>(
     did_log: Option<PathBuf>,
     did_witness: Option<PathBuf>,
     witness: Option<((String, String), String)>,
+    offline: bool,
 ) -> CliResult {
     use crate::bootstrap;
 
@@ -423,7 +454,7 @@ async fn bootstrap_did<C: ServiceConfig>(
     } else {
         // Auto-bootstrap: generate a new DID
         let (signing_secret, ka_secret, mediator_uri) =
-            minting_inputs(config, &store, binary).await?;
+            minting_inputs(config, &store, binary, &mnemonic, offline).await?;
         let result = bootstrap::bootstrap_did(
             &store,
             &dids_ks,
@@ -488,7 +519,12 @@ async fn bootstrap_did<C: ServiceConfig>(
     Ok(())
 }
 
-async fn recreate_did<C: ServiceConfig>(config: &C, binary: &str, mnemonic: String) -> CliResult {
+async fn recreate_did<C: ServiceConfig>(
+    config: &C,
+    binary: &str,
+    mnemonic: String,
+    offline: bool,
+) -> CliResult {
     use crate::did_ops::{DidRecord, content_log_key, content_witness_key, did_key, owner_key};
 
     let public_url = config
@@ -519,7 +555,8 @@ async fn recreate_did<C: ServiceConfig>(config: &C, binary: &str, mnemonic: Stri
         eprintln!("  Removed existing DID at path '{mnemonic}'");
     }
 
-    let (signing_secret, ka_secret, mediator_uri) = minting_inputs(config, &store, binary).await?;
+    let (signing_secret, ka_secret, mediator_uri) =
+        minting_inputs(config, &store, binary, &mnemonic, offline).await?;
     let result = crate::bootstrap::bootstrap_did(
         &store,
         &dids_ks,

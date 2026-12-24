@@ -543,11 +543,30 @@ every path that uses a held key goes through it:
   --force` with the service stopped, then start it. Until then, after a
   restart the identity does not load: the control plane refuses to start
   (it cannot run unsigned), and the server, witness, watcher and daemon start
-  without an identity and log why. Every CLI door refuses the key as well:
-  `identity-rotate-keys`, `identity-scid-alias`, `export-sealed`,
-  `bootstrap-did`.
+  without an identity, log why, and report `degraded` on their health
+  endpoint: a service with `server_did` set and no identity loaded is never
+  `ok`. The `health` CLI reports the deleted key as absent. Every CLI door
+  refuses the key as well: `identity-rotate-keys`, `identity-scid-alias`,
+  `export-sealed`, `bootstrap-did`.
+- **No key-agreement key.** An identity that loads with no secret for its
+  current key-agreement key (deleted as revoked, never imported, or a
+  document that gave no key to match it) stays up but degraded until a
+  restart onto a store that holds it: health reports `degraded`, a
+  `security_alert` names the fix, and no DIDComm or TSP message addressed to
+  the service can be decrypted, so none is answered.
 - **Exports.** `export-sealed` leaves out a revoked extra key, and refuses
-  when the signing or key-agreement key is revoked.
+  when the signing or key-agreement key is revoked, or deleted. The sealing
+  step itself refuses a revoked key, whatever its caller checked.
+- **A document that cannot be read.** The CLI doors (`import-secrets`,
+  `import-sealed`, `export-sealed`, `bootstrap-did`, `recreate-did`, the
+  witness's `export-sealed` and `import-sealed`) read the identity's
+  current DID document from the log this store hosts. For a DID whose log
+  it does not host, they resolve it, and refuse when it does not resolve
+  within ten seconds: a revocation published since the service last read
+  its log would otherwise pass. `--offline` accepts the revocations the
+  service remembers alone, with a warning. Minting the service's own DID
+  afresh at its own path (a first `bootstrap-did`, or `recreate-did`) needs
+  no `--offline`: there is no published log left to read.
 - **What the service remembers.** The service remembers every revocation it
   sees in its identity store, one row per key (`identity:revoked:<key>`). The
   key stays refused after a later entry drops the revoked method, and on a
@@ -559,7 +578,13 @@ every path that uses a held key goes through it:
   `identity-rotate-keys` and `bootstrap-did` refuse. The same holds for a
   hosted log that is present but does not validate: what it revokes is
   unknown, never "nothing". A reload that cannot read either still drops
-  from memory every key the document revokes first, then fails.
+  from memory every key the document revokes first, then fails. While the
+  hosted log does not validate, deleting revoked keys from the secret store
+  waits (they stay out of memory), and `identity-import-log` refuses to
+  extend it. Restore the log from a backup (§1, failure signatures: `…but it
+  does not validate…`), then run `identity-import-log` with the VTA's
+  current `did.jsonl` if it is newer; the next reload or start deletes the
+  revoked keys.
 - **One writer at a time.** The CLI commands that write keys
   (`import-secrets`, `import-sealed`, `identity-import-log`,
   `identity-rotate-keys`, `identity-scid-alias`) must not run while the

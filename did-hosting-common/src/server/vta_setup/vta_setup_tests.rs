@@ -553,12 +553,35 @@ async fn sealed_did_secrets_export_open_roundtrip_pinned_only() {
     let signing_mb = bundle.secrets[0].private_key_multibase.clone();
     let ka_mb = bundle.secrets[1].private_key_multibase.clone();
 
+    // A revoked key in the bundle refuses the export: the last check
+    // before a key leaves the service.
+    let mut revoked = crate::server::revocation::RevokedSet::default();
+    revoked.add([
+        affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(&ka_mb, None)
+            .unwrap()
+            .get_public_keymultibase()
+            .unwrap(),
+    ]);
+    let err = export_sealed_did_secrets(
+        &request_path,
+        &bundle_path,
+        &producer_did,
+        bundle.clone(),
+        ExportAssertionMode::PinnedOnly,
+        &revoked,
+    )
+    .await
+    .expect_err("a revoked key is never exported");
+    assert!(err.to_string().contains("revoked"), "{err}");
+    assert!(!bundle_path.exists(), "nothing written");
+
     let export = export_sealed_did_secrets(
         &request_path,
         &bundle_path,
         &producer_did,
         bundle,
         ExportAssertionMode::PinnedOnly,
+        &crate::server::revocation::RevokedSet::default(),
     )
     .await
     .expect("export");
@@ -618,6 +641,7 @@ async fn sealed_did_secrets_carry_post_quantum_keys_only_post_quantum() {
         producer,
         export_bundle_for_test(did, true),
         ExportAssertionMode::PinnedOnly,
+        &crate::server::revocation::RevokedSet::default(),
     )
     .await
     .expect_err("PQ keys under v1");
@@ -639,6 +663,7 @@ async fn sealed_did_secrets_carry_post_quantum_keys_only_post_quantum() {
             signing_key_multibase: signer.get_private_keymultibase().unwrap(),
             verification_method: format!("{producer}#op-ed"),
         },
+        &crate::server::revocation::RevokedSet::default(),
     )
     .await
     .expect("v2 export");
@@ -661,6 +686,7 @@ async fn sealed_did_secrets_carry_post_quantum_keys_only_post_quantum() {
         producer,
         export_bundle_for_test(did, false),
         ExportAssertionMode::PinnedOnly,
+        &crate::server::revocation::RevokedSet::default(),
     )
     .await
     .expect("v1 export");
@@ -775,6 +801,7 @@ async fn sealed_did_secrets_export_open_roundtrip_did_signed() {
             signing_key_multibase: signer_priv.clone(),
             verification_method: format!("{producer_did}#key-0"),
         },
+        &crate::server::revocation::RevokedSet::default(),
     )
     .await
     .expect("export");

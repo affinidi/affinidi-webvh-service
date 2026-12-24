@@ -54,6 +54,11 @@ pub struct ImportFlags {
     pub new_identity: bool,
     /// Replace held secrets that cannot be read (`--discard-unreadable`).
     pub discard_unreadable: bool,
+    /// The identity's current DID document may be unreadable (`--offline`):
+    /// only the revocations the service remembers are checked, with a
+    /// warning. Without it, an import for a DID whose log this store does
+    /// not host refuses when the document does not resolve.
+    pub offline: bool,
 }
 
 /// What is known about the identity the bundle is imported into.

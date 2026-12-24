@@ -108,6 +108,7 @@ async fn identity_with(
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
+        ka_missing: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
@@ -3869,7 +3870,7 @@ async fn a_revoked_current_key_is_deleted_and_signing_suspended() {
     assert!(fx.identity.signing_suspension().is_some());
     assert!(fx.identity.suspended_for_revocation());
     assert!(
-        !ServiceIdentity::healthy(Some(&fx.identity)),
+        !ServiceIdentity::healthy(Some(&fx.identity), true),
         "health reports degraded"
     );
     assert!(!fx.identity.resume_signing(Some(u64::MAX)).await);
@@ -3884,6 +3885,95 @@ async fn a_revoked_current_key_is_deleted_and_signing_suspended() {
     )
     .await;
     assert!(restarted.is_none(), "no key, no identity");
+}
+
+/// S1 (pass 8): the recovery path is honest. Revoked and deleted, a restart
+/// loads no identity and health reports degraded, not `ok`; importing a new
+/// identity (keys the DID log then lists) and restarting is healthy again.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn recovery_from_a_revoked_current_key_is_degraded_until_a_new_identity() {
+    let fx = RevokedFixture::new().await;
+    let signing_public = fx.current.signing_public_multibase.clone().unwrap();
+    fx.reload(&fx.doc(vec![signing_public.clone()]))
+        .await
+        .unwrap();
+    let boot = |secrets: ServerSecrets| {
+        let store = &fx.store;
+        let current = &fx.current;
+        async move {
+            load_identity(
+                Some(DID),
+                current.mediator_did.as_deref(),
+                current.protocols,
+                &secrets,
+                store,
+            )
+            .await
+        }
+    };
+
+    let restarted = boot(fx.secret_store.snapshot()).await;
+    assert!(restarted.is_none());
+    assert!(
+        !ServiceIdentity::healthy(restarted.as_deref(), true),
+        "a configured DID with no identity is degraded"
+    );
+    assert!(ServiceIdentity::healthy(None, false), "no DID configured");
+
+    // The revoked key cannot come back in.
+    let revoked = RevokedSet::load_for(&fx.store, Some(DID), None)
+        .await
+        .unwrap();
+    let old = fx.secret_store.snapshot();
+    let flags = super::super::key_import::ImportFlags::default();
+    // A new identity: fresh keys, which the DID log's next entry lists.
+    let (mut fresh, new_signing, new_ka) = keyed_generation(2, "new");
+    fresh.signing_public_multibase = Some(new_signing.get_public_keymultibase().unwrap());
+    fresh.ka_public_multibase = Some(new_ka.get_public_keymultibase().unwrap());
+    let plan = super::super::key_import::plan_pair_import(
+        new_signing.get_private_keymultibase().unwrap(),
+        new_ka.get_private_keymultibase().unwrap(),
+        Some(&old),
+        &flags,
+        &revoked,
+    )
+    .expect("fresh keys import");
+    fx.secret_store.set(&plan.secrets).await.unwrap();
+    save_current_generation(&fx.store, &fx.store.keyspace(KS_IDENTITY).unwrap(), &fresh)
+        .await
+        .unwrap();
+
+    let restarted = boot(fx.secret_store.snapshot())
+        .await
+        .expect("a new identity loads");
+    assert!(!restarted.key_agreement_missing());
+    assert!(
+        ServiceIdentity::healthy(Some(&restarted), true),
+        "healthy again"
+    );
+}
+
+/// S1 (pass 8): an identity loaded with no secret under the current
+/// key-agreement kid is degraded, and stays so.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_identity_without_its_key_agreement_key_is_degraded() {
+    let fx = RevokedFixture::new().await;
+    let mut secrets = fx.secret_store.snapshot();
+    secrets.key_agreement_key = String::new();
+    secrets.operating_keys = Default::default();
+    let identity = load_identity(
+        Some(DID),
+        fx.current.mediator_did.as_deref(),
+        fx.current.protocols,
+        &secrets,
+        &fx.store,
+    )
+    .await
+    .expect("the signing key still loads");
+    assert!(identity.key_agreement_missing());
+    assert!(!ServiceIdentity::healthy(Some(&identity), true));
 }
 
 /// S1: a hosted log that is present but does not validate states unknown

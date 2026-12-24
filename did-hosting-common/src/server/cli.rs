@@ -510,6 +510,11 @@ pub enum KeysCommand {
         /// kept); without it an unreadable secret store refuses the import
         #[arg(long)]
         discard_unreadable: bool,
+        /// Import even when the identity's current DID document cannot be
+        /// read (no hosted log, no resolution): only the revocations this
+        /// service remembers are checked, with a warning
+        #[arg(long)]
+        offline: bool,
     },
     /// Export this service's DID + signing/KA keys as an HPKE-sealed
     /// migration bundle.
@@ -532,6 +537,11 @@ pub enum KeysCommand {
         /// printed to stderr regardless.
         #[arg(long)]
         digest_out: Option<PathBuf>,
+        /// Export even when the service's current DID document cannot be
+        /// read (no hosted log, no resolution): only the revocations it
+        /// remembers are checked, with a warning.
+        #[arg(long)]
+        offline: bool,
     },
     /// Open a sealed `DidSecrets` migration bundle and import the
     /// contained keys as this service's identity. Inverse of
@@ -575,6 +585,11 @@ pub enum KeysCommand {
         /// kept); without it an unreadable secret store refuses the import.
         #[arg(long)]
         discard_unreadable: bool,
+        /// Import even when the identity's current DID document cannot be
+        /// read (no hosted log, no resolution): only the revocations this
+        /// service remembers are checked, with a warning.
+        #[arg(long)]
+        offline: bool,
     },
 }
 
@@ -593,6 +608,7 @@ impl KeysCommand {
                 new_identity,
                 force,
                 discard_unreadable,
+                offline,
             } => {
                 let flags = super::key_import::ImportFlags {
                     jwt_key,
@@ -600,6 +616,7 @@ impl KeysCommand {
                     vta_credential,
                     new_identity,
                     discard_unreadable,
+                    offline,
                 };
                 import_secrets(&config, vta_bundle, signing_key, ka_key, flags, force).await
             }
@@ -607,7 +624,18 @@ impl KeysCommand {
                 request,
                 out,
                 digest_out,
-            } => export_sealed(&config, service, &request, &out, digest_out.as_deref()).await,
+                offline,
+            } => {
+                export_sealed(
+                    &config,
+                    service,
+                    &request,
+                    &out,
+                    digest_out.as_deref(),
+                    offline,
+                )
+                .await
+            }
             Self::ImportSealed {
                 bundle,
                 expect_digest,
@@ -618,6 +646,7 @@ impl KeysCommand {
                 new_identity,
                 force,
                 discard_unreadable,
+                offline,
             } => {
                 let flags = super::key_import::ImportFlags {
                     jwt_key,
@@ -625,6 +654,7 @@ impl KeysCommand {
                     vta_credential: None,
                     new_identity,
                     discard_unreadable,
+                    offline,
                 };
                 import_sealed(
                     &config,
@@ -649,6 +679,7 @@ impl KeysCommand {
 async fn import_context_for<C: ServiceConfig>(
     config: &C,
     did: &str,
+    offline: bool,
 ) -> Result<
     (
         Option<serde_json::Value>,
@@ -657,7 +688,7 @@ async fn import_context_for<C: ServiceConfig>(
     ),
     String,
 > {
-    let document = resolve_bundle_document(config, did).await;
+    let document = current_document(config, did, offline).await?;
     if document.is_none() {
         eprintln!(
             "  Could not resolve {did} — taking the bundle's lead keys; the service checks \
@@ -787,7 +818,8 @@ async fn import_secrets<C: ServiceConfig>(
             .map_err(|e| format!("failed to decode VTA secrets bundle: {e}"))?;
         eprintln!("  VTA bundle decoded for DID: {}", bundle.did);
         eprintln!("  Found {} secret(s)", bundle.secrets.len());
-        let (document, hosted_log, revoked_seen) = import_context_for(config, &bundle.did).await?;
+        let (document, hosted_log, revoked_seen) =
+            import_context_for(config, &bundle.did, flags.offline).await?;
         let ctx = ImportContext {
             server_did: config.server_did(),
             document: document.as_ref(),
@@ -800,7 +832,7 @@ async fn import_secrets<C: ServiceConfig>(
     } else if let Some(signing) = signing_key {
         let ka = ka_key.ok_or("--ka-key is required when using --signing-key")?;
         let document = match config.server_did() {
-            Some(did) => resolve_bundle_document(config, did).await,
+            Some(did) => current_document(config, did, flags.offline).await?,
             None => None,
         };
         let revoked = read_revoked_seen(config, document.as_ref())
@@ -835,6 +867,7 @@ async fn export_sealed<C: ServiceConfig>(
     request: &Path,
     out: &Path,
     digest_out: Option<&Path>,
+    offline: bool,
 ) -> CliResult {
     use super::secret_store::create_secret_store;
     use super::vta_setup::{ExportAssertionMode, export_sealed_did_secrets};
@@ -855,7 +888,7 @@ async fn export_sealed<C: ServiceConfig>(
     // own hosted log when this store holds it, else resolved. Without a
     // document, the conventional `#key-0` / `#key-1` of a webvh identity
     // minted here, said out loud.
-    let document = resolve_bundle_document(config, &producer_did).await;
+    let document = current_document(config, &producer_did, offline).await?;
     let kids = document
         .as_ref()
         .and_then(|d| super::identity::kids_from_document(&producer_did, d));
@@ -893,6 +926,7 @@ async fn export_sealed<C: ServiceConfig>(
             signing_key_multibase: signing_key.clone(),
             verification_method: signing_kid.clone(),
         },
+        &revoked,
     )
     .await?;
 
@@ -1035,7 +1069,7 @@ async fn import_sealed<C: ServiceConfig>(
     // By role and kid against the identity's DID document, as
     // `import-secrets --vta-bundle` reads a bundle.
     let (document, hosted_log, revoked_seen) =
-        import_context_for(config, &result.bundle.did).await?;
+        import_context_for(config, &result.bundle.did, flags.offline).await?;
     let ctx = ImportContext {
         server_did: config.server_did(),
         document: document.as_ref(),
@@ -1325,6 +1359,33 @@ impl VtaCommand {
 #[cfg(test)]
 #[path = "cli_tests.rs"]
 mod tests;
+
+/// [`resolve_bundle_document`] for a door that checks revocations against
+/// it. `None` only when this store hosts `did`'s log (which
+/// [`super::revocation::RevokedSet::load_for`] then reads, and refuses if it
+/// does not validate) or when `offline` accepts the remembered revocations
+/// alone ([`super::revocation::require_resolved`]); otherwise a document that
+/// cannot be read refuses.
+async fn current_document<C: ServiceConfig>(
+    config: &C,
+    did: &str,
+    offline: bool,
+) -> Result<Option<serde_json::Value>, String> {
+    if let Some(document) = resolve_bundle_document(config, did).await {
+        return Ok(Some(document));
+    }
+    let store = super::store::Store::open(config.store())
+        .await
+        .map_err(|e| format!("the store cannot be opened: {e}"))?;
+    if !super::revocation::hosts_log(&store, did)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        super::revocation::require_resolved(did, "it did not resolve within 10 s", offline)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(None)
+}
 
 /// The current DID document of `did`: from this service's own hosted log
 /// when it hosts `did` (so the role-based pick works offline, and first), else

@@ -362,6 +362,13 @@ pub struct ServiceIdentity {
     /// against, not a mark taken before a reload, so a failed rebuild is
     /// retried by the next reload.
     listener_built: std::sync::atomic::AtomicU64,
+
+    /// Set at load when no secret is loaded for the current generation's
+    /// key-agreement kid (deleted as revoked, never imported, or a document
+    /// that gave no key to match). Sticky: only a restart onto a store that
+    /// holds the key clears it. Health reports degraded while set; no
+    /// DIDComm or TSP message addressed to the service can be decrypted.
+    ka_missing: std::sync::atomic::AtomicBool,
 }
 
 /// A claim on the listener rebuild a change of suspension state calls for
@@ -475,11 +482,23 @@ impl ServiceIdentity {
         self.suspend(reason, None, true).await;
     }
 
-    /// Whether a health probe may report this identity healthy: not while
-    /// signing is suspended because a current key is revoked. A service with
-    /// no identity answers `true` here; its own checks report that.
-    pub fn healthy(identity: Option<&Self>) -> bool {
-        identity.is_none_or(|i| !i.suspended_for_revocation())
+    /// Whether a health probe may report this service healthy. Not while
+    /// signing is suspended because a current key is revoked, nor while the
+    /// current key-agreement key is missing ([`Self::key_agreement_missing`]),
+    /// nor when a `server_did` is configured (`did_configured`) but no
+    /// identity loaded — after a revoked current key was deleted, a restart
+    /// loads none, and that service must not read as healthy.
+    pub fn healthy(identity: Option<&Self>, did_configured: bool) -> bool {
+        match identity {
+            Some(i) => !i.suspended_for_revocation() && !i.key_agreement_missing(),
+            None => !did_configured,
+        }
+    }
+
+    /// Whether no secret was loaded for the current key-agreement kid at
+    /// load: nothing addressed to this service can be decrypted.
+    pub fn key_agreement_missing(&self) -> bool {
+        self.ka_missing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether signing is suspended because a current key is revoked.
@@ -678,6 +697,7 @@ impl ServiceIdentity {
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
+            ka_missing: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -748,6 +768,7 @@ impl ServiceIdentity {
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
+            ka_missing: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -772,6 +793,7 @@ impl ServiceIdentity {
             signing_suspended: std::sync::Mutex::new(None),
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
+            ka_missing: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -2311,6 +2333,22 @@ pub async fn load_identity(
         "service identity loaded"
     );
 
+    // No secret under the current key-agreement kid: deleted as revoked,
+    // never imported, or a document that gave no key to match. The service
+    // stays up, degraded, until a restart onto a store that holds it.
+    let ka_missing = !all_secrets.iter().any(|s| s.id == generations[0].ka_kid);
+    if ka_missing {
+        error!(
+            did = did,
+            ka_kid = %generations[0].ka_kid,
+            security_alert = true,
+            "NO KEY-AGREEMENT KEY LOADED for the current DID document: nothing addressed to this \
+             service over DIDComm or TSP can be decrypted, and health reports degraded. Import \
+             the key the DID log lists (`import-secrets`), or a new identity if it was revoked, \
+             then restart"
+        );
+    }
+
     Some(Arc::new(ServiceIdentity {
         did: did.to_string(),
         did_resolver,
@@ -2327,6 +2365,7 @@ pub async fn load_identity(
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
+        ka_missing: std::sync::atomic::AtomicBool::new(ka_missing),
     }))
 }
 

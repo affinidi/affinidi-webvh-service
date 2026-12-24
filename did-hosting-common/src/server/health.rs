@@ -229,11 +229,48 @@ pub async fn check_secrets(
     }
 
     match store.get().await {
-        Ok(Some(_)) => {
-            report.pass("Secrets loaded (signing_key, key_agreement_key, jwt_signing_key)")
-        }
+        Ok(Some(secrets)) => report_held_keys(report, &secrets),
         Ok(None) => report.fail("No secrets found — run setup first"),
         Err(e) => report.fail(&format!("Failed to load secrets: {e}")),
+    }
+}
+
+/// Which identity keys the blob holds. A key the DID log revoked is deleted
+/// (its field left empty), so an empty one is reported absent, not loaded:
+/// with no role key of the same kind either, the service cannot sign or
+/// decrypt until a new identity is imported.
+fn report_held_keys(report: &mut HealthReport, secrets: &secret_store::ServerSecrets) {
+    use secret_store::OperatingKeyRole;
+    for (what, top_level, role) in [
+        (
+            "signing key",
+            &secrets.signing_key,
+            OperatingKeyRole::Operational,
+        ),
+        (
+            "key-agreement key",
+            &secrets.key_agreement_key,
+            OperatingKeyRole::Messaging,
+        ),
+    ] {
+        let role_keys = secrets
+            .operating_keys
+            .iter()
+            .filter(|k| k.role == role)
+            .count();
+        match (top_level.is_empty(), role_keys) {
+            (false, _) => report.pass(&format!("Secrets: {what} held")),
+            (true, 0) => report.fail(&format!(
+                "Secrets: no {what} held (a key the DID log revokes is deleted) — import a new \
+                 identity (`import-secrets`)"
+            )),
+            (true, n) => report.pass(&format!("Secrets: {what} held as {n} role key(s)")),
+        }
+    }
+    if secrets.jwt_signing_key.is_empty() {
+        report.fail("Secrets: no JWT signing key held");
+    } else {
+        report.pass("Secrets: JWT signing key held");
     }
 }
 

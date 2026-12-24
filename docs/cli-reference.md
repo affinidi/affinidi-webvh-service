@@ -472,6 +472,9 @@ Options:
       --witness-did <WITNESS_DID>
           The witness server's own DID (its `server_did`), required with --witness-url. The sign-in is addressed to it, and the witness server refuses one addressed elsewhere. This is not --witness-id, which names one of the witnesses that server hosts
 
+      --offline
+          Mint even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked against its keys, with a warning
+
   -h, --help
           Print help
 ```
@@ -491,6 +494,9 @@ Options:
           DID path/mnemonic to recreate (e.g. "webvh/server1")
 
           [alias: --mnemonic]
+
+      --offline
+          Mint even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked against its keys, with a warning
 
   -h, --help
           Print help
@@ -640,6 +646,9 @@ Options:
       --discard-unreadable
           Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
+      --offline
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
+
   -h, --help
           Print help
 ```
@@ -667,6 +676,9 @@ Options:
 
       --digest-out <DIGEST_OUT>
           Optional file to write the SHA-256 digest to. Always printed to stderr regardless
+
+      --offline
+          Export even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked, with a warning
 
   -h, --help
           Print help (see a summary with '-h')
@@ -711,6 +723,9 @@ Options:
 
       --discard-unreadable
           Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
+
+      --offline
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
 
   -h, --help
           Print help
@@ -1464,6 +1479,9 @@ Options:
       --discard-unreadable
           Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
+      --offline
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
+
   -h, --help
           Print help
 ```
@@ -1491,6 +1509,9 @@ Options:
 
       --digest-out <DIGEST_OUT>
           Optional file to write the SHA-256 digest to. Always printed to stderr regardless
+
+      --offline
+          Export even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked, with a warning
 
   -h, --help
           Print help (see a summary with '-h')
@@ -1535,6 +1556,9 @@ Options:
 
       --discard-unreadable
           Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
+
+      --offline
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
 
   -h, --help
           Print help
@@ -2343,6 +2367,9 @@ Options:
       --witness-did <WITNESS_DID>
           The witness server's own DID (its `server_did`), required with --witness-url. The sign-in is addressed to it, and the witness server refuses one addressed elsewhere. This is not --witness-id, which names one of the witnesses that server hosts
 
+      --offline
+          Mint even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked against its keys, with a warning
+
   -h, --help
           Print help
 ```
@@ -2362,6 +2389,9 @@ Options:
           DID path/mnemonic to recreate (e.g. "webvh/server1")
 
           [alias: --mnemonic]
+
+      --offline
+          Mint even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked against its keys, with a warning
 
   -h, --help
           Print help
@@ -2511,6 +2541,9 @@ Options:
       --discard-unreadable
           Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
+      --offline
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
+
   -h, --help
           Print help
 ```
@@ -2538,6 +2571,9 @@ Options:
 
       --digest-out <DIGEST_OUT>
           Optional file to write the SHA-256 digest to. Always printed to stderr regardless
+
+      --offline
+          Export even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked, with a warning
 
   -h, --help
           Print help (see a summary with '-h')
@@ -2582,6 +2618,9 @@ Options:
 
       --discard-unreadable
           Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
+
+      --offline
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
 
   -h, --help
           Print help
@@ -3050,6 +3089,9 @@ Options:
       --digest-out <DIGEST_OUT>
           Optional file to write the SHA-256 digest to. Always printed to stderr regardless
 
+      --offline
+          Export even when the witness's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked, with a warning
+
   -h, --help
           Print help
 ```
@@ -3084,6 +3126,9 @@ Options:
 
       --force
           Overwrite existing secrets without prompting
+
+      --offline
+          Import even when the witness's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked, with a warning
 
   -h, --help
           Print help

@@ -69,13 +69,40 @@ pub struct SealedExportInfo {
 /// carrying a post-quantum key is refused for a v1 request: sealing it under
 /// the classical suite alone would leave the key exactly as exposed as the
 /// classical keys it exists to back up.
+///
+/// A key in `revoked` is never sealed, nor signs the producer assertion:
+/// the last check before a key leaves the service, whatever its caller
+/// checked already.
 pub async fn export_sealed_did_secrets(
     request_path: &Path,
     out_path: &Path,
     producer_did: &str,
     secrets: vta_sdk::did_secrets::DidSecretsBundle,
     assertion: ExportAssertionMode,
+    revoked: &crate::server::revocation::RevokedSet,
 ) -> Result<SealedExportInfo, Box<dyn std::error::Error>> {
+    if let Some(entry) = secrets
+        .secrets
+        .iter()
+        .find(|e| revoked.contains_private(&e.private_key_multibase))
+    {
+        return Err(format!(
+            "{} is revoked by the DID log: a revoked key is never exported",
+            entry.key_id
+        )
+        .into());
+    }
+    if let ExportAssertionMode::DidSigned {
+        signing_key_multibase,
+        verification_method,
+    } = &assertion
+        && revoked.contains_private(signing_key_multibase)
+    {
+        return Err(format!(
+            "{verification_method} is revoked by the DID log: it signs no producer assertion"
+        )
+        .into());
+    }
     use vta_sdk::keys::KeyType;
     use vta_sdk::sealed_transfer::bundle::{AssertionProof, DidSignedAssertion, ProducerAssertion};
     use vta_sdk::sealed_transfer::verify::did_signed_message_for;

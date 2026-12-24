@@ -12,9 +12,14 @@ pub struct HealthResponse {
 }
 
 /// `503 degraded` while signing is suspended because the DID log revokes
-/// the witness's current key.
-pub async fn health(identity: Option<&ServiceIdentity>) -> (StatusCode, Json<HealthResponse>) {
-    let ok = ServiceIdentity::healthy(identity);
+/// the witness's current key, while its key-agreement key is missing, or
+/// when a `server_did` is configured (`did_configured`) but no identity
+/// loaded ([`ServiceIdentity::healthy`]).
+pub async fn health(
+    identity: Option<&ServiceIdentity>,
+    did_configured: bool,
+) -> (StatusCode, Json<HealthResponse>) {
+    let ok = ServiceIdentity::healthy(identity, did_configured);
     (
         if ok {
             StatusCode::OK

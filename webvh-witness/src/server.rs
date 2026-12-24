@@ -417,6 +417,7 @@ fn run_rest_thread(
         let trusted_proxies = state.config.server.trusted_proxies.clone();
         let probes = routes::health::probe_routes(&state);
         let health_identity = state.identity.clone();
+        let did_configured = state.config.server_did.is_some();
         let app = routes::router()
             .with_state(state)
             .layer(
@@ -435,7 +436,7 @@ fn run_rest_thread(
                 "/api/health",
                 get(move || {
                     let identity = health_identity.clone();
-                    async move { routes::health::health(identity.as_deref()).await }
+                    async move { routes::health::health(identity.as_deref(), did_configured).await }
                 }),
             )
             .merge(probes);

@@ -1377,9 +1377,10 @@ async fn daemon_health(
     server_did: Option<&str>,
     identity: Option<&ServiceIdentity>,
 ) -> (StatusCode, axum::Json<serde_json::Value>) {
-    // Degraded too while signing is suspended for a revoked key.
+    // Degraded too while signing is suspended for a revoked key, the
+    // key-agreement key is missing, or a configured DID loaded no identity.
     let ok = did_hosting_common::server::health::own_did_served_locally(dids_ks, server_did).await
-        && ServiceIdentity::healthy(identity);
+        && ServiceIdentity::healthy(identity, server_did.is_some());
     let status = if ok {
         StatusCode::OK
     } else {
