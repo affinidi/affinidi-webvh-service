@@ -560,18 +560,22 @@ every path that uses a held key goes through it:
 - **A document that cannot be read.** The CLI doors (`import-secrets`,
   `import-sealed`, `export-sealed`, `bootstrap-did`, `recreate-did`, the
   witness's `export-sealed` and `import-sealed`) read the identity's
-  current DID document from the log this store hosts. For a DID whose log
-  it does not host, they resolve it, and refuse when it does not resolve
+  current DID document from the log this store hosts. A log is the
+  identity's only when the DID it names is the identity's, SCID and host
+  included: two root DIDs on different hosts share `.well-known`, and one's
+  log is never read as the other's. For a DID whose log it does not host,
+  they resolve it, and refuse when it does not resolve
   within ten seconds: a revocation published since the service last read
   its log would otherwise pass. `--offline` accepts the revocations the
   service remembers alone, with a warning. An import is checked against the
   DID log of the identity it imports (a first import, before `server_did`
   is set, included), and against the configured `server_did`'s too when it
   names another DID. Minting the service's own DID afresh at its own path on
-  its own host (a first `bootstrap-did`, or `recreate-did`) needs no
-  `--offline`, and says so: there is no published log left to read.
-  `recreate-did` first remembers every revocation the log it replaces
-  states, and refuses if that log does not validate.
+  its own host (a first `bootstrap-did`) needs no `--offline`, and says so:
+  there is no published log left to read. `recreate-did` first remembers
+  every revocation the log it replaces states, and refuses if that log does
+  not validate; then it checks the keys it would mint over against that log
+  and the remembered set, and a revoked key refuses with nothing removed.
 - **What the service remembers.** The service remembers every revocation it
   sees in its identity store, one row per key (`identity:revoked:<key>`). The
   key stays refused after a later entry drops the revoked method, and on a

@@ -4052,6 +4052,80 @@ async fn an_import_is_checked_against_the_imported_identitys_log() {
     );
 }
 
+/// L1 (pass 10): a hosted log is matched by the DID it names, not by its
+/// path. Two root DIDs on different hosts (or with different SCIDs) share
+/// `.well-known`; one's log is never read as the other's — its revocations
+/// are not the other's, and the other is resolved rather than read from it.
+/// A log whose DID cannot be read is still held as the asked DID's.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_hosted_log_is_another_dids_when_it_names_another_did() {
+    use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
+    let update = Secret::generate_ed25519(None, None);
+    let revoked = Secret::generate_ed25519(None, None)
+        .get_public_keymultibase()
+        .unwrap();
+    let mut doc = build_did_document(
+        "example.com",
+        ".well-known",
+        &update.get_public_keymultibase().unwrap(),
+        &DidDocumentOptions::default(),
+    );
+    doc["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "did:webvh:{SCID}:example.com#key-9", "type": "Multikey",
+            "controller": "did:webvh:{SCID}:example.com",
+            "publicKeyMultibase": revoked, "revoked": "2026-12-24T00:00:00Z",
+        }));
+    let (scid, log) = create_log_entry(&doc, &update).await.unwrap();
+    let ours = format!("did:webvh:{scid}:example.com");
+    let other_host = format!("did:webvh:{scid}:other.example");
+    let other_port = format!("did:webvh:{scid}:example.com%3A8443");
+    let other_scid = "did:webvh:QmOther:example.com".to_string();
+
+    let store = fjall_store().await;
+    store
+        .keyspace(super::super::store::KS_DIDS)
+        .unwrap()
+        .insert_raw(
+            crate::did_ops::content_log_key(".well-known"),
+            log.clone().into_bytes(),
+        )
+        .await
+        .unwrap();
+
+    assert!(revocation::hosts_log(&store, &ours).await.unwrap());
+    assert!(hosts_own_log(&store, &ours).await);
+    let set = RevokedSet::load_for(&store, Some(&ours), None)
+        .await
+        .unwrap();
+    assert!(set.contains(&revoked), "our own log is read");
+
+    for other in [&other_host, &other_port, &other_scid] {
+        assert!(is_another_dids_log(&log, other), "{other}");
+        assert!(
+            !revocation::hosts_log(&store, other).await.unwrap(),
+            "{other}"
+        );
+        assert!(!hosts_own_log(&store, other).await, "{other}");
+        assert!(matches!(
+            read_own_log(&store, other).await,
+            OwnLog::NotHosted
+        ));
+        let set = RevokedSet::load_for(&store, Some(other), None)
+            .await
+            .unwrap();
+        assert!(!set.contains(&revoked), "{other}: not its log");
+    }
+    assert!(!is_another_dids_log(&log, &format!("{ours}#key-0")));
+    assert!(
+        !is_another_dids_log("not a log", &other_host),
+        "an unreadable log stays the asked DID's"
+    );
+}
+
 /// S1 (pass 8): an identity loaded with no secret under the current
 /// key-agreement kid is degraded, and stays so.
 #[cfg(feature = "store-fjall")]

@@ -830,6 +830,20 @@ pub fn mnemonic_from_did(did: &str) -> Option<String> {
     }
 }
 
+/// Whether `log`, found at `did`'s path ([`mnemonic_from_did`]), is another
+/// DID's log: its current entry names a different DID. The path holds only
+/// the path segments, so two root DIDs (or two DIDs with one path) on
+/// different hosts, or with different SCIDs, share it; a log is `did`'s only
+/// when the DID it names is `did`, SCID and host included.
+///
+/// A log whose DID cannot be read is not reported as another's: it is held
+/// as `did`'s and unreadable, which refuses, and is never a reason to
+/// resolve instead.
+pub fn is_another_dids_log(log: &str, did: &str) -> bool {
+    let did = did.split('#').next().unwrap_or(did);
+    crate::did_ops::extract_did_id(log).is_some_and(|named| named != did)
+}
+
 // ---------------------------------------------------------------------------
 // Resolving our own document
 // ---------------------------------------------------------------------------
@@ -1395,7 +1409,8 @@ pub fn separates_keys_by_role(document: &serde_json::Value) -> bool {
 }
 
 /// The service's own current DID document: from its locally hosted log when
-/// this store holds it (authoritative, and no network), else resolved.
+/// this store holds it (authoritative, and no network; a log at its path
+/// naming another DID is not it), else resolved.
 /// `None` when neither answers.
 pub async fn own_document(
     store: &Store,
@@ -1423,6 +1438,7 @@ pub async fn own_document_versioned(
         .ok()
         .flatten()
         .and_then(|bytes| String::from_utf8(bytes).ok())
+        && !is_another_dids_log(&log, did)
         && let Ok(state) = super::identity_rotate::load_validated_state(&log)
         && let Some(last) = state.log_entries().last()
     {
@@ -1443,7 +1459,8 @@ async fn hosts_own_log(store: &Store, did: &str) -> bool {
 /// This store's copy of the service's own DID log.
 #[derive(Debug)]
 enum OwnLog {
-    /// No log for this DID here (or not a DID this service could host).
+    /// No log for this DID here (or not a DID this service could host, or
+    /// the log at its path names another DID: [`is_another_dids_log`]).
     NotHosted,
     Hosted(String),
     /// Present but unreadable — a store error, or not UTF-8. Never handed to
@@ -1465,6 +1482,7 @@ async fn read_own_log(store: &Store, did: &str) -> OwnLog {
     {
         Ok(None) => OwnLog::NotHosted,
         Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(log) if is_another_dids_log(&log, did) => OwnLog::NotHosted,
             Ok(log) => OwnLog::Hosted(log),
             Err(_) => OwnLog::Unreadable("the DID log is not UTF-8".into()),
         },

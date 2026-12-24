@@ -793,10 +793,13 @@ fn has_token(hay: &str, token: &str) -> bool {
 }
 
 /// The module's items whose call consults what is known revoked: they load a
-/// set (from the remembered rows, a document or a log), or refuse or purge
-/// by one. Everything else in the module consults no set — `default`,
-/// `canonical`, `hosts_log`, `current_document`, `require_resolved`,
-/// `remember`, `alert`, … — and a call to it routes nothing.
+/// set that includes the remembered rows or the store's hosted log, or
+/// refuse or purge by one. Everything else in the module consults no set —
+/// `default`, `canonical`, `hosts_log`, `current_document`,
+/// `require_resolved`, `remember`, `alert`, … — and a call to it routes
+/// nothing. Nor do `from_keys`, `in_document`, `revoked_keys` and
+/// `revoked_keys_in_log`: they build a set, or list keys, from whatever keys
+/// or document the caller hands them, so a door could pass them nothing.
 const CONSULTING: &[&str] = &[
     "load",
     "load_for",
@@ -804,8 +807,6 @@ const CONSULTING: &[&str] = &[
     "load_for_import",
     "remembered",
     "stated",
-    "in_document",
-    "from_keys",
     "purge",
     "refuse_if_revoked",
     "refuse_secret_if_revoked",
@@ -921,6 +922,7 @@ fn named_only(s: &ServerSecrets) { use revocation::RevokedSet; }
 fn empty(s: &ServerSecrets) { let r = revocation::RevokedSet::default(); }
 fn quote(s: &ServerSecrets) { let q = ('\'','{'); }
 fn helper(s: &ServerSecrets) { revocation::hosts_log(store, did); revocation::canonical(k); }
+fn chosen(s: &ServerSecrets) { let r = RevokedSet::from_keys(keys); RevokedSet::in_document(d); }
 fn loaded(s: &ServerSecrets) { let r = RevokedSet::load_for(store, None, None); }
 "##;
     let code = without_test_items(&strip(source));
@@ -938,6 +940,7 @@ fn loaded(s: &ServerSecrets) { let r = RevokedSet::load_for(store, None, None); 
             ("empty".to_string(), false),
             ("quote".to_string(), false),
             ("helper".to_string(), false),
+            ("chosen".to_string(), false),
             ("loaded".to_string(), true),
         ]
     );

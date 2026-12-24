@@ -211,16 +211,17 @@ pub fn canonical(multikey: &str) -> String {
 }
 
 /// Whether `store` holds a log for `did` (readable or not: an unreadable one
-/// is an error from [`RevokedSet::load_for`], never a reason to resolve).
+/// is an error from [`RevokedSet::load_for`], never a reason to resolve). A
+/// log at `did`'s path that names another DID is not `did`'s
+/// ([`super::identity::is_another_dids_log`]).
 pub async fn hosts_log(store: &Store, did: &str) -> Result<bool, AppError> {
-    let Some(mnemonic) = super::identity::mnemonic_from_did(did) else {
-        return Ok(false);
-    };
-    Ok(store
-        .keyspace(KS_DIDS)?
-        .get_raw(crate::did_ops::content_log_key(&mnemonic))
-        .await?
-        .is_some())
+    Ok(match stored_log(store, did).await? {
+        None => false,
+        Some(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(log) => !super::identity::is_another_dids_log(log, did),
+            Err(_) => true,
+        },
+    })
 }
 
 /// `did`'s current DID document for a CLI door that checks revocations
@@ -285,22 +286,29 @@ pub fn require_resolved(did: &str, why: &str, offline: bool) -> Result<(), AppEr
     )))
 }
 
-/// The log this store hosts for `did`: `None` when it hosts none, an error
-/// when one is present but cannot be read.
+/// The log this store hosts for `did`: `None` when it hosts none (or the log
+/// at `did`'s path names another DID), an error when one is present but
+/// cannot be read.
 async fn hosted_log(store: &Store, did: &str) -> Result<Option<String>, AppError> {
+    match stored_log(store, did).await? {
+        None => Ok(None),
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(log) if super::identity::is_another_dids_log(&log, did) => Ok(None),
+            Ok(log) => Ok(Some(log)),
+            Err(_) => Err(AppError::Config("the hosted DID log is not UTF-8".into())),
+        },
+    }
+}
+
+/// The bytes stored at `did`'s log path, whoever's log they are.
+async fn stored_log(store: &Store, did: &str) -> Result<Option<Vec<u8>>, AppError> {
     let Some(mnemonic) = super::identity::mnemonic_from_did(did) else {
         return Ok(None);
     };
-    match store
+    store
         .keyspace(KS_DIDS)?
         .get_raw(crate::did_ops::content_log_key(&mnemonic))
-        .await?
-    {
-        None => Ok(None),
-        Some(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| AppError::Config("the hosted DID log is not UTF-8".into())),
-    }
+        .await
 }
 
 // ---------------------------------------------------------------------------

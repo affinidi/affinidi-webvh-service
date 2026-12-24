@@ -1,4 +1,6 @@
-//! `GET /api/health`: the unauthenticated liveness probe.
+//! `GET /api/health`: the unauthenticated health check (not liveness: a
+//! degraded service answers `503` until the cause is fixed, which a restart
+//! does not do; liveness is `/livez`).
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -12,15 +14,16 @@ pub struct HealthResponse {
     version: &'static str,
 }
 
-/// Unauthenticated liveness probe; degraded while the service's own DID is
-/// not being served.
+/// Unauthenticated health check; degraded while the service's own DID is
+/// not being served, the edge is past its staleness bound, or its identity
+/// is degraded.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
     path = "/api/health",
     tag = "system",
     responses(
         (status = 200, description = "Service is up and its own DID (if configured) resolves locally; returns status + version", content_type = "application/json"),
-        (status = 503, description = "Service is up but its own DID isn't being served locally, or it has not reconciled with its control plane within the staleness bound", content_type = "application/json"),
+        (status = 503, description = "Service is degraded: its own DID isn't being served locally, it has not reconciled with its control plane within the staleness bound, or its identity is degraded (no identity loaded for a configured server_did, its key-agreement key missing, or signing suspended because its DID log revokes its current key). A restart does not cure it; point liveness at /livez", content_type = "application/json"),
     ),
 ))]
 // Deliberately generic — no configuration or DID detail — but it must not

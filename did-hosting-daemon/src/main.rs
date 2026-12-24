@@ -1368,7 +1368,7 @@ async fn run_health(
 // Health & banner
 // ===========================================================================
 
-/// `GET /health`: the daemon's liveness probe, held to the same check as the
+/// `GET /health`: the daemon's health check (liveness is `/livez`), held to the same check as the
 /// standalone services' `/api/health` — healthy only while the daemon's own
 /// DID is served from its store. `503` with `"status": "degraded"` otherwise.
 /// Deliberately generic: no configuration or DID detail.

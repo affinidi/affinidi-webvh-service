@@ -389,10 +389,10 @@ async fn minting_inputs<C: ServiceConfig>(
         use did_hosting_common::server::revocation;
         let revoked = match config.server_did() {
             // The service's own DID minted afresh at its own path on its own
-            // host, with no log for it here (a first bootstrap, or
-            // `recreate-did`, which remembered the old log's revocations
-            // before removing it): nothing published for it is left to
-            // read, and the revocations the service remembers still hold.
+            // host, with no log for it here (a first bootstrap): nothing
+            // published for it is left to read, and the revocations the
+            // service remembers still hold. (`recreate-did` checks while the
+            // old log is still here, so it reads that log in full.)
             Some(did)
                 if own_did_at(config, did, mnemonic)
                     && !revocation::hosts_log(store, did).await? =>
@@ -577,6 +577,11 @@ async fn recreate_did<C: ServiceConfig>(
         .await?;
     }
 
+    // Every key the new DID would be minted over is checked before anything
+    // is removed: a revoked held key refuses with the old DID still in place.
+    let (signing_secret, ka_secret, mediator_uri) =
+        minting_inputs(config, &store, binary, &mnemonic, offline).await?;
+
     // Delete the DID at this path, if any. The record is read first so the
     // right `owner:{owner}:{mnemonic}` reverse-index entry goes with it — not
     // only the `system` owner auto-bootstrap writes.
@@ -598,8 +603,6 @@ async fn recreate_did<C: ServiceConfig>(
         eprintln!("  Removed existing DID at path '{mnemonic}'");
     }
 
-    let (signing_secret, ka_secret, mediator_uri) =
-        minting_inputs(config, &store, binary, &mnemonic, offline).await?;
     let result = crate::bootstrap::bootstrap_did(
         &store,
         &dids_ks,
@@ -777,6 +780,7 @@ async fn remove_did(store_config: &StoreConfig, path: &str) -> CliResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
     use did_hosting_common::did_ops::{DidRecord, content_log_key, did_key, owner_key};
 
     fn record(mnemonic: &str) -> DidRecord {
@@ -840,5 +844,242 @@ mod tests {
         );
         drop(store);
         assert!(remove_did(&store_config, "alice").await.is_err());
+    }
+
+    /// A config serving `public_url` from `dir`, with `server_did`, whose
+    /// secrets are the plaintext test backend.
+    fn test_config(dir: &Path, public_url: Option<&str>, server_did: Option<&str>) -> AppConfig {
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.public_url = public_url.map(str::to_string);
+        config.server_did = server_did.map(str::to_string);
+        config.store = StoreConfig {
+            data_dir: dir.join("data"),
+            ..StoreConfig::default()
+        };
+        config.secrets.backend =
+            Some(did_hosting_common::server::secret_store::SecretBackend::Plaintext);
+        config.secrets.confirm_plaintext = true;
+        config.config_path = dir.join("config.toml");
+        config
+    }
+
+    /// L3 / L5 (pass 10): the own-DID exception needs the DID's path and its
+    /// host — port included — to be this service's.
+    #[test]
+    fn own_did_at_matches_path_and_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path(), Some("https://example.com"), None);
+        assert!(own_did_at(
+            &config,
+            "did:webvh:Q1:example.com",
+            ".well-known"
+        ));
+        assert!(own_did_at(&config, "did:webvh:Q1:example.com:svc", "svc"));
+        assert!(!own_did_at(
+            &config,
+            "did:webvh:Q1:other.example",
+            ".well-known"
+        ));
+        assert!(!own_did_at(
+            &config,
+            "did:webvh:Q1:example.com%3A8443",
+            ".well-known"
+        ));
+        assert!(!own_did_at(
+            &config,
+            "did:webvh:Q1:example.com:svc",
+            ".well-known"
+        ));
+        assert!(!own_did_at(&config, "did:webvh:Q1:example.com", "svc"));
+        assert!(!own_did_at(&config, "did:web:example.com", ".well-known"));
+
+        let ported = test_config(dir.path(), Some("https://example.com:8443"), None);
+        assert!(own_did_at(
+            &ported,
+            "did:webvh:Q1:example.com%3A8443",
+            ".well-known"
+        ));
+        assert!(!own_did_at(
+            &ported,
+            "did:webvh:Q1:example.com",
+            ".well-known"
+        ));
+
+        let unserved = test_config(dir.path(), None, None);
+        assert!(!own_did_at(
+            &unserved,
+            "did:webvh:Q1:example.com",
+            ".well-known"
+        ));
+    }
+
+    /// The service's own root DID, bootstrapped into `config`'s store with
+    /// `signing` and `ka`, which its secret store holds; `config.toml`
+    /// written naming it. Returns the DID and its log.
+    async fn own_root_did(
+        config: &mut AppConfig,
+        signing: &Secret,
+        ka: &Secret,
+    ) -> (String, String) {
+        use did_hosting_common::server::secret_store::{ServerSecrets, create_secret_store};
+        create_secret_store(config.secrets(), config.config_path())
+            .unwrap()
+            .set(&ServerSecrets {
+                signing_key: signing.get_private_keymultibase().unwrap(),
+                key_agreement_key: ka.get_private_keymultibase().unwrap(),
+                jwt_signing_key: Secret::generate_ed25519(None, None)
+                    .get_private_keymultibase()
+                    .unwrap(),
+                vta_credential: None,
+                retired: Vec::new(),
+                operating_keys: Default::default(),
+            })
+            .await
+            .unwrap();
+        let store = Store::open(config.store()).await.unwrap();
+        let ks = store.keyspace(KS_DIDS).unwrap();
+        let result = crate::bootstrap::bootstrap_did(
+            &store,
+            &ks,
+            signing,
+            Some(ka),
+            None,
+            false,
+            false,
+            config.public_url().unwrap(),
+            ".well-known",
+            false,
+        )
+        .await
+        .unwrap();
+        store.persist().await.unwrap();
+        config.server_did = Some(result.did_id.clone());
+        std::fs::write(
+            config.config_path(),
+            format!("server_did = \"{}\"\n", result.did_id),
+        )
+        .unwrap();
+        (result.did_id, result.jsonl)
+    }
+
+    /// L2 (pass 10): `recreate-did` checks the keys it would mint over before
+    /// it removes anything — a revoked held key refuses with the old DID,
+    /// its log and its record still in place.
+    #[tokio::test]
+    async fn recreate_did_refuses_a_revoked_held_key_with_nothing_removed() {
+        use did_hosting_common::server::revocation::{RevokedSet, remember};
+        use did_hosting_common::server::store::KS_IDENTITY;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path(), Some("https://example.com"), None);
+        let signing = Secret::generate_ed25519(None, None);
+        let ka = Secret::generate_x25519(None, None).unwrap();
+        let (did, log) = own_root_did(&mut config, &signing, &ka).await;
+        {
+            let store = Store::open(config.store()).await.unwrap();
+            remember(
+                &store.keyspace(KS_IDENTITY).unwrap(),
+                &RevokedSet::from_keys([signing.get_public_keymultibase().unwrap()]),
+            )
+            .await
+            .unwrap();
+            store.persist().await.unwrap();
+        }
+
+        let err = recreate_did(&config, "test", ".well-known".into(), false)
+            .await
+            .expect_err("a revoked signing key refuses");
+        assert!(err.to_string().contains("revoked"), "{err}");
+
+        let store = Store::open(config.store()).await.unwrap();
+        let ks = store.keyspace(KS_DIDS).unwrap();
+        assert!(ks.contains_key(did_key(".well-known")).await.unwrap());
+        let kept = ks.get_raw(content_log_key(".well-known")).await.unwrap();
+        assert_eq!(
+            kept.as_deref(),
+            Some(log.as_bytes()),
+            "the log is untouched"
+        );
+        assert!(
+            std::fs::read_to_string(config.config_path())
+                .unwrap()
+                .contains(&did),
+            "server_did unchanged"
+        );
+    }
+
+    /// L4 / L5 (pass 10): `recreate-did` remembers every revocation the old
+    /// log states before deleting it, so the keys it revoked stay refused
+    /// once nothing published is left to read.
+    #[tokio::test]
+    async fn recreate_did_remembers_the_old_logs_revocations_before_deleting_it() {
+        use did_hosting_common::server::revocation::remembered;
+        use did_hosting_common::server::store::KS_IDENTITY;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path(), Some("https://example.com"), None);
+        let signing = Secret::generate_ed25519(None, None);
+        let ka = Secret::generate_x25519(None, None).unwrap();
+        let (did, log) = own_root_did(&mut config, &signing, &ka).await;
+
+        // A second entry marks another key of the DID revoked.
+        let revoked = Secret::generate_ed25519(None, None)
+            .get_public_keymultibase()
+            .unwrap();
+        let last: serde_json::Value =
+            serde_json::from_str(log.lines().rfind(|l| !l.trim().is_empty()).unwrap()).unwrap();
+        let mut doc = last["state"].clone();
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": format!("{did}#key-9"), "type": "Multikey", "controller": did,
+                "publicKeyMultibase": revoked, "revoked": "2026-12-24T00:00:00Z",
+            }));
+        let (log, _) = did_hosting_common::server::own_did_entry::append_own_document_entry(
+            &log, &signing, &doc,
+        )
+        .await
+        .unwrap();
+        {
+            let store = Store::open(config.store()).await.unwrap();
+            store
+                .keyspace(KS_DIDS)
+                .unwrap()
+                .insert_raw(content_log_key(".well-known"), log.into_bytes())
+                .await
+                .unwrap();
+            assert!(
+                !remembered(&store.keyspace(KS_IDENTITY).unwrap())
+                    .await
+                    .unwrap()
+                    .contains(&revoked),
+                "not remembered yet"
+            );
+            store.persist().await.unwrap();
+        }
+
+        recreate_did(&config, "test", ".well-known".into(), false)
+            .await
+            .unwrap();
+
+        let store = Store::open(config.store()).await.unwrap();
+        let ks = store.keyspace(KS_DIDS).unwrap();
+        let new_log = String::from_utf8(
+            ks.get_raw(content_log_key(".well-known"))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !new_log.contains(&revoked),
+            "the old log, which stated it, is gone"
+        );
+        assert!(
+            remembered(&store.keyspace(KS_IDENTITY).unwrap())
+                .await
+                .unwrap()
+                .contains(&revoked),
+            "its revocation is remembered"
+        );
     }
 }

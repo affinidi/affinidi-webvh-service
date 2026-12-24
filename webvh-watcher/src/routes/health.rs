@@ -1,4 +1,6 @@
-//! `GET /api/health`: the unauthenticated liveness probe.
+//! `GET /api/health`: the unauthenticated health check (not liveness: a
+//! degraded service answers `503` until the cause is fixed, which a restart
+//! does not do; liveness is `/livez`).
 
 use axum::Json;
 use axum::http::StatusCode;

@@ -1,4 +1,6 @@
-//! `GET /api/health`: liveness and version.
+//! `GET /api/health`: health and version (not liveness: a degraded service
+//! answers `503` until the cause is fixed, which a restart does not do;
+//! liveness is `/livez`).
 
 use axum::Json;
 use axum::extract::State;
@@ -14,7 +16,8 @@ pub struct HealthResponse {
     pub version: &'static str,
 }
 
-/// Unauthenticated liveness + one local-resolution check. Deliberately
+/// Unauthenticated health: the own-DID local-resolution check and the
+/// service identity's ([`did_hosting_common::server::identity::ServiceIdentity::healthy`]). Deliberately
 /// generic — no configuration or DID detail — but it must not claim
 /// healthy while the service's own DID isn't being served locally (Keyring
 /// VTI-17): see [`did_hosting_common::server::health::own_did_served_locally`].
