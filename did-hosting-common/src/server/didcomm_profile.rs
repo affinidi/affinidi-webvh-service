@@ -629,8 +629,9 @@ pub fn listener_tdk_config(
 /// mediator, the kids it was built on (a first establish) — not for a change of
 /// keys alone: the listener shares the identity's secrets resolver
 /// ([`listener_tdk_config`]), so a key loaded or dropped reaches it without a
-/// rebuild. The callers still rebuild after a generation rotation and a
-/// suspension change, the conservative path. The new listener comes from
+/// rebuild. The callers rebuild after a generation rotation only when it
+/// moved the mediator or the transports (`Rotated { listener_changed }`),
+/// and after a suspension change, which forces a fresh mediator login. The new listener comes from
 /// [`build_own_listener`], exactly as at boot; its ATM is new, so the TSP
 /// decryption keys are named on it when it first hands its connection to a
 /// handler ([`ServiceIdentity::attach_messaging`]).

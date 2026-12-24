@@ -1,7 +1,10 @@
 //! Rotation of the control plane's *own* DID identity.
 //!
 //! Three entry points, all of which end in the same place — the live set in
-//! [`ServiceIdentity`](did_hosting_common::server::identity::ServiceIdentity) changes, so the listener's profile has to be rebuilt:
+//! [`ServiceIdentity`](did_hosting_common::server::identity::ServiceIdentity)
+//! changes. The listener shares the identity's secrets resolver, so keys
+//! reach it at once; it is rebuilt only when its mediator or transports
+//! change, or signing is suspended or resumed:
 //!
 //! - [`on_did_published`] — the trigger. Fires from the publish path on every
 //!   publish of a DID, and does real work only when the DID is ours.
@@ -108,10 +111,12 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
         state.config.identity.rotation_grace_secs(),
     )
     .await;
-    // Signing suspended or resumed since the listener was last built: the
-    // resolver it shares already holds or withholds the signing keys; the
-    // rebuild is kept as the conservative path, whatever the outcome. Claimed once across concurrent reloads; a failed rebuild gives
-    // the claim back, so the next reload retries.
+    // Signing suspended or resumed since the listener was last built,
+    // whatever the outcome. The resolver it shares already withholds or holds
+    // the signing keys; the rebuild is what forces a fresh mediator login, so
+    // after a revocation no session authenticated with the withdrawn key
+    // stays open. Claimed once across concurrent reloads; a failed rebuild
+    // gives the claim back, so the next reload retries.
     if let Some(claim) = identity.claim_listener_rebuild(outcome.as_ref().ok()) {
         info!("signing suspended or resumed — rebuilding listener");
         if let Err(e) = rebuild_listener(state).await {

@@ -455,6 +455,12 @@ pub struct ServiceIdentity {
     /// ([`Self::forget_drain`]); an entry whose profile is gone goes on the
     /// next push.
     messaging: std::sync::Mutex<std::collections::BTreeMap<String, MessagingTarget>>,
+
+    /// The version of each TSP decryption kid list computed: taken under the
+    /// live set's read lock, so a later version never reflects an older live
+    /// set. A connection takes a list only if it is newer than the last one
+    /// it took, so an older list never lands over a newer one.
+    kids_version: std::sync::atomic::AtomicU64,
 }
 
 /// A listener connection [`ServiceIdentity::apply_tsp_decryption_kids`]
@@ -463,6 +469,9 @@ pub struct ServiceIdentity {
 struct MessagingTarget {
     atm: affinidi_messaging_sdk::ATM,
     profile: affinidi_messaging_sdk::profiles::ATMProfile,
+    /// The version of the last list this connection took; held across the
+    /// push, so two pushes to one connection cannot interleave.
+    pushed: Arc<tokio::sync::Mutex<u64>>,
 }
 
 impl MessagingTarget {
@@ -511,8 +520,9 @@ impl ServiceIdentity {
     /// last built, and `outcome` (`None` for an error) is not one the caller
     /// rebuilds for anyway (that rebuild notes the mark itself). The
     /// listener shares the resolver the signing keys are withheld from, so
-    /// the change already reached the connection; this rebuild is kept as the
-    /// conservative path.
+    /// the change already reached the connection; the rebuild forces a fresh
+    /// mediator login, so after a revocation no session authenticated with
+    /// the withdrawn key stays open.
     ///
     /// Compare-and-set: of two concurrent reloads only one gets the claim, so
     /// the listener is rebuilt once. A rebuild that fails gives the claim back
@@ -852,8 +862,19 @@ impl ServiceIdentity {
     /// `drop_revoked_live`): a revoked key is never named. Only kids of
     /// this service's own DID (`<did>#fragment`), as the SDK requires.
     pub fn tsp_decryption_kids(&self) -> Vec<String> {
+        self.versioned_tsp_decryption_kids().1
+    }
+
+    /// [`Self::tsp_decryption_kids`] and its version, taken under the same
+    /// read lock: a list with a higher version reflects a live set at least
+    /// as new.
+    fn versioned_tsp_decryption_kids(&self) -> (u64, Vec<String>) {
         use affinidi_tdk::secrets_resolver::secrets::KeyType;
         let live = self.live.read().expect("identity lock");
+        let version = self
+            .kids_version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         let listed: Vec<&str> = live.generations[0]
             .key_agreement_set
             .iter()
@@ -878,7 +899,7 @@ impl ServiceIdentity {
             .collect();
         kids.sort();
         kids.dedup();
-        kids
+        (version, kids)
     }
 
     /// Register a listener connection, an ATM and the profile of this
@@ -894,32 +915,79 @@ impl ServiceIdentity {
     /// the framework has one, calls this directly. Cheap when the connection
     /// is already registered. Keyed by the profile's alias: the same alias on
     /// a new ATM (a reconnect, a rebuild) replaces the old entry and releases
-    /// its ATM. A profile of another DID is ignored.
+    /// its ATM, but only while the incoming connection's transport is alive
+    /// (a websocket connection state whose sender still runs), so a handler
+    /// still running on a connection that has since closed cannot put its
+    /// dead ATM back over the live one. A profile of another DID is ignored.
     pub async fn attach_messaging(
         &self,
         atm: &affinidi_messaging_sdk::ATM,
         profile: &affinidi_messaging_sdk::profiles::ATMProfile,
     ) {
-        if profile.inner.did != self.did {
+        if profile.inner.did != self.did || self.is_registered(profile) {
             return;
         }
+        let alive = transport_alive(profile).await;
+        self.register_connection(atm, profile, alive).await;
+    }
+
+    /// Whether `profile` is the connection registered under its alias.
+    fn is_registered(&self, profile: &affinidi_messaging_sdk::profiles::ATMProfile) -> bool {
+        self.messaging
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&profile.inner.alias)
+            .is_some_and(|t| t.is(profile))
+    }
+
+    /// [`Self::attach_messaging`], with whether the incoming connection's
+    /// transport is alive already known. A first registration under an alias
+    /// needs no proof of life; replacing another connection does. If the
+    /// incoming connection takes no list (its profile is gone), the entry it
+    /// displaced is put back.
+    async fn register_connection(
+        &self,
+        atm: &affinidi_messaging_sdk::ATM,
+        profile: &affinidi_messaging_sdk::profiles::ATMProfile,
+        alive: bool,
+    ) {
         let target = MessagingTarget {
             atm: atm.clone(),
             profile: profile.clone(),
+            pushed: Arc::new(tokio::sync::Mutex::new(0)),
         };
-        {
+        let displaced = {
+            let mut targets = self.messaging.lock().unwrap_or_else(|p| p.into_inner());
+            match targets.get(&profile.inner.alias) {
+                Some(t) if t.is(profile) => return,
+                Some(_) if !alive => {
+                    debug!(
+                        did = %self.did,
+                        alias = %profile.inner.alias,
+                        "a connection whose transport is not alive does not replace the \
+                         registered one"
+                    );
+                    return;
+                }
+                _ => {}
+            }
+            targets.insert(profile.inner.alias.clone(), target.clone())
+        };
+        if !self.push_tsp_decryption_kids(&target).await {
             let mut targets = self.messaging.lock().unwrap_or_else(|p| p.into_inner());
             if targets
                 .get(&profile.inner.alias)
                 .is_some_and(|t| t.is(profile))
             {
-                return;
+                match displaced {
+                    Some(previous) => {
+                        targets.insert(profile.inner.alias.clone(), previous);
+                    }
+                    None => {
+                        targets.remove(&profile.inner.alias);
+                    }
+                }
             }
-            targets.insert(profile.inner.alias.clone(), target.clone());
-        }
-        let kids = self.tsp_decryption_kids();
-        if !self.push_tsp_decryption_kids(&target, kids).await {
-            self.forget_target(&target);
         }
     }
 
@@ -937,12 +1005,8 @@ impl ServiceIdentity {
             .values()
             .cloned()
             .collect();
-        if targets.is_empty() {
-            return;
-        }
-        let kids = self.tsp_decryption_kids();
         for target in &targets {
-            if !self.push_tsp_decryption_kids(target, kids.clone()).await {
+            if !self.push_tsp_decryption_kids(target).await {
                 self.forget_target(target);
             }
         }
@@ -968,8 +1032,17 @@ impl ServiceIdentity {
             .collect()
     }
 
-    /// Whether `kids` were set on `target` (false: its profile is gone).
-    async fn push_tsp_decryption_kids(&self, target: &MessagingTarget, kids: Vec<String>) -> bool {
+    /// Name the current list on `target`: computed while holding the
+    /// connection's own lock, and set only if newer than the last list it
+    /// took, so a push that computed earlier never lands over one that
+    /// computed later. Whether the connection still takes lists (false: its
+    /// profile is gone).
+    async fn push_tsp_decryption_kids(&self, target: &MessagingTarget) -> bool {
+        let mut pushed = target.pushed.lock().await;
+        let (version, kids) = self.versioned_tsp_decryption_kids();
+        if version <= *pushed {
+            return true;
+        }
         let named = kids.len();
         match target
             .atm
@@ -977,6 +1050,7 @@ impl ServiceIdentity {
             .await
         {
             Ok(()) => {
+                *pushed = version;
                 debug!(did = %self.did, named, "TSP decryption keys named");
                 true
             }
@@ -1085,6 +1159,7 @@ impl ServiceIdentity {
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
+            kids_version: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -1161,6 +1236,7 @@ impl ServiceIdentity {
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
+            kids_version: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -1189,6 +1265,7 @@ impl ServiceIdentity {
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
+            kids_version: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -1553,6 +1630,17 @@ fn method_revoked(did: &str, document: &serde_json::Value, relationship: &str, k
     listed_method(did, document, relationship, kid)
         .and_then(|m| m.get("revoked"))
         .is_some_and(|r| !r.is_null())
+}
+
+/// Whether `profile`'s transport is alive: it has a websocket connection
+/// state, and the task that sends it still runs (the watch's sender is not
+/// gone). What a connection must show to replace another registered under the
+/// same alias ([`ServiceIdentity::attach_messaging`]).
+async fn transport_alive(profile: &affinidi_messaging_sdk::profiles::ATMProfile) -> bool {
+    profile
+        .connection_state()
+        .await
+        .is_some_and(|state| state.has_changed().is_ok())
 }
 
 /// Whether the live `secret` covers `required`: the same kid, and, when the
@@ -3115,6 +3203,7 @@ pub async fn load_identity(
         coverage_gaps: std::sync::Mutex::new(Vec::new()),
         advertised: std::sync::Mutex::new(Vec::new()),
         messaging: std::sync::Mutex::new(Default::default()),
+        kids_version: std::sync::atomic::AtomicU64::new(0),
     });
     // A key the document advertises but this service does not hold: degraded,
     // loudly, rather than advertising what cannot be served. Only against a
@@ -3347,6 +3436,9 @@ pub async fn reload_service_identity(
         grace_secs,
     )
     .await;
+    // Evicted again now the new keys are installed: a resolution between the
+    // first eviction and now could have cached the document from before.
+    identity.did_resolver.remove(&identity.did).await;
     identity.apply_tsp_decryption_kids().await;
     outcome
 }

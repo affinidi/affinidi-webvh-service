@@ -112,6 +112,7 @@ async fn identity_with(
         coverage_gaps: std::sync::Mutex::new(Vec::new()),
         advertised: std::sync::Mutex::new(Vec::new()),
         messaging: std::sync::Mutex::new(Default::default()),
+        kids_version: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -4997,9 +4998,25 @@ async fn tsp_connections_are_keyed_by_alias_and_replaced_on_reconnect() {
     let (drain, drain_profile) = service_connection(&fx.identity, "server-drain-0").await;
     fx.identity.attach_messaging(&drain, &drain_profile).await;
 
-    // The framework reconnects: a new ATM, the same alias.
+    // The framework reconnects: a new ATM, the same alias. A connection with
+    // no live transport (none here: nothing connects) does not replace the
+    // registered one; a live one does.
     let (second, reconnected) = service_connection(&fx.identity, "server").await;
+    assert!(
+        !transport_alive(&reconnected).await,
+        "no websocket: not alive"
+    );
     fx.identity.attach_messaging(&second, &reconnected).await;
+    {
+        let targets = fx.identity.messaging.lock().unwrap();
+        assert!(
+            targets["server"].is(&profile),
+            "a dead connection replaces nothing"
+        );
+    }
+    fx.identity
+        .register_connection(&second, &reconnected, true)
+        .await;
     assert_eq!(
         fx.identity.messaging_aliases(),
         vec!["server".to_string(), "server-drain-0".to_string()],
@@ -5199,8 +5216,18 @@ async fn tsp_frames_to_held_keys_open_through_the_services_atm() {
         assert_eq!(from, sender_did);
     }
 
-    // Revoked: the held-over key leaves the resolver and the list at once.
+    // Revoked: the held-over key leaves the resolver at once. Even while the
+    // connection's list still names it (the push has not run yet), the
+    // resolver refuses it, so the frame does not open: what makes a stale
+    // list harmless.
     drop_revoked_live(&fx.identity, &RevokedSet::from_keys([pk(&fx.xwing)])).await;
+    assert!(
+        atm.tsp()
+            .unpack_bytes(&profile, &held_over_frame)
+            .await
+            .is_err(),
+        "a named but revoked kid is refused by the resolver"
+    );
     fx.identity.apply_tsp_decryption_kids().await;
     assert_eq!(fx.identity.tsp_decryption_kids(), vec![staged.id.clone()]);
     assert!(
@@ -5220,7 +5247,10 @@ async fn tsp_frames_to_held_keys_open_through_the_services_atm() {
             .await
             .is_err()
     );
-    fx.identity.attach_messaging(&atm2, &profile2).await;
+    // No websocket here, so it is registered as a live reconnect would be.
+    fx.identity
+        .register_connection(&atm2, &profile2, true)
+        .await;
     assert_eq!(
         atm2.tsp()
             .unpack_bytes(&profile2, &staged_frame)
@@ -5234,6 +5264,59 @@ async fn tsp_frames_to_held_keys_open_through_the_services_atm() {
             .unpack_bytes(&profile2, &held_over_frame)
             .await
             .is_err()
+    );
+
+    // An older list never lands over a newer one: a connection that has
+    // taken a later list (forced here) skips a push computed before it, so a
+    // key staged since is not named until a newer push.
+    let (staged2, _) = xwing(&format!("{DID}#xwing-next-2"), 4);
+    let staged2_frame = seal_to(staged2.clone(), b"to the second staged key").await;
+    fx.identity
+        .live
+        .write()
+        .unwrap()
+        .secrets
+        .push(staged2.clone());
+    fx.identity.secrets_resolver.insert(staged2.clone()).await;
+    let target = fx.identity.messaging.lock().unwrap()["server"].clone();
+    *target.pushed.lock().await = u64::MAX;
+    fx.identity.apply_tsp_decryption_kids().await;
+    assert!(
+        atm2.tsp()
+            .unpack_bytes(&profile2, &staged2_frame)
+            .await
+            .is_err(),
+        "the stale push was skipped"
+    );
+    *target.pushed.lock().await = 0;
+    fx.identity.apply_tsp_decryption_kids().await;
+    assert_eq!(
+        atm2.tsp()
+            .unpack_bytes(&profile2, &staged2_frame)
+            .await
+            .unwrap()
+            .0,
+        b"to the second staged key"
+    );
+}
+
+/// A replacing registration whose connection takes no list (its profile is
+/// gone from its ATM) puts back the entry it displaced, rather than leave the
+/// alias empty.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_failed_replacement_restores_the_displaced_connection() {
+    let fx = PqFixture::new().await;
+    let (first, profile) = service_connection(&fx.identity, "server").await;
+    fx.identity.attach_messaging(&first, &profile).await;
+
+    let (second, gone) = service_connection(&fx.identity, "server").await;
+    second.profile_remove("server").await.unwrap();
+    fx.identity.register_connection(&second, &gone, true).await;
+    let targets = fx.identity.messaging.lock().unwrap();
+    assert!(
+        targets["server"].is(&profile),
+        "the live connection is back under its alias"
     );
 }
 
