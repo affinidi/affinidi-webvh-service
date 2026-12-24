@@ -380,6 +380,9 @@ struct Suspension {
     reason: String,
     /// The did:webvh version number of the document that suspended, when known.
     version: Option<u64>,
+    /// Suspended because a current key is revoked, and deleted: no document
+    /// resumes it, only a restart onto a newly imported identity.
+    revoked: bool,
 }
 
 impl ServiceIdentity {
@@ -455,19 +458,56 @@ impl ServiceIdentity {
     /// messaging profile built from [`Self::secrets`], so no TSP or DIDComm
     /// envelope is signed with it either.
     pub async fn suspend_signing(&self, reason: String, version: Option<u64>) {
+        self.suspend(reason, version, false).await;
+    }
+
+    /// Stop signing because the DID log revokes this service's current
+    /// `keys` (`"signing"`, `"key agreement"`), which are deleted from the
+    /// secret store. Peers are refused `unavailable` and health reports
+    /// degraded until a new identity is imported and the service restarted:
+    /// no document resumes it.
+    pub async fn suspend_for_revocation(&self, keys: &[&str]) {
+        let reason = format!(
+            "the DID log revokes this service's current {} key; it is deleted. Import a new \
+             identity (`import-secrets` with a bundle for keys the DID log lists), then restart",
+            keys.join(" and ")
+        );
+        self.suspend(reason, None, true).await;
+    }
+
+    /// Whether a health probe may report this identity healthy: not while
+    /// signing is suspended because a current key is revoked. A service with
+    /// no identity answers `true` here; its own checks report that.
+    pub fn healthy(identity: Option<&Self>) -> bool {
+        identity.is_none_or(|i| !i.suspended_for_revocation())
+    }
+
+    /// Whether signing is suspended because a current key is revoked.
+    pub fn suspended_for_revocation(&self) -> bool {
+        self.signing_suspended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.revoked)
+    }
+
+    async fn suspend(&self, reason: String, version: Option<u64>, revoked: bool) {
         {
             let mut held = self
                 .signing_suspended
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            // A revocation suspension is never replaced by a lesser one.
+            if held.as_ref().is_some_and(|s| s.revoked) && !revoked {
+                return;
+            }
             if held.as_ref().map(|s| s.reason.as_str()) != Some(reason.as_str()) {
                 error!(
                     did = %self.did,
                     security_alert = true,
                     reason = %reason,
-                    "SIGNING SUSPENDED: the current DID document no longer lists this service's \
-                     signing key, so it is retired and signs nothing; every Trust Task is refused \
-                     `unavailable` until the secret store holds the key the document lists"
+                    "SIGNING SUSPENDED: this service signs nothing, and every Trust Task is \
+                     refused `unavailable`, until the reason is fixed"
                 );
             }
             // Never forget a newer document's suspension for an older one's.
@@ -479,7 +519,11 @@ impl ServiceIdentity {
                 self.signing_state
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            *held = Some(Suspension { reason, version });
+            *held = Some(Suspension {
+                reason,
+                version,
+                revoked,
+            });
         }
         let kid = self.current().signing_kid;
         self.secrets_resolver.remove_secret(&kid).await;
@@ -499,6 +543,15 @@ impl ServiceIdentity {
             let Some(suspension) = held.as_ref() else {
                 return true;
             };
+            if suspension.revoked {
+                warn!(
+                    did = %self.did,
+                    security_alert = true,
+                    "signing stays suspended: a current key is revoked and deleted; import a new \
+                     identity and restart"
+                );
+                return false;
+            }
             let newer = match (version, suspension.version) {
                 (Some(v), Some(at)) => v >= at,
                 (Some(_), None) => true,
@@ -1576,6 +1629,13 @@ fn check_boot_signing_key(
     current: &IdentityGeneration,
     from_document: bool,
 ) -> Result<(), String> {
+    if signing_key.is_empty() {
+        return Err(format!(
+            "the secret store holds no signing key for {} (a key the DID log revokes is deleted): \
+             import a new identity (`import-secrets` with a bundle for keys the DID log lists)",
+            current.signing_kid
+        ));
+    }
     if from_document || current.signing_public_multibase.is_some() {
         return signing_secret_matches(
             signing_key,
@@ -1744,7 +1804,14 @@ pub async fn save_current_generation(
 /// `ka_kid`. A retired generation whose key material is absent yields nothing:
 /// its window cannot be honoured, and the caller warns rather than silently
 /// carrying a generation that cannot decrypt anything.
-fn secrets_for(generation: &IdentityGeneration, secrets: &ServerSecrets) -> Vec<Secret> {
+///
+/// A key in `revoked` is never returned, whatever else the caller has done:
+/// a revoked key is refused here, at the one place key material is loaded.
+fn secrets_for(
+    generation: &IdentityGeneration,
+    secrets: &ServerSecrets,
+    revoked: &RevokedSet,
+) -> Vec<Secret> {
     let (signing_key, ka_key) = if generation.retired_at.is_some() {
         match retired_entry(generation, secrets) {
             Some(retired) => (
@@ -1786,7 +1853,7 @@ fn secrets_for(generation: &IdentityGeneration, secrets: &ServerSecrets) -> Vec<
     // Every other key-agreement key the generation holds (its ML-KEM keys,
     // the pre-raise X25519 key kept for the overlap): inbound decryption is
     // kid-driven, so each one held is one more a peer may encrypt to.
-    for key in extra_ka_keys(generation, secrets) {
+    for key in extra_ka_keys(generation, secrets, revoked) {
         if out.iter().any(|s| s.id == key.kid) {
             continue;
         }
@@ -1796,6 +1863,17 @@ fn secrets_for(generation: &IdentityGeneration, secrets: &ServerSecrets) -> Vec<
         }
     }
 
+    out.retain(|secret| {
+        let refused = revoked.contains_secret(secret);
+        if refused {
+            warn!(
+                kid = %secret.id,
+                security_alert = true,
+                "the DID log marks this key revoked; not loaded"
+            );
+        }
+        !refused
+    });
     out
 }
 
@@ -1887,10 +1965,12 @@ async fn drop_expired_held_over(identity: &ServiceIdentity, now: u64) -> usize {
 
 /// The key-agreement keys `generation` holds beyond its `ka_kid`: the
 /// current generation's from [`ServerSecrets::operating_keys`], a retired
-/// one's from its [`RetiredKeys::operating_keys`].
+/// one's from its [`RetiredKeys::operating_keys`]. A key in `revoked`, or one
+/// that cannot be decoded to check, is never returned.
 fn extra_ka_keys<'a>(
     generation: &IdentityGeneration,
     secrets: &'a ServerSecrets,
+    revoked: &RevokedSet,
 ) -> Vec<&'a super::secret_store::OperatingKey> {
     let held: &[super::secret_store::OperatingKey] = if generation.retired_at.is_some() {
         retired_entry(generation, secrets).map_or(&[], |r| r.operating_keys.as_slice())
@@ -1899,12 +1979,17 @@ fn extra_ka_keys<'a>(
     };
     held.iter()
         .filter(|k| k.is_key_agreement() && k.kid != generation.ka_kid)
+        .filter(|k| k.to_secret().is_ok_and(|s| !revoked.contains_secret(&s)))
         .collect()
 }
 
 /// The kids of [`extra_ka_keys`] for `generation`.
-fn extra_kids_for(generation: &IdentityGeneration, secrets: &ServerSecrets) -> Vec<String> {
-    extra_ka_keys(generation, secrets)
+fn extra_kids_for(
+    generation: &IdentityGeneration,
+    secrets: &ServerSecrets,
+    revoked: &RevokedSet,
+) -> Vec<String> {
+    extra_ka_keys(generation, secrets, revoked)
         .into_iter()
         .map(|k| k.kid.clone())
         .collect()
@@ -2181,32 +2266,22 @@ pub async fn load_identity(
     let mut extra_kids = std::collections::HashMap::new();
     let revoked_list = &revoked;
     for generation in &generations {
-        for secret in secrets_for(generation, secrets) {
+        for secret in secrets_for(generation, secrets, revoked_list) {
             // The current generation's key under a kid wins over a retired
             // one's: the resolver is keyed by kid.
             if all_secrets.iter().any(|s| s.id == secret.id) {
                 continue;
             }
-            if revoked_list.contains_secret(&secret) {
-                warn!(
-                    did = did,
-                    kid = %secret.id,
-                    security_alert = true,
-                    "the DID log marks this key revoked; not loaded"
-                );
-                continue;
-            }
             secrets_resolver.insert(secret.clone()).await;
             all_secrets.push(secret);
         }
-        extra_kids.insert(generation.id, extra_kids_for(generation, secrets));
+        extra_kids.insert(
+            generation.id,
+            extra_kids_for(generation, secrets, revoked_list),
+        );
     }
-    let current_extra = extra_ka_keys(&generations[0], secrets)
+    let current_extra = extra_ka_keys(&generations[0], secrets, revoked_list)
         .into_iter()
-        .filter(|k| {
-            !k.to_secret()
-                .is_ok_and(|s| revoked_list.contains_secret(&s))
-        })
         .cloned()
         .collect();
     let mut held_over = Vec::new();
@@ -2683,25 +2758,35 @@ async fn reload_against(
 /// In the order that keeps a failure from leaving a key live:
 ///
 /// 1. Drop from memory every key known revoked without failing — the
-///    document's (`document_revoked`), every entry of the hosted log, and the
-///    remembered set when it can be read.
-/// 2. Remember what the document and log state. A failure here is returned,
+///    document's (`document_revoked`), every entry of the hosted log that can
+///    be read, and the remembered set when it can be read. A revoked current
+///    key also suspends signing here.
+/// 2. A hosted log that is present but unreadable, or does not validate, is
+///    an error: what it revokes is unknown (fail closed), returned only after
+///    step 1.
+/// 3. Remember what the document and log state. A failure here is returned,
 ///    but only after step 1.
-/// 3. A remembered set that cannot be read is an error (fail closed), again
+/// 4. A remembered set that cannot be read is an error (fail closed), again
 ///    only after step 1.
-/// 4. Purge the secret store and the generation records.
+/// 5. Purge the secret store — the current keys included, when revoked — and
+///    the generation records.
 pub(crate) async fn enforce_revocations(
     identity: &ServiceIdentity,
     store: &Store,
     secret_store: &dyn SecretStore,
     document_revoked: &[String],
 ) -> Result<RevokedSet, AppError> {
-    let log = match read_own_log(store, &identity.did).await {
-        OwnLog::Hosted(log) => Some(log),
-        _ => None,
+    let mut stated = RevokedSet::from_keys(document_revoked);
+    let in_log = match read_own_log(store, &identity.did).await {
+        OwnLog::Hosted(log) => RevokedSet::stated(None, Some(&log)),
+        OwnLog::NotHosted => Ok(RevokedSet::default()),
+        OwnLog::Unreadable(e) => Err(AppError::Internal(format!(
+            "the hosted DID log cannot be read, so the keys it revokes are unknown: {e}"
+        ))),
     };
-    let mut stated = RevokedSet::stated(None, log.as_deref());
-    stated.add(document_revoked);
+    if let Ok(in_log) = &in_log {
+        stated.union(in_log);
+    }
     let identity_ks = store.keyspace(KS_IDENTITY);
     let remembered = match &identity_ks {
         Ok(ks) => super::revocation::remembered(ks).await,
@@ -2711,8 +2796,14 @@ pub(crate) async fn enforce_revocations(
     if let Ok(remembered) = &remembered {
         known.union(remembered);
     }
+    // Read before the drop, which takes the live keys this looks at.
+    let current_revoked = current_keys_revoked(identity, &known);
     drop_revoked_live(identity, &known).await;
+    if !current_revoked.is_empty() {
+        identity.suspend_for_revocation(&current_revoked).await;
+    }
 
+    in_log?;
     let identity_ks = identity_ks?;
     super::revocation::remember(&identity_ks, &stated).await?;
     remembered?;
@@ -2721,7 +2812,7 @@ pub(crate) async fn enforce_revocations(
         && let Some(mut secrets) = secret_store.get().await?
     {
         let report = super::revocation::purge(&mut secrets, &known);
-        if report.stripped > 0 {
+        if report.changed() {
             prune_retired(identity, store, &mut secrets, now_epoch()).await;
             secret_store.set(&secrets).await?;
             warn!(
@@ -2731,18 +2822,43 @@ pub(crate) async fn enforce_revocations(
                 "deleted revoked key(s) from the secret store"
             );
         }
-        super::revocation::alert_current(&report);
+        super::revocation::alert(&report);
     }
     purge_revoked_generations(&identity_ks, &known, identity.current().id).await?;
     Ok(known)
 }
 
+/// Which of the current generation's keys `revoked` names (`"signing"`,
+/// `"key agreement"`): by the public key the generation records, or by the
+/// live key loaded under its kid.
+fn current_keys_revoked(identity: &ServiceIdentity, revoked: &RevokedSet) -> Vec<&'static str> {
+    let current = identity.current();
+    let is_revoked = |kid: &str, recorded: Option<&str>| {
+        recorded.is_some_and(|p| revoked.contains(p))
+            || identity
+                .secret(kid)
+                .is_some_and(|s| revoked.contains_secret(&s))
+    };
+    let mut out = Vec::new();
+    if is_revoked(
+        &current.signing_kid,
+        current.signing_public_multibase.as_deref(),
+    ) {
+        out.push("signing");
+    }
+    if is_revoked(&current.ka_kid, current.ka_public_multibase.as_deref()) {
+        out.push("key agreement");
+    }
+    out
+}
+
 /// `enforce_revocations` at boot, right after [`load_identity`], under the
 /// rotation lock: the first reload is not waited for. `load_identity` has
 /// already kept every revoked key out of memory, and refused to start when
-/// the remembered set could not be read; what is left is purging the secret
-/// store and the generation records, so a failure is logged (the next reload
-/// tries again), never fatal.
+/// the remembered set could not be read; what is left is suspending signing
+/// for a revoked current key and purging the secret store and the generation
+/// records, so a failure is logged (the next reload tries again), never
+/// fatal.
 pub async fn enforce_revocations_at_boot(
     identity: Option<&ServiceIdentity>,
     store: &Store,
@@ -2895,7 +3011,15 @@ async fn reload_screened(
     if persisted.is_none() {
         // First real resolve. Replace the placeholder in place — no retirement,
         // no expiry, no old key to preserve, because there was no old identity.
-        establish_generation(identity, store, &identity_ks, &candidate, secret_store).await?;
+        establish_generation(
+            identity,
+            store,
+            &identity_ks,
+            &candidate,
+            secret_store,
+            revoked,
+        )
+        .await?;
         info!(
             generation = candidate.id,
             signing_kid = %candidate.signing_kid,
@@ -2990,7 +3114,15 @@ async fn reload_screened(
     // old one heal as their caches expire — and say plainly what could not be
     // done. Rotating onto a *fresh* fragment is what makes the grace window work.
     if current.is_same_kid_rotation(&candidate) {
-        establish_generation(identity, store, &identity_ks, &candidate, secret_store).await?;
+        establish_generation(
+            identity,
+            store,
+            &identity_ks,
+            &candidate,
+            secret_store,
+            revoked,
+        )
+        .await?;
         warn!(
             ka_kid = %candidate.ka_kid,
             "the DID document rotated its key-agreement key but kept the same \
@@ -3048,12 +3180,12 @@ async fn reload_screened(
     // Swap the live set. The new generation's secrets go into the *same*
     // secrets resolver — it takes `&self`, so every `AppState` holding a clone
     // of the Arc sees them immediately, with no state to re-thread.
-    let new_secrets = secrets_for(&candidate, &secrets);
+    let new_secrets = secrets_for(&candidate, &secrets, revoked);
     for secret in &new_secrets {
         identity.secrets_resolver.insert(secret.clone()).await;
     }
-    let new_extra_kids = extra_kids_for(&candidate, &secrets);
-    let new_current_extra: Vec<_> = extra_ka_keys(&candidate, &secrets)
+    let new_extra_kids = extra_kids_for(&candidate, &secrets, revoked);
+    let new_current_extra: Vec<_> = extra_ka_keys(&candidate, &secrets, revoked)
         .into_iter()
         .cloned()
         .collect();
@@ -3183,6 +3315,7 @@ async fn establish_generation(
     identity_ks: &KeyspaceHandle,
     generation: &IdentityGeneration,
     secret_store: &dyn SecretStore,
+    revoked: &RevokedSet,
 ) -> Result<(), AppError> {
     let Some(secrets) = secret_store.get().await? else {
         return Err(AppError::Config(
@@ -3203,7 +3336,7 @@ async fn establish_generation(
         .remove_secret(&placeholder.signing_kid)
         .await;
 
-    let new_secrets = secrets_for(generation, &secrets);
+    let new_secrets = secrets_for(generation, &secrets, revoked);
     for secret in &new_secrets {
         identity.secrets_resolver.insert(secret.clone()).await;
     }
@@ -3214,10 +3347,10 @@ async fn establish_generation(
     live.held_over = held_over;
     live.generations = vec![generation.clone()];
     live.secrets = new_secrets;
-    live.extra_kids = [(generation.id, extra_kids_for(generation, &secrets))]
+    live.extra_kids = [(generation.id, extra_kids_for(generation, &secrets, revoked))]
         .into_iter()
         .collect();
-    live.current_extra = extra_ka_keys(generation, &secrets)
+    live.current_extra = extra_ka_keys(generation, &secrets, revoked)
         .into_iter()
         .cloned()
         .collect();

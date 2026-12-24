@@ -662,6 +662,7 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
     let probe = daemon_readiness_probe(&config, &main_store, &witness_store, &dids_ks)?;
     let health_ks = dids_ks.clone();
     let health_did = config.server_did.clone();
+    let health_identity = identity.clone();
     let app = combined
         .layer(
             TraceLayer::new_for_http()
@@ -687,8 +688,12 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
         .route(
             "/health",
             get(move || {
-                let (ks, did) = (health_ks.clone(), health_did.clone());
-                async move { daemon_health(&ks, did.as_deref()).await }
+                let (ks, did, identity) = (
+                    health_ks.clone(),
+                    health_did.clone(),
+                    health_identity.clone(),
+                );
+                async move { daemon_health(&ks, did.as_deref(), identity.as_deref()).await }
             }),
         )
         .merge(did_hosting_common::server::probes::router(probe));
@@ -1370,8 +1375,11 @@ async fn run_health(
 async fn daemon_health(
     dids_ks: &KeyspaceHandle,
     server_did: Option<&str>,
+    identity: Option<&ServiceIdentity>,
 ) -> (StatusCode, axum::Json<serde_json::Value>) {
-    let ok = did_hosting_common::server::health::own_did_served_locally(dids_ks, server_did).await;
+    // Degraded too while signing is suspended for a revoked key.
+    let ok = did_hosting_common::server::health::own_did_served_locally(dids_ks, server_did).await
+        && ServiceIdentity::healthy(identity);
     let status = if ok {
         StatusCode::OK
     } else {

@@ -228,6 +228,38 @@ impl OperatingKeys {
         self.unreadable.len()
     }
 
+    /// Delete every unreadable entry whose stored public key (a
+    /// `publicKeyMultibase`, `public_key_multibase` or `public` field)
+    /// `revoked` says is revoked. Returns `(deleted, unverifiable)`, the
+    /// second counting the entries kept that name no public key, whose
+    /// revocation cannot be checked.
+    pub fn purge_unreadable(&mut self, revoked: impl Fn(&str) -> bool) -> (usize, usize) {
+        let before = self.unreadable.len();
+        let mut unverifiable = 0;
+        self.unreadable.retain(|raw| {
+            let mut value: serde_json::Value = match serde_json::from_str(raw) {
+                Ok(value) => value,
+                Err(_) => {
+                    unverifiable += 1;
+                    return true;
+                }
+            };
+            let public = ["publicKeyMultibase", "public_key_multibase", "public"]
+                .iter()
+                .find_map(|field| value.get(field).and_then(|v| v.as_str()))
+                .map(str::to_string);
+            wipe_json(&mut value);
+            match public {
+                Some(public) => !revoked(&public),
+                None => {
+                    unverifiable += 1;
+                    true
+                }
+            }
+        });
+        (before - self.unreadable.len(), unverifiable)
+    }
+
     /// Keep `other`'s unreadable entries too (those not already kept).
     pub fn keep_unreadable_of(&mut self, other: &OperatingKeys) {
         for raw in &other.unreadable {

@@ -352,7 +352,10 @@ async fn minting_inputs<C: ServiceConfig>(
     // remembered set that cannot be read refuses.
     {
         use did_hosting_common::server::revocation;
-        let revoked = revocation::RevokedSet::load_for(store, config.server_did(), None).await?;
+        let revoked = match config.server_did() {
+            Some(did) => revocation::RevokedSet::load_current(store, did).await?,
+            None => revocation::RevokedSet::load_for(store, None, None).await?,
+        };
         revocation::refuse_secret_if_revoked("signing key", &signing, &revoked)?;
         if let Some(ka) = &ka {
             revocation::refuse_secret_if_revoked("key-agreement key", ka, &revoked)?;

@@ -23,7 +23,10 @@ pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRe
         &state.dids_ks,
         state.config.server_did.as_deref(),
     )
-    .await;
+    .await
+        && did_hosting_common::server::identity::ServiceIdentity::healthy(
+            state.identity.as_deref(),
+        );
 
     let status = if ok {
         StatusCode::OK

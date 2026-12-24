@@ -525,17 +525,27 @@ period. One module (`did_hosting_common::server::revocation`) owns this, and
 every path that uses a held key goes through it:
 
 - **Where a key lives.** The key is deleted from every place the secret store
-  holds one: the retired set, the held-over keys, and the extra keys
-  (`operating_keys`: an extra key-agreement key, the X25519 key held before a
-  raise, an ML-KEM key). The generation record of a revoked key-agreement key
-  is deleted too. This happens at start, on every reload whatever its outcome
-  (a document that cannot be read or is not followed included), and on every
-  import or rotation.
+  holds one: the current signing and key-agreement keys, the retired set, the
+  held-over keys, and the extra keys (`operating_keys`: an extra
+  key-agreement key, the X25519 key held before a raise, an ML-KEM key). The
+  generation record of a revoked key-agreement key is deleted too. This
+  happens at start, on every reload whatever its outcome (a document that
+  cannot be read or is not followed included), and on every import or
+  rotation. A stored key that cannot be decoded is deleted when the public
+  key stored beside it is revoked; one that names no public key is kept,
+  never loaded, and logged as unverifiable.
 - **The current key.** A revoked current signing or key-agreement key is
-  never silently kept or dropped. It is logged with `security_alert`, and
-  every door that would use it refuses: `identity-rotate-keys`,
-  `identity-scid-alias`, `export-sealed`, `bootstrap-did`, and a reload onto
-  a document that names it. Import a new key (`import-secrets`).
+  deleted, never kept. The service suspends signing at once: every Trust
+  Task is refused `unavailable`, `/api/health` (`/health` on the daemon)
+  reports `degraded`, and a `security_alert` names the fix. No later document
+  resumes signing. Fix it by importing a new identity: get a bundle from the
+  VTA for keys the DID log lists, run `import-secrets --vta-bundle <bundle>
+  --force` with the service stopped, then start it. Until then, after a
+  restart the identity does not load: the control plane refuses to start
+  (it cannot run unsigned), and the server, witness, watcher and daemon start
+  without an identity and log why. Every CLI door refuses the key as well:
+  `identity-rotate-keys`, `identity-scid-alias`, `export-sealed`,
+  `bootstrap-did`.
 - **Exports.** `export-sealed` leaves out a revoked extra key, and refuses
   when the signing or key-agreement key is revoked.
 - **What the service remembers.** The service remembers every revocation it
@@ -544,11 +554,25 @@ every path that uses a held key goes through it:
   service that does not host its own log. Rows are only ever added: a backup
   carries them, and a restore, even of an older backup, adds its rows and
   deletes none.
-- **Fail closed.** If the remembered set cannot be read, the service does not
-  start, and `import-secrets`, `import-sealed`, `export-sealed` and
-  `identity-rotate-keys` refuse. A reload that cannot read or write it still
-  drops from memory every key the document and hosted log revoke first, then
-  fails.
+- **Fail closed.** If the remembered set cannot be read, the identity does
+  not load at start, and `import-secrets`, `import-sealed`, `export-sealed`,
+  `identity-rotate-keys` and `bootstrap-did` refuse. The same holds for a
+  hosted log that is present but does not validate: what it revokes is
+  unknown, never "nothing". A reload that cannot read either still drops
+  from memory every key the document revokes first, then fails.
+- **One writer at a time.** The CLI commands that write keys
+  (`import-secrets`, `import-sealed`, `identity-import-log`,
+  `identity-rotate-keys`, `identity-scid-alias`) must not run while the
+  service runs against the same store and secret store. A local fjall store
+  enforces this with its lock; a shared remote store (Redis, DynamoDB,
+  Firestore, Cosmos DB) and a remote secret store do not. There, stop every
+  instance first: a CLI write racing the service's revocation purge can
+  write back a key the purge just deleted, until the next reload deletes it
+  again.
+- **did:web.** A did:web document has no history and no signature: whoever
+  serves it can mark this service's own keys `revoked`, and the service then
+  deletes them for good and suspends signing. Serve a did:web identity only
+  from a host you control, or use did:webvh.
 
 ### Failure signatures
 

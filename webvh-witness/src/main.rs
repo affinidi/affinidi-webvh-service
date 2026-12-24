@@ -695,8 +695,7 @@ async fn run_export_sealed(
     {
         use did_hosting_common::server::revocation;
         let store = store::Store::open_with(&config.store, &config.fjall).await?;
-        let revoked =
-            revocation::RevokedSet::load_for(&store, Some(producer_did.as_str()), None).await?;
+        let revoked = revocation::RevokedSet::load_current(&store, &producer_did).await?;
         revocation::refuse_private_if_revoked("signing key", &secrets.signing_key, &revoked)?;
         revocation::refuse_private_if_revoked(
             "key-agreement key",
@@ -822,8 +821,10 @@ async fn run_import_sealed(
     {
         use did_hosting_common::server::revocation;
         let store = store::Store::open_with(&config.store, &config.fjall).await?;
-        let revoked =
-            revocation::RevokedSet::load_for(&store, config.server_did.as_deref(), None).await?;
+        let revoked = match config.server_did.as_deref() {
+            Some(did) => revocation::RevokedSet::load_current(&store, did).await?,
+            None => revocation::RevokedSet::load_for(&store, None, None).await?,
+        };
         revocation::refuse_private_if_revoked(
             "signing key",
             &result.signing_key_multibase,

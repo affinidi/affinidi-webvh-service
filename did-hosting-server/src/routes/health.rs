@@ -45,7 +45,10 @@ pub async fn health(state: AppState) -> (StatusCode, Json<HealthResponse>) {
         state.config.server_did.as_deref(),
     )
     .await
-        && crate::replication::is_fresh(&state);
+        && crate::replication::is_fresh(&state)
+        && did_hosting_common::server::identity::ServiceIdentity::healthy(
+            state.identity.as_deref(),
+        );
 
     let status = if ok {
         StatusCode::OK

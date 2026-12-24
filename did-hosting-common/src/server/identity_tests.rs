@@ -425,11 +425,11 @@ async fn a_retired_generation_reads_its_key_material_from_the_retired_set() {
         }],
     );
 
-    let current = secrets_for(&new_gen, &secrets);
+    let current = secrets_for(&new_gen, &secrets, &RevokedSet::default());
     assert_eq!(current.len(), 2);
     assert!(current.iter().any(|s| s.id == new_gen.ka_kid));
 
-    let retired = secrets_for(&old_gen, &secrets);
+    let retired = secrets_for(&old_gen, &secrets, &RevokedSet::default());
     assert_eq!(
         retired.len(),
         1,
@@ -461,7 +461,7 @@ async fn a_retired_generation_with_no_stored_key_yields_nothing() {
     old_gen.expires_at = Some(4_100);
 
     let secrets = server_secrets(&new_signing, &new_ka, Vec::new());
-    assert!(secrets_for(&old_gen, &secrets).is_empty());
+    assert!(secrets_for(&old_gen, &secrets, &RevokedSet::default()).is_empty());
 }
 
 #[cfg(feature = "store-fjall")]
@@ -587,9 +587,16 @@ async fn establishing_generation_zero_re_keys_the_placeholder() {
     ];
     let identity = identity_with(vec![placeholder.clone()], placeholder_secrets).await;
 
-    establish_generation(&identity, &store, &ks, &real, &secret_store)
-        .await
-        .expect("establish");
+    establish_generation(
+        &identity,
+        &store,
+        &ks,
+        &real,
+        &secret_store,
+        &RevokedSet::default(),
+    )
+    .await
+    .expect("establish");
 
     // The document's real kids now resolve...
     assert!(
@@ -2308,7 +2315,7 @@ async fn secrets_for_returns_every_key_agreement_key() {
     let mut current = generation(1, &fx.kid("msg-x"));
     current.did = fx.did.clone();
     current.signing_kid = fx.kid("op-ed");
-    let loaded = secrets_for(&current, &secrets);
+    let loaded = secrets_for(&current, &secrets, &RevokedSet::default());
     let ids: Vec<&str> = loaded.iter().map(|s| s.id.as_str()).collect();
     for kid in ["op-ed", "msg-x", "msg-pq"] {
         assert!(ids.contains(&fx.kid(kid).as_str()), "{kid}: {ids:?}");
@@ -2337,7 +2344,7 @@ async fn secrets_for_returns_every_key_agreement_key() {
         operating_keys: secrets.operating_keys.clone(),
         expires_at: None,
     });
-    let ids: Vec<String> = secrets_for(&retired, &with_retired)
+    let ids: Vec<String> = secrets_for(&retired, &with_retired, &RevokedSet::default())
         .into_iter()
         .map(|s| s.id.clone())
         .collect();
@@ -3215,14 +3222,13 @@ async fn identity_import_log_drops_a_retired_key_the_log_revokes() {
     )
     .await
     .expect("imports");
-    assert_eq!(imported.revoked_dropped, 1);
-    let kept: Vec<String> = secret_store
-        .snapshot()
-        .retired
-        .iter()
-        .map(|r| r.ka_kid.clone())
-        .collect();
+    // The retired copy, and the legacy top-level key-agreement key: the
+    // pre-raise X25519 the raise revoked is deleted wherever it is held.
+    assert_eq!(imported.revoked_dropped, 2);
+    let snapshot = secret_store.snapshot();
+    let kept: Vec<String> = snapshot.retired.iter().map(|r| r.ka_kid.clone()).collect();
     assert_eq!(kept, vec![fx.kid("other")]);
+    assert!(snapshot.key_agreement_key.is_empty());
 }
 
 /// MUST-1: at boot, a held-over key the hosted log marks revoked is never
@@ -3844,6 +3850,74 @@ impl RevokedFixture {
             .await
             .unwrap();
     }
+}
+
+/// M2: a revoked current signing key is deleted from the secret store, not
+/// kept; signing is suspended, no later document resumes it, and a restart
+/// finds no key and does not load the identity.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_revoked_current_key_is_deleted_and_signing_suspended() {
+    let fx = RevokedFixture::new().await;
+    let signing_public = fx.current.signing_public_multibase.clone().unwrap();
+    let outcome = fx.reload(&fx.doc(vec![signing_public])).await.unwrap();
+    assert!(
+        matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("revoked")),
+        "{outcome:?}"
+    );
+    assert!(fx.secret_store.snapshot().signing_key.is_empty(), "deleted");
+    assert!(fx.identity.signing_suspension().is_some());
+    assert!(fx.identity.suspended_for_revocation());
+    assert!(
+        !ServiceIdentity::healthy(Some(&fx.identity)),
+        "health reports degraded"
+    );
+    assert!(!fx.identity.resume_signing(Some(u64::MAX)).await);
+    assert!(fx.identity.signing_suspension().is_some());
+
+    let restarted = load_identity(
+        Some(DID),
+        fx.current.mediator_did.as_deref(),
+        fx.current.protocols,
+        &fx.secret_store.snapshot(),
+        &fx.store,
+    )
+    .await;
+    assert!(restarted.is_none(), "no key, no identity");
+}
+
+/// S1: a hosted log that is present but does not validate states unknown
+/// revocations, not none: enforcement still drops what the document revokes
+/// from memory, then fails closed.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_invalid_hosted_log_fails_enforcement_closed() {
+    let fx = RevokedFixture::new().await;
+    let mnemonic = mnemonic_from_did(DID).expect("a hostable DID");
+    fx.store
+        .keyspace(super::super::store::KS_DIDS)
+        .unwrap()
+        .insert_raw(
+            crate::did_ops::content_log_key(&mnemonic),
+            b"not a did log".to_vec(),
+        )
+        .await
+        .unwrap();
+    let result = enforce_revocations(
+        &fx.identity,
+        &fx.store,
+        &fx.secret_store,
+        &[fx.old_ka.get_public_keymultibase().unwrap()],
+    )
+    .await;
+    assert!(result.is_err(), "{result:?}");
+    assert!(!fx.decrypts(&fx.old.ka_kid).await, "dropped first");
+    assert!(
+        RevokedSet::load_for(&fx.store, Some(DID), None)
+            .await
+            .is_err(),
+        "the CLI doors refuse too"
+    );
 }
 
 /// MUST-1: a store failure on reload never leaves a revoked key live: the

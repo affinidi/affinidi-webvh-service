@@ -33,8 +33,8 @@ fn a_post_quantum_key_is_one_key_in_either_encoding() {
     assert_eq!(set.len(), 1);
 }
 
-/// Every place a secret lives loses a revoked key; a revoked current key is
-/// reported, never silently dropped.
+/// M2: every place a secret lives loses a revoked key, the current signing
+/// key included, which is deleted and reported.
 #[test]
 fn purge_reaches_retired_held_over_and_operating_keys() {
     let signing = Secret::generate_ed25519(None, None);
@@ -75,21 +75,37 @@ fn purge_reaches_retired_held_over_and_operating_keys() {
         public(&signing),
     ]);
     let report = purge(&mut secrets, &set);
-    assert_eq!(report.stripped, 3);
+    assert_eq!(report.stripped, 4);
     assert_eq!(report.current_revoked, vec!["signing"]);
+    assert!(report.changed());
     assert!(secrets.retired.is_empty());
     assert_eq!(secrets.operating_keys.len(), 1);
     assert_eq!(
         secrets.operating_keys.iter().next().unwrap().kid,
         "did:x#kept"
     );
-    assert_eq!(
-        secrets.signing_key,
-        private(&signing),
-        "kept in place, refused at use"
-    );
-    assert!(refuse_private_if_revoked("signing key", &secrets.signing_key, &set).is_err());
+    assert!(secrets.signing_key.is_empty(), "deleted, not kept");
+    assert_eq!(secrets.key_agreement_key, private(&ka), "not revoked: kept");
     assert!(refuse_private_if_revoked("key", &secrets.key_agreement_key, &set).is_ok());
+}
+
+/// LOW: a stored key this build cannot read is deleted when the public key
+/// stored beside it is revoked, and kept (as unverifiable) when none is.
+#[test]
+fn purge_reaches_unreadable_keys_by_their_stored_public_key() {
+    let revoked = public(&Secret::generate_x25519(None, None).unwrap());
+    let raw = serde_json::json!([
+        {"kid": "did:x#gone", "role": "future", "key_type": "Future",
+         "private": "zSecret", "publicKeyMultibase": revoked},
+        {"kid": "did:x#kept", "role": "future", "key_type": "Future", "private": "zSecret"},
+    ]);
+    let mut keys: OperatingKeys = serde_json::from_value(raw).unwrap();
+    assert_eq!(keys.unreadable_count(), 2);
+    let mut report = PurgeReport::default();
+    purge_operating(&mut keys, &RevokedSet::from_keys([&revoked]), &mut report);
+    assert_eq!(report.stripped, 1);
+    assert_eq!(report.unverifiable, 1);
+    assert_eq!(keys.unreadable_count(), 1);
 }
 
 /// One row per key; an earlier build's single row is folded in once, then

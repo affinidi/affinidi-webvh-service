@@ -137,7 +137,7 @@ pub fn plan_bundle_import(
     }
     // What the current document and the hosted log mark revoked: never
     // stored, held over or kept retired.
-    let mut revoked = RevokedSet::stated(ctx.document, None);
+    let mut revoked = RevokedSet::in_document(ctx.document);
     if let Ok(hosted) = &ctx.hosted_log {
         revoked.add(&hosted.revoked_keys);
     }
@@ -194,31 +194,23 @@ fn refuse_revoked_bundle_keys(
     ka: &str,
     operating_keys: &[OperatingKey],
 ) -> Result<(), String> {
-    use affinidi_tdk::secrets_resolver::secrets::Secret;
     if revoked.is_empty() {
         return Ok(());
     }
-    let public_of = |private: &str| {
-        Secret::from_multibase(private, None)
-            .ok()
-            .and_then(|s| s.get_public_keymultibase().ok())
+    let refused = |what: &str| {
+        format!(
+            "the bundle carries {what}, which the DID document marks revoked; a revoked key is \
+             never used"
+        )
     };
-    let mut named = vec![("the signing key".to_string(), public_of(signing))];
-    named.push(("the key-agreement key".to_string(), public_of(ka)));
-    for key in operating_keys {
-        named.push((
-            key.kid.clone(),
-            key.to_secret()
-                .ok()
-                .and_then(|s| s.get_public_keymultibase().ok()),
-        ));
+    for (what, private) in [("the signing key", signing), ("the key-agreement key", ka)] {
+        if revoked.contains_private(private) {
+            return Err(refused(what));
+        }
     }
-    for (what, public) in named {
-        if public.is_some_and(|p| revoked.contains(&p)) {
-            return Err(format!(
-                "the bundle carries {what}, which the DID document marks revoked; a revoked \
-                 key is never used"
-            ));
+    for key in operating_keys {
+        if key.to_secret().is_ok_and(|s| revoked.contains_secret(&s)) {
+            return Err(refused(&key.kid));
         }
     }
     Ok(())

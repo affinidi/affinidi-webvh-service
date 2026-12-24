@@ -161,7 +161,8 @@ impl UpdateKeyMaterial {
         Ok(Self {
             update_keys,
             next_key_hashes,
-            revoked_keys: crate::server::revocation::revoked_keys_in_log(log).unwrap_or_default(),
+            revoked_keys: crate::server::revocation::revoked_keys_in_log(log)
+                .map_err(|e| e.to_string())?,
         })
     }
 
@@ -459,7 +460,9 @@ pub async fn import_own_log(
     // store before anything else is written, so a failure after it leaves
     // the revoked keys gone, never kept.
     use crate::server::revocation::{self, RevokedSet};
-    revocation::remember(&identity_ks, &RevokedSet::stated(None, Some(new_log)))
+    let stated = RevokedSet::stated(None, Some(new_log))
+        .map_err(|e| ImportLogError::Unreadable(format!("the revoked keys: {e}")))?;
+    revocation::remember(&identity_ks, &stated)
         .await
         .map_err(|e| ImportLogError::Store(format!("the revoked keys seen: {e}")))?;
     let revoked = RevokedSet::load(store, Some(&document), Some(new_log))
@@ -489,9 +492,9 @@ pub async fn import_own_log(
     }
     let mut purged = secrets.clone();
     let report = revocation::purge(&mut purged, &revoked);
-    revocation::alert_current(&report);
+    revocation::alert(&report);
     let revoked_dropped = report.stripped;
-    if revoked_dropped > 0 {
+    if report.changed() {
         secret_store
             .set(&purged)
             .await

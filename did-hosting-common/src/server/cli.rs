@@ -657,12 +657,6 @@ async fn import_context_for<C: ServiceConfig>(
     ),
     String,
 > {
-    let revoked_seen = read_revoked_seen(config).await.map_err(|e| {
-        format!(
-            "the revoked keys this service has seen cannot be read ({e}). Nothing was \
-             written: an import could otherwise store a key revoked before"
-        )
-    })?;
     let document = resolve_bundle_document(config, did).await;
     if document.is_none() {
         eprintln!(
@@ -670,19 +664,30 @@ async fn import_context_for<C: ServiceConfig>(
              them against its DID document at start"
         );
     }
+    let revoked_seen = read_revoked_seen(config, document.as_ref())
+        .await
+        .map_err(|e| {
+            format!(
+                "the revoked keys this service has seen cannot be read ({e}). Nothing was \
+                 written: an import could otherwise store a key revoked before"
+            )
+        })?;
     let hosted_log = read_hosted_update_keys(config, did).await;
     Ok((document, hosted_log, revoked_seen))
 }
 
-/// The public keys this service has seen marked revoked
-/// ([`super::revocation::remembered`]).
+/// Everything this service knows revoked ([`super::revocation::RevokedSet::load_for`]):
+/// what it remembers, what `document` (the current DID document, when read)
+/// states, and what every entry of the hosted log states. A hosted log that
+/// does not validate is an error, as is a remembered set that cannot be read.
 async fn read_revoked_seen<C: ServiceConfig>(
     config: &C,
+    document: Option<&serde_json::Value>,
 ) -> Result<super::revocation::RevokedSet, String> {
     let store = super::store::Store::open(config.store())
         .await
         .map_err(|e| format!("the store cannot be opened: {e}"))?;
-    super::revocation::RevokedSet::load_for(&store, config.server_did(), None)
+    super::revocation::RevokedSet::load_for(&store, config.server_did(), document)
         .await
         .map_err(|e| e.to_string())
 }
@@ -794,12 +799,18 @@ async fn import_secrets<C: ServiceConfig>(
         plan_bundle_import(&bundle, &ctx, existing.as_ref(), &flags)?
     } else if let Some(signing) = signing_key {
         let ka = ka_key.ok_or("--ka-key is required when using --signing-key")?;
-        let revoked = read_revoked_seen(config).await.map_err(|e| {
-            format!(
-                "the revoked keys this service has seen cannot be read ({e}). Nothing was \
-                 written: an import could otherwise store a key revoked before"
-            )
-        })?;
+        let document = match config.server_did() {
+            Some(did) => resolve_bundle_document(config, did).await,
+            None => None,
+        };
+        let revoked = read_revoked_seen(config, document.as_ref())
+            .await
+            .map_err(|e| {
+                format!(
+                    "the revoked keys this service has seen cannot be read ({e}). Nothing \
+                     was written: an import could otherwise store a key revoked before"
+                )
+            })?;
         plan_pair_import(signing, ka, existing.as_ref(), &flags, &revoked)?
     } else {
         return Err("provide either --vta-bundle or --signing-key + --ka-key".into());
@@ -861,14 +872,14 @@ async fn export_sealed<C: ServiceConfig>(
         }
     };
     // A revoked key is never exported, nor signs the producer assertion.
-    let revoked = read_revoked_seen(config).await.map_err(|e| {
-        format!("the revoked keys this service has seen cannot be read ({e}); nothing was exported")
-    })?;
-    let mut revoked = revoked;
-    revoked.union(&super::revocation::RevokedSet::stated(
-        document.as_ref(),
-        None,
-    ));
+    let revoked = read_revoked_seen(config, document.as_ref())
+        .await
+        .map_err(|e| {
+            format!(
+                "the revoked keys this service has seen cannot be read ({e}); nothing was \
+                 exported"
+            )
+        })?;
     let signing_key = secrets.signing_key_for(&signing_kid).to_string();
     super::revocation::refuse_private_if_revoked("signing key", &signing_key, &revoked)?;
     let bundle = exportable_bundle(&producer_did, &secrets, &signing_kid, &ka_kid, &revoked)?;

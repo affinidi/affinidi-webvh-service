@@ -8,21 +8,21 @@
 //! - [`RevokedSet::load`] / [`RevokedSet::load_for`]: what is known revoked —
 //!   every revocation remembered in the identity store, what the current
 //!   document states, and what any entry of the hosted log states. An
-//!   unreadable remembered set is an error, never an empty set.
+//!   unreadable remembered set, or a hosted log that does not validate, is
+//!   an error, never an empty set.
 //! - [`remember`]: one row per revoked key (`identity:revoked:<multikey>`),
 //!   so the set only grows whoever writes it, and a restore — which writes
 //!   rows and deletes none — unions rather than overwrites.
-//! - [`purge`] / [`purge_store`]: removes every revoked key from every place
-//!   a secret lives in the secret store (the retired set, held-over keys
-//!   included, and the operating keys). A revoked *current* key (the
-//!   top-level signing or key-agreement key) is never silently kept or
-//!   silently dropped: it is reported, logged as a security alert, and every
-//!   door that would use it refuses ([`refuse_if_revoked`]).
+//! - [`purge`]: deletes every revoked key from every place a secret lives in
+//!   the secret store: the current signing and key-agreement keys, the
+//!   retired set (held-over keys included) and the operating keys. A deleted
+//!   current key is reported, and the service suspends signing until a new
+//!   identity is imported ([`alert`] names the fix).
 //! - [`refuse_if_revoked`] / [`refuse_private_if_revoked`]: for the doors
 //!   that use a held key (sign, export, mint).
 //!
-//! `door_census` (in the tests) lists every function that reads the secret
-//! store's keys and fails on one that does not come through here.
+//! `tests/revocation_door_census.rs` lists every function that reads the
+//! secret store's keys and fails on one that does not come through here.
 //!
 //! Only `publicKeyMultibase` is read from a revoked method: the service holds
 //! only multikeys, so a method giving only `publicKeyJwk` names no key it
@@ -33,7 +33,7 @@ use didwebvh_rs::log_entry::LogEntryMethods;
 use tracing::warn;
 
 use super::error::AppError;
-use super::secret_store::{SecretStore, ServerSecrets};
+use super::secret_store::{OperatingKeys, ServerSecrets};
 use super::store::{KS_DIDS, KS_IDENTITY, KeyspaceHandle, RawKvPair, Store};
 
 /// Prefix of the remembered rows: `identity:revoked:<canonical multikey>`.
@@ -61,30 +61,36 @@ impl RevokedSet {
         set
     }
 
-    /// What `document` and `hosted_log` state, without the remembered set:
-    /// for a caller with no store, or as the first step before reading it.
-    pub fn stated(document: Option<&serde_json::Value>, hosted_log: Option<&str>) -> Self {
-        let mut set = Self::default();
-        if let Some(document) = document {
-            set.add(revoked_keys(document));
-        }
-        if let Some(log) = hosted_log
-            && let Some(in_log) = revoked_keys_in_log(log)
-        {
-            set.add(in_log);
-        }
-        set
+    /// What `document` states revoked.
+    pub fn in_document(document: Option<&serde_json::Value>) -> Self {
+        Self::from_keys(document.map(revoked_keys).unwrap_or_default())
     }
 
-    /// Everything known revoked: the remembered set (an error if it cannot
-    /// be read), and what `document` and every entry of `hosted_log` state.
+    /// What `document` and `hosted_log` state, without the remembered set:
+    /// for a caller with no store, or as the first step before reading it.
+    /// A hosted log that does not validate is an error: what it states
+    /// cannot be known, and is never read as "nothing".
+    pub fn stated(
+        document: Option<&serde_json::Value>,
+        hosted_log: Option<&str>,
+    ) -> Result<Self, AppError> {
+        let mut set = Self::in_document(document);
+        if let Some(log) = hosted_log {
+            set.add(revoked_keys_in_log(log)?);
+        }
+        Ok(set)
+    }
+
+    /// Everything known revoked: the remembered set, and what `document` and
+    /// every entry of `hosted_log` state. An error if the remembered set
+    /// cannot be read or the hosted log does not validate.
     pub async fn load(
         store: &Store,
         document: Option<&serde_json::Value>,
         hosted_log: Option<&str>,
     ) -> Result<Self, AppError> {
         let mut set = remembered(&store.keyspace(KS_IDENTITY)?).await?;
-        set.union(&Self::stated(document, hosted_log));
+        set.union(&Self::stated(document, hosted_log)?);
         Ok(set)
     }
 
@@ -101,6 +107,24 @@ impl RevokedSet {
             None => None,
         };
         Self::load(store, document, log.as_deref()).await
+    }
+
+    /// [`Self::load_for`] `did`, with its current DID document: the hosted
+    /// log's last entry when this store hosts it, else resolved (bounded to
+    /// ten seconds). For the CLI doors of a service that holds `did`'s keys.
+    pub async fn load_current(store: &Store, did: &str) -> Result<Self, AppError> {
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+        let document = match DIDCacheClient::new(DIDCacheConfigBuilder::default().build()).await {
+            Ok(client) => tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                super::identity::own_document(store, did, &client),
+            )
+            .await
+            .ok()
+            .flatten(),
+            Err(_) => None,
+        };
+        Self::load_for(store, Some(did), document.as_ref()).await
     }
 
     /// Add `keys` (any encoding).
@@ -301,10 +325,14 @@ pub fn revoked_keys(document: &serde_json::Value) -> Vec<String> {
 }
 
 /// [`revoked_keys`] over every entry of a did:webvh log: a key once revoked
-/// stays revoked, though a later entry drops its method. `None` when the log
-/// does not validate.
-pub fn revoked_keys_in_log(log: &str) -> Option<Vec<String>> {
-    let state = super::identity_rotate::load_validated_state(log).ok()?;
+/// stays revoked, though a later entry drops its method. An error when the
+/// log does not validate: what it revokes is unknown, never "nothing".
+pub fn revoked_keys_in_log(log: &str) -> Result<Vec<String>, AppError> {
+    let state = super::identity_rotate::load_validated_state(log).map_err(|e| {
+        AppError::Config(format!(
+            "the hosted DID log does not validate, so the keys it revokes cannot be read: {e}"
+        ))
+    })?;
     let mut out: Vec<String> = Vec::new();
     for entry in state.log_entries() {
         for public in revoked_keys(entry.log_entry.get_state()) {
@@ -313,7 +341,7 @@ pub fn revoked_keys_in_log(log: &str) -> Option<Vec<String>> {
             }
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// Every string a did:webvh update key or hashed next key may hold for
@@ -349,90 +377,106 @@ pub fn same_multikey(a: &str, b: &str) -> bool {
 /// What [`purge`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PurgeReport {
-    /// Revoked keys removed (retired and operating keys).
+    /// Revoked keys deleted: retired, held-over and operating keys, and the
+    /// current keys in `current_revoked`.
     pub stripped: usize,
-    /// The current keys found revoked (`"signing"`, `"key agreement"`):
-    /// kept in place — removing one would leave the store unloadable — and
-    /// refused by every door that uses it.
+    /// The top-level keys (`signing_key`, `key_agreement_key`) found revoked
+    /// and deleted (`"signing"`, `"key agreement"`). When the identity's
+    /// current generation uses one, the service suspends signing until a new
+    /// identity is imported ([`super::identity::ServiceIdentity::suspend_for_revocation`]).
     pub current_revoked: Vec<&'static str>,
+    /// Keys that cannot be decoded and give no public key to check: kept, as
+    /// unknown, and logged.
+    pub unverifiable: usize,
 }
 
-/// Remove every revoked key from `secrets`: the retired set (each entry's
-/// key-agreement and signing keys and operating keys; an entry left with
-/// nothing to decrypt with is removed; held-over keys are retired entries)
-/// and the operating keys. The current signing and key-agreement keys are
-/// reported, never silently changed.
+impl PurgeReport {
+    /// Whether `secrets` changed and must be written back.
+    pub fn changed(&self) -> bool {
+        self.stripped > 0
+    }
+}
+
+/// Delete every revoked key from `secrets`, wherever it lives: the current
+/// signing and key-agreement keys, the retired set (each entry's
+/// key-agreement, signing and operating keys; an entry left with nothing to
+/// decrypt with is removed; held-over keys are retired entries) and the
+/// operating keys, those this build cannot read included.
+///
+/// A key that cannot be decoded is deleted when the public key stored beside
+/// it is revoked, and otherwise kept and counted as unverifiable.
 pub fn purge(secrets: &mut ServerSecrets, set: &RevokedSet) -> PurgeReport {
     use zeroize::Zeroize;
     let mut report = PurgeReport::default();
     if set.is_empty() {
         return report;
     }
+    for (what, key) in [
+        ("signing", &mut secrets.signing_key),
+        ("key agreement", &mut secrets.key_agreement_key),
+    ] {
+        if set.contains_private(key) {
+            key.zeroize();
+            key.clear();
+            report.stripped += 1;
+            report.current_revoked.push(what);
+        } else if !key.is_empty() && Secret::from_multibase(key, None).is_err() {
+            report.unverifiable += 1;
+        }
+    }
     for entry in &mut secrets.retired {
-        if set.contains_private(&entry.key_agreement_key) {
-            entry.key_agreement_key.zeroize();
-            report.stripped += 1;
+        for key in [&mut entry.key_agreement_key, &mut entry.signing_key] {
+            if set.contains_private(key) {
+                key.zeroize();
+                key.clear();
+                report.stripped += 1;
+            } else if !key.is_empty() && Secret::from_multibase(key, None).is_err() {
+                report.unverifiable += 1;
+            }
         }
-        if set.contains_private(&entry.signing_key) {
-            entry.signing_key.zeroize();
-            report.stripped += 1;
-        }
-        let before = entry.operating_keys.len();
-        entry
-            .operating_keys
-            .retain(|k| !k.to_secret().is_ok_and(|s| set.contains_secret(&s)));
-        report.stripped += before - entry.operating_keys.len();
+        purge_operating(&mut entry.operating_keys, set, &mut report);
     }
     secrets
         .retired
         .retain(|r| !r.key_agreement_key.is_empty() || !r.operating_keys.is_empty());
-    let before = secrets.operating_keys.len();
-    secrets
-        .operating_keys
-        .retain(|k| !k.to_secret().is_ok_and(|s| set.contains_secret(&s)));
-    report.stripped += before - secrets.operating_keys.len();
-    if set.contains_private(&secrets.signing_key) {
-        report.current_revoked.push("signing");
-    }
-    if set.contains_private(&secrets.key_agreement_key) {
-        report.current_revoked.push("key agreement");
-    }
+    purge_operating(&mut secrets.operating_keys, set, &mut report);
     report
 }
 
-/// [`purge`] the secret store: read, purge, and write back only when a key
-/// was removed. A revoked current key is logged as a security alert.
-pub async fn purge_store(
-    secret_store: &dyn SecretStore,
-    set: &RevokedSet,
-) -> Result<PurgeReport, AppError> {
-    if set.is_empty() {
-        return Ok(PurgeReport::default());
-    }
-    let Some(mut secrets) = secret_store.get().await? else {
-        return Ok(PurgeReport::default());
-    };
-    let report = purge(&mut secrets, set);
-    if report.stripped > 0 {
-        secret_store.set(&secrets).await?;
-        warn!(
-            security_alert = true,
-            stripped = report.stripped,
-            "deleted revoked key(s) from the secret store"
-        );
-    }
-    alert_current(&report);
-    Ok(report)
+/// [`purge`] over a set of operating keys, the unreadable ones included.
+fn purge_operating(keys: &mut OperatingKeys, set: &RevokedSet, report: &mut PurgeReport) {
+    let before = keys.len();
+    keys.retain(|k| match k.to_secret() {
+        Ok(secret) => !set.contains_secret(&secret),
+        Err(_) => {
+            report.unverifiable += 1;
+            true
+        }
+    });
+    report.stripped += before - keys.len();
+    let (deleted, unverifiable) = keys.purge_unreadable(|public| set.contains(public));
+    report.stripped += deleted;
+    report.unverifiable += unverifiable;
 }
 
-/// Log a revoked current key as a security alert.
-pub fn alert_current(report: &PurgeReport) {
+/// Log what [`purge`] found as security alerts: each revoked current key,
+/// deleted, and any key that could not be checked.
+pub fn alert(report: &PurgeReport) {
     for what in &report.current_revoked {
         warn!(
             security_alert = true,
             key = what,
-            "the secret store's current {what} key is revoked: it is refused at every use; \
-             import a new key (`import-secrets`)"
+            "the DID log revokes the secret store's {what} key: it is deleted. If it is the \
+             identity's current key, signing is suspended: import a new identity \
+             (`import-secrets` with a bundle for keys the DID log lists), then restart"
+        );
+    }
+    if report.unverifiable > 0 {
+        warn!(
+            security_alert = true,
+            unverifiable = report.unverifiable,
+            "the secret store holds key(s) that cannot be decoded and name no public key, so \
+             whether they are revoked cannot be checked; they are never loaded"
         );
     }
 }

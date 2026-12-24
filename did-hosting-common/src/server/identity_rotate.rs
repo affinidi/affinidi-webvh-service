@@ -532,7 +532,7 @@ pub async fn rotate_keys(
     }
     // No revoked key is written back: not the outgoing key (no grace for a
     // revoked key), nor one an earlier import kept.
-    revocation::alert_current(&revocation::purge(&mut secrets, &revoked));
+    revocation::alert(&revocation::purge(&mut secrets, &revoked));
     secret_store.set(&secrets).await?;
 
     // 2. Generation records (read above).
