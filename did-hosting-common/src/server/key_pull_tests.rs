@@ -5,6 +5,7 @@
 // what only they use is unused on other backends.
 #![cfg_attr(not(feature = "store-fjall"), allow(unused_imports, dead_code))]
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -24,6 +25,9 @@ use crate::server::secret_store::{BoxFuture, ServerSecrets};
 
 /// The DID the service's credential authenticates as (the reply's
 /// `recipient`).
+/// The service DID of the tests that host no log.
+const SVC_DID: &str = "did:webvh:QmSvc:example.com:svc";
+
 const ADMIN_DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
 
 /// The test VTA's key: its DID is that key's `did:key`.
@@ -232,8 +236,13 @@ fn vta() -> VtaConfig {
     }
 }
 
+/// A pull whose boot pull has already run: what most tests want, to look at
+/// one trigger at a time. [`the_boot_pull_runs_whatever_is_wanted`] covers
+/// the boot pull.
 fn pull_with(fetcher: Arc<dyn KeyFetcher>, max_attempts: u32) -> Arc<KeyPull> {
-    KeyPull::new(&config(max_attempts), &vta(), fetcher).expect("configured")
+    let pull = KeyPull::new(&config(max_attempts), &vta(), fetcher).expect("configured");
+    pull.state().probe_pending = false;
+    pull
 }
 
 fn credential() -> String {
@@ -249,7 +258,7 @@ fn credential() -> String {
 
 fn refused() -> identity::ReloadOutcome {
     identity::ReloadOutcome::Refused {
-        reason: "no key for #key-2".into(),
+        reason: format!("no key for {SVC_DID}#key-2"),
     }
 }
 
@@ -275,7 +284,7 @@ struct Bare {
 
 #[cfg(feature = "store-fjall")]
 impl Bare {
-    const DID: &str = "did:webvh:QmSvc:example.com:svc";
+    const DID: &str = SVC_DID;
 
     async fn new(credential: Option<String>) -> Self {
         let identity =
@@ -955,12 +964,17 @@ async fn failed_attempts_back_off_and_are_bounded() {
     );
     assert_eq!(fetcher.calls(), 3);
 
-    // The same keys missing again: still exhausted.
-    pull.note_reload(&fx.identity, Some(&refused()));
+    // The same keys missing again, in other words: still exhausted.
+    pull.note_reload(
+        &fx.identity,
+        Some(&identity::ReloadOutcome::Refused {
+            reason: format!("version 9 lists {SVC_DID}#key-2, which is not held"),
+        }),
+    );
     assert_eq!(pull.tick_at(&ctx, 10_001).await, PullOutcome::Idle);
     // A different set missing: a new question.
     let other = identity::ReloadOutcome::Refused {
-        reason: "no key for #key-3".into(),
+        reason: format!("no key for {SVC_DID}#key-3"),
     };
     pull.note_reload(&fx.identity, Some(&other));
     assert!(failed(&pull.tick_at(&ctx, 10_002).await));
@@ -1009,7 +1023,9 @@ async fn a_bundle_with_nothing_new_backs_off_and_is_bounded() {
 #[test]
 fn an_install_the_next_reload_still_finds_short_counts_as_an_attempt() {
     let pull = pull_with(Scripted::failing("unused"), 3);
-    pull.state().want = Some("no key for #key-2".into());
+    pull.state().want = Some(BTreeSet::from([
+        "did:webvh:x:example.com:svc#key-2".to_string()
+    ]));
     pull.record(&PullOutcome::Installed { notes: Vec::new() }, 1_000);
     assert_eq!(pull.state().attempts, 1);
     assert_eq!(pull.state().not_before, 1_030);
@@ -1202,4 +1218,171 @@ async fn a_believed_reply_must_match_the_pinned_schema() {
         matches!(read(empty, now).await, Ok(Reply::Bundle(b)) if b.secrets.is_empty()),
         "an empty bundle is not an error (the spec says MAY be empty)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The boot pull, the way back, what is counted
+// ---------------------------------------------------------------------------
+
+/// At boot the pull asks once whatever is wanted, so a withdrawal the VTA
+/// still asserts is learnt again after a restart — even one the service
+/// acted on in memory and never wrote down before it stopped.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_boot_pull_runs_whatever_is_wanted() {
+    let fx = Rotation::new().await;
+    // Nothing wanted: the reload before the rotation was published.
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+    let pull = KeyPull::new(&config(3), &vta(), fetcher.clone()).unwrap();
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    assert!(pull.state().want.is_none());
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn,
+        "the restart learnt the withdrawal again"
+    );
+    assert_eq!(fetcher.calls(), 1);
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+}
+
+/// The boot pull ends on a believed answer, and retries a failure under the
+/// same backoff and bound.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_boot_pull_backs_off_and_ends_on_an_answer() {
+    let fx = Bare::new(Some(credential())).await;
+    let failing = Scripted::failing("the VTA is unreachable");
+    let pull = KeyPull::new(&config(2), &vta(), failing.clone()).unwrap();
+    let failed = |o: &PullOutcome| matches!(o, PullOutcome::Failed { .. });
+    assert!(failed(&pull.tick_at(&fx.ctx(), 1_000).await));
+    assert_eq!(pull.tick_at(&fx.ctx(), 1_010).await, PullOutcome::Idle);
+    assert!(failed(&pull.tick_at(&fx.ctx(), 1_030).await));
+    assert_eq!(pull.tick_at(&fx.ctx(), 5_000).await, PullOutcome::Idle);
+    assert_eq!(failing.calls(), 2, "bounded");
+
+    let fx = Bare::new(Some(credential())).await;
+    let answering = Scripted::document(refusal("vta/contexts/secrets:notReleasable").await);
+    let pull = KeyPull::new(&config(3), &vta(), answering.clone()).unwrap();
+    let now = now_epoch();
+    assert_ne!(pull.tick_at(&fx.ctx(), now).await, PullOutcome::Idle);
+    assert!(!pull.state().probe_pending, "a believed answer ends it");
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now + 1_000).await,
+        PullOutcome::Idle
+    );
+    assert_eq!(answering.calls(), 1);
+}
+
+/// The way back for the same DID once the VTA has rotated it to a fresh key
+/// set: refused while the store holds a withdrawn (tombstoned) key or keys
+/// the current document does not list, done once it holds the new set.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_is_cleared_only_onto_a_fresh_key_set_the_document_lists() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    let (document, _) =
+        identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+            .await
+            .unwrap();
+    let held = |signing: &Secret, ka: &Secret| ServerSecrets {
+        signing_key: signing.get_private_keymultibase().unwrap(),
+        key_agreement_key: ka.get_private_keymultibase().unwrap(),
+        jwt_signing_key: String::new(),
+        vta_credential: Some(credential()),
+        retired: Vec::new(),
+        operating_keys: Default::default(),
+    };
+
+    // Nothing held (the purge): refused.
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("signing and key-agreement"), "{refused}");
+
+    // The withdrawn keys put back: refused, they are tombstoned for good.
+    fx.secret_store.replace(held(&fx.signing, &fx.new_ka));
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("revoked"), "{refused}");
+
+    // A fresh set the document does not list: refused.
+    let (signing, ka) = (
+        Secret::generate_ed25519(None, None),
+        Secret::generate_x25519(None, None).unwrap(),
+    );
+    fx.secret_store.replace(held(&signing, &ka));
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("current"), "{refused}");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // The VTA rotates the DID onto that fresh set: cleared.
+    let mut rotated = document.clone();
+    for vm in rotated["verificationMethod"].as_array_mut().unwrap() {
+        let id = vm["id"].as_str().unwrap().to_string();
+        if id.ends_with("#key-0") {
+            vm["publicKeyMultibase"] = json!(signing.get_public_keymultibase().unwrap());
+        } else {
+            vm["publicKeyMultibase"] = json!(ka.get_public_keymultibase().unwrap());
+        }
+    }
+    clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
+        .await
+        .expect("cleared onto the fresh set");
+    assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    let restarted = ServiceIdentity::from_signing_secret(&fx.did, signing.clone())
+        .await
+        .unwrap();
+    assert!(!restore_withdrawal(&restarted, &fx.store).await);
+    assert!(
+        fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap()),
+        "the withdrawn keys stay revoked"
+    );
+    assert!(
+        clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
+            .await
+            .is_err(),
+        "nothing left to clear"
+    );
+}
+
+/// A withdrawn identity reloads nothing, whatever a document says.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawn_identity_reloads_nothing() {
+    let fx = Rotation::new().await;
+    fx.identity.withdraw("test".into()).await;
+    let outcome = fx.reload().await;
+    assert!(
+        matches!(&outcome, identity::ReloadOutcome::Refused { reason } if reason.contains("stopped operating")),
+        "{outcome:?}"
+    );
+    assert!(!fx.decrypts(&format!("{}#key-2", fx.did)).await);
+}
+
+/// What is wanted is the set of missing kids, not the reload's words.
+#[test]
+fn the_missing_kids_are_read_out_of_the_reasons() {
+    let did = "did:webvh:QmSvc:example.com:svc";
+    assert_eq!(
+        kids_named(
+            did,
+            &format!("no key for {did}#key-2 (version 7); {did}#op-1. and `{did}#key-2`")
+        ),
+        BTreeSet::from([format!("{did}#key-2"), format!("{did}#op-1")])
+    );
+    assert!(kids_named(did, "did:webvh:QmOther:example.com:x#key-0").is_empty());
 }

@@ -3530,6 +3530,16 @@ pub async fn reload_service_identity(
     protocols: ProtocolSet,
     grace_secs: u64,
 ) -> Result<ReloadOutcome, AppError> {
+    // A service that has stopped operating as its DID (`key_pull`) loads no
+    // key, whatever a document says: defence in depth behind the dropped live
+    // set and the purged store.
+    if identity.withdrawn() {
+        return Ok(ReloadOutcome::Refused {
+            reason: "this service has stopped operating as its DID (see the key pull's \
+                     alert); nothing is reloaded"
+                .into(),
+        });
+    }
     let outcome = reload_service_identity_locked(
         identity,
         store,

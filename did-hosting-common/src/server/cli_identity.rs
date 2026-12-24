@@ -173,6 +173,43 @@ pub async fn run_retire_generation(
     Ok(())
 }
 
+/// `identity-clear-withdrawal` — operate as the DID again after the VTA
+/// withdrew its keys and then rotated it to a fresh key set. Offline.
+///
+/// Refused unless the secret store now holds keys none of which is revoked
+/// (the withdrawn keys stay remembered revoked for good) and whose signing
+/// and key-agreement keys are the ones the DID's current document lists
+/// ([`crate::server::key_pull::clear_withdrawal`]).
+pub async fn run_clear_withdrawal(
+    store_config: &StoreConfig,
+    secrets_config: &SecretsConfig,
+    config_path: &std::path::Path,
+    server_did: Option<&str>,
+) -> CliResult {
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    let did = server_did.ok_or("server_did is not set — this service has no identity")?;
+    let store = Store::open(store_config).await?;
+    let secret_store = create_secret_store(secrets_config, config_path)?;
+    let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .map_err(|e| format!("no DID resolver: {e}"))?;
+    // The local log first (a service hosting its own DID), else resolved.
+    let (document, _) = crate::server::identity::own_document_versioned(&store, did, &resolver)
+        .await
+        .ok_or("the DID's current document cannot be read: nothing is cleared")?;
+    crate::server::key_pull::clear_withdrawal(&store, secret_store.as_ref(), did, &document)
+        .await?;
+    store.persist().await?;
+    eprintln!();
+    eprintln!("  Cleared the record that {did}'s keys were withdrawn.");
+    eprintln!();
+    eprintln!("  The service will operate as the DID again, on the key set the secret store");
+    eprintln!("  holds now. The withdrawn keys stay remembered as revoked: they are never");
+    eprintln!("  usable again. Start the service.");
+    eprintln!();
+    Ok(())
+}
+
 /// `identity-accept-older-log` — accept a local DID log older than the
 /// newest version recorded, resetting the mark. Offline.
 pub async fn run_accept_older_log(

@@ -30,6 +30,7 @@ Commands:
   identity-scid-alias        List or remove the did:scid alias of the service's own DID
   identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
   identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
+  identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -348,6 +349,25 @@ Options:
 
       --did-witness <DID_WITNESS>
           Its witness proofs (`did-witness.json`), when the log names witnesses
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-server identity-clear-withdrawal`
+
+```text
+Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set.
+
+Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — and its signing and key-agreement keys are the ones the current document lists. The runtime key pull never clears it.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-server identity-clear-withdrawal [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
 
   -h, --help
           Print help (see a summary with '-h')
@@ -865,6 +885,7 @@ Commands:
   identity-scid-alias        List or remove the did:scid alias of the service's own DID
   identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
   identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
+  identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -1354,6 +1375,25 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+### `did-hosting-control identity-clear-withdrawal`
+
+```text
+Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set.
+
+Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — and its signing and key-agreement keys are the ones the current document lists. The runtime key pull never clears it.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-control identity-clear-withdrawal [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ### `did-hosting-control identity-retire-now`
 
 ```text
@@ -1701,6 +1741,7 @@ Commands:
   identity-scid-alias        List or remove the did:scid alias of the service's own DID
   identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
   identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
+  identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -2243,6 +2284,25 @@ Options:
 
       --did-witness <DID_WITNESS>
           Its witness proofs (`did-witness.json`), when the log names witnesses
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-daemon identity-clear-withdrawal`
+
+```text
+Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set.
+
+Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — and its signing and key-agreement keys are the ones the current document lists. The runtime key pull never clears it.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-daemon identity-clear-withdrawal [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
 
   -h, --help
           Print help (see a summary with '-h')

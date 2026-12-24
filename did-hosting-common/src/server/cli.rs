@@ -217,6 +217,18 @@ pub enum IdentityCommand {
         #[arg(long)]
         did_witness: Option<PathBuf>,
     },
+    /// Operate as the service's DID again after its VTA withdrew the keys
+    /// (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID
+    /// to a fresh key set.
+    ///
+    /// Import the new key set first (`import-secrets --vta-bundle` or
+    /// `import-sealed`) and publish the rotated document. Refused unless the
+    /// secret store holds no revoked key — the withdrawn keys stay revoked
+    /// for good — and its signing and key-agreement keys are the ones the
+    /// current document lists. The runtime key pull never clears it.
+    ///
+    /// The service must be STOPPED (the store is exclusively locked).
+    IdentityClearWithdrawal,
     /// Stop honouring a superseded identity generation immediately.
     ///
     /// The offline kill switch, for a compromised key. Messages still addressed
@@ -281,6 +293,17 @@ impl IdentityCommand {
                 // generation, and the next boot reports it.
                 super::config::init_tracing(&super::config::LogConfig::default());
                 cli_identity::run_accept_older_log(config.store(), config.server_did()).await
+            }
+            Self::IdentityClearWithdrawal => {
+                // Its security alert must reach a log.
+                super::config::init_tracing(&super::config::LogConfig::default());
+                cli_identity::run_clear_withdrawal(
+                    config.store(),
+                    config.secrets(),
+                    config.config_path(),
+                    config.server_did(),
+                )
+                .await
             }
             Self::IdentityRetireNow { generation } => {
                 cli_identity::run_retire_generation(
@@ -704,6 +727,7 @@ async fn install_bundle_cli<C: ServiceConfig>(
         super::key_import::install_bundle(&store, secret_store, bundle, target, existing, flags)
             .await?;
     report_import_plan(&plan);
+    hint_clear_withdrawal(&store, did).await;
     Ok(())
 }
 
@@ -760,6 +784,23 @@ async fn read_existing_secrets(
 }
 
 /// Say what an import stored.
+/// After an offline import into a store that records the identity's keys
+/// as withdrawn: name the command that clears the record (never cleared
+/// here).
+async fn hint_clear_withdrawal(store: &super::store::Store, did: &str) {
+    if super::key_pull::withdrawal_recorded(store, did)
+        .await
+        .unwrap_or(true)
+    {
+        eprintln!(
+            "  This service's keys are recorded as withdrawn by its VTA, so it will not operate \
+             as {did} yet. Once the rotated document is published, run \
+             `identity-clear-withdrawal`."
+        );
+        eprintln!();
+    }
+}
+
 fn report_import_plan(plan: &super::key_import::ImportPlan) {
     for note in &plan.notes {
         eprintln!("  {note}");

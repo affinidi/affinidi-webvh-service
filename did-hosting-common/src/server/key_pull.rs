@@ -72,12 +72,17 @@
 //! has been seen, at least once, to return a bundle for the service's own
 //! DID (remembered in the store):
 //!
-//! - **Seen**: the keys are withdrawn. The service remembers every key it
-//!   holds as revoked (the tombstone, written first), records that it is
-//!   withdrawn, purges the keys from the secret store, drops every live key
-//!   from memory, suspends signing for good and stops its messaging
-//!   listener. Writing that down is retried on every tick until it holds, and
-//!   a restart stays withdrawn ([`restore_withdrawal`]).
+//! - **Seen**: the keys are withdrawn. At once, in memory, the service drops
+//!   every live key, suspends signing for good and has its messaging listener
+//!   stopped. Then it writes it down: every key it held remembered as revoked
+//!   (the tombstone, first), the record that it is withdrawn, the keys purged
+//!   from the secret store. Writing that down is retried on every tick until
+//!   it holds, and a restart stays withdrawn ([`restore_withdrawal`]). At
+//!   boot the pull asks once whatever is wanted, so a withdrawal the VTA
+//!   still asserts is learnt again even if a restart came before it was
+//!   written down. The way back for the same DID is the operator's
+//!   `identity-clear-withdrawal` ([`clear_withdrawal`]), onto a fresh key set
+//!   the current document lists; never the runtime pull.
 //! - **Never seen**: most likely `[vta] context_id` names the wrong context,
 //!   or no DID is recorded on it. Signing is suspended and the listener
 //!   stopped for this process, with a security alert; nothing is destroyed.
@@ -87,7 +92,7 @@
 //! only `notFound` and `notReleasable`, so a conformant 1.0 VTA answers a
 //! withdrawn key set with fewer keys, never with this code.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -595,8 +600,15 @@ pub struct PullContext<'a> {
 
 #[derive(Debug, Default)]
 struct PullState {
-    /// Why keys are wanted (what the last reload found missing), if they are.
-    want: Option<String>,
+    /// The keys wanted (what the last reload found missing, by kid), if any.
+    /// What the attempts are counted against: the same set still missing
+    /// keeps its count, whatever words the reload used.
+    want: Option<BTreeSet<String>>,
+    /// Why, in the reload's words, for the logs.
+    want_why: String,
+    /// The one pull a service makes at boot whatever is wanted
+    /// ([`KeyPull::new`]), until a believed answer (or no credential) ends it.
+    probe_pending: bool,
     /// Attempts for `want` that did not end it: failures, refusals, a bundle
     /// with nothing new, an install the next reload still finds short.
     attempts: u32,
@@ -650,7 +662,13 @@ impl KeyPull {
             config: config.clone(),
             context_id,
             fetcher,
-            state: Mutex::new(PullState::default()),
+            // One pull at boot, whatever is wanted: a withdrawal the VTA
+            // still asserts is learnt again after a restart, even one this
+            // service never managed to write down before it stopped.
+            state: Mutex::new(PullState {
+                probe_pending: true,
+                ..PullState::default()
+            }),
             in_flight: AtomicBool::new(false),
         }))
     }
@@ -694,15 +712,17 @@ impl KeyPull {
     /// keep their attempts and backoff; only a change of what is missing
     /// (keys that came, or others missing) starts again.
     pub fn note_reload(&self, identity: &ServiceIdentity, outcome: Option<&ReloadOutcome>) {
-        let want = wanted(identity, outcome);
+        let wanted = wanted(identity, outcome);
         let mut state = self.state();
+        let want = wanted.as_ref().map(|(kids, _)| kids.clone());
         if state.want == want {
             return;
         }
-        if let Some(why) = &want {
-            info!(missing = %why, "the DID document lists keys this service does not hold; \
-                   asking the VTA for them");
+        if let Some((kids, why)) = &wanted {
+            info!(missing = ?kids, reason = %why, "the DID document lists keys this service \
+                   does not hold; asking the VTA for them");
         }
+        state.want_why = wanted.map(|(_, why)| why).unwrap_or_default();
         state.want = want;
         state.attempts = 0;
         state.not_before = 0;
@@ -715,7 +735,7 @@ impl KeyPull {
         if now < state.not_before {
             return false;
         }
-        if state.want.is_some() {
+        if state.want.is_some() || state.probe_pending {
             if state.attempts < self.config.max_attempts.max(1) {
                 return true;
             }
@@ -724,7 +744,8 @@ impl KeyPull {
                 error!(
                     security_alert = true,
                     attempts = state.attempts,
-                    missing = state.want.as_deref().unwrap_or_default(),
+                    missing = ?state.want,
+                    reason = %state.want_why,
                     "the runtime key pull gave up asking the VTA for the keys the DID document \
                      lists; import them offline (`import-secrets --vta-bundle` or `import-sealed`)"
                 );
@@ -746,8 +767,21 @@ impl KeyPull {
         if matches!(
             outcome,
             PullOutcome::Idle | PullOutcome::Withdrawn | PullOutcome::Halted { .. }
-        ) || state.want.is_none()
-        {
+        ) {
+            state.probe_pending = false;
+            return;
+        }
+        // The boot pull ends on any believed answer; only a failure to get
+        // one retries it, under the same backoff.
+        if state.probe_pending && !matches!(outcome, PullOutcome::Failed { .. }) {
+            state.probe_pending = false;
+            state.attempts = 0;
+            state.not_before = 0;
+            if state.want.is_none() {
+                return;
+            }
+        }
+        if state.want.is_none() && !state.probe_pending {
             return;
         }
         state.attempts = state.attempts.saturating_add(1);
@@ -795,7 +829,10 @@ impl KeyPull {
                 warn!(reason = %reason, "the runtime key pull failed; retrying after a backoff");
             }
         }
-        if outcome != PullOutcome::Idle {
+        if outcome == PullOutcome::Idle {
+            // No credential: there is nothing to ask, at boot or later.
+            self.state().probe_pending = false;
+        } else {
             self.record(&outcome, now);
         }
         outcome
@@ -875,7 +912,9 @@ impl KeyPull {
                     reason: format!("a refusal that is not believed ({why})"),
                 }
             }
-            Ok(Reply::Refused { code, .. }) => PullOutcome::Failed {
+            // A believed refusal is an answer (it ends the boot pull), and
+            // counts against the bound like any other attempt.
+            Ok(Reply::Refused { code, .. }) => PullOutcome::Refused {
                 reason: format!("the VTA refused the key fetch: {code}"),
             },
             Err(ReadError::Unbelieved(why)) => {
@@ -1086,6 +1125,84 @@ pub async fn restore_withdrawal(identity: &ServiceIdentity, store: &Store) -> bo
     true
 }
 
+/// Whether the store records that `did`'s keys were withdrawn.
+pub async fn withdrawal_recorded(store: &Store, did: &str) -> Result<bool, String> {
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    let record = ks
+        .get::<WithdrawnRecord>(WITHDRAWN_KEY.as_bytes().to_vec())
+        .await
+        .map_err(|e| format!("the withdrawal record cannot be read: {e}"))?;
+    Ok(record.is_some_and(|r| r.did == did))
+}
+
+/// Clear the record that `did`'s keys were withdrawn, so the service
+/// operates as the DID again: the operator's way back once the VTA has
+/// rotated the DID to a fresh key set and that set has been imported. Never
+/// done by the runtime pull.
+///
+/// Refused unless the secret store now holds a key set that passes the
+/// revocation gate — no held key is one the service remembers revoked (every
+/// withdrawn key is, for good) or one `document` or the hosted log states
+/// revoked — and whose signing and key-agreement keys are the ones
+/// `document`, the DID's current document, lists. A record that cannot be
+/// read is cleared under the same conditions.
+pub async fn clear_withdrawal(
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    did: &str,
+    document: &Value,
+) -> Result<(), String> {
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    let record = ks
+        .get_raw(WITHDRAWN_KEY.as_bytes().to_vec())
+        .await
+        .map_err(|e| format!("the identity keyspace cannot be read: {e}"))?;
+    if record.is_none() {
+        return Err(format!(
+            "{did} is not recorded as withdrawn: nothing to clear"
+        ));
+    }
+    let held = secret_store
+        .get()
+        .await
+        .map_err(|e| format!("the secret store cannot be read: {e}"))?
+        .ok_or("the secret store holds no keys: import the DID's new key set first")?;
+    let revoked = RevokedSet::load_for(store, Some(did), Some(document))
+        .await
+        .map_err(|e| format!("the revoked keys cannot be read ({e}); nothing is cleared"))?;
+    let tombstoned: Vec<String> = revocation::held_keys(&held)
+        .keys()
+        .iter()
+        .filter(|k| revoked.contains(k))
+        .cloned()
+        .collect();
+    if !tombstoned.is_empty() {
+        return Err(format!(
+            "the secret store still holds revoked keys ({}) — the withdrawn ones are never \
+             usable again. Import the DID's new key set (`import-secrets --vta-bundle` or \
+             `import-sealed`) first",
+            tombstoned.join(", ")
+        ));
+    }
+    if super::key_import::staged_raise_pair(did, Some(document), Some(&held)).is_none() {
+        return Err(
+            "the held signing and key-agreement keys are not the ones the DID's current \
+             document lists. Publish the rotated document and import its key set first"
+                .into(),
+        );
+    }
+    ks.remove(WITHDRAWN_KEY.as_bytes().to_vec())
+        .await
+        .map_err(|e| format!("the withdrawal record could not be removed: {e}"))?;
+    warn!(
+        did = %did,
+        security_alert = true,
+        "the record that this service's keys were withdrawn was cleared by the operator; it \
+         will operate as the DID again on the new key set"
+    );
+    Ok(())
+}
+
 /// At boot: restore a recorded withdrawal ([`restore_withdrawal`]), then
 /// attach the runtime key pull `identity` (`[identity]`, `[vta]`) is
 /// configured for, talking to the VTA: not in self-managed mode (there is
@@ -1105,25 +1222,62 @@ pub async fn attach(
     }
 }
 
-/// Why keys are wanted after a reload, if they are.
-fn wanted(identity: &ServiceIdentity, outcome: Option<&ReloadOutcome>) -> Option<String> {
+/// The keys wanted after a reload, if any: the set of kids found missing,
+/// and the reload's own words for the logs.
+fn wanted(
+    identity: &ServiceIdentity,
+    outcome: Option<&ReloadOutcome>,
+) -> Option<(BTreeSet<String>, String)> {
     if identity.withdrawn() {
         return None;
     }
+    let mut kids = BTreeSet::new();
     let mut why: Vec<String> = Vec::new();
+    let mut note = |text: String, otherwise: &str| {
+        let found = kids_named(&identity.did, &text);
+        if found.is_empty() {
+            kids.insert(otherwise.to_string());
+        } else {
+            kids.extend(found);
+        }
+        why.push(text);
+    };
     if let Some(ReloadOutcome::Refused { reason }) = outcome {
-        why.push(reason.clone());
+        note(reason.clone(), "(a key of the document a reload refused)");
     }
-    why.extend(identity.coverage_gaps());
+    for gap in identity.coverage_gaps() {
+        note(gap, "(an advertised key)");
+    }
     if identity.key_agreement_missing() {
-        why.push("the current key-agreement key is not held".into());
+        note(
+            "the current key-agreement key is not held".into(),
+            "(the current key-agreement key)",
+        );
     }
     if let Some(reason) = identity.signing_suspension()
         && !identity.suspended_for_revocation()
     {
-        why.push(reason);
+        note(reason, "(the signing key)");
     }
-    (!why.is_empty()).then(|| why.join("; "))
+    (!kids.is_empty()).then(|| (kids, why.join("; ")))
+}
+
+/// Every key id of `did` (`<did>#<fragment>`) named in `text`.
+fn kids_named(did: &str, text: &str) -> BTreeSet<String> {
+    let prefix = format!("{did}#");
+    let mut kids = BTreeSet::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(&prefix) {
+        let tail = &rest[at..];
+        let end = tail[prefix.len()..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .map_or(tail.len(), |n| n + prefix.len());
+        if end > prefix.len() {
+            kids.insert(tail[..end].trim_end_matches('.').to_string());
+        }
+        rest = &tail[end.max(prefix.len())..];
+    }
+    kids
 }
 
 /// The VTA credential the secret store holds, if any: base64url of a JSON

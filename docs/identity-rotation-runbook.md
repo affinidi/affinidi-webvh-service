@@ -727,10 +727,34 @@ What the service does with the answer:
 | A bundle with nothing the service lacks | Counted as an attempt and backed off like a failure: a VTA that will not release a key is asked at most `max_attempts` times. |
 | A bundle with **any** post-quantum key | Installs nothing, and logs a security alert. 1.0 carries keys in the clear, so post-quantum keys come offline: `import-sealed` (§6), or wait for `vta/contexts/secrets/2.0`. Health stays degraded while the document advertises keys the service does not hold. |
 | A reply that does not match the schema (an unknown `keyType`, an extra member) | Installs nothing, logs a security alert, and counts as an attempt. |
-| A refusal `vta/contexts/secrets:failedPrecondition`, believed, from a context the service has seen hold its DID | The keys are withdrawn. In this order, the service remembers every key it holds as revoked, records that it is withdrawn, purges the keys from the secret store, drops them from memory, suspends signing for good and stops its messaging listener. If writing any of that fails, it retries every tick. A restart stays withdrawn: the messaging service does not start. Recovery is a new identity: import it, then restart. |
+| A refusal `vta/contexts/secrets:failedPrecondition`, believed, from a context the service has seen hold its DID | The keys are withdrawn. At once, the service drops every key from memory, suspends signing for good and stops its messaging listener. Then, in this order, it remembers every key it held as revoked, records that it is withdrawn, and purges the keys from the secret store. If writing any of that fails, it retries every tick. A restart stays withdrawn: the messaging service does not start. For the way back, see below. |
 | The same refusal from a context never seen to hold the service's DID | Most likely `[vta] context_id` names the wrong context, or no DID is recorded on it. The service suspends signing and stops its listener until restarted, with a security alert. Nothing is destroyed. Fix the configuration and restart. |
 | A refusal or response that is not believed (unsigned, signed by another key, addressed elsewhere, stale) | Logged as a security alert and ignored. |
 | No answer, or any other refusal | Retried after the backoff, at most `max_attempts` times for the same missing keys. |
+
+**At boot**, a service with the pull configured asks once whatever is
+wanted, in the background and under the same backoff and bound. A withdrawal
+the VTA still asserts is learnt again after a restart, even one the service
+had acted on in memory and not yet written down when it stopped.
+
+**The way back for the same DID.** A withdrawal is never cleared at runtime.
+Once the VTA has rotated the DID to a fresh key set:
+
+```sh
+# Service STOPPED.
+# 1. Store the new key set (sealed, or as a secrets bundle).
+$BIN --config config.toml import-sealed ...      # or import-secrets --vta-bundle ...
+# 2. Publish the rotated document, if this node publishes it (§6).
+# 3. Clear the withdrawal.
+$BIN --config config.toml identity-clear-withdrawal
+# 4. Start the service.
+```
+
+`identity-clear-withdrawal` refuses unless the secret store holds no revoked
+key and its signing and key-agreement keys are the ones the DID's current
+document lists. The withdrawn keys stay remembered as revoked for good, so
+importing them again is refused; only a fresh key set brings the service
+back. An offline import into a withdrawn store prints this hint.
 
 The credential is a context-scoped admin with `key-export` over its own context
 (what online setup mints). A VTA that refuses with `permissionDenied` names the

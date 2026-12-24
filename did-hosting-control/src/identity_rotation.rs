@@ -242,6 +242,20 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The runtime key pull's own loop ([`pull_keys`] at once, then every
+/// [`did_hosting_common::server::key_pull::TICK_INTERVAL`]): the first tick
+/// is the boot pull. Stops at shutdown, a fetch in flight with it.
+pub async fn run_key_pull_loop(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(did_hosting_common::server::key_pull::TICK_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => pull_keys(&state).await,
+            _ = shutdown.changed() => break,
+        }
+    }
+}
+
 /// One tick of the runtime key pull: when a reload found keys the DID
 /// document lists and the secret store does not hold, fetch them from the
 /// VTA and install them through the one install path, then reload; once the

@@ -459,7 +459,10 @@ pub mod tasks {
     /// that did not come through its own publish).
     pub const IDENTITY_RELOAD: &str = "identity-reload";
     /// The service fetches from its VTA the keys its DID document lists and
-    /// it does not hold (`did_hosting_common::server::key_pull`).
+    /// it does not hold (`did_hosting_common::server::key_pull`): a
+    /// supervised worker of its own ([`super::spawn_workers`]), not a
+    /// periodic tick, so a fetch waiting on the VTA holds up no other task
+    /// and is cancelled at shutdown.
     pub const IDENTITY_KEY_PULL: &str = "identity-key-pull";
     /// Registered instances are pinged and their status re-evaluated.
     pub const REGISTRY_HEALTH_CHECK: &str = "registry-health-check";
@@ -479,11 +482,10 @@ pub mod tasks {
     /// Every storage tick ([`super::storage_tasks`]).
     pub const STORAGE: [&str; 3] = [SESSION_CLEANUP, STATS_FLUSH, DID_COUNT_RECONCILE];
     /// Every background tick ([`super::background_tasks`]).
-    pub const PERIODIC: [&str; 8] = [
+    pub const PERIODIC: [&str; 7] = [
         DOMAIN_PURGE_SWEEP,
         IDENTITY_EXPIRY,
         IDENTITY_RELOAD,
-        IDENTITY_KEY_PULL,
         REGISTRY_HEALTH_CHECK,
         GEOIP_RELOAD,
         ACCOUNT_LIFECYCLE,
@@ -725,30 +727,6 @@ pub fn background_tasks(state: &AppState) -> Vec<PeriodicTask> {
         )
     };
 
-    // The runtime key pull: a fetch only when a reload found keys missing
-    // (or on `[identity.key_pull] interval_secs`), bounded by its timeout.
-    let key_pull = {
-        let pulls = state
-            .identity
-            .as_ref()
-            .is_some_and(|i| i.key_pull().is_some());
-        let state = state.clone();
-        PeriodicTask::new(
-            tasks::IDENTITY_KEY_PULL,
-            did_hosting_common::server::key_pull::TICK_INTERVAL,
-            // Spawned, so a fetch waiting on the VTA (up to its timeout)
-            // never holds up the periodic tasks after it; `pull_keys` runs one
-            // tick at a time.
-            move |_| {
-                let state = state.clone();
-                async move {
-                    tokio::spawn(async move { crate::identity_rotation::pull_keys(&state).await });
-                }
-            },
-        )
-        .enabled_if(pulls)
-    };
-
     let health = {
         let state = state.clone();
         let interval_secs = state.config.registry.health_check_interval.max(10);
@@ -813,7 +791,6 @@ pub fn background_tasks(state: &AppState) -> Vec<PeriodicTask> {
         purge,
         expiry,
         reload,
-        key_pull,
         health,
         state.oob.geoip().reload_task(),
         accounts,
@@ -843,6 +820,22 @@ pub fn spawn_workers(state: &AppState, sup: &mut Supervisor, skip: &'static [&'s
             sd.watch(),
         )
     });
+    // The runtime key pull, its own worker: a fetch waits on the VTA for up
+    // to its timeout, which must hold up no periodic tick.
+    if !skip.contains(&tasks::IDENTITY_KEY_PULL)
+        && state
+            .identity
+            .as_ref()
+            .is_some_and(|i| i.key_pull().is_some())
+    {
+        let pull_state = state.clone();
+        sup.spawn(
+            Stage::Workers,
+            tasks::IDENTITY_KEY_PULL,
+            Policy::Restart,
+            move |sd| crate::identity_rotation::run_key_pull_loop(pull_state.clone(), sd.watch()),
+        );
+    }
     let periodic_state = state.clone();
     sup.spawn(
         Stage::Workers,

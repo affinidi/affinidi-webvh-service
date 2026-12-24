@@ -20,3 +20,8 @@ holds as revoked, records the withdrawal (so it survives a restart), purges the
 keys, suspends signing and stops its messaging listener. From a context never
 seen to hold the DID, it only suspends signing and stops the listener, and
 flags the likely misconfiguration. A refusal that is not believed is ignored.
+At boot the service asks its VTA once, whatever is missing, so a withdrawal
+is learnt again after a restart. The new `identity-clear-withdrawal` command
+is the way back for the same DID once the VTA has rotated it to a fresh key
+set. It refuses while the secret store holds a revoked key, or keys the
+current document does not list.

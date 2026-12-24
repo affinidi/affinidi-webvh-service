@@ -420,14 +420,14 @@ pub async fn run_identity_sweep_loop(state: AppState, mut shutdown: watch::Recei
     }
 }
 
-/// The runtime key pull's own loop ([`pull_keys`] every
+/// The runtime key pull's own loop ([`pull_keys`] at once, then every
 /// [`did_hosting_common::server::key_pull::TICK_INTERVAL`]), apart from the
 /// identity sweep so a fetch waiting on the VTA never holds up an expiry or
-/// a reload.
+/// a reload. The first tick is the boot pull. Stops at shutdown, a fetch in
+/// flight with it.
 pub async fn run_key_pull_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(did_hosting_common::server::key_pull::TICK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await;
     loop {
         tokio::select! {
             _ = tick.tick() => pull_keys(&state).await,
