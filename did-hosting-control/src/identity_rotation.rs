@@ -250,7 +250,13 @@ pub async fn run_key_pull_loop(state: AppState, mut shutdown: tokio::sync::watch
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = tick.tick() => pull_keys(&state).await,
+            _ = tick.tick() => {
+                // A fetch in flight is dropped at shutdown, not waited out.
+                tokio::select! {
+                    _ = pull_keys(&state) => {}
+                    _ = shutdown.changed() => break,
+                }
+            }
             _ = shutdown.changed() => break,
         }
     }

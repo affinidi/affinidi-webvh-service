@@ -783,7 +783,6 @@ async fn read_existing_secrets(
     }
 }
 
-/// Say what an import stored.
 /// After an offline import into a store that records the identity's keys
 /// as withdrawn: name the command that clears the record (never cleared
 /// here).
@@ -801,6 +800,7 @@ async fn hint_clear_withdrawal(store: &super::store::Store, did: &str) {
     }
 }
 
+/// Say what an import stored.
 fn report_import_plan(plan: &super::key_import::ImportPlan) {
     for note in &plan.notes {
         eprintln!("  {note}");
@@ -874,6 +874,11 @@ async fn import_secrets<C: ServiceConfig>(
         let plan = plan_pair_import(signing, ka, existing.as_ref(), &flags, &revoked)?;
         secret_store.set(&plan.secrets).await?;
         report_import_plan(&plan);
+        if let Some(did) = config.server_did()
+            && let Ok(store) = super::store::Store::open(config.store()).await
+        {
+            hint_clear_withdrawal(&store, did).await;
+        }
     } else {
         return Err("provide either --vta-bundle or --signing-key + --ka-key".into());
     }

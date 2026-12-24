@@ -110,13 +110,19 @@ fn refusal_body(code: &str, at: u64) -> Value {
 struct MemSecretStore {
     secrets: Arc<StdMutex<Option<ServerSecrets>>>,
     failing_sets: Arc<AtomicUsize>,
+    /// Run at each `set`, before it lands: what a test checks the order of
+    /// writes with.
+    on_set: SetHook,
 }
+
+type SetHook = Arc<StdMutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
 impl MemSecretStore {
     fn new(secrets: ServerSecrets) -> Self {
         Self {
             secrets: Arc::new(StdMutex::new(Some(secrets))),
             failing_sets: Arc::new(AtomicUsize::new(0)),
+            on_set: Arc::default(),
         }
     }
     fn snapshot(&self) -> ServerSecrets {
@@ -137,6 +143,9 @@ impl SecretStore for MemSecretStore {
         Box::pin(async move { Ok(v) })
     }
     fn set(&self, secrets: &ServerSecrets) -> BoxFuture<'_, Result<(), AppError>> {
+        if let Some(hook) = self.on_set.lock().unwrap().as_ref() {
+            hook();
+        }
         let left = self.failing_sets.load(Ordering::SeqCst);
         let fail = left > 0;
         if fail {
@@ -236,9 +245,8 @@ fn vta() -> VtaConfig {
     }
 }
 
-/// A pull whose boot pull has already run: what most tests want, to look at
-/// one trigger at a time. [`the_boot_pull_runs_whatever_is_wanted`] covers
-/// the boot pull.
+/// A pull whose boot pull has already run, so a test looks at one trigger at
+/// a time (the boot pull has tests of its own, below).
 fn pull_with(fetcher: Arc<dyn KeyFetcher>, max_attempts: u32) -> Arc<KeyPull> {
     let pull = KeyPull::new(&config(max_attempts), &vta(), fetcher).expect("configured");
     pull.state().probe_pending = false;
@@ -844,8 +852,9 @@ async fn an_unsigned_answer_is_ignored() {
 }
 
 /// A withdrawal whose writing-down fails is in force in memory at once, and
-/// retried on the next tick — never Idle — until it holds; the tombstone is
-/// written before the store is touched.
+/// retried on the next tick — never Idle — until it holds, while the keys
+/// leave memory regardless; the tombstone is written before the store is
+/// touched.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn a_withdrawal_that_cannot_be_written_down_is_retried_until_it_is() {
@@ -858,8 +867,15 @@ async fn a_withdrawal_that_cannot_be_written_down_is_retried_until_it_is() {
 
     let first = pull.tick_at(&fx.ctx(), now).await;
     assert!(matches!(first, PullOutcome::Failed { .. }), "{first:?}");
-    assert!(fx.identity.withdrawn(), "in force in memory at once");
+    assert!(
+        fx.identity.withdrawn(),
+        "a write failing still fails closed in memory"
+    );
     assert!(!fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    assert!(
+        pull.listener_needs_stopping(&fx.identity),
+        "and the listener is still stopped"
+    );
     assert!(
         fx.remembered()
             .await
@@ -1226,7 +1242,7 @@ async fn a_believed_reply_must_match_the_pinned_schema() {
 
 /// At boot the pull asks once whatever is wanted, so a withdrawal the VTA
 /// still asserts is learnt again after a restart — even one the service
-/// acted on in memory and never wrote down before it stopped.
+/// crashed before writing down.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn the_boot_pull_runs_whatever_is_wanted() {
@@ -1327,7 +1343,7 @@ async fn a_withdrawal_is_cleared_only_onto_a_fresh_key_set_the_document_lists() 
     assert!(refused.contains("current"), "{refused}");
     assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
 
-    // The VTA rotates the DID onto that fresh set: cleared.
+    // The VTA rotates the DID onto that fresh set.
     let mut rotated = document.clone();
     for vm in rotated["verificationMethod"].as_array_mut().unwrap() {
         let id = vm["id"].as_str().unwrap().to_string();
@@ -1337,6 +1353,42 @@ async fn a_withdrawal_is_cleared_only_onto_a_fresh_key_set_the_document_lists() 
             vm["publicKeyMultibase"] = json!(ka.get_public_keymultibase().unwrap());
         }
     }
+
+    // An old messaging key the document no longer lists, held beside the
+    // fresh pair: refused, by name — it must not come back to decrypt.
+    let mut with_old = held(&signing, &ka);
+    with_old.operating_keys = vec![crate::server::secret_store::OperatingKey {
+        kid: format!("{}#old-messaging", fx.did),
+        role: crate::server::secret_store::OperatingKeyRole::Messaging,
+        key_type: KeyType::X25519,
+        private: Secret::generate_x25519(None, None)
+            .unwrap()
+            .get_private_keymultibase()
+            .unwrap(),
+    }]
+    .into();
+    fx.secret_store.replace(with_old);
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("#old-messaging"), "{refused}");
+
+    // A document whose signing key carries no publicKeyMultibase: refused,
+    // never taken as unchecked.
+    fx.secret_store.replace(held(&signing, &ka));
+    let mut unkeyed = rotated.clone();
+    for vm in unkeyed["verificationMethod"].as_array_mut().unwrap() {
+        if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-0")) {
+            vm.as_object_mut().unwrap().remove("publicKeyMultibase");
+        }
+    }
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &unkeyed)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("signing key"), "{refused}");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // The fresh pair alone, which the document lists: cleared.
     clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
         .await
         .expect("cleared onto the fresh set");
@@ -1385,4 +1437,40 @@ fn the_missing_kids_are_read_out_of_the_reasons() {
         BTreeSet::from([format!("{did}#key-2"), format!("{did}#op-1")])
     );
     assert!(kids_named(did, "did:webvh:QmOther:example.com:x#key-0").is_empty());
+}
+
+/// A withdrawal is written down before the keys leave memory: when the
+/// secret store is written (the purge, the last write) the tombstone and the
+/// record are already in the store and the identity has not yet dropped its
+/// keys; right after, it has.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_is_written_down_before_the_keys_leave_memory() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    let seen_live = Arc::new(StdMutex::new(None));
+    {
+        let identity = fx.identity.clone();
+        let kid = format!("{}#key-0", fx.did);
+        let seen_live = seen_live.clone();
+        *fx.secret_store.on_set.lock().unwrap() = Some(Box::new(move || {
+            *seen_live.lock().unwrap() =
+                Some((identity.secret(&kid).is_some(), identity.withdrawn()));
+        }));
+    }
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    assert_eq!(
+        *seen_live.lock().unwrap(),
+        Some((true, false)),
+        "the purge ran while the keys were still live: the writes come first"
+    );
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert!(fx.identity.secret(&format!("{}#key-0", fx.did)).is_none());
+    assert!(fx.identity.withdrawn());
 }

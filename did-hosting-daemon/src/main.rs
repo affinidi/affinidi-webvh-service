@@ -1888,6 +1888,14 @@ mod parity_tests {
             control_tasks::PERIODIC
         );
 
+        // The control plane's runtime key pull is a worker of its own
+        // (`spawn_workers`, not a periodic tick): the daemon runs it, so the
+        // skip list it hands `spawn_workers` must not name it.
+        assert!(
+            !DAEMON_SKIPPED_TASKS.contains(&control_tasks::IDENTITY_KEY_PULL),
+            "the daemon must run the control plane's identity-key-pull worker"
+        );
+
         // What the daemon runs: its storage task, and the control plane's
         // background tasks less the skip list (`spawn_workers`).
         let mut runs: BTreeSet<&str> = names(&daemon_storage_tasks(&edge, &control))

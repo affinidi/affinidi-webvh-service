@@ -359,6 +359,13 @@ const EXEMPT: &[Exemption] = &[
     ),
     // -- the runtime key pull: helpers of install_bundle and withdraw ---------
     (
+        "did-hosting-common/src/server/key_pull.rs::keys_not_in_document",
+        "fn keys_not_in_document(held:&super::secret_store::ServerSecrets",
+        1,
+        "derives held keys' public halves to compare with the DID document, a further \
+         refusal after clear_withdrawal's revocation check; uses no key",
+    ),
+    (
         "did-hosting-common/src/server/key_pull.rs::fetch_over_sdk",
         "fn fetch_over_sdk(credential:&CredentialBundle",
         1,

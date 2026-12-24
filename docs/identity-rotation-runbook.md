@@ -727,7 +727,7 @@ What the service does with the answer:
 | A bundle with nothing the service lacks | Counted as an attempt and backed off like a failure: a VTA that will not release a key is asked at most `max_attempts` times. |
 | A bundle with **any** post-quantum key | Installs nothing, and logs a security alert. 1.0 carries keys in the clear, so post-quantum keys come offline: `import-sealed` (§6), or wait for `vta/contexts/secrets/2.0`. Health stays degraded while the document advertises keys the service does not hold. |
 | A reply that does not match the schema (an unknown `keyType`, an extra member) | Installs nothing, logs a security alert, and counts as an attempt. |
-| A refusal `vta/contexts/secrets:failedPrecondition`, believed, from a context the service has seen hold its DID | The keys are withdrawn. At once, the service drops every key from memory, suspends signing for good and stops its messaging listener. Then, in this order, it remembers every key it held as revoked, records that it is withdrawn, and purges the keys from the secret store. If writing any of that fails, it retries every tick. A restart stays withdrawn: the messaging service does not start. For the way back, see below. |
+| A refusal `vta/contexts/secrets:failedPrecondition`, believed, from a context the service has seen hold its DID | The keys are withdrawn. First, in this order, the service remembers every key it holds as revoked, records that it is withdrawn, and purges the keys from the secret store. Then, whether or not those writes succeeded, it drops every key from memory, suspends signing for good and stops its messaging listener. A write that failed is retried every tick. A restart stays withdrawn: the messaging service does not start. For the way back, see below. |
 | The same refusal from a context never seen to hold the service's DID | Most likely `[vta] context_id` names the wrong context, or no DID is recorded on it. The service suspends signing and stops its listener until restarted, with a security alert. Nothing is destroyed. Fix the configuration and restart. |
 | A refusal or response that is not believed (unsigned, signed by another key, addressed elsewhere, stale) | Logged as a security alert and ignored. |
 | No answer, or any other refusal | Retried after the backoff, at most `max_attempts` times for the same missing keys. |
@@ -751,8 +751,10 @@ $BIN --config config.toml identity-clear-withdrawal
 ```
 
 `identity-clear-withdrawal` refuses unless the secret store holds no revoked
-key and its signing and key-agreement keys are the ones the DID's current
-document lists. The withdrawn keys stay remembered as revoked for good, so
+key, every key it holds (operating keys and retired generations included) is
+one the DID's current document lists, and its signing and key-agreement keys
+are the ones that document gives, with a `publicKeyMultibase` on the signing
+key to check against. A refusal names the keys at fault. The withdrawn keys stay remembered as revoked for good, so
 importing them again is refused; only a fresh key set brings the service
 back. An offline import into a withdrawn store prints this hint.
 

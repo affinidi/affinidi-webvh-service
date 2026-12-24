@@ -72,12 +72,13 @@
 //! has been seen, at least once, to return a bundle for the service's own
 //! DID (remembered in the store):
 //!
-//! - **Seen**: the keys are withdrawn. At once, in memory, the service drops
-//!   every live key, suspends signing for good and has its messaging listener
-//!   stopped. Then it writes it down: every key it held remembered as revoked
-//!   (the tombstone, first), the record that it is withdrawn, the keys purged
-//!   from the secret store. Writing that down is retried on every tick until
-//!   it holds, and a restart stays withdrawn ([`restore_withdrawal`]). At
+//! - **Seen**: the keys are withdrawn. The service first writes it down:
+//!   every key it holds, in the store or in memory, remembered as revoked
+//!   (the tombstone), the record that it is withdrawn, the keys purged from
+//!   the secret store. Then, whether or not those writes succeeded, it drops
+//!   every live key from memory, suspends signing for good and has its
+//!   messaging listener stopped. Writes that failed are retried on every tick
+//!   until they hold, and a restart stays withdrawn ([`restore_withdrawal`]). At
 //!   boot the pull asks once whatever is wanted, so a withdrawal the VTA
 //!   still asserts is learnt again even if a restart came before it was
 //!   written down. The way back for the same DID is the operator's
@@ -741,14 +742,25 @@ impl KeyPull {
             }
             if !state.exhausted_said {
                 state.exhausted_said = true;
-                error!(
-                    security_alert = true,
-                    attempts = state.attempts,
-                    missing = ?state.want,
-                    reason = %state.want_why,
-                    "the runtime key pull gave up asking the VTA for the keys the DID document \
-                     lists; import them offline (`import-secrets --vta-bundle` or `import-sealed`)"
-                );
+                if state.want.is_some() {
+                    error!(
+                        security_alert = true,
+                        attempts = state.attempts,
+                        missing = ?state.want,
+                        reason = %state.want_why,
+                        "the runtime key pull gave up asking the VTA for the keys the DID \
+                         document lists; import them offline (`import-secrets --vta-bundle` or \
+                         `import-sealed`)"
+                    );
+                } else {
+                    error!(
+                        security_alert = true,
+                        attempts = state.attempts,
+                        "the boot check could not reach the VTA; this service will not learn \
+                         of a withdrawal of its keys until a reload finds keys missing or it \
+                         restarts"
+                    );
+                }
             }
         }
         self.config.interval_secs > 0
@@ -999,14 +1011,23 @@ impl KeyPull {
              service's keys are withdrawn ({WITHDRAWN_CODE}): destroying them, suspending \
              signing and stopping the messaging listener"
         );
+        // What is live now, for the tombstone: taken before anything changes.
+        let live = {
+            let _rotation = identity.rotation_guard().await;
+            super::identity::live_public_keys(identity)
+        };
+        self.state().pending_withdrawal = Some(live);
+        // Written down first — the tombstone, the record, the purge — so that
+        // a crash after this point restarts withdrawn and refusing every key.
+        let outcome = self.persist_withdrawal(ctx, now).await;
+        // Then out of memory, whatever the writes did: failing closed, the
+        // live keys go now and the writes are retried every tick.
         {
             let _rotation = identity.rotation_guard().await;
-            let live = super::identity::live_public_keys(identity);
             super::identity::drop_all_live(identity).await;
             identity.withdraw(withdrawn_reason()).await;
-            self.state().pending_withdrawal = Some(live);
         }
-        self.persist_withdrawal(ctx, now).await
+        outcome
     }
 
     /// Write a withdrawal down: the tombstone first (every key held, in the
@@ -1143,8 +1164,10 @@ pub async fn withdrawal_recorded(store: &Store, did: &str) -> Result<bool, Strin
 /// Refused unless the secret store now holds a key set that passes the
 /// revocation gate — no held key is one the service remembers revoked (every
 /// withdrawn key is, for good) or one `document` or the hosted log states
-/// revoked — and whose signing and key-agreement keys are the ones
-/// `document`, the DID's current document, lists. A record that cannot be
+/// revoked — every held key (operating and retired ones included) is one
+/// `document`, the DID's current document, lists, and its signing and
+/// key-agreement keys are the ones the document gives (with a
+/// `publicKeyMultibase` to check the signing key against). A record that cannot be
 /// read is cleared under the same conditions.
 pub async fn clear_withdrawal(
     store: &Store,
@@ -1184,6 +1207,25 @@ pub async fn clear_withdrawal(
             tombstoned.join(", ")
         ));
     }
+    let unlisted = keys_not_in_document(&held, document);
+    if !unlisted.is_empty() {
+        return Err(format!(
+            "the secret store holds keys the DID's current document does not list ({}). A key \
+             the document no longer lists must not come back to decrypt: drop it \
+             (`identity-retire-now` for a retired generation) or publish the rotated document \
+             and import its key set first",
+            unlisted.join(", ")
+        ));
+    }
+    let doc = super::identity::kids_from_document(did, document)
+        .ok_or("the DID's current document names no signing and key-agreement keys")?;
+    if doc.signing_public_multibase.is_none() {
+        return Err(format!(
+            "the current document's signing key {} carries no publicKeyMultibase, so the held \
+             signing key cannot be checked against it",
+            doc.signing_kid
+        ));
+    }
     if super::key_import::staged_raise_pair(did, Some(document), Some(&held)).is_none() {
         return Err(
             "the held signing and key-agreement keys are not the ones the DID's current \
@@ -1201,6 +1243,94 @@ pub async fn clear_withdrawal(
          will operate as the DID again on the new key set"
     );
     Ok(())
+}
+
+/// Every held key `document` does not list as a verification method (by its
+/// public key), named: the current pair, the operating keys, and every
+/// retired generation's keys. A key that cannot be read is named too.
+fn keys_not_in_document(
+    held: &super::secret_store::ServerSecrets,
+    document: &Value,
+) -> Vec<String> {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    let listed: Vec<&str> = document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(
+            [
+                "authentication",
+                "assertionMethod",
+                "keyAgreement",
+                "capabilityInvocation",
+                "capabilityDelegation",
+            ]
+            .iter()
+            .filter_map(|r| document.get(*r).and_then(Value::as_array))
+            .flatten()
+            .filter(|v| v.is_object()),
+        )
+        .filter_map(|vm| vm.get("publicKeyMultibase").and_then(Value::as_str))
+        .collect();
+    let is_listed = |public: &str| listed.iter().any(|l| revocation::same_multikey(l, public));
+    let public_of = |private: &str| {
+        Secret::from_multibase(private, None)
+            .and_then(|s| s.get_public_keymultibase())
+            .ok()
+    };
+    let mut held_keys: Vec<(String, Option<String>)> = Vec::new();
+    for (label, private) in [
+        ("the signing key".to_string(), held.signing_key.as_str()),
+        (
+            "the key-agreement key".to_string(),
+            held.key_agreement_key.as_str(),
+        ),
+    ] {
+        if !private.is_empty() {
+            held_keys.push((label, public_of(private)));
+        }
+    }
+    for retired in &held.retired {
+        for (kid, private) in [
+            (&retired.signing_kid, retired.signing_key.as_str()),
+            (&retired.ka_kid, retired.key_agreement_key.as_str()),
+        ] {
+            if !private.is_empty() {
+                held_keys.push((format!("{kid} (retired)"), public_of(private)));
+            }
+        }
+    }
+    for (key, retired) in held.operating_keys.iter().map(|k| (k, false)).chain(
+        held.retired
+            .iter()
+            .flat_map(|r| r.operating_keys.iter().map(|k| (k, true))),
+    ) {
+        let public = key
+            .to_secret()
+            .ok()
+            .and_then(|s| s.get_public_keymultibase().ok());
+        let label = if retired {
+            format!("{} (retired)", key.kid)
+        } else {
+            key.kid.clone()
+        };
+        held_keys.push((label, public));
+    }
+    let unreadable = held.operating_keys.unreadable_count()
+        + held
+            .retired
+            .iter()
+            .map(|r| r.operating_keys.unreadable_count())
+            .sum::<usize>();
+    if unreadable > 0 {
+        held_keys.push((format!("{unreadable} unreadable operating key(s)"), None));
+    }
+    held_keys
+        .into_iter()
+        .filter(|(_, public)| !public.as_deref().is_some_and(is_listed))
+        .map(|(label, _)| label)
+        .collect()
 }
 
 /// At boot: restore a recorded withdrawal ([`restore_withdrawal`]), then

@@ -3555,8 +3555,10 @@ pub async fn reload_service_identity(
     identity.apply_tsp_decryption_kids().await;
     // What the document lists that is not held, for the runtime key pull to
     // fetch on its own tick: nothing here waits on the network.
-    if let Some(pull) = identity.key_pull() {
-        pull.note_reload(identity, outcome.as_ref().ok());
+    // A reload that failed (the document unreadable) says nothing about what
+    // is missing: what is wanted stays as it was.
+    if let (Some(pull), Ok(reloaded)) = (identity.key_pull(), outcome.as_ref()) {
+        pull.note_reload(identity, Some(reloaded));
     }
     outcome
 }
