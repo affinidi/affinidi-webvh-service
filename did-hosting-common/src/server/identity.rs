@@ -4367,6 +4367,20 @@ async fn reload_screened(
         // decryption kids. Revoked and halted keys are filtered out by
         // `revoked`, here and in the load.
         if store_holds_unloaded_keys(identity, secret_store, &current, revoked).await? {
+            // The signing key the store now holds must still be the one the
+            // document gives (VTI-KEY-081), as for a changed document.
+            let Some(stored) = secret_store.get().await? else {
+                return Ok(ReloadOutcome::Refused {
+                    reason: "secret store holds no server secrets".into(),
+                });
+            };
+            if let Err(reason) = signing_secret_matches(
+                stored.signing_key_for(&candidate.signing_kid),
+                &candidate.signing_kid,
+                doc.signing_public_multibase.as_deref(),
+            ) {
+                return Ok(ReloadOutcome::Refused { reason });
+            }
             return reload_key_set(
                 identity,
                 store,
@@ -4839,7 +4853,9 @@ async fn reload_key_set(
 /// Whether the secret store holds a key `current` would load — its own
 /// keys ([`secrets_for`]) or a held-over one ([`held_over_secrets`]), both
 /// filtered by `revoked` (revoked and halted keys) — that the live set does
-/// not hold (by kid and key).
+/// not hold: its own keys by kid and key, a held-over one by kid alone, as
+/// `carry_held_over` keeps the live key where a kid is shared (so a
+/// differing held-over key cannot make every reload reload again).
 async fn store_holds_unloaded_keys(
     identity: &ServiceIdentity,
     secret_store: &dyn SecretStore,
@@ -4850,21 +4866,19 @@ async fn store_holds_unloaded_keys(
         return Ok(false);
     };
     let public = |s: &Secret| s.get_public_keymultibase().ok();
-    let wanted: Vec<Secret> = secrets_for(current, &secrets, revoked)
-        .into_iter()
-        .chain(
-            held_over_secrets(&secrets, now_epoch(), revoked)
-                .into_iter()
-                .map(|(s, _)| s),
-        )
-        .collect();
+    let own = secrets_for(current, &secrets, revoked);
+    let held_over = held_over_secrets(&secrets, now_epoch(), revoked);
     let live = identity.live.read().expect("identity lock");
-    Ok(wanted.iter().any(|w| {
+    let own_missing = own.iter().any(|w| {
         !live
             .secrets
             .iter()
             .any(|l| l.id == w.id && public(l) == public(w))
-    }))
+    });
+    let held_over_missing = held_over
+        .iter()
+        .any(|(w, _)| !live.secrets.iter().any(|l| l.id == w.id));
+    Ok(own_missing || held_over_missing)
 }
 
 /// Record generation 0 for the first time, replacing the boot-time placeholder.

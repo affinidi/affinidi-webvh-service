@@ -1407,13 +1407,14 @@ pub fn check_state_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
 ///   the DID it stops. An unreadable stored record stays too.
 /// - A record that does not parse is refused ([`check_state_rows`]).
 ///
-/// Anything else is ignored. Returns how many rows were written.
+/// Anything else is ignored. A backup's record dropped because the store's
+/// names another DID is logged as a security alert and counted.
 pub async fn restore_state_rows(
     identity_ks: &KeyspaceHandle,
     pairs: &[RawKvPair],
-) -> Result<usize, AppError> {
+) -> Result<StateRestore, AppError> {
     check_state_rows(pairs)?;
-    let mut written = 0;
+    let mut outcome = StateRestore::default();
     for (key, value) in pairs {
         let Ok(name) = std::str::from_utf8(key) else {
             continue;
@@ -1427,7 +1428,21 @@ pub async fn restore_state_rows(
                 Some(held) => match serde_json::from_slice::<WithdrawnRecord>(&held) {
                     // Unreadable: kept, which restore_withdrawal reads as stopped.
                     Err(_) => false,
-                    Ok(held) => held.did == carried.did && held.halt && !carried.halt,
+                    Ok(held) if held.did == carried.did => held.halt && !carried.halt,
+                    Ok(held) => {
+                        error!(
+                            security_alert = true,
+                            stored_did = %held.did,
+                            backup_did = %carried.did,
+                            backup_halt = carried.halt,
+                            "the backup's record that the service stopped names another DID than \
+                             the store's; the store's is kept and the backup's is dropped. The \
+                             backup's DID's refused keys are still restored, but not that it \
+                             stopped"
+                        );
+                        outcome.dropped_other_did += 1;
+                        false
+                    }
                 },
             }
         } else {
@@ -1435,10 +1450,19 @@ pub async fn restore_state_rows(
         };
         if write {
             identity_ks.insert_raw(key.clone(), value.clone()).await?;
-            written += 1;
+            outcome.written += 1;
         }
     }
-    Ok(written)
+    Ok(outcome)
+}
+
+/// What [`restore_state_rows`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StateRestore {
+    /// Rows written.
+    pub written: usize,
+    /// Backup records dropped because the store's names another DID.
+    pub dropped_other_did: usize,
 }
 
 /// Whether the store records that `did`'s keys were withdrawn.

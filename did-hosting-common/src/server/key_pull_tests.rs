@@ -719,6 +719,12 @@ async fn an_install_under_an_unchanged_document_reaches_the_resolver() {
         if halted {
             assert!(!fx.decrypts(&new_kid).await, "a halted key is never loaded");
             assert!(fx.identity.secret(&new_kid).is_none(), "{reloaded:?}");
+            assert_eq!(
+                reloaded,
+                identity::ReloadOutcome::Unchanged,
+                "a halted key held is not a key to load"
+            );
+            assert_eq!(fx.reload().await, identity::ReloadOutcome::Unchanged);
         } else {
             assert!(
                 matches!(reloaded, identity::ReloadOutcome::KeySetChanged { .. }),
@@ -1348,7 +1354,8 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     assert_eq!(
         restore_state_rows(&ks, &[withdrawn_row(true), seen_row(SVC_DID)])
             .await
-            .unwrap(),
+            .unwrap()
+            .written,
         2,
         "into an empty store, both come back"
     );
@@ -1356,7 +1363,8 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     assert_eq!(
         restore_state_rows(&ks, &[withdrawn_row(false), seen_row("did:other")])
             .await
-            .unwrap(),
+            .unwrap()
+            .written,
         1,
         "a withdrawal replaces the halt; the store's seen row stays"
     );
@@ -1371,13 +1379,14 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     assert_eq!(
         restore_state_rows(&ks, &[withdrawn_row(true)])
             .await
-            .unwrap(),
+            .unwrap()
+            .written,
         0,
         "a halt never replaces a withdrawal"
     );
     assert_eq!(kind(&ks).await, Some(false));
     assert_eq!(
-        restore_state_rows(&ks, &[]).await.unwrap(),
+        restore_state_rows(&ks, &[]).await.unwrap().written,
         0,
         "a backup without a record removes nothing"
     );
@@ -1385,7 +1394,8 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     assert_eq!(
         restore_state_rows(&ks, &[(b"identity:current".to_vec(), b"x".to_vec())])
             .await
-            .unwrap(),
+            .unwrap()
+            .written,
         0,
         "nothing but the key pull's own rows is restored"
     );
@@ -1412,7 +1422,10 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
         .await
         .unwrap();
     for carried in [withdrawn_row(true), withdrawn_row(false)] {
-        assert_eq!(restore_state_rows(&ks, &[carried]).await.unwrap(), 0);
+        assert_eq!(
+            restore_state_rows(&ks, &[carried]).await.unwrap().written,
+            0
+        );
     }
     assert!(withdrawal_recorded(&store, "did:other").await.unwrap());
     assert!(!withdrawal_recorded(&store, SVC_DID).await.unwrap());

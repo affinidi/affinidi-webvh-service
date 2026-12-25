@@ -240,8 +240,15 @@ pub async fn restore_store(
                 .into_iter()
                 .partition(|(key, _)| crate::server::key_pull::is_state_row(key));
             let mut count = write_pairs(store, &ks, rest).await?;
-            count += crate::server::key_pull::restore_state_rows(&ks, &state).await?;
+            let restored = crate::server::key_pull::restore_state_rows(&ks, &state).await?;
+            count += restored.written;
             counts.insert(name.clone(), count);
+            if restored.dropped_other_did > 0 {
+                counts.insert(
+                    format!("{name} (key-pull record of another DID, dropped)"),
+                    restored.dropped_other_did,
+                );
+            }
             continue;
         }
         counts.insert(name.clone(), restore_keyspace(store, &ks, entries).await?);
