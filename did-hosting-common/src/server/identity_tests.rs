@@ -353,6 +353,39 @@ fn generation_keys_sort_in_id_order() {
     assert_eq!(keys, [gen_key(9), gen_key(10), gen_key(100)]);
 }
 
+/// A withdrawal landing after the check and during the inserts takes the
+/// keys out again: the check after the inserts is what catches it.
+#[tokio::test]
+async fn a_withdrawal_during_the_inserts_takes_the_keys_out_again() {
+    let signing = Secret::generate_ed25519(Some(&format!("{DID}#key-0")), None);
+    let identity = ServiceIdentity::from_signing_secret(DID, signing.clone())
+        .await
+        .unwrap();
+    identity.secrets_resolver.remove_secret(&signing.id).await;
+    let key = Secret::generate_x25519(Some(&format!("{DID}#key-9")), None).unwrap();
+    resolve_unless_withdrawn_then(
+        &identity,
+        std::slice::from_ref(&key),
+        identity.withdraw("stopped".into()),
+    )
+    .await;
+    assert!(identity.withdrawn());
+    assert!(
+        identity
+            .secrets_resolver
+            .get_secret(&key.id)
+            .await
+            .is_none()
+    );
+
+    // Without a withdrawal, the key stays.
+    let other = ServiceIdentity::from_signing_secret(DID, signing)
+        .await
+        .unwrap();
+    resolve_unless_withdrawn_then(&other, std::slice::from_ref(&key), async {}).await;
+    assert!(other.secrets_resolver.get_secret(&key.id).await.is_some());
+}
+
 /// A retired generation whose key-agreement key a halt refused keeps its
 /// record (a halted key is refused, never destroyed); one whose key is
 /// revoked loses it; the current generation is never touched.
@@ -2959,23 +2992,9 @@ fn expired_import_retired_keys_are_dropped() {
         entry("named", Some(10)),
     ];
     let live = vec![generation(1, "named")];
-    assert_eq!(
-        drop_expired_retired(&mut retired, &live, &RevokedSet::default(), 50),
-        2
-    );
+    assert_eq!(drop_expired_retired(&mut retired, &live, 50), 2);
     let kids: Vec<&str> = retired.iter().map(|r| r.ka_kid.as_str()).collect();
     assert_eq!(kids, vec!["pending", "named"]);
-
-    // An expired entry holding a key a halt refused is kept: a halted key is
-    // refused, never destroyed.
-    let halted_key = Secret::generate_x25519(None, Some(&[42u8; 32])).unwrap();
-    let mut held = entry("halted", Some(10));
-    held.key_agreement_key = halted_key.get_private_keymultibase().unwrap();
-    let mut retired = vec![held, entry("expired", Some(10))];
-    let halted = RevokedSet::from_keys([halted_key.get_public_keymultibase().unwrap()]);
-    assert_eq!(drop_expired_retired(&mut retired, &[], &halted, 50), 1);
-    let kids: Vec<&str> = retired.iter().map(|r| r.ka_kid.as_str()).collect();
-    assert_eq!(kids, vec!["halted"]);
 }
 
 /// The import removes witness proofs of the old log when the new one has

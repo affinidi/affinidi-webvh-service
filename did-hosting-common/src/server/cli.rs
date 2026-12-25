@@ -229,6 +229,12 @@ pub enum IdentityCommand {
     /// are the ones that document gives. The runtime key pull never clears
     /// it.
     ///
+    /// It also recovers from a halt (a context never seen to hold the DID
+    /// refused its keys): every key the halt refused that the secret store
+    /// still holds, retired ones included, is destroyed before the record is
+    /// cleared; a halted key as the new current set is refused, and if the
+    /// destruction fails nothing is cleared.
+    ///
     /// The service must be STOPPED: a local (fjall) store is locked while it
     /// runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop
     /// every process using it first, or a running one keeps operating as

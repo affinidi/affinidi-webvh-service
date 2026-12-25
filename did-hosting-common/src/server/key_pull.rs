@@ -113,14 +113,17 @@
 //!   (`revocation::HALTED_PREFIX`) that every key-loading and install door
 //!   reads like revoked keys — and records it, so a restart stays stopped.
 //!   It destroys nothing: the secret store is not read or purged, since its
-//!   keys may have been imported offline, and no automatic purge destroys a
-//!   halted key afterwards (the boot purge, the generation purge and the
-//!   retired set's expiry all pass it by). Only a later verified withdrawal,
-//!   which remembers everything held revoked and destroys it, removes one —
-//!   or an operator's import replacing it, which drops a replaced halted key
-//!   rather than retiring it. `identity-clear-withdrawal` clears the
-//!   record, under the same rules, so only onto a fresh key set the document
-//!   lists; the halt rows stay.
+//!   keys may have been imported offline, and the boot purge passes a halted
+//!   key by. The halt keeps the keys, quarantined, until the operator
+//!   recovers, and recovery is one explicit act: import a fresh key set the
+//!   document lists, then `identity-clear-withdrawal`, which destroys every
+//!   halted key the service still holds (retired ones too) before it clears
+//!   the record, and refuses a halted key as the new current set. The
+//!   import of the fresh set, also an operator act, destroys any halted key
+//!   it replaces (dropped, not retired). There is
+//!   no un-halt onto the same keys. The halt rows stay, so those keys are
+//!   refused for good. (A later verified withdrawal would destroy them too,
+//!   as it destroys everything held.)
 //!
 //! A refusal that is not believed is logged and changes nothing. The code is
 //! the one `vta/contexts/secrets` declares (2.0's `errorCodes`); 1.0 declares
@@ -1221,8 +1224,8 @@ impl KeyPull {
                 withdrawn.union(&revocation::held_keys(held));
             }
             // A withdrawal remembers them revoked (and the purge follows); a
-            // halt remembers them refused: rows never deleted, which no
-            // automatic purge destroys.
+            // halt remembers them refused: rows never deleted; the keys stay
+            // until the operator's clear destroys them.
             if pending.destroy {
                 revocation::remember(&identity_ks, &withdrawn).await
             } else {
@@ -1364,17 +1367,52 @@ pub async fn state_rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, 
     Ok(rows)
 }
 
+/// Whether `key` is one of the key pull's own rows: what a restore routes
+/// through [`restore_state_rows`] instead of writing it as it is.
+pub fn is_state_row(key: &[u8]) -> bool {
+    key.starts_with(b"key-pull:")
+}
+
+/// Check the rows [`state_rows`] carried before anything is written: a
+/// withdrawal record that does not parse is refused, so a restore never
+/// writes a record nothing can read.
+pub fn check_state_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
+    for (key, value) in pairs {
+        if key.as_slice() == WITHDRAWN_KEY.as_bytes()
+            && serde_json::from_slice::<WithdrawnRecord>(value).is_err()
+        {
+            return Err(AppError::Config(format!(
+                "the backup's `{WITHDRAWN_KEY}` record does not parse; refusing the restore \
+                 (nothing was written)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Restore the rows [`state_rows`] carried, only ever adding to what the
-/// store holds: a seen row is written where the store has none for that
-/// context, and the withdrawal record where the store has none — or where
-/// the store records a halt of the same DID and the backup a withdrawal,
-/// the stricter. A record is never removed: a restore can stop a service,
-/// never start one (`identity-clear-withdrawal` is the way back). Anything
-/// else is ignored. Returns how many rows were written.
+/// store holds, so a restore can stop a service but never start one
+/// (`identity-clear-withdrawal` is the way back). A backup is trusted
+/// operator input; even a stale or crafted one can only stop a service.
+///
+/// - A seen row is written where the store has none for that context: the
+///   store's own is newer, and a seen row only ever makes a later withdrawal
+///   stricter.
+/// - The withdrawal record is written where the store has none; where the
+///   store records a halt of the same DID and the backup a withdrawal (the
+///   stricter); and where the store's record names another DID and the
+///   backup's names `current_did` (the DID the restored configuration
+///   operates as), since a record of another DID stops nothing. Otherwise
+///   the store's record stays, an unreadable one included.
+/// - A record that does not parse is refused ([`check_state_rows`]).
+///
+/// Anything else is ignored. Returns how many rows were written.
 pub async fn restore_state_rows(
     identity_ks: &KeyspaceHandle,
     pairs: &[RawKvPair],
+    current_did: Option<&str>,
 ) -> Result<usize, AppError> {
+    check_state_rows(pairs)?;
     let mut written = 0;
     for (key, value) in pairs {
         let Ok(name) = std::str::from_utf8(key) else {
@@ -1383,17 +1421,15 @@ pub async fn restore_state_rows(
         let write = if name.starts_with(SEEN_PREFIX) {
             identity_ks.get_raw(key.clone()).await?.is_none()
         } else if name == WITHDRAWN_KEY {
+            let carried: WithdrawnRecord = serde_json::from_slice(value)?;
             match identity_ks.get_raw(key.clone()).await? {
                 None => true,
-                Some(_) => {
-                    let held = identity_ks.get::<WithdrawnRecord>(key.clone()).await;
-                    let carried = serde_json::from_slice::<WithdrawnRecord>(value);
-                    matches!(
-                        (held, carried),
-                        (Ok(Some(held)), Ok(carried))
-                            if held.halt && !carried.halt && held.did == carried.did
-                    )
-                }
+                Some(held) => match serde_json::from_slice::<WithdrawnRecord>(&held) {
+                    // Unreadable: kept, which restore_withdrawal reads as stopped.
+                    Err(_) => false,
+                    Ok(held) if held.did == carried.did => held.halt && !carried.halt,
+                    Ok(_) => current_did == Some(carried.did.as_str()),
+                },
             }
         } else {
             false
@@ -1421,15 +1457,26 @@ pub async fn withdrawal_recorded(store: &Store, did: &str) -> Result<bool, Strin
 /// once the VTA has rotated the DID to a fresh key set and that set has been
 /// imported. Never done by the runtime pull. Answers which the record was.
 ///
+/// Clearing is also when the keys a halt refused are destroyed: the halt kept
+/// them, quarantined, until the operator recovered, and recovery is this one
+/// act. Every halted key the secret store still holds (a retired entry's
+/// included) is purged and zeroized. They are first remembered revoked (the
+/// halt rows stay too, so every door refuses them for good) and that is made
+/// durable; then the secret store is written; only then is the record
+/// removed and made durable. A failure at any step returns an error with the
+/// record in place, so the service stays halted.
+///
 /// Refused for a deactivated DID (or a hosted log that does not validate),
 /// and unless the secret store now holds a key set that passes the
-/// revocation gate — no held key is one the service remembers revoked (every
-/// withdrawn key is, for good) or one `document` or the hosted log states
-/// revoked — every held key (operating and retired ones included) is one
+/// revocation gate — no key of the current set (signing, key agreement,
+/// operating keys) is one the service remembers revoked or halted, or one
+/// `document` or the hosted log states revoked, and no retired key is revoked
+/// (retired halted keys are destroyed, not refused on) — and, once the halted
+/// keys are gone, every held key (operating and retired ones included) is one
 /// `document`, the DID's current document, lists, and its signing and
 /// key-agreement keys are the ones the document gives (with a
-/// `publicKeyMultibase` to check the signing key against). A record that cannot be
-/// read is cleared under the same conditions.
+/// `publicKeyMultibase` to check the signing key against). A record that
+/// cannot be read is cleared under the same conditions.
 pub async fn clear_withdrawal(
     store: &Store,
     secret_store: &dyn SecretStore,
@@ -1477,19 +1524,40 @@ pub async fn clear_withdrawal(
     let revoked = RevokedSet::load_for(store, Some(did), Some(document))
         .await
         .map_err(|e| format!("the revoked keys cannot be read ({e}); nothing is cleared"))?;
+    // Every key a halt refused, whether or not also remembered revoked since
+    // (an earlier clear that stopped part-way remembers them so).
+    let halted = RevokedSet::from_keys(revoked.halted());
+    // The current set never includes a refused key, halted or revoked.
+    let current_set = {
+        let mut current = held.clone();
+        current.retired.clear();
+        revocation::held_keys(&current)
+    };
     let tombstoned: Vec<String> = revocation::held_keys(&held)
         .keys()
         .iter()
-        .filter(|k| revoked.contains(k))
+        .filter(|k| revoked.contains(k) && (current_set.keys().contains(k) || !halted.contains(k)))
         .cloned()
         .collect();
     if !tombstoned.is_empty() {
         return Err(format!(
             "the secret store still holds revoked keys ({}) — the keys held when the service \
-             stopped, withdrawn or halted, are never usable again. Import the DID's new key set (`import-secrets --vta-bundle` or \
-             `import-sealed`) first",
+             stopped, withdrawn or halted, are never usable again. Import the DID's new key set \
+             (`import-secrets --vta-bundle` or `import-sealed`) first",
             tombstoned.join(", ")
         ));
+    }
+    // What is left refused is halted keys in retired entries: destroyed by
+    // this clear, so the checks below read the store as it will be.
+    let halted_held: Vec<String> = revocation::held_keys(&held)
+        .keys()
+        .iter()
+        .filter(|k| halted.contains(k))
+        .cloned()
+        .collect();
+    let mut held = held;
+    if !halted_held.is_empty() {
+        revocation::purge(&mut held, &RevokedSet::from_keys(&halted_held));
     }
     let unlisted = keys_not_in_document(&held, document);
     if !unlisted.is_empty() {
@@ -1517,9 +1585,44 @@ pub async fn clear_withdrawal(
                 .into(),
         );
     }
+    if !halted_held.is_empty() {
+        // Remembered revoked and made durable before they are destroyed, as a
+        // withdrawal is: a failure here destroys nothing and clears nothing.
+        revocation::remember(&ks, &RevokedSet::from_keys(&halted_held))
+            .await
+            .map_err(|e| {
+                format!(
+                    "the halted keys could not be remembered revoked ({e}); nothing is \
+                     destroyed or cleared, and the service stays halted"
+                )
+            })?;
+        store.persist().await.map_err(|e| {
+            format!(
+                "the halted keys' revocation could not be made durable ({e}); nothing is \
+                 destroyed or cleared, and the service stays halted"
+            )
+        })?;
+        secret_store.set(&held).await.map_err(|e| {
+            format!(
+                "the halted keys could not be destroyed ({e}); nothing is cleared and the \
+                 service stays halted"
+            )
+        })?;
+        error!(
+            did = %did,
+            security_alert = true,
+            keys = %halted_held.join(", "),
+            reason = "halt cleared by operator",
+            "destroyed the keys a halt refused: purged from the secret store and zeroized"
+        );
+    }
     ks.remove(WITHDRAWN_KEY.as_bytes().to_vec())
         .await
         .map_err(|e| format!("the withdrawal record could not be removed: {e}"))?;
+    store
+        .persist()
+        .await
+        .map_err(|e| format!("the cleared record could not be made durable ({e}); run it again"))?;
     warn!(
         did = %did,
         security_alert = true,

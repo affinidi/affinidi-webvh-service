@@ -41,8 +41,10 @@ pub const REVOKED_PREFIX: &str = "identity:revoked:";
 
 /// A key a halt ([`crate::server::key_pull`]) refused: refused at every door
 /// like a revoked key. The row is never deleted (clearing the halt leaves
-/// it), and no automatic purge destroys the key; a later verified withdrawal
-/// does, since it remembers everything held revoked.
+/// it). No automatic purge destroys the key: the operator's
+/// `identity-clear-withdrawal` does, as the act that recovers from the halt
+/// ([`crate::server::key_pull::clear_withdrawal`]), and so would a later
+/// verified withdrawal.
 pub const HALTED_PREFIX: &str = "identity:halted:";
 
 /// The single row an earlier build kept the whole set in, migrated to
@@ -404,8 +406,7 @@ pub async fn remembered(identity_ks: &KeyspaceHandle) -> Result<RevokedSet, AppE
 /// Remember every key in `set` (revoked and halted alike) as refused by a
 /// halt: one row each, written if absent and never deleted — a cleared halt
 /// leaves them, so those keys stay refused for good. No automatic purge
-/// destroys a key these rows name; a later verified withdrawal, which
-/// remembers everything held revoked, does.
+/// destroys a key these rows name; the operator's clear of the halt does.
 pub async fn remember_halted(
     identity_ks: &KeyspaceHandle,
     set: &RevokedSet,

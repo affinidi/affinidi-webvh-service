@@ -21,14 +21,20 @@ the service's DID withdraws the identity. At once the service drops
 every key from memory, suspends signing and stops its messaging listener; then
 it remembers every key it held as revoked, records the withdrawal (so it
 survives a restart) and purges the keys. From a context never seen to hold the
-DID, it stops in the same way, refuses the keys it held for good (without ever
-destroying or purging them) and records it, and flags the likely
-misconfiguration. A server backup carries the record that the service
+DID, it stops in the same way, refuses the keys it held for good and records
+it, and flags the likely misconfiguration; it destroys nothing, keeping the
+keys quarantined until the operator recovers. A server backup carries the record that the service
 stopped and the keys it refused (a daemon backup already carried its whole
 identity keyspace), so a restored service stays stopped. A refusal that is not believed is ignored.
 At boot a service whose document lists only classical keys asks its VTA once,
 whatever is missing, so a withdrawal is learnt again after a restart. The new `identity-clear-withdrawal` command
 is the way back for the same DID once the VTA has rotated it to a fresh key
-set. It also clears a recorded halt. It refuses for a deactivated DID, and while
+set. It also clears a recorded halt, as one act with destroying every key
+the halt refused that the secret store still holds (retired ones included);
+if that fails, nothing is cleared. The import of the fresh set drops any
+halted key it replaces rather than retiring it. There is no un-halt onto the
+same keys. The server backup format is now version 4; a restore, on the
+server or the daemon, only ever adds to the halt and withdrawal records, so
+even a stale or crafted backup can stop a service but never restart one. It refuses for a deactivated DID, and while
 the secret store holds a revoked key or keys the current document does not
 list.

@@ -835,8 +835,9 @@ async fn a_believed_failed_precondition_from_a_context_seen_to_hold_the_did_dest
 /// The same refusal from a context never seen to hold this DID (most likely
 /// a misconfigured `context_id`) stops operating as a withdrawal does —
 /// every key out of memory, recorded so a restart stays stopped — but
-/// destroys nothing; `identity-clear-withdrawal` clears it, under the same
-/// rules.
+/// destroys nothing until the operator recovers: `identity-clear-withdrawal`,
+/// onto a fresh key set, destroys every halted key held (retired ones too),
+/// and fails closed.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_without_destroying()
@@ -955,14 +956,58 @@ async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_w
         };
         vm["publicKeyMultibase"] = json!(key.get_public_keymultibase().unwrap());
     }
+    // The import kept the halted pair as a retired entry: it does not block
+    // the clear, which destroys it.
+    let halted_publics: Vec<String> = [&fx.signing, &fx.old_ka]
+        .iter()
+        .map(|k| revocation::canonical(&k.get_public_keymultibase().unwrap()))
+        .collect();
     fx.secret_store.replace(ServerSecrets {
         signing_key: signing.get_private_keymultibase().unwrap(),
         key_agreement_key: ka.get_private_keymultibase().unwrap(),
         jwt_signing_key: String::new(),
         vta_credential: Some(credential()),
-        retired: Vec::new(),
+        retired: vec![crate::server::secret_store::RetiredKeys {
+            ka_kid: format!("{}#key-1", fx.did),
+            key_agreement_key: fx.old_ka.get_private_keymultibase().unwrap(),
+            signing_kid: format!("{}#key-0", fx.did),
+            signing_key: fx.signing.get_private_keymultibase().unwrap(),
+            operating_keys: Default::default(),
+            expires_at: Some(now_epoch() + 3600),
+        }],
         operating_keys: Default::default(),
     });
+    let with_halted = fx.secret_store.snapshot();
+    let holds_halted = |secrets: &ServerSecrets| {
+        let held = revocation::held_keys(secrets);
+        halted_publics.iter().any(|k| held.keys().contains(k))
+    };
+    assert!(holds_halted(&with_halted));
+
+    // A store that cannot be made durable: nothing destroyed, still halted.
+    let refused = clear_withdrawal(
+        &fx.store.failing_persist(),
+        &fx.secret_store,
+        &fx.did,
+        &rotated,
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("stays halted"), "{refused}");
+    assert!(holds_halted(&fx.secret_store.snapshot()), "keys intact");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // A secret store that refuses the write: nothing destroyed, still halted.
+    fx.secret_store.failing_sets.store(1, Ordering::SeqCst);
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("could not be destroyed"), "{refused}");
+    assert!(holds_halted(&fx.secret_store.snapshot()), "keys intact");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // Cleared at last: every halted key the store held is destroyed, the
+    // record is gone, and the fresh set is what is held.
     assert_eq!(
         clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
             .await
@@ -971,6 +1016,25 @@ async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_w
         "the record said a halt"
     );
     assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    let cleared = fx.secret_store.snapshot();
+    assert!(!holds_halted(&cleared), "the halted keys are destroyed");
+    assert!(cleared.retired.is_empty(), "{:?}", cleared.retired.len());
+    assert_eq!(
+        cleared.signing_key,
+        signing.get_private_keymultibase().unwrap()
+    );
+    assert_eq!(
+        cleared.key_agreement_key,
+        ka.get_private_keymultibase().unwrap()
+    );
+    let remembered = fx.remembered().await;
+    for key in &halted_publics {
+        assert!(
+            remembered.keys().contains(key),
+            "remembered revoked too: {key}"
+        );
+    }
+    assert!(!remembered.contains(&signing.get_public_keymultibase().unwrap()));
     let corrected = ServiceIdentity::from_signing_secret(&fx.did, signing.clone())
         .await
         .unwrap();
@@ -1152,7 +1216,7 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     let store = fjall_store().await;
     let ks = store.keyspace(KS_IDENTITY).unwrap();
     assert_eq!(
-        restore_state_rows(&ks, &[withdrawn_row(true), seen_row(SVC_DID)])
+        restore_state_rows(&ks, &[withdrawn_row(true), seen_row(SVC_DID)], None)
             .await
             .unwrap(),
         2,
@@ -1160,7 +1224,7 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     );
     assert_eq!(kind(&ks).await, Some(true));
     assert_eq!(
-        restore_state_rows(&ks, &[withdrawn_row(false), seen_row("did:other")])
+        restore_state_rows(&ks, &[withdrawn_row(false), seen_row("did:other")], None)
             .await
             .unwrap(),
         1,
@@ -1175,7 +1239,7 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
         Some(SVC_DID)
     );
     assert_eq!(
-        restore_state_rows(&ks, &[withdrawn_row(true)])
+        restore_state_rows(&ks, &[withdrawn_row(true)], None)
             .await
             .unwrap(),
         0,
@@ -1183,18 +1247,64 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     );
     assert_eq!(kind(&ks).await, Some(false));
     assert_eq!(
-        restore_state_rows(&ks, &[]).await.unwrap(),
+        restore_state_rows(&ks, &[], None).await.unwrap(),
         0,
         "a backup without a record removes nothing"
     );
     assert!(withdrawal_recorded(&store, SVC_DID).await.unwrap());
     assert_eq!(
-        restore_state_rows(&ks, &[(b"identity:current".to_vec(), b"x".to_vec())])
+        restore_state_rows(&ks, &[(b"identity:current".to_vec(), b"x".to_vec())], None)
             .await
             .unwrap(),
         0,
         "nothing but the key pull's own rows is restored"
     );
+
+    // A record of another DID in the store: the backup's record for the DID
+    // the restored configuration operates as replaces it (it stops nothing),
+    // and one for a third DID does not.
+    let other = |did: &str| {
+        (
+            WITHDRAWN_KEY.as_bytes().to_vec(),
+            serde_json::to_vec(&WithdrawnRecord {
+                did: did.into(),
+                at: 2,
+                reason: "r".into(),
+                halt: true,
+            })
+            .unwrap(),
+        )
+    };
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    restore_state_rows(&ks, &[other("did:other")], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        restore_state_rows(&ks, &[withdrawn_row(true)], Some("did:third"))
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(!withdrawal_recorded(&store, SVC_DID).await.unwrap());
+    assert_eq!(
+        restore_state_rows(&ks, &[withdrawn_row(true)], Some(SVC_DID))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(withdrawal_recorded(&store, SVC_DID).await.unwrap());
+
+    // A record that does not parse is refused, and nothing is written.
+    let garbled = (WITHDRAWN_KEY.as_bytes().to_vec(), b"{not json".to_vec());
+    let fresh = fjall_store().await;
+    let fresh_ks = fresh.keyspace(KS_IDENTITY).unwrap();
+    assert!(
+        restore_state_rows(&fresh_ks, &[seen_row(SVC_DID), garbled], None)
+            .await
+            .is_err()
+    );
+    assert!(state_rows(&fresh_ks).await.unwrap().is_empty());
 }
 
 /// A restart after a withdrawal stays withdrawn: the record is read at boot,
