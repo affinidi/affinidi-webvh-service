@@ -26,19 +26,25 @@ use std::path::PathBuf;
 ///   timeseries, meta, witnesses }` — every keyspace introduced by the
 ///   multi-domain rollout (T18/T27/T28/T29/T30) plus the previously-undumped
 ///   bookkeeping keyspaces (registry, timeseries, meta, witnesses).
-/// - **v3** (current): drops `acl` and `sessions` — the edge's own auth and
+/// - **v3**: drops `acl` and `sessions` — the edge's own auth and
 ///   ACL were deleted (its only authority is `control_did`, checked on each
 ///   Trust Task's proof), so both keyspaces are permanently empty on this
 ///   binary and never worth a backup entry. Restoring an older backup still
 ///   works; its `acl`/`sessions` data, if any, is simply not restored.
 ///
+/// - **v4** (current): `revoked` also carries the keys a halt refused
+///   (`identity:halted:*`), and `key_pull` carries the runtime key pull's
+///   record that the service stopped (withdrawn or halted) and which DID each
+///   context was seen to hold. Bumped so a binary that would drop them
+///   refuses the backup instead.
+///
 /// Any version may carry `revoked`: the keys the service's own identity has
-/// seen revoked (`identity:revoked:*` rows) and the keys a halt refused
-/// (`identity:halted:*`), so a restore never forgets either; and `key_pull`:
-/// the runtime key pull's record that the service stopped (withdrawn or
-/// halted) and which DID each context was seen to hold, so a restored service
-/// stays stopped. Both restored only by adding, never by deleting.
-const BACKUP_VERSION: u32 = 3;
+/// seen revoked (`identity:revoked:*` rows), so a restore never forgets one.
+/// `revoked` and `key_pull` are restored only by adding, never by deleting,
+/// so a restored service that had stopped stays stopped. A backup is trusted
+/// operator input; even a stale or crafted one can stop a service or mark
+/// keys refused, but never restart one.
+const BACKUP_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct Backup {
@@ -228,9 +234,9 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
             backup.version
         )));
     }
-    if backup.version < BACKUP_VERSION {
+    if backup.version < 3 {
         eprintln!(
-            "  Note: restoring v{} backup with v{BACKUP_VERSION} binary. \
+            "  Note: restoring v{} backup with a v{BACKUP_VERSION} binary. \
              Missing keyspaces ({{domains, assignments, ...}}) will be \
              populated by first-boot seed on next daemon startup, and any \
              `acl`/`sessions` data in the backup is not restored — this \
@@ -284,6 +290,13 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     // the history this store has served, before anything is written: a
     // refused restore changes nothing, config.toml included.
     let dids_plan = plan_dids_restore(&dids_ks, &backup.keyspaces.dids).await?;
+    let key_pull_pairs = backup
+        .keyspaces
+        .key_pull
+        .iter()
+        .map(decode_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    did_hosting_common::server::key_pull::check_state_rows(&key_pull_pairs)?;
 
     std::fs::write(&config_file_path, &config_toml).map_err(|e| {
         AppError::Config(format!(
@@ -316,7 +329,12 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     let witnesses_count =
         restore_keyspace(&store, &witnesses_ks, &backup.keyspaces.witnesses).await?;
     let revoked_count = restore_revoked(&store, &backup.keyspaces.revoked).await?;
-    let key_pull_count = restore_key_pull(&store, &backup.keyspaces.key_pull).await?;
+    let key_pull_count = restore_key_pull(
+        &store,
+        &backup.keyspaces.key_pull,
+        backup_config.server_did.as_deref(),
+    )
+    .await?;
     store.persist().await?;
 
     let total = dids_count
@@ -364,13 +382,21 @@ async fn restore_revoked(store: &Store, entries: &[KvEntry]) -> Result<usize, Ap
 
 /// Add a backup's key-pull record and seen rows to the store's, never
 /// removing one: a restored service that had stopped stays stopped.
-async fn restore_key_pull(store: &Store, entries: &[KvEntry]) -> Result<usize, AppError> {
+async fn restore_key_pull(
+    store: &Store,
+    entries: &[KvEntry],
+    current_did: Option<&str>,
+) -> Result<usize, AppError> {
     let pairs = entries
         .iter()
         .map(decode_entry)
         .collect::<Result<Vec<_>, _>>()?;
-    did_hosting_common::server::key_pull::restore_state_rows(&store.keyspace(KS_IDENTITY)?, &pairs)
-        .await
+    did_hosting_common::server::key_pull::restore_state_rows(
+        &store.keyspace(KS_IDENTITY)?,
+        &pairs,
+        current_did,
+    )
+    .await
 }
 
 /// A DID log a restore puts back, checked by
@@ -776,7 +802,7 @@ mod history_tests {
 
         let (_fresh_dir, fresh, _fresh_dids) = store().await;
         assert_eq!(restore_revoked(&fresh, &revoked).await.unwrap(), 2);
-        assert_eq!(restore_key_pull(&fresh, &pulled).await.unwrap(), 2);
+        assert_eq!(restore_key_pull(&fresh, &pulled, None).await.unwrap(), 2);
         let fresh_ks = fresh.keyspace(KS_IDENTITY).unwrap();
         let set = revocation::remembered(&fresh_ks).await.unwrap();
         assert!(

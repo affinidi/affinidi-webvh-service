@@ -198,19 +198,54 @@ impl MultiStoreBackup {
     }
 }
 
+/// Check what [`restore_store`] would write before anything is: the key
+/// pull's rows in the identity keyspace must parse
+/// ([`crate::server::key_pull::check_state_rows`]).
+pub fn check_store_dump(dump: &StoreDump) -> Result<(), AppError> {
+    let Some(entries) = dump.get(crate::server::store::KS_IDENTITY) else {
+        return Ok(());
+    };
+    let pairs = entries
+        .iter()
+        .map(decode_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::server::key_pull::check_state_rows(&pairs)
+}
+
 /// Write every keyspace of `dump` into `store`, except those in `skip` (which
 /// the caller restores itself). Returns the entries written per keyspace.
+///
+/// The identity keyspace's key-pull rows are not written as they are: they
+/// go through [`crate::server::key_pull::restore_state_rows`], which only
+/// ever adds, so a stale or crafted backup can stop the service operating as
+/// `current_did` (the restored configuration's `server_did`) but never
+/// restart it. Its revocation and halt rows are distinct keys per public key
+/// and only ever written, so the plain write adds them without removing any.
 pub async fn restore_store(
     store: &Store,
     dump: &StoreDump,
     skip: &[&str],
+    current_did: Option<&str>,
 ) -> Result<BTreeMap<String, usize>, AppError> {
+    check_store_dump(dump)?;
     let mut counts = BTreeMap::new();
     for (name, entries) in dump {
         if skip.contains(&name.as_str()) {
             continue;
         }
         let ks = store.keyspace(name)?;
+        if name == crate::server::store::KS_IDENTITY {
+            let (state, rest): (Vec<_>, Vec<_>) = entries
+                .iter()
+                .map(decode_entry)
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .partition(|(key, _)| crate::server::key_pull::is_state_row(key));
+            let mut count = write_pairs(store, &ks, rest).await?;
+            count += crate::server::key_pull::restore_state_rows(&ks, &state, current_did).await?;
+            counts.insert(name.clone(), count);
+            continue;
+        }
         counts.insert(name.clone(), restore_keyspace(store, &ks, entries).await?);
         // Restored session rows may lack their session-key index rows
         // (a backup from an earlier release): the lookup walks the rows
@@ -265,7 +300,7 @@ mod tests {
 
         let b = tempfile::tempdir().unwrap();
         let target = open(b.path()).await;
-        let counts = restore_store(&target, &dump, &["two"]).await.unwrap();
+        let counts = restore_store(&target, &dump, &["two"], None).await.unwrap();
         assert_eq!(counts.get("one"), Some(&1));
         assert!(!counts.contains_key("two"), "skipped");
         assert_eq!(

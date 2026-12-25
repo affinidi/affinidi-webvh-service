@@ -553,8 +553,16 @@ fn a_halted_key_is_never_retired_by_an_import() {
         key_type: KeyType::X25519,
         private: sk(&l2.msg),
     });
+    // A held key-agreement operating key the bundle drops, halted too.
+    let old_msg = Secret::generate_x25519(None, None).unwrap();
+    existing.operating_keys.push(OperatingKey {
+        kid: kid("old-msg"),
+        role: super::super::secret_store::OperatingKeyRole::Messaging,
+        key_type: KeyType::X25519,
+        private: sk(&old_msg),
+    });
     let mut halted = RevokedSet::default();
-    halted.add_halted([pk(&l2.old_ka)]);
+    halted.add_halted([pk(&l2.old_ka), pk(&old_msg)]);
     let plan = plan_bundle_import(
         &l2.bundle(),
         &ImportContext {
@@ -570,9 +578,17 @@ fn a_halted_key_is_never_retired_by_an_import() {
             .secrets
             .retired
             .iter()
-            .any(|r| r.key_agreement_key == sk(&l2.old_ka)),
+            .any(|r| r.key_agreement_key == sk(&l2.old_ka)
+                || r.operating_keys.iter().any(|k| k.private == sk(&old_msg))),
         "{:?}",
         plan.secrets.retired.len()
+    );
+    assert!(
+        !plan
+            .secrets
+            .operating_keys
+            .iter()
+            .any(|k| k.private == sk(&old_msg))
     );
     assert!(
         plan.notes.iter().any(|n| n.contains("a halt refused")),
