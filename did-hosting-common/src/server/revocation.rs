@@ -40,7 +40,9 @@ use super::store::{KS_DIDS, KS_IDENTITY, KeyspaceHandle, RawKvPair, Store};
 pub const REVOKED_PREFIX: &str = "identity:revoked:";
 
 /// A key a halt ([`crate::server::key_pull`]) refused: refused at every door
-/// like a revoked key, never purged, never cleared.
+/// like a revoked key. The row is never deleted (clearing the halt leaves
+/// it), and no automatic purge destroys the key; a later verified withdrawal
+/// does, since it remembers everything held revoked.
 pub const HALTED_PREFIX: &str = "identity:halted:";
 
 /// The single row an earlier build kept the whole set in, migrated to
@@ -49,7 +51,7 @@ const LEGACY_KEY: &str = "identity:revoked";
 
 /// Every public key known revoked, canonical encoding, no duplicates; and,
 /// apart, every key a halt refused, which is refused the same
-/// ([`Self::contains`]) but never destroyed ([`purge`] reads only
+/// ([`Self::contains`]) but not destroyed by a purge ([`purge`] reads only
 /// [`Self::destroyable`]) nor remembered as revoked ([`remember`] writes only
 /// [`Self::keys`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -224,6 +226,13 @@ impl RevokedSet {
         self.keys.contains(&canonical) || self.halted.contains(&canonical)
     }
 
+    /// Whether `public` (any encoding) was refused by a halt and is not
+    /// also revoked.
+    pub fn is_halted_only(&self, public: &str) -> bool {
+        let canonical = canonical(public);
+        self.halted.contains(&canonical) && !self.keys.contains(&canonical)
+    }
+
     /// Whether `secret`'s public key is revoked.
     pub fn contains_secret(&self, secret: &Secret) -> bool {
         secret
@@ -393,8 +402,10 @@ pub async fn remembered(identity_ks: &KeyspaceHandle) -> Result<RevokedSet, AppE
 }
 
 /// Remember every key in `set` (revoked and halted alike) as refused by a
-/// halt: one row each, written if absent, never deleted or purged — a
-/// cleared halt leaves them, so those keys stay refused for good.
+/// halt: one row each, written if absent and never deleted — a cleared halt
+/// leaves them, so those keys stay refused for good. No automatic purge
+/// destroys a key these rows name; a later verified withdrawal, which
+/// remembers everything held revoked, does.
 pub async fn remember_halted(
     identity_ks: &KeyspaceHandle,
     set: &RevokedSet,
@@ -422,32 +433,45 @@ pub async fn remember(identity_ks: &KeyspaceHandle, set: &RevokedSet) -> Result<
     write_rows(identity_ks, set).await
 }
 
-/// The remembered rows as stored, for a backup to carry.
+/// The remembered rows as stored, for a backup to carry: the revoked rows
+/// and the rows of keys a halt refused, so a restore refuses both.
 pub async fn rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, AppError> {
     remembered(identity_ks).await?;
-    identity_ks
+    let mut rows = identity_ks
         .prefix_iter_raw(REVOKED_PREFIX.as_bytes().to_vec())
-        .await
+        .await?;
+    rows.extend(
+        identity_ks
+            .prefix_iter_raw(HALTED_PREFIX.as_bytes().to_vec())
+            .await?,
+    );
+    Ok(rows)
 }
 
-/// Restore the remembered rows a backup carries: only rows under
-/// [`REVOKED_PREFIX`] are written, and none is ever deleted, so a restore
-/// unions with what this store already remembers. Returns how many.
+/// Restore the remembered rows a backup carries: rows under
+/// [`REVOKED_PREFIX`] are written as revoked, rows under [`HALTED_PREFIX`]
+/// as halted (never as revoked, so nothing destroys them), anything else is
+/// ignored, and no row is ever deleted, so a restore unions with what this
+/// store already remembers. Returns how many.
 pub async fn restore_rows(
     identity_ks: &KeyspaceHandle,
     pairs: &[RawKvPair],
 ) -> Result<usize, AppError> {
-    let mut set = RevokedSet::default();
+    let mut revoked = RevokedSet::default();
+    let mut halted = RevokedSet::default();
     for (key, _) in pairs {
-        if let Some(public) = std::str::from_utf8(key)
-            .ok()
-            .and_then(|k| k.strip_prefix(REVOKED_PREFIX))
-        {
-            set.add([public]);
+        let Ok(key) = std::str::from_utf8(key) else {
+            continue;
+        };
+        if let Some(public) = key.strip_prefix(REVOKED_PREFIX) {
+            revoked.add([public]);
+        } else if let Some(public) = key.strip_prefix(HALTED_PREFIX) {
+            halted.add([public]);
         }
     }
-    remember(identity_ks, &set).await?;
-    Ok(set.len())
+    remember(identity_ks, &revoked).await?;
+    remember_halted(identity_ks, &halted).await?;
+    Ok(revoked.len() + halted.len())
 }
 
 async fn write_rows(identity_ks: &KeyspaceHandle, set: &RevokedSet) -> Result<(), AppError> {
@@ -707,6 +731,17 @@ pub fn alert(report: &PurgeReport) {
 
 /// Refuse when the public multikey `public` is revoked.
 pub fn refuse_if_revoked(what: &str, public: &str, set: &RevokedSet) -> Result<(), AppError> {
+    if set.is_halted_only(public) {
+        warn!(
+            security_alert = true,
+            key = what,
+            "refused a key a halt refused"
+        );
+        return Err(AppError::Config(format!(
+            "the {what} was refused for good when this service halted (its VTA context refused \
+             its keys); a refused key is never used"
+        )));
+    }
     if set.contains(public) {
         warn!(security_alert = true, key = what, "refused a revoked key");
         return Err(AppError::Config(format!(

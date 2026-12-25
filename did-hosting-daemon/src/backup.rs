@@ -507,6 +507,52 @@ watcher = true
         );
     }
 
+    /// The identity keyspace is carried whole, so a halted service restored
+    /// into fresh stores stays halted: the keys its halt refused are refused
+    /// (as halted, never revoked, so nothing destroys them) and the record
+    /// that it stopped comes back.
+    #[tokio::test]
+    async fn a_restore_of_a_halted_service_stays_halted() {
+        use did_hosting_common::server::key_pull;
+        use did_hosting_common::server::revocation::{self, RevokedSet};
+        let did = "did:webvh:QmScid:daemon.example.com";
+        let dir = tempfile::tempdir().unwrap();
+        let (main_dir, witness_dir) = (dir.path().join("main"), dir.path().join("witness"));
+        let text = config_text(&main_dir, &witness_dir);
+        let config_file = dir.path().join("config.toml");
+        let config = DaemonConfig::from_toml(&text, config_file.clone()).unwrap();
+        {
+            let (main, _witness) = open_stores(&config).await.unwrap();
+            let ks = main.keyspace(KS_IDENTITY).unwrap();
+            revocation::remember_halted(&ks, &RevokedSet::from_keys(["z6MkHalted"]))
+                .await
+                .unwrap();
+            ks.insert_raw(
+                b"key-pull:withdrawn".to_vec(),
+                serde_json::to_vec(&serde_json::json!({
+                    "did": did, "at": 1, "reason": "halted", "halt": true
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            main.persist().await.unwrap();
+        }
+        let backup = build_backup(config_file.clone(), text.clone())
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&main_dir).unwrap();
+        std::fs::remove_dir_all(&witness_dir).unwrap();
+        restore_backup(&backup, config_file).await.unwrap();
+        let (main, _witness) = open_stores(&config).await.unwrap();
+        let set = revocation::remembered(&main.keyspace(KS_IDENTITY).unwrap())
+            .await
+            .unwrap();
+        assert!(set.contains("z6MkHalted"), "{set:?}");
+        assert!(!set.destroyable().contains("z6MkHalted"), "{set:?}");
+        assert!(key_pull::withdrawal_recorded(&main, did).await.unwrap());
+    }
+
     /// A backup of another binary, or holding a keyspace this binary does not
     /// restore, is refused before anything is written.
     #[tokio::test]

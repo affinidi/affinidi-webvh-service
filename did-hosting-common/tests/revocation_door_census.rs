@@ -278,12 +278,6 @@ const EXEMPT: &[Exemption] = &[
          RevokedSet reload_screened gives it",
     ),
     (
-        "did-hosting-common/src/server/identity.rs::prune_retired",
-        "fn prune_retired(identity:&ServiceIdentity",
-        1,
-        "only deletes expired retired material",
-    ),
-    (
         "did-hosting-common/src/server/identity.rs::retire_generation_now",
         "fn retire_generation_now(identity:&ServiceIdentity",
         1,
@@ -433,12 +427,6 @@ const EXEMPT: &[Exemption] = &[
         "fn refuse_retired_kid_reuse(retired:&[RetiredKeys]",
         1,
         "compares kids only",
-    ),
-    (
-        "did-hosting-common/src/server/key_import.rs::retire_replaced",
-        "fn retire_replaced(did:&str",
-        1,
-        "files replaced keys as retired; plan_bundle_import purges after it",
     ),
     (
         "did-hosting-common/src/server/key_import.rs::non_identity_secrets",

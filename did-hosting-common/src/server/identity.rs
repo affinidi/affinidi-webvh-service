@@ -641,6 +641,19 @@ impl ServiceIdentity {
         self.suspend(reason, None, true).await;
     }
 
+    /// Stop signing because a halt ([`super::key_pull`]) refused this
+    /// service's current `keys` for good: kept in the secret store, never
+    /// used. Suspended as for a revoked key: no document resumes it.
+    pub async fn suspend_for_halt(&self, keys: &[&str]) {
+        let reason = format!(
+            "this service's current {} key was refused for good when the service halted (its \
+             VTA context refused its keys); it is kept but never used. Import a fresh key set \
+             the DID's document lists, run `identity-clear-withdrawal`, then restart",
+            keys.join(" and ")
+        );
+        self.suspend(reason, None, true).await;
+    }
+
     /// Hold the rotation lock: for a write of the secret store beside the
     /// live identity (the runtime key pull's install and withdrawal), which
     /// must not interleave with a reload's own write — the secret store has
@@ -782,8 +795,8 @@ impl ServiceIdentity {
                 warn!(
                     did = %self.did,
                     security_alert = true,
-                    "signing stays suspended: a current key is revoked and deleted; import a new \
-                     identity and restart"
+                    "signing stays suspended: a current key is revoked, or was refused for good \
+                     by a halt; import a new identity and restart"
                 );
                 return false;
             }
@@ -806,13 +819,12 @@ impl ServiceIdentity {
             self.signing_state
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        for kid in self.signing_kids() {
-            if let Some(secret) = self.secret(&kid)
-                && !self.withdrawn()
-            {
-                self.secrets_resolver.insert(secret).await;
-            }
-        }
+        let signing: Vec<Secret> = self
+            .signing_kids()
+            .iter()
+            .filter_map(|kid| self.secret(kid))
+            .collect();
+        resolve_unless_withdrawn(self, &signing).await;
         info!(did = %self.did, "signing resumed: the DID document lists the signing key");
         true
     }
@@ -2462,6 +2474,25 @@ pub async fn own_log_deactivated(store: &Store, did: &str) -> Result<bool, Strin
 /// Every live key out of the secrets resolver the listener shares, without
 /// the rotation lock, so a stop takes effect before waiting on a reload; the
 /// live set is cleared under the lock after ([`drop_all_live`]).
+/// Put `secrets` into the identity's resolver unless it is withdrawn. A
+/// withdrawal landing between the check and the inserts is caught by the
+/// check after them, which takes them out again: `withdraw` sets the flag
+/// before [`unresolve_live`] runs, and these keys may not be in the live set
+/// that it reads yet.
+async fn resolve_unless_withdrawn(identity: &ServiceIdentity, secrets: &[Secret]) {
+    if identity.withdrawn() {
+        return;
+    }
+    for secret in secrets {
+        identity.secrets_resolver.insert(secret.clone()).await;
+    }
+    if identity.withdrawn() {
+        for secret in secrets {
+            identity.secrets_resolver.remove_secret(&secret.id).await;
+        }
+    }
+}
+
 pub(crate) async fn unresolve_live(identity: &ServiceIdentity) -> usize {
     let kids: Vec<String> = identity
         .live
@@ -4070,10 +4101,17 @@ pub(crate) async fn enforce_revocations(
         known.union(remembered);
     }
     // Read before the drop, which takes the live keys this looks at.
-    let current_revoked = current_keys_revoked(identity, &known);
+    let current_revoked = current_keys_revoked(identity, &known.destroyable());
+    let current_halted: Vec<&str> =
+        current_keys_revoked(identity, &RevokedSet::from_keys(known.halted()))
+            .into_iter()
+            .filter(|k| !current_revoked.contains(k))
+            .collect();
     drop_revoked_live(identity, &known).await;
     if !current_revoked.is_empty() {
         identity.suspend_for_revocation(&current_revoked).await;
+    } else if !current_halted.is_empty() {
+        identity.suspend_for_halt(&current_halted).await;
     }
 
     in_log?;
@@ -4191,7 +4229,8 @@ async fn purge_revoked_generations(
 /// Drop from `secrets.retired` what has expired ([`drop_expired_retired`]),
 /// against every generation in memory or in the store: pruning rides on a
 /// write this service owns (a rotation, a revocation purge), never on the
-/// sweep, which does not write the secret store.
+/// sweep, which does not write the secret store. An entry holding a key a
+/// halt refused is never pruned: a halted key is refused, not destroyed.
 async fn prune_retired(
     identity: &ServiceIdentity,
     store: &Store,
@@ -4199,15 +4238,32 @@ async fn prune_retired(
     now: u64,
 ) {
     let mut named = identity.generations();
-    match store.keyspace(KS_IDENTITY) {
-        Ok(ks) => match load_generations(&ks, now).await {
-            Ok(stored) => named.extend(stored),
-            // Unread, nothing is pruned: a generation might name anything.
-            Err(_) => return,
-        },
+    let halted = match store.keyspace(KS_IDENTITY) {
+        Ok(ks) => {
+            match load_generations(&ks, now).await {
+                Ok(stored) => named.extend(stored),
+                // Unread, nothing is pruned: a generation might name anything.
+                Err(_) => return,
+            }
+            match super::revocation::remembered(&ks).await {
+                Ok(set) => RevokedSet::from_keys(set.halted()),
+                // Unread, nothing is pruned: an entry might hold a halted key.
+                Err(_) => return,
+            }
+        }
         Err(_) => return,
-    }
-    drop_expired_retired(&mut secrets.retired, &named, now);
+    };
+    drop_expired_retired(&mut secrets.retired, &named, &halted, now);
+}
+
+/// Whether the retired entry `r` holds a key `set` contains.
+fn retired_holds_any(r: &RetiredKeys, set: &RevokedSet) -> bool {
+    !set.is_empty()
+        && (set.contains_private(&r.signing_key)
+            || set.contains_private(&r.key_agreement_key)
+            || r.operating_keys
+                .iter()
+                .any(|k| k.to_secret().is_ok_and(|s| set.contains_secret(&s))))
 }
 
 /// [`reload_against`] once the revoked keys are known and dropped.
@@ -4473,11 +4529,7 @@ async fn reload_screened(
     // of the Arc sees them immediately, with no state to re-thread.
     let new_secrets = secrets_for(&candidate, &secrets, revoked);
     // Withdrawn while this rotation held the lock: nothing goes back in.
-    if !identity.withdrawn() {
-        for secret in &new_secrets {
-            identity.secrets_resolver.insert(secret.clone()).await;
-        }
-    }
+    resolve_unless_withdrawn(identity, &new_secrets).await;
     let new_extra_kids = extra_kids_for(&candidate, &secrets, revoked);
     let new_current_extra: Vec<_> = extra_ka_keys(&candidate, &secrets, revoked)
         .into_iter()
@@ -4831,11 +4883,7 @@ async fn establish_generation(
 
     let previously = identity.live_kids();
     let new_secrets = secrets_for(generation, &secrets, revoked);
-    if !identity.withdrawn() {
-        for secret in &new_secrets {
-            identity.secrets_resolver.insert(secret.clone()).await;
-        }
-    }
+    resolve_unless_withdrawn(identity, &new_secrets).await;
 
     {
         let mut live = identity.live.write().expect("identity lock");
@@ -5103,16 +5151,20 @@ async fn sweep_once_locked(identity: &ServiceIdentity, store: &Store) -> u64 {
 }
 
 /// Remove from `retired` every entry no generation in `named` names whose
-/// own expiry has passed, or which has none (it went with its generation);
-/// returns how many were removed.
+/// own expiry has passed, or which has none (it went with its generation),
+/// unless it holds a key in `halted` (a key a halt refused is never
+/// destroyed); returns how many were removed.
 fn drop_expired_retired(
     retired: &mut Vec<RetiredKeys>,
     named: &[IdentityGeneration],
+    halted: &RevokedSet,
     now: u64,
 ) -> usize {
     let before = retired.len();
     retired.retain(|r| {
-        r.expires_at.is_some_and(|at| at > now) || named.iter().any(|g| g.ka_kid == r.ka_kid)
+        r.expires_at.is_some_and(|at| at > now)
+            || named.iter().any(|g| g.ka_kid == r.ka_kid)
+            || retired_holds_any(r, halted)
     });
     before - retired.len()
 }

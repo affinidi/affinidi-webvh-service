@@ -111,10 +111,14 @@
 //!   signing suspended, the listener stopped, with a security alert — and
 //!   refuses the keys it held live for good — halt rows
 //!   (`revocation::HALTED_PREFIX`) that every key-loading and install door
-//!   reads like revoked keys, but that nothing purges, not even the boot
-//!   purge — and records it, so a restart stays stopped. It destroys
-//!   nothing: the secret store is not read or purged, since its keys may
-//!   have been imported offline. `identity-clear-withdrawal` clears the
+//!   reads like revoked keys — and records it, so a restart stays stopped.
+//!   It destroys nothing: the secret store is not read or purged, since its
+//!   keys may have been imported offline, and no automatic purge destroys a
+//!   halted key afterwards (the boot purge, the generation purge and the
+//!   retired set's expiry all pass it by). Only a later verified withdrawal,
+//!   which remembers everything held revoked and destroys it, removes one —
+//!   or an operator's import replacing it, which drops a replaced halted key
+//!   rather than retiring it. `identity-clear-withdrawal` clears the
 //!   record, under the same rules, so only onto a fresh key set the document
 //!   lists; the halt rows stay.
 //!
@@ -139,11 +143,12 @@ use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::config::{KeyPullConfig, VtaConfig};
+use super::error::AppError;
 use super::identity::{ReloadOutcome, ServiceIdentity};
 use super::key_import::{ImportFlags, InstallTarget};
 use super::revocation::{self, RevokedSet};
 use super::secret_store::SecretStore;
-use super::store::{KS_IDENTITY, Store};
+use super::store::{KS_IDENTITY, KeyspaceHandle, RawKvPair, Store};
 
 /// The refusal that says the context has no DID whose keys may be used:
 /// `vta/contexts/secrets` `failedPrecondition`, as the specification's
@@ -662,7 +667,8 @@ struct PullState {
 struct PendingWithdrawal {
     /// The public keys that were live, refused for good either way (a
     /// believed refusal means they may not be used again): remembered revoked
-    /// for a withdrawal, written as halt rows, never purged, for a halt.
+    /// for a withdrawal, written as halt rows (which no purge destroys) for
+    /// a halt.
     tombstone: RevokedSet,
     /// A withdrawal (`true`): the held keys are remembered revoked too, then
     /// purged. A halt (`false`): the secret store is neither read nor
@@ -1215,7 +1221,8 @@ impl KeyPull {
                 withdrawn.union(&revocation::held_keys(held));
             }
             // A withdrawal remembers them revoked (and the purge follows); a
-            // halt remembers them refused, rows nothing ever purges.
+            // halt remembers them refused: rows never deleted, which no
+            // automatic purge destroys.
             if pending.destroy {
                 revocation::remember(&identity_ks, &withdrawn).await
             } else {
@@ -1337,6 +1344,66 @@ pub async fn restore_withdrawal(identity: &ServiceIdentity, store: &Store) -> bo
     super::identity::drop_all_live(identity).await;
     identity.withdraw(reason).await;
     true
+}
+
+/// The key pull's own rows, for a backup to carry: the record that the
+/// service's keys were withdrawn (or that it halted) and which DID each
+/// context was seen to hold, so a restored service stays stopped and a later
+/// withdrawal is still told apart from a halt. The keys refused are carried
+/// by [`revocation::rows`].
+pub async fn state_rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, AppError> {
+    let mut rows = identity_ks
+        .prefix_iter_raw(SEEN_PREFIX.as_bytes().to_vec())
+        .await?;
+    if let Some(record) = identity_ks
+        .get_raw(WITHDRAWN_KEY.as_bytes().to_vec())
+        .await?
+    {
+        rows.push((WITHDRAWN_KEY.as_bytes().to_vec(), record));
+    }
+    Ok(rows)
+}
+
+/// Restore the rows [`state_rows`] carried, only ever adding to what the
+/// store holds: a seen row is written where the store has none for that
+/// context, and the withdrawal record where the store has none — or where
+/// the store records a halt of the same DID and the backup a withdrawal,
+/// the stricter. A record is never removed: a restore can stop a service,
+/// never start one (`identity-clear-withdrawal` is the way back). Anything
+/// else is ignored. Returns how many rows were written.
+pub async fn restore_state_rows(
+    identity_ks: &KeyspaceHandle,
+    pairs: &[RawKvPair],
+) -> Result<usize, AppError> {
+    let mut written = 0;
+    for (key, value) in pairs {
+        let Ok(name) = std::str::from_utf8(key) else {
+            continue;
+        };
+        let write = if name.starts_with(SEEN_PREFIX) {
+            identity_ks.get_raw(key.clone()).await?.is_none()
+        } else if name == WITHDRAWN_KEY {
+            match identity_ks.get_raw(key.clone()).await? {
+                None => true,
+                Some(_) => {
+                    let held = identity_ks.get::<WithdrawnRecord>(key.clone()).await;
+                    let carried = serde_json::from_slice::<WithdrawnRecord>(value);
+                    matches!(
+                        (held, carried),
+                        (Ok(Some(held)), Ok(carried))
+                            if held.halt && !carried.halt && held.did == carried.did
+                    )
+                }
+            }
+        } else {
+            false
+        };
+        if write {
+            identity_ks.insert_raw(key.clone(), value.clone()).await?;
+            written += 1;
+        }
+    }
+    Ok(written)
 }
 
 /// Whether the store records that `did`'s keys were withdrawn.

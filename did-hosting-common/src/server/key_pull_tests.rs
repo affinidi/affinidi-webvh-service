@@ -891,19 +891,18 @@ async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_w
     );
     assert_eq!(after_boot.key_agreement_key, before.key_agreement_key);
     // A full boot load refuses them: nothing loaded, and the service halted.
-    if let Some(loaded) =
-        load_identity(Some(&fx.did), None, protocols(), &after_boot, &fx.store).await
-    {
-        for kid in ["#key-0", "#key-1"] {
-            let kid = format!("{}{kid}", fx.did);
-            assert!(loaded.secret(&kid).is_none(), "{kid} loaded");
-            assert!(
-                loaded.secrets_resolver.get_secret(&kid).await.is_none(),
-                "{kid} resolvable"
-            );
-        }
-        assert!(restore_withdrawal(&loaded, &fx.store).await);
+    let loaded = load_identity(Some(&fx.did), None, protocols(), &after_boot, &fx.store)
+        .await
+        .expect("the identity loads, without its halted keys");
+    for kid in ["#key-0", "#key-1"] {
+        let kid = format!("{}{kid}", fx.did);
+        assert!(loaded.secret(&kid).is_none(), "{kid} loaded");
+        assert!(
+            loaded.secrets_resolver.get_secret(&kid).await.is_none(),
+            "{kid} resolvable"
+        );
     }
+    assert!(restore_withdrawal(&loaded, &fx.store).await);
 
     // A restart stays halted, on the keys it still holds.
     let restarted = ServiceIdentity::from_signing_secret(&fx.did, fx.signing.clone())
@@ -1115,6 +1114,87 @@ async fn a_withdrawal_that_cannot_be_written_down_is_retried_until_it_is() {
         "the retry writes; it does not ask again"
     );
     assert_eq!(pull.tick_at(&fx.ctx(), now).await, PullOutcome::Idle);
+}
+
+/// A restore of the key pull's rows only ever adds: a record comes back
+/// where the store has none, a withdrawal replaces a halt of the same DID
+/// (the stricter), a halt never replaces a withdrawal, nothing is removed,
+/// and a seen row never overwrites the store's own.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_restore_of_the_key_pull_rows_only_adds() {
+    let record = |halt: bool| {
+        serde_json::to_vec(&WithdrawnRecord {
+            did: SVC_DID.into(),
+            at: 1,
+            reason: "r".into(),
+            halt,
+        })
+        .unwrap()
+    };
+    let kind = |ks: &KeyspaceHandle| {
+        let ks = ks.clone();
+        async move {
+            ks.get::<WithdrawnRecord>(WITHDRAWN_KEY.as_bytes().to_vec())
+                .await
+                .unwrap()
+                .map(|r| r.halt)
+        }
+    };
+    let withdrawn_row = |halt| (WITHDRAWN_KEY.as_bytes().to_vec(), record(halt));
+    let seen_row = |did: &str| {
+        (
+            format!("{SEEN_PREFIX}ctx").into_bytes(),
+            serde_json::to_vec(did).unwrap(),
+        )
+    };
+
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    assert_eq!(
+        restore_state_rows(&ks, &[withdrawn_row(true), seen_row(SVC_DID)])
+            .await
+            .unwrap(),
+        2,
+        "into an empty store, both come back"
+    );
+    assert_eq!(kind(&ks).await, Some(true));
+    assert_eq!(
+        restore_state_rows(&ks, &[withdrawn_row(false), seen_row("did:other")])
+            .await
+            .unwrap(),
+        1,
+        "a withdrawal replaces the halt; the store's seen row stays"
+    );
+    assert_eq!(kind(&ks).await, Some(false));
+    assert_eq!(
+        ks.get::<String>(format!("{SEEN_PREFIX}ctx").into_bytes())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(SVC_DID)
+    );
+    assert_eq!(
+        restore_state_rows(&ks, &[withdrawn_row(true)])
+            .await
+            .unwrap(),
+        0,
+        "a halt never replaces a withdrawal"
+    );
+    assert_eq!(kind(&ks).await, Some(false));
+    assert_eq!(
+        restore_state_rows(&ks, &[]).await.unwrap(),
+        0,
+        "a backup without a record removes nothing"
+    );
+    assert!(withdrawal_recorded(&store, SVC_DID).await.unwrap());
+    assert_eq!(
+        restore_state_rows(&ks, &[(b"identity:current".to_vec(), b"x".to_vec())])
+            .await
+            .unwrap(),
+        0,
+        "nothing but the key pull's own rows is restored"
+    );
 }
 
 /// A restart after a withdrawal stays withdrawn: the record is read at boot,
@@ -2275,26 +2355,26 @@ async fn every_door_refuses_a_halted_key_and_none_destroys_it() {
     assert!(refused.is_err(), "the halted key is not installed");
 
     // A reload of an identity that is not (yet) withdrawn loads none of them.
-    let restarted = load_identity(Some(&fx.did), None, protocols(), &held, &fx.store).await;
-    if let Some(restarted) = restarted {
-        let _ = reload_service_identity(
-            &restarted,
-            &fx.store,
-            &fx.secret_store,
-            None,
-            protocols(),
-            3600,
-        )
-        .await;
-        assert!(restarted.secret(&format!("{}#key-0", fx.did)).is_none());
-        assert!(
-            restarted
-                .secrets_resolver
-                .get_secret(&format!("{}#key-0", fx.did))
-                .await
-                .is_none()
-        );
-    }
+    let restarted = load_identity(Some(&fx.did), None, protocols(), &held, &fx.store)
+        .await
+        .expect("the identity loads, without its halted keys");
+    let _ = reload_service_identity(
+        &restarted,
+        &fx.store,
+        &fx.secret_store,
+        None,
+        protocols(),
+        3600,
+    )
+    .await;
+    assert!(restarted.secret(&format!("{}#key-0", fx.did)).is_none());
+    assert!(
+        restarted
+            .secrets_resolver
+            .get_secret(&format!("{}#key-0", fx.did))
+            .await
+            .is_none()
+    );
 }
 
 /// A reload already holding the rotation lock when the service stops puts no

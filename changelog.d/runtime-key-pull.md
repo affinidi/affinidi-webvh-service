@@ -23,7 +23,9 @@ it remembers every key it held as revoked, records the withdrawal (so it
 survives a restart) and purges the keys. From a context never seen to hold the
 DID, it stops in the same way, refuses the keys it held for good (without ever
 destroying or purging them) and records it, and flags the likely
-misconfiguration. A refusal that is not believed is ignored.
+misconfiguration. A server backup carries the record that the service
+stopped and the keys it refused (a daemon backup already carried its whole
+identity keyspace), so a restored service stays stopped. A refusal that is not believed is ignored.
 At boot a service whose document lists only classical keys asks its VTA once,
 whatever is missing, so a withdrawal is learnt again after a restart. The new `identity-clear-withdrawal` command
 is the way back for the same DID once the VTA has rotated it to a fresh key

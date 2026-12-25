@@ -353,6 +353,38 @@ fn generation_keys_sort_in_id_order() {
     assert_eq!(keys, [gen_key(9), gen_key(10), gen_key(100)]);
 }
 
+/// A retired generation whose key-agreement key a halt refused keeps its
+/// record (a halted key is refused, never destroyed); one whose key is
+/// revoked loses it; the current generation is never touched.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_halted_generation_is_not_purged_and_a_revoked_one_is() {
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).expect("identity keyspace");
+    let ka = Secret::generate_x25519(None, Some(&[11u8; 32])).unwrap();
+    let public = ka.get_public_keymultibase().unwrap();
+    for id in [1, 2] {
+        let mut record = generation(id, &format!("{DID}#ka-{id}"));
+        record.ka_public_multibase = Some(public.clone());
+        ks.insert(gen_key(id), &record).await.unwrap();
+    }
+    let mut halted = RevokedSet::default();
+    halted.add_halted([public.as_str()]);
+    assert_eq!(purge_revoked_generations(&ks, &halted, 2).await.unwrap(), 0);
+    assert!(ks.get_raw(gen_key(1)).await.unwrap().is_some());
+    assert_eq!(
+        purge_revoked_generations(&ks, &RevokedSet::from_keys([public.as_str()]), 2)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(ks.get_raw(gen_key(1)).await.unwrap().is_none());
+    assert!(
+        ks.get_raw(gen_key(2)).await.unwrap().is_some(),
+        "the current generation stays"
+    );
+}
+
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn a_saved_generation_survives_a_restart() {
@@ -2927,9 +2959,23 @@ fn expired_import_retired_keys_are_dropped() {
         entry("named", Some(10)),
     ];
     let live = vec![generation(1, "named")];
-    assert_eq!(drop_expired_retired(&mut retired, &live, 50), 2);
+    assert_eq!(
+        drop_expired_retired(&mut retired, &live, &RevokedSet::default(), 50),
+        2
+    );
     let kids: Vec<&str> = retired.iter().map(|r| r.ka_kid.as_str()).collect();
     assert_eq!(kids, vec!["pending", "named"]);
+
+    // An expired entry holding a key a halt refused is kept: a halted key is
+    // refused, never destroyed.
+    let halted_key = Secret::generate_x25519(None, Some(&[42u8; 32])).unwrap();
+    let mut held = entry("halted", Some(10));
+    held.key_agreement_key = halted_key.get_private_keymultibase().unwrap();
+    let mut retired = vec![held, entry("expired", Some(10))];
+    let halted = RevokedSet::from_keys([halted_key.get_public_keymultibase().unwrap()]);
+    assert_eq!(drop_expired_retired(&mut retired, &[], &halted, 50), 1);
+    let kids: Vec<&str> = retired.iter().map(|r| r.ka_kid.as_str()).collect();
+    assert_eq!(kids, vec!["halted"]);
 }
 
 /// The import removes witness proofs of the old log when the new one has

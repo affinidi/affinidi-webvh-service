@@ -267,6 +267,7 @@ pub fn plan_bundle_import(
             held,
             &ka,
             &operating_keys,
+            &RevokedSet::from_keys(ctx.revoked_seen.halted()),
             ctx.now.saturating_add(ctx.retain_secs),
             &mut retired,
             &mut notes,
@@ -308,20 +309,36 @@ fn refuse_revoked_bundle_keys(
     if revoked.is_empty() {
         return Ok(());
     }
-    let refused = |what: &str| {
-        format!(
-            "the bundle carries {what}, which the DID document marks revoked; a revoked key is \
-             never used"
-        )
+    let refused = |what: &str, public: Option<String>| {
+        if public.is_some_and(|p| revoked.is_halted_only(&p)) {
+            format!(
+                "the bundle carries {what}, which this service refused for good when it halted \
+                 (its VTA context refused its keys); a refused key is never used"
+            )
+        } else {
+            format!(
+                "the bundle carries {what}, which the DID document marks revoked; a revoked key \
+                 is never used"
+            )
+        }
+    };
+    let public_of = |secret: &affinidi_tdk::secrets_resolver::secrets::Secret| {
+        secret.get_public_keymultibase().ok()
     };
     for (what, private) in [("the signing key", signing), ("the key-agreement key", ka)] {
         if revoked.contains_private(private) {
-            return Err(refused(what));
+            let public =
+                affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(private, None)
+                    .ok()
+                    .and_then(|s| public_of(&s));
+            return Err(refused(what, public));
         }
     }
     for key in operating_keys {
-        if key.to_secret().is_ok_and(|s| revoked.contains_secret(&s)) {
-            return Err(refused(&key.kid));
+        if let Ok(secret) = key.to_secret()
+            && revoked.contains_secret(&secret)
+        {
+            return Err(refused(&key.kid, public_of(&secret)));
         }
     }
     Ok(())
@@ -483,7 +500,9 @@ fn refuse_retired_kid_reuse(
 /// File the held identity's key-agreement keys the import replaces into
 /// `retired`, under the kids its current document gives them, until
 /// `expires_at`. Retired material only ever decrypts, so signing keys are
-/// not kept.
+/// not kept; nor is a key in `halted` (one a halt refused), which never
+/// decrypts again and, retired, would be deleted when its grace period
+/// expires — the import replacing it is what drops it.
 #[allow(clippy::too_many_arguments)]
 fn retire_replaced(
     did: &str,
@@ -491,6 +510,7 @@ fn retire_replaced(
     held: &ServerSecrets,
     ka: &str,
     new_keys: &[OperatingKey],
+    halted: &RevokedSet,
     expires_at: u64,
     retired: &mut Vec<RetiredKeys>,
     notes: &mut Vec<String>,
@@ -508,6 +528,7 @@ fn retire_replaced(
     let mut lost = held.operating_keys.clone();
     let mut replaced_in_place = 0;
     let mut signing_dropped = 0;
+    let mut halted_dropped = 0;
     lost.retain(|k| {
         if new_keys
             .iter()
@@ -519,6 +540,10 @@ fn retire_replaced(
             signing_dropped += 1;
             return false;
         }
+        if k.to_secret().is_ok_and(|s| halted.contains_secret(&s)) {
+            halted_dropped += 1;
+            return false;
+        }
         if reused(&k.kid) {
             replaced_in_place += 1;
             return false;
@@ -527,9 +552,18 @@ fn retire_replaced(
     });
     let held_ka = held.key_agreement_key_for(&ka_kid).to_string();
     let ka_changed = held_ka != ka;
-    let ka_kept = ka_changed && !reused(&ka_kid);
-    if ka_changed && !ka_kept {
+    let ka_halted = ka_changed && halted.contains_private(&held_ka);
+    let ka_kept = ka_changed && !ka_halted && !reused(&ka_kid);
+    if ka_halted {
+        halted_dropped += 1;
+    } else if ka_changed && !ka_kept {
         replaced_in_place += 1;
+    }
+    if halted_dropped > 0 {
+        notes.push(format!(
+            "{halted_dropped} replaced key-agreement key(s) a halt refused are not kept in the \
+             retired set: a halted key never decrypts again."
+        ));
     }
     if replaced_in_place > 0 {
         notes.push(format!(
