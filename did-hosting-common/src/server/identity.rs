@@ -807,7 +807,9 @@ impl ServiceIdentity {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         for kid in self.signing_kids() {
-            if let Some(secret) = self.secret(&kid) {
+            if let Some(secret) = self.secret(&kid)
+                && !self.withdrawn()
+            {
                 self.secrets_resolver.insert(secret).await;
             }
         }
@@ -827,7 +829,13 @@ impl ServiceIdentity {
     }
 
     /// Key material for every live generation — the listener profile's secrets.
+    /// None once the identity is withdrawn ([`Self::withdrawn`]): a reload
+    /// that already held the rotation lock when the service stopped cannot
+    /// put a key back into the resolver through it.
     pub fn secrets(&self) -> Vec<Secret> {
+        if self.withdrawn() {
+            return Vec::new();
+        }
         let secrets = self.live.read().expect("identity lock").secrets.clone();
         if self.signing_suspension().is_none() {
             return secrets;
@@ -4157,6 +4165,8 @@ async fn purge_revoked_generations(
     revoked: &RevokedSet,
     current_id: u64,
 ) -> Result<usize, AppError> {
+    // A halted key is refused, never destroyed: its generation stays.
+    let revoked = &revoked.destroyable();
     if revoked.is_empty() {
         return Ok(0);
     }
@@ -4462,8 +4472,11 @@ async fn reload_screened(
     // secrets resolver — it takes `&self`, so every `AppState` holding a clone
     // of the Arc sees them immediately, with no state to re-thread.
     let new_secrets = secrets_for(&candidate, &secrets, revoked);
-    for secret in &new_secrets {
-        identity.secrets_resolver.insert(secret.clone()).await;
+    // Withdrawn while this rotation held the lock: nothing goes back in.
+    if !identity.withdrawn() {
+        for secret in &new_secrets {
+            identity.secrets_resolver.insert(secret.clone()).await;
+        }
     }
     let new_extra_kids = extra_kids_for(&candidate, &secrets, revoked);
     let new_current_extra: Vec<_> = extra_ka_keys(&candidate, &secrets, revoked)
@@ -4818,8 +4831,10 @@ async fn establish_generation(
 
     let previously = identity.live_kids();
     let new_secrets = secrets_for(generation, &secrets, revoked);
-    for secret in &new_secrets {
-        identity.secrets_resolver.insert(secret.clone()).await;
+    if !identity.withdrawn() {
+        for secret in &new_secrets {
+            identity.secrets_resolver.insert(secret.clone()).await;
+        }
     }
 
     {

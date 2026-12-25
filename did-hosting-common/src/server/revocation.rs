@@ -39,14 +39,23 @@ use super::store::{KS_DIDS, KS_IDENTITY, KeyspaceHandle, RawKvPair, Store};
 /// Prefix of the remembered rows: `identity:revoked:<canonical multikey>`.
 pub const REVOKED_PREFIX: &str = "identity:revoked:";
 
+/// A key a halt ([`crate::server::key_pull`]) refused: refused at every door
+/// like a revoked key, never purged, never cleared.
+pub const HALTED_PREFIX: &str = "identity:halted:";
+
 /// The single row an earlier build kept the whole set in, migrated to
 /// per-key rows on first read ([`remembered`]).
 const LEGACY_KEY: &str = "identity:revoked";
 
-/// Every public key known revoked, canonical encoding, no duplicates.
+/// Every public key known revoked, canonical encoding, no duplicates; and,
+/// apart, every key a halt refused, which is refused the same
+/// ([`Self::contains`]) but never destroyed ([`purge`] reads only
+/// [`Self::destroyable`]) nor remembered as revoked ([`remember`] writes only
+/// [`Self::keys`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RevokedSet {
     keys: Vec<String>,
+    halted: Vec<String>,
 }
 
 impl RevokedSet {
@@ -161,27 +170,58 @@ impl RevokedSet {
         }
     }
 
-    /// Add everything in `other`.
+    /// Add `keys` (any encoding) as keys a halt refused.
+    pub fn add_halted<I, S>(&mut self, keys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for key in keys {
+            let canonical = canonical(key.as_ref());
+            if !self.halted.contains(&canonical) {
+                self.halted.push(canonical);
+            }
+        }
+    }
+
+    /// Add everything in `other`, halted keys as halted.
     pub fn union(&mut self, other: &RevokedSet) {
         self.add(other.keys.iter());
+        self.add_halted(other.halted.iter());
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.keys.is_empty() && self.halted.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.keys.len() + self.halted.len()
     }
 
-    /// The keys, canonical encoding.
+    /// The revoked keys, canonical encoding — not the halted ones.
     pub fn keys(&self) -> &[String] {
         &self.keys
     }
 
-    /// Whether the public multikey `public` (any encoding) is revoked.
+    /// The keys a halt refused, canonical encoding.
+    pub fn halted(&self) -> &[String] {
+        &self.halted
+    }
+
+    /// The revoked keys alone: what may be destroyed. A halted key is
+    /// refused but kept.
+    pub fn destroyable(&self) -> RevokedSet {
+        Self {
+            keys: self.keys.clone(),
+            halted: Vec::new(),
+        }
+    }
+
+    /// Whether the public multikey `public` (any encoding) is refused:
+    /// revoked, or refused by a halt.
     pub fn contains(&self, public: &str) -> bool {
-        self.keys.contains(&canonical(public))
+        let canonical = canonical(public);
+        self.keys.contains(&canonical) || self.halted.contains(&canonical)
     }
 
     /// Whether `secret`'s public key is revoked.
@@ -337,7 +377,41 @@ pub async fn remembered(identity_ks: &KeyspaceHandle) -> Result<RevokedSet, AppE
             set.add([public]);
         }
     }
+    // The keys a halt refused: refused at every door that reads this set,
+    // and kept apart so nothing destroys them.
+    for (key, _) in identity_ks
+        .prefix_iter_raw(HALTED_PREFIX.as_bytes().to_vec())
+        .await?
+    {
+        let key = String::from_utf8(key)
+            .map_err(|_| AppError::Config("a halted key's row is not UTF-8".into()))?;
+        if let Some(public) = key.strip_prefix(HALTED_PREFIX) {
+            set.add_halted([public]);
+        }
+    }
     Ok(set)
+}
+
+/// Remember every key in `set` (revoked and halted alike) as refused by a
+/// halt: one row each, written if absent, never deleted or purged — a
+/// cleared halt leaves them, so those keys stay refused for good.
+pub async fn remember_halted(
+    identity_ks: &KeyspaceHandle,
+    set: &RevokedSet,
+) -> Result<(), AppError> {
+    for key in set.keys().iter().chain(set.halted()) {
+        let row = format!("{HALTED_PREFIX}{key}");
+        if identity_ks
+            .get_raw(row.as_bytes().to_vec())
+            .await?
+            .is_none()
+        {
+            identity_ks
+                .insert_raw(row.into_bytes(), b"halted".to_vec())
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Remember every key in `set` as revoked: one row each, written if absent
@@ -510,6 +584,8 @@ impl PurgeReport {
 /// it is revoked, and otherwise kept and counted as unverifiable.
 pub fn purge(secrets: &mut ServerSecrets, set: &RevokedSet) -> PurgeReport {
     use zeroize::Zeroize;
+    // A key a halt refused is never destroyed.
+    let set = &set.destroyable();
     let mut report = PurgeReport::default();
     if set.is_empty() {
         return report;

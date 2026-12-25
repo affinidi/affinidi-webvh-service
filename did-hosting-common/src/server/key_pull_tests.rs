@@ -114,6 +114,16 @@ struct MemSecretStore {
     /// writes with. Returning `true` makes that `set` never complete, as a
     /// stalled remote store would.
     on_set: SetHook,
+    /// The next `get` pauses on it: what a test holds a reload mid-way with.
+    get_gate: Arc<StdMutex<Option<Arc<Gate>>>>,
+}
+
+/// A deterministic barrier: `reached` once the paused call is there,
+/// `release` to let it go on.
+#[derive(Default)]
+struct Gate {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 type SetHook = Arc<StdMutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>>;
@@ -124,6 +134,7 @@ impl MemSecretStore {
             secrets: Arc::new(StdMutex::new(Some(secrets))),
             failing_sets: Arc::new(AtomicUsize::new(0)),
             on_set: Arc::default(),
+            get_gate: Arc::default(),
         }
     }
     fn snapshot(&self) -> ServerSecrets {
@@ -141,7 +152,14 @@ impl MemSecretStore {
 impl SecretStore for MemSecretStore {
     fn get(&self) -> BoxFuture<'_, Result<Option<ServerSecrets>, AppError>> {
         let v = self.secrets.lock().unwrap().clone();
-        Box::pin(async move { Ok(v) })
+        let gate = self.get_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.reached.notify_one();
+                gate.release.notified().await;
+            }
+            Ok(v)
+        })
     }
     fn set(&self, secrets: &ServerSecrets) -> BoxFuture<'_, Result<(), AppError>> {
         let stall = self
@@ -847,12 +865,45 @@ async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_w
     assert_eq!(after.key_agreement_key, before.key_agreement_key);
     let remembered = fx.remembered().await;
     for key in [&fx.signing, &fx.old_ka] {
+        let public = key.get_public_keymultibase().unwrap();
+        assert!(remembered.contains(&public), "the halted keys are refused");
         assert!(
-            remembered.contains(&key.get_public_keymultibase().unwrap()),
-            "the halted keys are remembered revoked: a believed refusal"
+            !remembered.keys().contains(&revocation::canonical(&public)),
+            "but never remembered revoked, which the boot purge destroys"
         );
     }
     assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // The next boot's purge leaves the halted keys in the secret store.
+    let booted = ServiceIdentity::from_signing_secret(&fx.did, fx.signing.clone())
+        .await
+        .unwrap();
+    identity::enforce_revocations_at_boot(
+        Some(&booted),
+        &fx.store,
+        Ok(Box::new(fx.secret_store.clone())),
+    )
+    .await;
+    let after_boot = fx.secret_store.snapshot();
+    assert_eq!(
+        after_boot.signing_key, before.signing_key,
+        "not destroyed at boot"
+    );
+    assert_eq!(after_boot.key_agreement_key, before.key_agreement_key);
+    // A full boot load refuses them: nothing loaded, and the service halted.
+    if let Some(loaded) =
+        load_identity(Some(&fx.did), None, protocols(), &after_boot, &fx.store).await
+    {
+        for kid in ["#key-0", "#key-1"] {
+            let kid = format!("{}{kid}", fx.did);
+            assert!(loaded.secret(&kid).is_none(), "{kid} loaded");
+            assert!(
+                loaded.secrets_resolver.get_secret(&kid).await.is_none(),
+                "{kid} resolvable"
+            );
+        }
+        assert!(restore_withdrawal(&loaded, &fx.store).await);
+    }
 
     // A restart stays halted, on the keys it still holds.
     let restarted = ServiceIdentity::from_signing_secret(&fx.did, fx.signing.clone())
@@ -884,6 +935,12 @@ async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_w
         .unwrap_err();
     assert!(refused.contains("revoked"), "{refused}");
     assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // Still refused after a restart: the refusal is in the store.
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("revoked"), "{refused}");
 
     // A fresh key set the rotated document lists: cleared, and the service
     // operates again.
@@ -921,6 +978,12 @@ async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_w
     assert!(
         !restore_withdrawal(&corrected, &fx.store).await,
         "operates again"
+    );
+    // The halt rows stay: the halted keys are refused for good.
+    assert!(
+        fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap())
     );
 }
 
@@ -1910,6 +1973,10 @@ fn the_classical_only_check_fails_closed() {
     let mut jwk = vm("jwk", Value::Null);
     jwk["publicKeyJwk"] = json!({ "kty": "OKP", "crv": "Ed25519", "x": "AAAA" });
     named(doc_with(json!([jwk]), json!({})), "#jwk");
+    // A JWK beside a classical multibase: not shown to be only that key.
+    let mut both = vm("both", json!(ed));
+    both["publicKeyJwk"] = json!({ "kty": "OKP", "crv": "Ed25519", "x": "AAAA" });
+    named(doc_with(json!([both]), json!({})), "#both");
     // A missing and an undecodable multibase.
     named(
         doc_with(json!([vm("none", Value::Null)]), json!({})),
@@ -2131,4 +2198,149 @@ async fn a_hosted_log_that_does_not_validate_refuses_the_clear() {
         .await
         .unwrap_err();
     assert!(refused.contains("cannot be read or validated"), "{refused}");
+}
+
+/// Every door that loads or installs a key refuses a key a halt refused —
+/// they all read it through the remembered set (`revocation::remembered`,
+/// under `RevokedSet::load*`) — and nothing destroys it: `purge` with that
+/// set strips nothing.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn every_door_refuses_a_halted_key_and_none_destroys_it() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    assert!(matches!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Halted { .. }
+    ));
+    let signing = fx.signing.get_public_keymultibase().unwrap();
+    let (document, _) =
+        identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+            .await
+            .unwrap();
+
+    // The loaders every door uses: rotation, import-log and the SCID alias
+    // (`load`), the clear (`load_for`), import-secrets and import-sealed
+    // (`load_for_import`, also `install_bundle`'s).
+    let loaded = RevokedSet::load(&fx.store, Some(&document), None)
+        .await
+        .unwrap();
+    assert!(loaded.contains(&signing));
+    let for_did = RevokedSet::load_for(&fx.store, Some(&fx.did), Some(&document))
+        .await
+        .unwrap();
+    assert!(for_did.contains(&signing));
+    let for_import =
+        RevokedSet::load_for_import(&fx.store, &fx.did, Some(&document), Some(&fx.did), true)
+            .await
+            .unwrap();
+    assert!(for_import.contains(&signing));
+
+    // Nothing destroys it.
+    let mut held = fx.secret_store.snapshot();
+    let report = revocation::purge(&mut held, &for_did);
+    assert!(!report.changed(), "a halted key is never purged");
+    assert!(!held.signing_key.is_empty());
+
+    // install_bundle, end to end: a bundle with the halted signing key is
+    // refused.
+    let entry = |kid: &str, key_type: KeyType, key: &Secret| vta_sdk::did_secrets::SecretEntry {
+        key_id: format!("{}{kid}", fx.did),
+        key_type,
+        private_key_multibase: key.get_private_keymultibase().unwrap(),
+    };
+    let bundle = DidSecretsBundle {
+        did: fx.did.clone(),
+        secrets: vec![
+            entry("#key-0", KeyType::Ed25519, &fx.signing),
+            entry("#key-2", KeyType::X25519, &fx.new_ka),
+        ],
+    };
+    let refused = crate::server::key_import::install_bundle(
+        &fx.store,
+        &fx.secret_store,
+        &bundle,
+        crate::server::key_import::InstallTarget {
+            document: Some(&document),
+            server_did: Some(&fx.did),
+            now: now_epoch(),
+            retain_secs: 3600,
+        },
+        Some(&held),
+        &Default::default(),
+    )
+    .await;
+    assert!(refused.is_err(), "the halted key is not installed");
+
+    // A reload of an identity that is not (yet) withdrawn loads none of them.
+    let restarted = load_identity(Some(&fx.did), None, protocols(), &held, &fx.store).await;
+    if let Some(restarted) = restarted {
+        let _ = reload_service_identity(
+            &restarted,
+            &fx.store,
+            &fx.secret_store,
+            None,
+            protocols(),
+            3600,
+        )
+        .await;
+        assert!(restarted.secret(&format!("{}#key-0", fx.did)).is_none());
+        assert!(
+            restarted
+                .secrets_resolver
+                .get_secret(&format!("{}#key-0", fx.did))
+                .await
+                .is_none()
+        );
+    }
+}
+
+/// A reload already holding the rotation lock when the service stops puts no
+/// key back: `stop` takes every key out of the resolver before the lock, and
+/// a withdrawn identity's `secrets()` and rotation insert nothing. Held
+/// mid-reload by a barrier on its secret-store read, not a sleep.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_reload_mid_way_when_the_service_stops_puts_no_key_back() {
+    let fx = Rotation::new().await;
+    // The new key-agreement key is installed but not yet loaded: the reload
+    // below would rotate onto it and put it in the resolver.
+    let pull = fx.wanting(Scripted::document(fx.bundle().await)).await;
+    assert!(matches!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Installed { .. }
+    ));
+    let gate = Arc::new(Gate::default());
+    *fx.secret_store.get_gate.lock().unwrap() = Some(gate.clone());
+    let reload = {
+        let identity = fx.identity.clone();
+        let store = fx.store.clone();
+        let secret_store = fx.secret_store.clone();
+        tokio::spawn(async move {
+            reload_service_identity(&identity, &store, &secret_store, None, protocols(), 3600).await
+        })
+    };
+    // The reload holds the rotation lock, paused in its secret-store read.
+    gate.reached.notified().await;
+
+    // What `stop` does before it waits for the lock.
+    fx.identity.withdraw("test".into()).await;
+    identity::unresolve_live(&fx.identity).await;
+    let kids: Vec<String> = ["#key-0", "#key-1", "#key-2"]
+        .iter()
+        .map(|k| format!("{}{k}", fx.did))
+        .collect();
+    for kid in &kids {
+        assert!(!fx.decrypts(kid).await, "{kid} decrypts after the stop");
+    }
+
+    // The reload goes on and finishes: it re-adds nothing.
+    gate.release.notify_one();
+    let _ = reload.await.unwrap();
+    for kid in &kids {
+        assert!(!fx.decrypts(kid).await, "the reload put {kid} back");
+    }
+    assert!(fx.identity.secrets().is_empty());
 }

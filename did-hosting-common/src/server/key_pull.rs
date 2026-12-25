@@ -109,11 +109,14 @@
 //!   or no DID is recorded on it. The refusal is still believed, so the
 //!   service stops as for a withdrawal — every live key out of memory,
 //!   signing suspended, the listener stopped, with a security alert — and
-//!   remembers the keys it held live as revoked, never to be used again, and
-//!   records it, so a restart stays stopped. But it destroys nothing: the
-//!   secret store is not read or purged, since its keys may have been
-//!   imported offline. `identity-clear-withdrawal` clears it, under the same
-//!   rules, so only onto a fresh key set the document lists.
+//!   refuses the keys it held live for good — halt rows
+//!   (`revocation::HALTED_PREFIX`) that every key-loading and install door
+//!   reads like revoked keys, but that nothing purges, not even the boot
+//!   purge — and records it, so a restart stays stopped. It destroys
+//!   nothing: the secret store is not read or purged, since its keys may
+//!   have been imported offline. `identity-clear-withdrawal` clears the
+//!   record, under the same rules, so only onto a fresh key set the document
+//!   lists; the halt rows stay.
 //!
 //! A refusal that is not believed is logged and changes nothing. The code is
 //! the one `vta/contexts/secrets` declares (2.0's `errorCodes`); 1.0 declares
@@ -657,12 +660,13 @@ struct PullState {
 /// ([`KeyPull::persist_withdrawal`]).
 #[derive(Debug, Clone)]
 struct PendingWithdrawal {
-    /// The public keys that were live, remembered as revoked either way: a
-    /// believed refusal means they may not be used again.
+    /// The public keys that were live, refused for good either way (a
+    /// believed refusal means they may not be used again): remembered revoked
+    /// for a withdrawal, written as halt rows, never purged, for a halt.
     tombstone: RevokedSet,
     /// A withdrawal (`true`): the held keys are remembered revoked too, then
     /// purged. A halt (`false`): the secret store is neither read nor
-    /// written, since its keys may have been imported offline.
+    /// written, and nothing it holds is destroyed, then or at a later boot.
     destroy: bool,
     /// What the record says, and what a restart reads back.
     reason: String,
@@ -675,7 +679,7 @@ struct WithdrawnRecord {
     at: u64,
     reason: String,
     /// A halt (a context never seen to hold the DID) rather than a
-    /// withdrawal: the keys were remembered revoked but not destroyed.
+    /// withdrawal: the keys were refused for good but not destroyed.
     #[serde(default)]
     halt: bool,
 }
@@ -686,7 +690,7 @@ pub enum WithdrawalKind {
     /// The keys were withdrawn: remembered revoked and destroyed.
     Withdrawn,
     /// The service halted on a context never seen to hold the DID: the keys
-    /// it held live were remembered revoked, and none was destroyed.
+    /// it held live are refused for good (halt rows), and none was destroyed.
     Halted,
 }
 
@@ -1019,7 +1023,8 @@ impl KeyPull {
                     error!(
                         security_alert = true,
                         "could not record that the context holds this DID ({e}): a withdrawal \
-                         the VTA reports later would be taken as a halt, which destroys no key"
+                         the VTA reports later would be taken as a halt, which refuses the \
+                         keys for good but destroys none"
                     );
                 }
                 install_fetched(ctx, &bundle).await
@@ -1121,7 +1126,7 @@ impl KeyPull {
             "the VTA answered {WITHDRAWN_CODE} for context `{}`, which has never been seen to \
              hold this service's DID{}: most likely `[vta] context_id` names the wrong context, \
              or no DID is recorded on it. The service has stopped operating as its DID and \
-             stays stopped across restarts. The keys it held are remembered as revoked, never \
+             stays stopped across restarts. The keys it held are refused for good, never \
              used again, but not destroyed. Correct the configuration, import a fresh key set \
              the DID's document lists, then run `identity-clear-withdrawal`",
             self.context_id,
@@ -1209,9 +1214,14 @@ impl KeyPull {
             if let Some(held) = &held {
                 withdrawn.union(&revocation::held_keys(held));
             }
-            revocation::remember(&identity_ks, &withdrawn)
-                .await
-                .map_err(|e| format!("the withdrawn keys could not be remembered: {e}"))?;
+            // A withdrawal remembers them revoked (and the purge follows); a
+            // halt remembers them refused, rows nothing ever purges.
+            if pending.destroy {
+                revocation::remember(&identity_ks, &withdrawn).await
+            } else {
+                revocation::remember_halted(&identity_ks, &withdrawn).await
+            }
+            .map_err(|e| format!("the withdrawn keys could not be remembered: {e}"))?;
             identity_ks
                 .insert(
                     WITHDRAWN_KEY.as_bytes().to_vec(),
@@ -1456,7 +1466,8 @@ pub async fn clear_withdrawal(
 /// Every verification method `document` lists that is not shown to be a
 /// classical key (Ed25519, X25519, P-256) by its `publicKeyMultibase`, by id
 /// — failing closed. Named too: a method with no `publicKeyMultibase` (a
-/// `publicKeyJwk` one, say) or one that does not decode; a string reference
+/// `publicKeyJwk` one, say) or one that does not decode; one carrying any
+/// other key field beside it; a string reference
 /// in a relationship that `verificationMethod` does not define (relative
 /// `#fragment`s resolved against the document's `id`); an entry that is
 /// neither a method nor a reference; and a `verificationMethod` or
@@ -1477,11 +1488,23 @@ fn non_classical_methods(document: &Value) -> Vec<String> {
             id.to_string()
         }
     };
+    // Decided on every key field present: a method that carries any key
+    // material besides `publicKeyMultibase` (a `publicKeyJwk` beside it, a
+    // `publicKeyBase58`, …) is not shown to be classical.
     let classical = |vm: &Value| {
-        vm.get("publicKeyMultibase")
-            .and_then(Value::as_str)
-            .and_then(KeyType::from_public_multibase)
-            .is_some_and(|t| matches!(t, KeyType::Ed25519 | KeyType::X25519 | KeyType::P256))
+        let other_key_field = vm.as_object().is_some_and(|m| {
+            m.keys().any(|k| {
+                (k.starts_with("publicKey") && k != "publicKeyMultibase")
+                    || k == "blockchainAccountId"
+                    || k == "ethereumAddress"
+            })
+        });
+        !other_key_field
+            && vm
+                .get("publicKeyMultibase")
+                .and_then(Value::as_str)
+                .and_then(KeyType::from_public_multibase)
+                .is_some_and(|t| matches!(t, KeyType::Ed25519 | KeyType::X25519 | KeyType::P256))
     };
     let named = |vm: &Value| {
         vm.get("id")

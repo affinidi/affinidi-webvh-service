@@ -214,8 +214,8 @@ pub async fn run_clear_withdrawal(
             eprintln!("  Cleared the record that {did} halted on a VTA context never seen to");
             eprintln!("  hold it.");
             eprintln!();
-            eprintln!("  The keys it held when it halted were not destroyed, but stay remembered");
-            eprintln!("  as revoked: they are never usable again.");
+            eprintln!("  The keys it held when it halted were not destroyed, but stay refused for");
+            eprintln!("  good: they are never usable again.");
         }
     }
     eprintln!("  The service will operate as the DID again on the key set the secret store");
