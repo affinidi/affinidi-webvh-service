@@ -654,9 +654,9 @@ impl ServiceIdentity {
     /// the messaging listener is stopped and never rebuilt
     /// ([`Self::withdrawn`]). The runtime key pull calls it when the VTA has
     /// said, by a refusal whose proof verifies against its DID, that the keys
-    /// may not be used — after dropping every live key, when the keys are
-    /// withdrawn (`drop_all_live`); keeping them, when the refusal might
-    /// only be a misconfigured context ([`super::key_pull`]).
+    /// may not be used, and then drops every live key (`drop_all_live`);
+    /// the held keys are destroyed only when the context was seen to hold
+    /// the DID ([`super::key_pull`]).
     pub async fn withdraw(&self, reason: String) {
         self.withdrawn
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1996,17 +1996,26 @@ pub(crate) fn live_public_keys(identity: &ServiceIdentity) -> RevokedSet {
 /// Drop every key the identity holds live — from the live set and from the
 /// secrets resolver the listener shares — whatever the secret store holds:
 /// a withdrawal ([`super::key_pull`]) leaves nothing that decrypts or signs.
-/// Returns how many were dropped.
+/// Every retired generation goes too, and with it its mediator drain.
+/// Returns how many keys were dropped.
 pub(crate) async fn drop_all_live(identity: &ServiceIdentity) -> usize {
-    let doomed: Vec<String> = {
+    let (doomed, retired): (Vec<String>, Vec<u64>) = {
         let mut live = identity.live.write().expect("identity lock");
         let doomed = live.secrets.iter().map(|s| s.id.clone()).collect();
         live.secrets.clear();
         live.held_over.clear();
         live.signing_extra.clear();
         live.current_extra.clear();
-        doomed
+        // Only the current generation stays (the identity is never without
+        // one): a retired generation's drain stops once it is not live
+        // (`identity_drain::wait_until_generation_retires`).
+        let retired = live.generations.iter().skip(1).map(|g| g.id).collect();
+        live.generations.truncate(1);
+        (doomed, retired)
     };
+    for generation in retired {
+        identity.forget_drain(generation);
+    }
     for kid in &doomed {
         identity.secrets_resolver.remove_secret(kid).await;
     }
@@ -2420,6 +2429,24 @@ pub async fn own_document_versioned(
     }
     let doc = did_resolver.resolve(did).await.ok()?.doc;
     serde_json::to_value(&doc).ok().map(|d| (d, None))
+}
+
+/// Whether this store's copy of `did`'s own log ends deactivated. `false`
+/// when the store hosts no readable log for it: a resolved document comes
+/// through the resolver, which refuses a deactivated `did:webvh` outright.
+pub async fn own_log_deactivated(store: &Store, did: &str) -> bool {
+    let OwnLog::Hosted(log) = read_own_log(store, did).await else {
+        return false;
+    };
+    super::identity_rotate::load_validated_state(&log)
+        .ok()
+        .and_then(|state| {
+            state
+                .log_entries()
+                .last()
+                .map(|last| last.validated_parameters.deactivated == Some(true))
+        })
+        .unwrap_or(false)
 }
 
 /// Whether this store holds a log for `did` at all, readable or not.
@@ -3698,6 +3725,12 @@ async fn reload_service_identity_locked(
     // Serialise rotations. A burst of publishes coalesces here; whoever loses
     // the race re-resolves below and finds nothing left to do.
     let _guard = identity.rotation.lock().await;
+    // Withdrawn while this reload waited for the lock: it loads nothing.
+    if identity.withdrawn() {
+        return Ok(ReloadOutcome::Refused {
+            reason: "this service has stopped operating as its DID; nothing is reloaded".into(),
+        });
+    }
 
     // Our own document is the one entry in the cache we must never serve stale
     // — the whole point is to notice it changed. The 300s TTL is far too slow.

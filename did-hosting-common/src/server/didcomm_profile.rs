@@ -677,9 +677,13 @@ pub async fn rebuild_own_listener(
     // Keys withdrawn by the VTA (`key_pull`): the listener is stopped, never
     // rebuilt — not even with the decrypt-only keys, which are destroyed.
     if identity.withdrawn() {
-        if let Err(e) = svc.remove_listener(listener_id).await {
-            warn!("failed to remove the listener of a withdrawn identity: {e}");
-        }
+        // A failure is returned, not logged past: the caller then does not
+        // record the listener stopped, and tries again on its next tick.
+        svc.remove_listener(listener_id).await.map_err(|e| {
+            AppError::Internal(format!(
+                "failed to remove the listener of a withdrawn identity: {e}"
+            ))
+        })?;
         warn!(
             security_alert = true,
             "messaging listener stopped: this service's keys are withdrawn by its VTA"

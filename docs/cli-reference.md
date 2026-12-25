@@ -359,9 +359,9 @@ Options:
 ```text
 Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set.
 
-Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — and its signing and key-agreement keys are the ones the current document lists. The runtime key pull never clears it.
+Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused for a deactivated DID, and unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — every key it holds is one the current document lists, and its signing and key-agreement keys are the ones that document gives. The runtime key pull never clears it.
 
-The service must be STOPPED (the store is exclusively locked).
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first, or a running one keeps operating as withdrawn and may write the record again.
 
 Usage: did-hosting-server identity-clear-withdrawal [OPTIONS]
 
@@ -1380,9 +1380,9 @@ Options:
 ```text
 Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set.
 
-Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — and its signing and key-agreement keys are the ones the current document lists. The runtime key pull never clears it.
+Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused for a deactivated DID, and unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — every key it holds is one the current document lists, and its signing and key-agreement keys are the ones that document gives. The runtime key pull never clears it.
 
-The service must be STOPPED (the store is exclusively locked).
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first, or a running one keeps operating as withdrawn and may write the record again.
 
 Usage: did-hosting-control identity-clear-withdrawal [OPTIONS]
 
@@ -2294,9 +2294,9 @@ Options:
 ```text
 Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set.
 
-Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — and its signing and key-agreement keys are the ones the current document lists. The runtime key pull never clears it.
+Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused for a deactivated DID, and unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — every key it holds is one the current document lists, and its signing and key-agreement keys are the ones that document gives. The runtime key pull never clears it.
 
-The service must be STOPPED (the store is exclusively locked).
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first, or a running one keeps operating as withdrawn and may write the record again.
 
 Usage: did-hosting-daemon identity-clear-withdrawal [OPTIONS]
 
