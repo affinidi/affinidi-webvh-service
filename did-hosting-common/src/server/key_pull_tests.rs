@@ -454,6 +454,12 @@ struct Rotation {
 #[cfg(feature = "store-fjall")]
 impl Rotation {
     async fn new() -> Self {
+        Self::with(false).await
+    }
+
+    /// `additive`: the new document lists the new key-agreement key beside
+    /// the held one (`#key-1` stays), instead of replacing it.
+    async fn with(additive: bool) -> Self {
         use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
         let signing = Secret::generate_ed25519(None, None);
         let old_ka = Secret::generate_x25519(None, None).unwrap();
@@ -494,13 +500,28 @@ impl Rotation {
         // The VTA rotates the key-agreement key onto a fresh fragment.
         let mut v2_doc = head.document.clone();
         let new_kid = format!("{did}#key-2");
-        for vm in v2_doc["verificationMethod"].as_array_mut().unwrap() {
-            if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-1")) {
-                vm["id"] = json!(new_kid);
-                vm["publicKeyMultibase"] = json!(new_ka.get_public_keymultibase().unwrap());
+        if additive {
+            let added = json!({
+                "id": new_kid, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": new_ka.get_public_keymultibase().unwrap(),
+            });
+            v2_doc["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(added);
+            v2_doc["keyAgreement"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(new_kid));
+        } else {
+            for vm in v2_doc["verificationMethod"].as_array_mut().unwrap() {
+                if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-1")) {
+                    vm["id"] = json!(new_kid);
+                    vm["publicKeyMultibase"] = json!(new_ka.get_public_keymultibase().unwrap());
+                }
             }
+            v2_doc["keyAgreement"] = json!([new_kid]);
         }
-        v2_doc["keyAgreement"] = json!([new_kid]);
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let (v2, _) =
             crate::server::own_did_entry::append_own_document_entry(&v1, &signing, &v2_doc)
@@ -676,6 +697,96 @@ async fn a_classical_bundle_installs_through_the_shared_path_and_the_reload_pick
         "nothing is fetched again"
     );
     assert_eq!(fetcher.calls(), 1);
+}
+
+/// A document already followed that lists a key the service did not hold
+/// yet: after the 1.0 install, the reload finds the document unchanged but
+/// the store holding a key of it the live set lacks, and loads the key set
+/// in place, so the key decrypts. A halted key is never loaded that way.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_install_under_an_unchanged_document_reaches_the_resolver() {
+    for halted in [false, true] {
+        let fx = Rotation::with(true).await;
+        let new_kid = format!("{}#key-2", fx.did);
+        // The service follows the document, which lists a key-agreement key
+        // beside the held one that the service does not hold yet.
+        let first = fx.reload().await;
+        assert!(!fx.decrypts(&new_kid).await, "{first:?}");
+        assert_eq!(
+            fx.reload().await,
+            identity::ReloadOutcome::Unchanged,
+            "the document is the one followed"
+        );
+
+        // The 1.0 path's install (`install_fetched` → `install_bundle`).
+        let (document, _) =
+            identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+                .await
+                .unwrap();
+        let entry =
+            |kid: &str, key_type: KeyType, key: &Secret| vta_sdk::did_secrets::SecretEntry {
+                key_id: format!("{}{kid}", fx.did),
+                key_type,
+                private_key_multibase: key.get_private_keymultibase().unwrap(),
+            };
+        let bundle = DidSecretsBundle {
+            did: fx.did.clone(),
+            secrets: vec![
+                entry("#key-0", KeyType::Ed25519, &fx.signing),
+                entry("#key-1", KeyType::X25519, &fx.old_ka),
+                entry("#key-2", KeyType::X25519, &fx.new_ka),
+            ],
+        };
+        let held = fx.secret_store.snapshot();
+        crate::server::key_import::install_bundle(
+            &fx.store,
+            &fx.secret_store,
+            &bundle,
+            crate::server::key_import::InstallTarget {
+                document: Some(&document),
+                server_did: Some(&fx.did),
+                now: now_epoch(),
+                retain_secs: 3600,
+            },
+            Some(&held),
+            &Default::default(),
+        )
+        .await
+        .expect("installs");
+        if halted {
+            let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+            revocation::remember_halted(
+                &ks,
+                &RevokedSet::from_keys([fx.new_ka.get_public_keymultibase().unwrap()]),
+            )
+            .await
+            .unwrap();
+        }
+
+        let reloaded = fx.reload().await;
+        if halted {
+            assert!(!fx.decrypts(&new_kid).await, "a halted key is never loaded");
+            assert!(fx.identity.secret(&new_kid).is_none(), "{reloaded:?}");
+            assert_eq!(
+                reloaded,
+                identity::ReloadOutcome::Unchanged,
+                "a halted key held is not a key to load"
+            );
+            assert_eq!(fx.reload().await, identity::ReloadOutcome::Unchanged);
+        } else {
+            assert!(
+                matches!(reloaded, identity::ReloadOutcome::KeySetChanged { .. }),
+                "{reloaded:?}"
+            );
+            assert!(fx.decrypts(&new_kid).await, "the installed key decrypts");
+            assert_eq!(
+                fx.reload().await,
+                identity::ReloadOutcome::Unchanged,
+                "and nothing more is loaded"
+            );
+        }
+    }
 }
 
 /// 1.0 is for classical keys only: one post-quantum key in the bundle and
@@ -1292,7 +1403,8 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     assert_eq!(
         restore_state_rows(&ks, &[withdrawn_row(true), seen_row(SVC_DID)])
             .await
-            .unwrap(),
+            .unwrap()
+            .written,
         2,
         "into an empty store, both come back"
     );
@@ -1300,7 +1412,8 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     assert_eq!(
         restore_state_rows(&ks, &[withdrawn_row(false), seen_row("did:other")])
             .await
-            .unwrap(),
+            .unwrap()
+            .written,
         1,
         "a withdrawal replaces the halt; the store's seen row stays"
     );
@@ -1315,13 +1428,14 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     assert_eq!(
         restore_state_rows(&ks, &[withdrawn_row(true)])
             .await
-            .unwrap(),
+            .unwrap()
+            .written,
         0,
         "a halt never replaces a withdrawal"
     );
     assert_eq!(kind(&ks).await, Some(false));
     assert_eq!(
-        restore_state_rows(&ks, &[]).await.unwrap(),
+        restore_state_rows(&ks, &[]).await.unwrap().written,
         0,
         "a backup without a record removes nothing"
     );
@@ -1329,7 +1443,8 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     assert_eq!(
         restore_state_rows(&ks, &[(b"identity:current".to_vec(), b"x".to_vec())])
             .await
-            .unwrap(),
+            .unwrap()
+            .written,
         0,
         "nothing but the key pull's own rows is restored"
     );
@@ -1356,7 +1471,10 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
         .await
         .unwrap();
     for carried in [withdrawn_row(true), withdrawn_row(false)] {
-        assert_eq!(restore_state_rows(&ks, &[carried]).await.unwrap(), 0);
+        assert_eq!(
+            restore_state_rows(&ks, &[carried]).await.unwrap().written,
+            0
+        );
     }
     assert!(withdrawal_recorded(&store, "did:other").await.unwrap());
     assert!(!withdrawal_recorded(&store, SVC_DID).await.unwrap());

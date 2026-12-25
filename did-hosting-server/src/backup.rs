@@ -329,7 +329,8 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     let witnesses_count =
         restore_keyspace(&store, &witnesses_ks, &backup.keyspaces.witnesses).await?;
     let revoked_count = restore_revoked(&store, &backup.keyspaces.revoked).await?;
-    let key_pull_count = restore_key_pull(&store, &backup.keyspaces.key_pull).await?;
+    let key_pull = restore_key_pull(&store, &backup.keyspaces.key_pull).await?;
+    let key_pull_count = key_pull.written;
     store.persist().await?;
 
     let total = dids_count
@@ -358,6 +359,10 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     eprintln!("  witnesses:      {witnesses_count} entries");
     eprintln!("  revoked keys:   {revoked_count} entries");
     eprintln!("  key pull:       {key_pull_count} entries");
+    eprintln!(
+        "  key pull dropped (another DID's record): {}",
+        key_pull.dropped_other_did
+    );
     eprintln!("  total:          {total} entries");
     eprintln!();
 
@@ -377,7 +382,10 @@ async fn restore_revoked(store: &Store, entries: &[KvEntry]) -> Result<usize, Ap
 
 /// Add a backup's key-pull record and seen rows to the store's, never
 /// removing one: a restored service that had stopped stays stopped.
-async fn restore_key_pull(store: &Store, entries: &[KvEntry]) -> Result<usize, AppError> {
+async fn restore_key_pull(
+    store: &Store,
+    entries: &[KvEntry],
+) -> Result<did_hosting_common::server::key_pull::StateRestore, AppError> {
     let pairs = entries
         .iter()
         .map(decode_entry)
@@ -789,7 +797,7 @@ mod history_tests {
 
         let (_fresh_dir, fresh, _fresh_dids) = store().await;
         assert_eq!(restore_revoked(&fresh, &revoked).await.unwrap(), 2);
-        assert_eq!(restore_key_pull(&fresh, &pulled).await.unwrap(), 2);
+        assert_eq!(restore_key_pull(&fresh, &pulled).await.unwrap().written, 2);
         let fresh_ks = fresh.keyspace(KS_IDENTITY).unwrap();
         let set = revocation::remembered(&fresh_ks).await.unwrap();
         assert!(
@@ -833,7 +841,9 @@ mod history_tests {
             .unwrap();
         for halt in [true, false] {
             let carried = encode_pairs(vec![(b"key-pull:withdrawn".to_vec(), record(y, halt))]);
-            assert_eq!(restore_key_pull(&store, &carried).await.unwrap(), 0);
+            let restored = restore_key_pull(&store, &carried).await.unwrap();
+            assert_eq!(restored.written, 0);
+            assert_eq!(restored.dropped_other_did, 1, "counted, and logged");
         }
         assert!(key_pull::withdrawal_recorded(&store, x).await.unwrap());
         assert!(!key_pull::withdrawal_recorded(&store, y).await.unwrap());
