@@ -99,7 +99,11 @@ test-support = ["server-core", "affinidi-net-guard/dev-loopback"]
 [dependencies]
 affinidi-tdk = { workspace = true }
 affinidi-tdk-common = { workspace = true }
-affinidi-secrets-resolver = { workspace = true }
+# The service holds and loads an ML-DSA-65 operational key, an ML-KEM-1024
+# DIDComm key and an `MLKEM768-X25519` (X-Wing) TSP key beside its classical
+# pair (`identity::secrets_for`). Their decoders are named here, not left to
+# whichever dependency happens to turn them on.
+affinidi-secrets-resolver = { workspace = true, features = ["ml-dsa", "ml-kem", "mlkem768-x25519"] }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 agent-names = { workspace = true }
 didwebvh-rs = { workspace = true }

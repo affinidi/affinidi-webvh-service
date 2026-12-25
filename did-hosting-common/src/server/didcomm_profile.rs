@@ -521,8 +521,12 @@ pub fn reconcile_listener_protocols(
 /// cannot drift. A rebuild that skipped any of these steps would come back
 /// different from the listener the node booted with:
 ///
-/// - the profile carries every live generation's key material
-///   ([`build_tdk_profile_for_identity`]);
+/// - the listener shares the identity's secrets resolver and DID resolver
+///   ([`listener_tdk_config`]), and its profile carries no secrets of its
+///   own: every key the identity loads or drops — a rotation, a key-set
+///   reload, an expiry, a revocation, a suspension — reaches the running
+///   connection at once, on the same websocket, and no copy taken at build
+///   time can put a dropped key back on a reconnect;
 /// - the transports are the live generations' union **reconciled against what
 ///   our own DID document advertises** ([`reconcile_listener_protocols`]) —
 ///   otherwise frames on an advertised transport the listener does not carry
@@ -547,20 +551,105 @@ pub async fn build_own_listener(
     ),
     AppError,
 > {
-    let profile = build_tdk_profile_for_identity(listener_id, identity, Some(mediator_did)).await?;
+    let mediator = discover_mediator(Some(mediator_did), Some(&identity.did_resolver)).await;
+    // No secrets in the profile: the listener reads them from the identity's
+    // own resolver, which it shares (`listener_tdk_config`).
+    let profile = TDKProfile::new(listener_id, &identity.did, mediator.as_deref(), Vec::new());
     let advertised = advertised_protocols(&identity.did, Some(&identity.did_resolver)).await;
     let transports = reconcile_listener_protocols(identity.protocols(), advertised, &identity.did);
-    let listener = own_listener_config(listener_id, profile, transports, store)?;
+    let mut listener = own_listener_config(listener_id, profile, transports, store)?;
+    listener.tdk_config = Some(listener_tdk_config(identity)?);
     Ok((listener, transports))
+}
+
+/// The on-connect hook every listener of the service's own DID runs with
+/// (`AffinidiMessageService::builder(..).on_connect(..)`): hands each new
+/// listener ATM to the identity ([`on_listener_connect`]) before the listener
+/// receives anything. `None` (no identity loaded): does nothing.
+pub fn identity_connect_hook(
+    identity: Option<std::sync::Arc<ServiceIdentity>>,
+) -> impl affinidi_messaging_didcomm_service::ConnectHook {
+    affinidi_messaging_didcomm_service::connect_hook_fn(
+        move |ctx: affinidi_messaging_didcomm_service::ConnectContext| {
+            let identity = identity.clone();
+            async move { on_listener_connect(identity.as_deref(), ctx.atm(), ctx.profile()).await }
+        },
+    )
+}
+
+/// What [`identity_connect_hook`] does with a new listener connection:
+/// register it with `identity` ([`ServiceIdentity::attach_messaging`]), which
+/// names the held keys TSP decrypts with on its ATM. The messaging framework
+/// runs this after the ATM and profile are registered and the websocket is
+/// open, and before it unpacks or acknowledges any TSP frame, so the first
+/// frame on every connection (a start, a restart, a rebuild, a drain) is
+/// already read with the held keys. An SDK-internal websocket reconnect keeps
+/// the same ATM and the keys set on it.
+///
+/// An error fails the connect attempt, and the listener's restart policy
+/// retries: a connection that could not be registered never receives, so no
+/// frame is lost to a list that was not set. A profile of another DID has
+/// nothing to register.
+pub async fn on_listener_connect(
+    identity: Option<&ServiceIdentity>,
+    atm: &affinidi_messaging_sdk::ATM,
+    profile: &affinidi_messaging_sdk::profiles::ATMProfile,
+) -> Result<(), affinidi_messaging_didcomm_service::DIDCommServiceError> {
+    let Some(identity) = identity else {
+        return Ok(());
+    };
+    if profile.inner.did != identity.did || identity.attach_messaging(atm, profile).await {
+        return Ok(());
+    }
+    Err(
+        affinidi_messaging_didcomm_service::DIDCommServiceError::Handler(format!(
+            "listener '{}' could not be registered to name its TSP decryption keys; retrying the \
+         connection",
+            profile.inner.alias
+        )),
+    )
+}
+
+/// The TDK configuration a listener for the service's own DID runs on: the
+/// identity's own secrets resolver and DID resolver, shared, and no
+/// environment file.
+///
+/// Sharing the secrets resolver is what makes the live set authoritative for
+/// the running connection. The messaging framework seeds its resolver from
+/// the listener profile's secrets on every (re)connect; a profile built with
+/// the live set copied in would put a key the identity has since dropped —
+/// expired, retired early, revoked — back on the next reconnect, and would
+/// leave a key loaded since (a key-set reload) out until a rebuild. With the
+/// profile empty and the resolver shared, the identity's inserts and removals
+/// are the connection's, with no rebuild and no dropped websocket.
+///
+/// Sharing the DID resolver means a reload's eviction of the service's own
+/// document from the cache reaches the connection too, so it reads the new
+/// `keyAgreement` list (which TSP receive tries) and posture at once.
+pub fn listener_tdk_config(
+    identity: &ServiceIdentity,
+) -> Result<affinidi_tdk_common::config::TDKConfig, AppError> {
+    affinidi_tdk_common::config::TDKConfig::builder()
+        .with_load_environment(false)
+        .with_use_atm(false)
+        .with_secrets_resolver((*identity.secrets_resolver).clone())
+        .with_did_resolver(identity.did_resolver.clone())
+        .build()
+        .map_err(|e| AppError::Internal(format!("listener TDK config: {e}")))
 }
 
 /// Rebuild a running node's own listener against its current live identity.
 ///
-/// Necessary after any identity change because the framework re-seeds its
-/// secrets resolver from `ListenerConfig.profile.secrets()` on every reconnect —
-/// a secret that is not in the profile vector vanishes the moment the socket
-/// drops. The new listener comes from [`build_own_listener`], exactly as at
-/// boot.
+/// Needed when what the listener *carries* changes — its transports, its
+/// mediator, the kids it was built on (a first establish) — not for a change of
+/// keys alone: the listener shares the identity's secrets resolver
+/// ([`listener_tdk_config`]), so a key loaded or dropped reaches it without a
+/// rebuild. The callers rebuild after a generation rotation only when it
+/// moved the mediator or the transports (`Rotated { listener_changed }`),
+/// and after a suspension change, which forces a fresh mediator login. The new listener comes from
+/// [`build_own_listener`], exactly as at boot; its ATM is new, and the
+/// service's on-connect hook ([`identity_connect_hook`]) names the TSP
+/// decryption keys on it before it receives anything.
 ///
 /// Remove-then-add, not add-then-remove: the mediator allows exactly one
 /// connection per DID, and the framework rejects a second listener for a DID it
@@ -710,9 +799,13 @@ pub async fn wait_for_did_resolution(
 /// the current one. Since inbound decryption matches the JWE recipient `kid`
 /// against the secrets resolver rather than against our DID document, a message
 /// encrypted to a retired key-agreement key still decrypts for as long as its
-/// generation is live. This vector is also the only durable source of that
-/// truth: the framework re-seeds its resolver from `profile.secrets()` on every
-/// reconnect.
+/// generation is live. The framework re-seeds its resolver from
+/// `profile.secrets()` on every reconnect, so a profile built here is a copy
+/// taken now: the service's own listeners use an empty profile and the shared
+/// resolver instead ([`listener_tdk_config`]). Test support only (a test
+/// client that runs its own ATM on an identity, as the daemon's e2e tests
+/// do), so no service listener can be built on a copy again.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn build_tdk_profile_for_identity(
     alias: &str,
     identity: &ServiceIdentity,

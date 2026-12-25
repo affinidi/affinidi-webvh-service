@@ -61,10 +61,12 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
         state.config.identity.rotation_grace_secs(),
     )
     .await;
-    // Signing suspended or resumed since the listener was last built: its
-    // profile copied the secrets, so rebuild it either way, whatever the
-    // outcome. Claimed once across concurrent reloads; a failed rebuild gives
-    // the claim back, so the next reload retries.
+    // Signing suspended or resumed since the listener was last built,
+    // whatever the outcome. The resolver it shares already withholds or holds
+    // the signing keys; the rebuild is what forces a fresh mediator login, so
+    // after a revocation no session authenticated with the withdrawn key
+    // stays open. Claimed once across concurrent reloads; a failed rebuild
+    // gives the claim back, so the next reload retries.
     if let Some(claim) = identity.claim_listener_rebuild(outcome.as_ref().ok()) {
         info!("signing suspended or resumed — rebuilding listener");
         if let Err(e) = rebuild_listener(state).await {
@@ -83,6 +85,27 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                 "watcher identity metadata updated (no key rotation) — rebuilding listener"
             );
             rebuild_listener(state).await?;
+        }
+        ReloadOutcome::KeySetChanged {
+            generation,
+            metadata_changed,
+            held_over,
+        } => {
+            // The key-agreement or post-quantum signing keys changed while the
+            // X25519 and signing keys did not (a rotation of only the ML-KEM or
+            // MLKEM768-X25519 key, say). Reloaded in place into the secrets
+            // resolver the listener shares, and the TSP decryption keys named
+            // again, so the connection keeps its websocket. Rebuilt only when
+            // the transports or the mediator changed too.
+            info!(
+                generation,
+                held_over,
+                metadata_changed,
+                "watcher identity key set reloaded in place (no rotation)"
+            );
+            if metadata_changed {
+                rebuild_listener(state).await?;
+            }
         }
         ReloadOutcome::Established { generation } => {
             // The first real look at our own DID document: the listener (if
@@ -119,15 +142,24 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
             new_generation,
             retired_generation,
             expires_at,
+            listener_changed,
         } => {
             info!(
                 new_generation,
-                retired_generation, expires_at, "watcher identity rotated — rebuilding listener"
+                retired_generation, expires_at, listener_changed, "watcher identity rotated"
             );
             // Rebuild first (re-pointing the main listener at the new mediator),
             // then drain — otherwise two connections would pull the same queue,
             // and the mediator evicts a duplicate DID.
-            rebuild_listener(state).await?;
+            //
+            // The new keys already reached the running listener through the
+            // secrets resolver it shares, so a rotation on the same mediator
+            // and transports keeps the connection (and the TSP decryption keys
+            // named on it). Rebuilt only when the mediator or the transports
+            // moved.
+            if listener_changed {
+                rebuild_listener(state).await?;
+            }
 
             if let Some(retired) = identity
                 .generations()
@@ -200,17 +232,23 @@ pub fn spawn_mediator_drain(state: &AppState, generation: IdentityGeneration) {
         let shutdown = CancellationToken::new();
         let config = identity_drain::drain_service_config(listener);
 
-        let svc = match if generation.protocols.tsp {
-            DIDCommService::start_with_tsp(
-                config,
-                router,
-                crate::tsp::WatcherTspHandler::new(tsp_state),
-                shutdown.clone(),
-            )
+        let started = {
+            // The on-connect hook names the held TSP decryption keys on the
+            // drain's ATM before it receives anything, as on the main listener.
+            let builder = DIDCommService::builder(config, router).on_connect(
+                did_hosting_common::server::didcomm_profile::identity_connect_hook(Some(
+                    identity.clone(),
+                )),
+            );
+            if generation.protocols.tsp {
+                builder.tsp_handler(crate::tsp::WatcherTspHandler::new(tsp_state))
+            } else {
+                builder
+            }
+            .start(shutdown.clone())
             .await
-        } else {
-            DIDCommService::start(config, router, shutdown.clone()).await
-        } {
+        };
+        let svc = match started {
             Ok(svc) => svc,
             Err(e) => {
                 identity_drain::warn_drain_failed(&generation, &e.to_string());

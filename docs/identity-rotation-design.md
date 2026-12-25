@@ -343,9 +343,11 @@ versions (`affinidi-tdk-common 0.6.5`, `affinidi-messaging-didcomm-service
 9. **Reconnects rebuild the secrets resolver from `config.profile.secrets()`.**
    `ListenerConfig.tdk_config` is consumed via `.take()` on first connect
    (`listener.rs:124-133`), so on every `RestartPolicy::Always` reconnect the
-   resolver is re-seeded from the profile's `Vec<Secret>`. **The profile's
-   secrets vector is the only durable source of truth** — injecting a secret into
-   a shared resolver would silently vanish on the next reconnect.
+   resolver is re-seeded from the profile's `Vec<Secret>`. (Since the
+   post-quantum key-agreement work the service's own listeners carry **no**
+   secrets in their profile and share the identity's resolver through
+   `tdk_config` — see *Shared secrets resolver* below. The note stands for
+   any listener built with a profile that carries secrets.)
 
 The consequence of (1)+(2)+(3) is that the "keep the old identity alive"
 requirement collapses, for the same-mediator case, to: **leave the old
@@ -376,12 +378,44 @@ struct IdentityGeneration {
 The **live set** is the current generation plus every retired generation whose
 `expires_at > now`.
 
+### Shared secrets resolver
+
+The own listener and every drain are built with an **empty** profile secret
+vector and a `tdk_config` carrying the identity's own `ThreadedSecretsResolver`
+and DID resolver (`didcomm_profile::listener_tdk_config`). The messaging
+framework then seeds nothing on a reconnect, and every insert or removal the
+identity makes — a rotation, a key-set reload, an expiry, a revocation purge,
+a suspension — is the running connection's at once. A profile with the live
+set copied in could put a dropped key back on a reconnect, and would leave a
+key loaded since out until a rebuild.
+
+A rotation of only the post-quantum key-agreement or signing keys (the
+X25519 kid unchanged) is a `KeySetChanged`, not a generation rotation: the
+current generation is updated in place and needs no listener rebuild.
+
+A generation rotation on the same mediator and transports needs no rebuild
+either (`Rotated { listener_changed: false }`).
+
+TSP's decryption kid list (`ATM::profile_set_tsp_decryption_kids`) is per
+ATM. Every listener is started with an on-connect hook
+(`didcomm_profile::identity_connect_hook`, `didcomm-service` 0.48.1) that
+registers each new listener ATM with the identity
+(`ServiceIdentity::attach_messaging`) after its websocket opens and before
+the listener unpacks or acknowledges any TSP frame; a hook that cannot
+register fails the connect attempt, and the restart policy retries. The
+registry is keyed by profile alias, so a restart replaces its entry (only
+from a live transport), and the list is set again on every registered
+connection after each change. No TSP frame reaches a connection whose list
+is not set. The router-layer and TSP-handler registration that preceded the
+hook was removed: every new ATM passes through the hook, so it had nothing
+left to catch, and only re-opened the stale-connection race.
+
 ### Runtime topology
 
 One `DIDCommService`. One listener, on the **current** generation's mediator,
 with:
 
-- `profile.secrets` = the key-agreement secret of **every live generation**
+- the shared resolver (formerly `profile.secrets`) = the key-agreement secrets of **every live generation**
   (plus their signing secrets, which are harmless and keep the webvh path
   coherent). This is what makes old-kid inbound decrypt.
 - `protocols` = the **union** over the live set.

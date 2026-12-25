@@ -49,6 +49,7 @@ const TOUCHES: &[&str] = &[
     "key_agreement_key_for(",
     "secrets_for(",
     "extra_ka_keys(",
+    "pq_signing_keys(",
     // A bundle's key, and an operating key's private half.
     "private_key_multibase",
     ".private",
@@ -248,6 +249,26 @@ const EXEMPT: &[Exemption] = &[
         "fn extra_kids_for(generation:&IdentityGeneration,secrets:&ServerSecrets,revoked:&RevokedSet",
         1,
         "names the kids extra_ka_keys returns, filtered by the RevokedSet it is given",
+    ),
+    (
+        "did-hosting-common/src/server/identity.rs::pq_signing_kids_for",
+        "fn pq_signing_kids_for(generation:&IdentityGeneration,secrets:&ServerSecrets,revoked:&RevokedSet",
+        1,
+        "names the kids pq_signing_keys returns, filtered by the RevokedSet it is given",
+    ),
+    (
+        "did-hosting-common/src/server/identity.rs::reload_service_identity",
+        "fn reload_service_identity(identity:&ServiceIdentity",
+        1,
+        "hands the secret store to reload_service_identity_locked, which loads the \
+         RevokedSet, and then names TSP keys from the live set it filtered",
+    ),
+    (
+        "did-hosting-common/src/server/identity.rs::reload_against",
+        "fn reload_against(identity:&ServiceIdentity",
+        1,
+        "hands the secret store to reload_against_document, which enforces revocations \
+         first, then checks coverage against the live set it filtered",
     ),
     (
         "did-hosting-common/src/server/identity.rs::establish_generation",

@@ -94,7 +94,8 @@ pub fn generations_needing_drain(identity: &ServiceIdentity) -> Vec<IdentityGene
 }
 
 /// Build the listener config for a drain: our DID, the **old** mediator, and the
-/// key material of every live generation.
+/// key material of every live generation, through the identity's own secrets
+/// resolver, which the drain shares.
 ///
 /// All live secrets rather than just this generation's, deliberately. The drain
 /// should decrypt whatever turns up at the old mediator, and a peer with a
@@ -110,12 +111,22 @@ pub fn drain_listener_config(
 ) -> Option<ListenerConfig> {
     let mediator = generation.mediator_did.as_deref()?;
 
+    // No secrets in the profile: the drain shares the identity's resolver
+    // (`didcomm_profile::listener_tdk_config`), so a key the identity drops —
+    // revoked above all — stops decrypting here at once too.
     let profile = TDKProfile::new(
         &format!("{alias}-drain-{}", generation.id),
         &identity.did,
         Some(mediator),
-        identity.secrets(),
+        Vec::new(),
     );
+    let tdk_config = match super::didcomm_profile::listener_tdk_config(identity) {
+        Ok(config) => config,
+        Err(e) => {
+            warn!(generation = generation.id, "no drain listener: {e}");
+            return None;
+        }
+    };
 
     // The transports this generation was *serving* when it was current — not the
     // union. A peer still talking to the old mediator is a peer with the old
@@ -134,6 +145,7 @@ pub fn drain_listener_config(
         },
         auto_delete: true,
         protocols,
+        tdk_config: Some(tdk_config),
         ..Default::default()
     })
 }
@@ -160,6 +172,8 @@ pub async fn wait_until_generation_retires(identity: Arc<ServiceIdentity>, gener
                 generation = generation_id,
                 "retired generation is no longer live — stopping its mediator drain"
             );
+            // Its connection takes no more TSP decryption keys: release it.
+            identity.forget_drain(generation_id);
             return;
         }
     }
@@ -204,6 +218,8 @@ mod tests {
             key_roles: false,
             doc_version: None,
             older_log_accepted: None,
+            key_agreement_set: Vec::new(),
+            pq_signing_set: Vec::new(),
             mediator_did: mediator.map(str::to_string),
             protocols: ProtocolSet {
                 didcomm: true,
