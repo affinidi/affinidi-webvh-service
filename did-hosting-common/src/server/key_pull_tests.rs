@@ -204,17 +204,29 @@ impl SecretStore for MemSecretStore {
     }
 }
 
-/// Answers every fetch with what `reply` makes, counting the calls.
+/// A VTA serving `served` (its discovery answer): a 1.0 request is answered
+/// with what `reply` makes, a 2.0 request with the next of `sealed`. Counts
+/// the requests of each version actually sent, and records the policy every
+/// fetch carried. The version is chosen by the pull's own
+/// [`VersionPolicy::choose`], as the real fetcher chooses it.
 struct Scripted {
     reply: Box<dyn Fn() -> Result<Fetched, String> + Send + Sync>,
+    sealed: StdMutex<std::collections::VecDeque<Result<ContextSecretsRelease, VtaError>>>,
+    served: Vec<String>,
     calls: AtomicUsize,
+    sealed_calls: AtomicUsize,
+    policies: StdMutex<Vec<VersionPolicy>>,
 }
 
 impl Scripted {
     fn new(reply: impl Fn() -> Result<Fetched, String> + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             reply: Box::new(reply),
+            sealed: StdMutex::default(),
+            served: vec![TASK.to_string()],
             calls: AtomicUsize::new(0),
+            sealed_calls: AtomicUsize::new(0),
+            policies: StdMutex::default(),
         })
     }
     /// Always the document `doc`.
@@ -224,8 +236,32 @@ impl Scripted {
     fn failing(why: &'static str) -> Arc<Self> {
         Self::new(move || Err(why.to_string()))
     }
+    /// A VTA serving 2.0 and 1.0, answering 2.0 requests with `answers` in
+    /// turn (1.0 requests with a failure, which no test expects to see).
+    fn sealed(answers: Vec<Result<ContextSecretsRelease, VtaError>>) -> Arc<Self> {
+        Self::serving(&[TASK_SEALED, TASK], answers)
+    }
+    /// A VTA serving `served`, answering 2.0 requests with `answers`.
+    fn serving(
+        served: &[&str],
+        answers: Vec<Result<ContextSecretsRelease, VtaError>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            reply: Box::new(|| Err("a 1.0 request was sent".into())),
+            sealed: StdMutex::new(answers.into()),
+            served: served.iter().map(|s| s.to_string()).collect(),
+            calls: AtomicUsize::new(0),
+            sealed_calls: AtomicUsize::new(0),
+            policies: StdMutex::default(),
+        })
+    }
+    /// 1.0 requests sent.
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+    /// 2.0 requests sent.
+    fn sealed_calls(&self) -> usize {
+        self.sealed_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -235,8 +271,21 @@ impl KeyFetcher for Scripted {
         assert_eq!(request.context_id, "svc-context");
         assert_eq!(request.credential.vta_did, vta_did());
         assert_eq!(request.credential.did, ADMIN_DID);
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        (self.reply)()
+        self.policies.lock().unwrap().push(request.versions);
+        match request.versions.choose(&self.served) {
+            Choice::Classical => {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                (self.reply)()
+            }
+            Choice::Sealed => {
+                self.sealed_calls.fetch_add(1, Ordering::SeqCst);
+                let answer = self.sealed.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    Err(VtaError::Protocol("no scripted 2.0 answer left".into()))
+                });
+                Ok(Fetched::Sealed(Box::new(answer)))
+            }
+            Choice::None(why) => Ok(Fetched::NotAsked(why)),
+        }
     }
 }
 
@@ -2423,4 +2472,791 @@ async fn a_reload_mid_way_when_the_service_stops_puts_no_key_back() {
         assert!(!fx.decrypts(kid).await, "the reload put {kid} back");
     }
     assert!(fx.identity.secrets().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// vta/contexts/secrets/2.0
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "store-fjall")]
+/// One entry of a 2.0 release's cleartext.
+fn sealed_entry(kid: &str, kind: &str, private: &str, state: &str, hold: Option<u64>) -> Value {
+    let mut e = json!({
+        "keyId": kid,
+        "keyType": kind,
+        "privateKeyMultibase": private,
+        "state": state,
+    });
+    if let Some(at) = hold {
+        e["holdUntil"] = json!(crate::server::time::rfc3339_at(at));
+    }
+    e
+}
+
+#[cfg(feature = "store-fjall")]
+/// `secret`'s private key as a 2.0 bundle carries it: multibase, but the
+/// `MLKEM768-X25519` seed (`xwing_seed`) as unprefixed base64url.
+fn private_of(secret: &Secret) -> String {
+    secret.get_private_keymultibase().unwrap()
+}
+
+#[cfg(feature = "store-fjall")]
+/// A 2.0 release of `did` at `version` carrying `entries`, made as the SDK
+/// makes one: a signed request with a fresh `sealingKey`, the cleartext
+/// sealed v3 to it in a `#response` the test VTA signs, bound to the request
+/// and opened by `vta-sdk`'s `DetachedTrustTasks`.
+async fn release(did: &str, version: u64, entries: Vec<Value>) -> ContextSecretsRelease {
+    use vta_sdk::client::ClientIdentity;
+    use vta_sdk::client::detached::DetachedTrustTasks;
+    use vta_sdk::sealed_transfer::{
+        AssertionProof, ContextSecretsPayload, ContextSecretsSealed, InMemoryNonceStore,
+        MlKem1024PublicKey, ProducerAssertion, Recipient, SealedPayloadV1, armor, seal_payload_to,
+    };
+    let (client_did, seed, _) = vta_sdk::did_key::generate_did_key().unwrap();
+    let tasks = DetachedTrustTasks::new(ClientIdentity {
+        client_did: client_did.clone(),
+        private_key_multibase: seed,
+        vta_did: vta_did(),
+        verification_method: None,
+        ml_dsa_65: None,
+    });
+    let mut request = tasks
+        .context_secrets_sealed_request("svc-context")
+        .await
+        .unwrap();
+    let payload: ContextSecretsPayload = serde_json::from_value(json!({
+        "did": did, "bundleVersion": version, "secrets": entries,
+    }))
+    .unwrap();
+    let cleartext = ContextSecretsSealed::new(payload);
+    let digest = cleartext.bundle_digest().unwrap();
+    let bundle = seal_payload_to(
+        &Recipient::MlKem1024(MlKem1024PublicKey::from_multibase(request.sealing_key()).unwrap()),
+        *uuid::Uuid::new_v4().as_bytes(),
+        ProducerAssertion {
+            producer_did: vta_did(),
+            proof: AssertionProof::PinnedOnly,
+        },
+        &SealedPayloadV1::ContextSecrets(Box::new(cleartext)),
+        &InMemoryNonceStore::new(),
+    )
+    .await
+    .unwrap();
+    let body = json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": format!("{TASK_SEALED}#response"),
+        "issuer": vta_did(),
+        "recipient": client_did,
+        "threadId": request.request().id(),
+        "issuedAt": crate::server::time::rfc3339_at(now_epoch()),
+        "payload": {
+            "did": did,
+            "bundleVersion": version,
+            "bundleDigest": digest,
+            "sealedSecrets": armor::encode(&bundle),
+        },
+    });
+    let reply = signed_by(&vta_secret(), body).await;
+    tasks
+        .open_context_secrets_sealed_reply(&mut request, reply, Some(did))
+        .await
+        .expect("the release opens")
+}
+
+#[cfg(feature = "store-fjall")]
+/// What the VTA releases of [`Rotation`]'s rotated document: its signing key
+/// and the new key-agreement key, active.
+async fn rotation_release(fx: &Rotation, version: u64, extra: Vec<Value>) -> ContextSecretsRelease {
+    let mut entries = vec![
+        sealed_entry(
+            &format!("{}#key-0", fx.did),
+            "ed25519",
+            &private_of(&fx.signing),
+            "active",
+            None,
+        ),
+        sealed_entry(
+            &format!("{}#key-2", fx.did),
+            "x25519",
+            &private_of(&fx.new_ka),
+            "active",
+            None,
+        ),
+    ];
+    entries.extend(extra);
+    release(&fx.did, version, entries).await
+}
+
+/// A level-1 service whose hosted log then raises it to a hybrid key set:
+/// ML-DSA-65 beside its Ed25519 key under `authentication`, ML-KEM-1024 and
+/// an `MLKEM768-X25519` key beside its X25519 key under `keyAgreement`, and a
+/// TSP service naming the X-Wing key as its `encryptionKey` — keys the
+/// service does not hold, which only a 2.0 release may carry.
+#[cfg(feature = "store-fjall")]
+struct Hybrid {
+    did: String,
+    signing: Secret,
+    ka: Secret,
+    op_pq: Secret,
+    kem: Secret,
+    xwing_seed: [u8; 32],
+    store: Store,
+    secret_store: MemSecretStore,
+    identity: Arc<ServiceIdentity>,
+}
+
+#[cfg(feature = "store-fjall")]
+impl Hybrid {
+    async fn new() -> Self {
+        use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
+        let signing = Secret::generate_ed25519(None, None);
+        let ka = Secret::generate_x25519(None, None).unwrap();
+        let doc = build_did_document(
+            "example.com",
+            "hybrid",
+            &signing.get_public_keymultibase().unwrap(),
+            &DidDocumentOptions {
+                key_agreement_multibase: Some(&ka.get_public_keymultibase().unwrap()),
+                ..DidDocumentOptions::default()
+            },
+        );
+        let (_scid, v1) = create_log_entry(&doc, &signing).await.unwrap();
+        let head = crate::server::own_did_entry::own_log_head(&v1, &signing).unwrap();
+        let did = head.document["id"].as_str().unwrap().to_string();
+        let store = fjall_store().await;
+        host(&store, &did, &v1).await;
+        let secrets = ServerSecrets {
+            signing_key: private_of(&signing),
+            key_agreement_key: private_of(&ka),
+            jwt_signing_key: private_of(&Secret::generate_ed25519(None, None)),
+            vta_credential: Some(credential()),
+            retired: Vec::new(),
+            operating_keys: Default::default(),
+        };
+        let identity = load_identity(Some(&did), None, protocols(), &secrets, &store)
+            .await
+            .expect("boots at level 1");
+        let secret_store = MemSecretStore::new(secrets);
+        reload_service_identity(&identity, &store, &secret_store, None, protocols(), 3600)
+            .await
+            .expect("establishes generation 0");
+
+        let op_pq = Secret::generate_ml_dsa_65(Some(&format!("{did}#op-pq")), None);
+        let kem = Secret::generate_ml_kem_1024(Some(&format!("{did}#kem")), None);
+        let xwing_seed = [7u8; 32];
+        let xwing =
+            Secret::generate_mlkem768_x25519(Some(&format!("{did}#xwing")), Some(&xwing_seed));
+        let mut v2_doc = head.document.clone();
+        let method = |secret: &Secret| {
+            json!({
+                "id": secret.id,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": secret.get_public_keymultibase().unwrap(),
+            })
+        };
+        let methods = v2_doc["verificationMethod"].as_array_mut().unwrap();
+        methods.extend([method(&op_pq), method(&kem), method(&xwing)]);
+        v2_doc["authentication"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(op_pq.id));
+        let ka_list = v2_doc["keyAgreement"].as_array_mut().unwrap();
+        ka_list.extend([json!(kem.id), json!(xwing.id)]);
+        let services = v2_doc
+            .as_object_mut()
+            .unwrap()
+            .entry("service")
+            .or_insert_with(|| json!([]));
+        services.as_array_mut().unwrap().push(json!({
+            "id": format!("{did}#tsp"),
+            "type": "TSPTransport",
+            "serviceEndpoint": "did:example:mediator",
+            "encryptionKey": xwing.id,
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (v2, _) =
+            crate::server::own_did_entry::append_own_document_entry(&v1, &signing, &v2_doc)
+                .await
+                .unwrap();
+        host(&store, &did, &v2).await;
+        Self {
+            did,
+            signing,
+            ka,
+            op_pq,
+            kem,
+            xwing_seed,
+            store,
+            secret_store,
+            identity,
+        }
+    }
+
+    fn kid(&self, fragment: &str) -> String {
+        format!("{}#{fragment}", self.did)
+    }
+
+    fn ctx(&self) -> PullContext<'_> {
+        PullContext {
+            identity: &self.identity,
+            store: &self.store,
+            secret_store: &self.secret_store,
+            server_did: Some(&self.did),
+            retain_secs: 3600,
+        }
+    }
+
+    async fn reload(&self) -> identity::ReloadOutcome {
+        reload_service_identity(
+            &self.identity,
+            &self.store,
+            &self.secret_store,
+            None,
+            protocols(),
+            3600,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The hybrid key set the document lists, active.
+    fn active(&self) -> Vec<Value> {
+        vec![
+            sealed_entry(
+                &self.kid("key-0"),
+                "ed25519",
+                &private_of(&self.signing),
+                "active",
+                None,
+            ),
+            sealed_entry(
+                &self.kid("key-1"),
+                "x25519",
+                &private_of(&self.ka),
+                "active",
+                None,
+            ),
+            sealed_entry(
+                &self.kid("op-pq"),
+                "mldsa65",
+                &private_of(&self.op_pq),
+                "active",
+                None,
+            ),
+            sealed_entry(
+                &self.kid("kem"),
+                "mlkem1024",
+                &private_of(&self.kem),
+                "active",
+                None,
+            ),
+            sealed_entry(
+                &self.kid("xwing"),
+                "mlkem768x25519",
+                &multibase::encode(multibase::Base::Base64Url, self.xwing_seed),
+                "active",
+                None,
+            ),
+        ]
+    }
+
+    async fn resolves(&self, kid: &str) -> bool {
+        self.identity
+            .secrets_resolver
+            .get_secret(kid)
+            .await
+            .is_some()
+    }
+}
+
+#[cfg(feature = "store-fjall")]
+/// The boot pull of a pull whose context `fetcher` answers.
+fn booting(fetcher: Arc<dyn KeyFetcher>) -> Arc<KeyPull> {
+    KeyPull::new(&config(3), &vta(), fetcher).expect("configured")
+}
+
+/// The version is chosen from what the VTA serves: 2.0 whenever it is
+/// served; 1.0 only for a classical-only document, of a VTA serving no 2.0,
+/// for a context never asked with 2.0.
+#[test]
+fn the_version_is_2_0_whenever_served_and_1_0_only_for_a_classical_document() {
+    let served = |uris: &[&str]| uris.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let both = served(&[TASK_SEALED, TASK]);
+    let classical = served(&[TASK]);
+    let none = served(&["https://trusttasks.org/spec/vta/contexts/secrets/changed/0.2"]);
+    let policy = |classical_allowed, sealed_seen| VersionPolicy {
+        classical_allowed,
+        sealed_seen,
+    };
+    for p in [
+        policy(true, false),
+        policy(false, false),
+        policy(true, true),
+        policy(false, true),
+    ] {
+        assert_eq!(p.choose(&both), Choice::Sealed, "{p:?}");
+        assert!(matches!(p.choose(&none), Choice::None(_)), "{p:?}");
+    }
+    assert_eq!(policy(true, false).choose(&classical), Choice::Classical);
+    assert!(
+        matches!(policy(false, false).choose(&classical), Choice::None(_)),
+        "a hybrid document never asks 1.0"
+    );
+    assert!(
+        matches!(policy(true, true).choose(&classical), Choice::None(_)),
+        "a context asked with 2.0 is never asked with 1.x again"
+    );
+}
+
+/// A hybrid key set arrives over 2.0: installed through the shared path, and
+/// after the reload its ML-DSA-65, ML-KEM-1024 and X-Wing keys are in the
+/// resolver the messaging profile shares, the coverage the boot check reads
+/// has no gap, a staged X-Wing key is named for TSP decryption, and a staged
+/// ML-DSA key is held but never loaded to sign.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_2_0_hybrid_release_installs_and_reaches_the_profile_and_the_tsp_kids() {
+    let fx = Hybrid::new().await;
+    let reloaded = fx.reload().await;
+    assert!(
+        !fx.identity.coverage_gaps().is_empty(),
+        "the TSP service names an X-Wing key the service lacks: {reloaded:?}"
+    );
+    let (staged_xwing_seed, staged_pq) = ([8u8; 32], Secret::generate_ml_dsa_65(None, None));
+    let mut entries = fx.active();
+    entries.push(sealed_entry(
+        &fx.kid("xwing-next"),
+        "mlkem768x25519",
+        &multibase::encode(multibase::Base::Base64Url, staged_xwing_seed),
+        "staged",
+        None,
+    ));
+    entries.push(sealed_entry(
+        &fx.kid("op-pq-next"),
+        "mldsa65",
+        &private_of(&staged_pq),
+        "staged",
+        None,
+    ));
+    let fetcher = Scripted::sealed(vec![Ok(release(&fx.did, 3, entries).await)]);
+    let pull = booting(fetcher.clone());
+    fx.identity.attach_key_pull(pull.clone());
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!((fetcher.sealed_calls(), fetcher.calls()), (1, 0));
+    assert!(pull.seen_holding(&fx.ctx()).await.unwrap());
+    assert!(pull.sealed_seen(&fx.store).await.unwrap());
+    assert_eq!(
+        stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+        Some(3)
+    );
+    let held = fx.secret_store.snapshot();
+    for fragment in ["op-pq", "kem", "xwing", "xwing-next", "op-pq-next"] {
+        assert!(
+            held.operating_keys
+                .iter()
+                .any(|k| k.kid == fx.kid(fragment)),
+            "{fragment} is stored"
+        );
+    }
+
+    let reloaded = fx.reload().await;
+    assert!(
+        matches!(reloaded, identity::ReloadOutcome::KeySetChanged { .. }),
+        "the document is unchanged, but the keys installed for it are loaded: {reloaded:?}"
+    );
+    for fragment in ["key-0", "key-1", "op-pq", "kem", "xwing", "xwing-next"] {
+        assert!(fx.resolves(&fx.kid(fragment)).await, "{fragment} is loaded");
+    }
+    assert!(
+        !fx.resolves(&fx.kid("op-pq-next")).await,
+        "a staged signing key is never loaded: it may not sign"
+    );
+    assert_eq!(
+        fx.identity.tsp_decryption_kids(),
+        vec![fx.kid("xwing-next")],
+        "TSP decrypts with the staged X-Wing key the document does not list yet"
+    );
+    assert!(
+        fx.identity.coverage_gaps().is_empty(),
+        "the boot-time coverage check holds after the runtime install: {:?}",
+        fx.identity.coverage_gaps()
+    );
+}
+
+/// A hybrid document never sends 1.0: not to a VTA serving only 1.0 (nothing
+/// is asked), and not to one serving both (2.0 is). A classical document of
+/// a context once asked with 2.0 is never asked with 1.0 either.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_hybrid_document_never_sends_1_0_and_a_sealed_context_stays_sealed() {
+    let fx = Hybrid::new().await;
+    let only_1_0 = Scripted::serving(&[TASK], Vec::new());
+    let pull = booting(only_1_0.clone());
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("#op-pq")),
+        "{outcome:?}"
+    );
+    assert_eq!((only_1_0.calls(), only_1_0.sealed_calls()), (0, 0));
+    assert_eq!(
+        only_1_0.policies.lock().unwrap()[0],
+        VersionPolicy {
+            classical_allowed: false,
+            sealed_seen: false
+        }
+    );
+
+    let both = Scripted::sealed(vec![Err(VtaError::KeysNotReleasable("policy".into()))]);
+    let pull = booting(both.clone());
+    let _ = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert_eq!((both.calls(), both.sealed_calls()), (0, 1));
+
+    // A classical document, its context asked with 2.0 before (a restart
+    // reads it from the store), and a VTA that now serves only 1.0.
+    let bare = Bare::new(Some(credential())).await;
+    let earlier = booting(Scripted::sealed(Vec::new()));
+    earlier.record_sealed(&bare.store).await.unwrap();
+    let only_1_0 = Scripted::serving(&[TASK], Vec::new());
+    let pull = booting(only_1_0.clone());
+    let outcome = pull.tick_at(&bare.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("never asked with 1.x")),
+        "{outcome:?}"
+    );
+    assert_eq!(only_1_0.calls(), 0, "no 1.0 request was sent");
+}
+
+/// A release that does not match the DID document (producer item 6) installs
+/// nothing: here the ML-DSA key released under `#op-pq` is not the one the
+/// document publishes there.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_release_that_fails_check_against_installs_nothing() {
+    let fx = Hybrid::new().await;
+    let before = fx.secret_store.snapshot();
+    let mut entries = fx.active();
+    entries[2] = sealed_entry(
+        &fx.kid("op-pq"),
+        "mldsa65",
+        &private_of(&Secret::generate_ml_dsa_65(None, None)),
+        "active",
+        None,
+    );
+    let pull = booting(Scripted::sealed(vec![Ok(
+        release(&fx.did, 1, entries).await
+    )]));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("item 6")),
+        "{outcome:?}"
+    );
+    let after = fx.secret_store.snapshot();
+    assert_eq!(after.signing_key, before.signing_key);
+    assert!(after.operating_keys.is_empty() && after.retired.is_empty());
+    assert_eq!(
+        stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+        None
+    );
+}
+
+/// `bundleVersion` only rises: a release lower than the one installed is
+/// refused whole.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_lower_bundle_version_is_refused() {
+    let fx = Rotation::new().await;
+    let fetcher = Scripted::sealed(vec![
+        Ok(rotation_release(&fx, 5, Vec::new()).await),
+        Ok(rotation_release(
+            &fx,
+            4,
+            vec![sealed_entry(
+                &format!("{}#key-3", fx.did),
+                "x25519",
+                &private_of(&Secret::generate_x25519(None, None).unwrap()),
+                "staged",
+                None,
+            )],
+        )
+        .await),
+    ]);
+    let pull = booting(fetcher.clone());
+    assert!(matches!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Installed { .. }
+    ));
+    let installed = fx.secret_store.snapshot();
+    pull.state().probe_pending = true;
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch() + 10_000).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("lower")),
+        "{outcome:?}"
+    );
+    let after = fx.secret_store.snapshot();
+    assert_eq!(after.key_agreement_key, installed.key_agreement_key);
+    assert!(
+        !after
+            .operating_keys
+            .iter()
+            .any(|k| k.kid.ends_with("#key-3"))
+    );
+    assert_eq!(
+        stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+        Some(5)
+    );
+}
+
+/// Producer item 7: a key a higher `bundleVersion` no longer carries is
+/// withdrawn — remembered revoked and destroyed at once, whatever hold it
+/// had — and the reload loads it no more.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_key_dropped_by_a_higher_bundle_version_is_destroyed() {
+    let fx = Rotation::new().await;
+    let staged = Secret::generate_x25519(None, None).unwrap();
+    let staged_kid = format!("{}#key-3", fx.did);
+    let fetcher = Scripted::sealed(vec![
+        Ok(rotation_release(
+            &fx,
+            1,
+            vec![sealed_entry(
+                &staged_kid,
+                "x25519",
+                &private_of(&staged),
+                "staged",
+                None,
+            )],
+        )
+        .await),
+        Ok(rotation_release(&fx, 2, Vec::new()).await),
+    ]);
+    let pull = booting(fetcher.clone());
+    assert!(matches!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Installed { .. }
+    ));
+    let _ = fx.reload().await;
+    assert!(fx.decrypts(&staged_kid).await, "the staged key decrypts");
+
+    pull.state().probe_pending = true;
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch() + 10_000).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    let held = fx.secret_store.snapshot();
+    assert!(
+        !revocation::held_keys(&held).contains(&staged.get_public_keymultibase().unwrap()),
+        "the dropped key is gone from the secret store"
+    );
+    assert!(
+        fx.remembered()
+            .await
+            .contains(&staged.get_public_keymultibase().unwrap()),
+        "and remembered revoked, so every door refuses it"
+    );
+    assert_eq!(
+        held.key_agreement_key,
+        private_of(&fx.new_ka),
+        "the keys it still carries stay"
+    );
+    let _ = fx.reload().await;
+    assert!(!fx.decrypts(&staged_kid).await);
+    assert!(fx.decrypts(&format!("{}#key-2", fx.did)).await);
+}
+
+/// A retiring key-agreement key is held to decrypt only, until its
+/// `holdUntil`, in an entry of its own; a retiring signing key is not kept.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_retiring_key_is_held_to_decrypt_until_its_hold() {
+    let fx = Rotation::new().await;
+    let hold = now_epoch() + 7_200;
+    let old_kid = format!("{}#key-1", fx.did);
+    let old_signing = Secret::generate_ed25519(None, None);
+    let fetcher = Scripted::sealed(vec![Ok(rotation_release(
+        &fx,
+        1,
+        vec![
+            sealed_entry(
+                &old_kid,
+                "x25519",
+                &private_of(&fx.old_ka),
+                "retiring",
+                Some(hold),
+            ),
+            sealed_entry(
+                &format!("{}#key-9", fx.did),
+                "ed25519",
+                &private_of(&old_signing),
+                "retiring",
+                Some(hold),
+            ),
+        ],
+    )
+    .await)]);
+    let pull = booting(fetcher);
+    assert!(matches!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Installed { .. }
+    ));
+    let held = fx.secret_store.snapshot();
+    let entry = held
+        .retired
+        .iter()
+        .find(|r| r.ka_kid == old_kid)
+        .expect("a retired entry of its own");
+    assert_eq!(entry.expires_at, Some(hold));
+    assert_eq!(entry.operating_keys.len(), 1);
+    assert!(
+        !held
+            .retired
+            .iter()
+            .filter(|r| r.ka_kid != old_kid)
+            .any(|r| r.key_agreement_key == private_of(&fx.old_ka)
+                || r.operating_keys.iter().any(|k| k.kid == old_kid)),
+        "held once, so only its own hold ends it"
+    );
+    assert!(
+        !revocation::held_keys(&held).contains(&old_signing.get_public_keymultibase().unwrap()),
+        "a retiring signing key is not kept"
+    );
+    let _ = fx.reload().await;
+    assert!(fx.decrypts(&old_kid).await, "decrypts during its hold");
+}
+
+/// Each refusal of a 2.0 request maps as the specification says, and none
+/// but a withdrawal changes any state.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn each_2_0_refusal_maps_to_its_outcome() {
+    for (error, expect) in [
+        (VtaError::KeysNotReleasable("policy".into()), "refused"),
+        (VtaError::KeysExposed("a 1.x response".into()), "exposed"),
+        (VtaError::ClassicalReplyProof("classical".into()), "failed"),
+        (VtaError::UnsignedReply("unsigned".into()), "failed"),
+        (VtaError::Protocol("threadId".into()), "failed"),
+    ] {
+        let fx = Rotation::new().await;
+        let before = fx.secret_store.snapshot();
+        let pull = booting(Scripted::sealed(vec![Err(error)]));
+        let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+        match expect {
+            "refused" => assert!(
+                matches!(outcome, PullOutcome::Refused { .. }),
+                "{outcome:?}"
+            ),
+            "exposed" => assert!(
+                matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("rotate")),
+                "{outcome:?}"
+            ),
+            _ => assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}"),
+        }
+        let after = fx.secret_store.snapshot();
+        assert_eq!(after.signing_key, before.signing_key, "{expect}");
+        assert_eq!(after.key_agreement_key, before.key_agreement_key);
+        assert!(!fx.identity.withdrawn());
+        assert!(fx.remembered().await.is_empty());
+    }
+
+    // `ContextKeysWithdrawn` feeds the withdrawal: destroyed when the
+    // context was seen to hold the DID, a halt otherwise.
+    let fx = Rotation::new().await;
+    let pull = booting(Scripted::sealed(vec![Err(VtaError::ContextKeysWithdrawn(
+        "withdrawn".into(),
+    ))]));
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    assert!(fx.identity.withdrawn());
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+
+    let fx = Rotation::new().await;
+    let pull = booting(Scripted::sealed(vec![Err(VtaError::ContextKeysWithdrawn(
+        "withdrawn".into(),
+    ))]));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(matches!(outcome, PullOutcome::Halted { .. }), "{outcome:?}");
+    assert!(fx.identity.withdrawn());
+    assert!(
+        !fx.secret_store.snapshot().signing_key.is_empty(),
+        "a halt destroys nothing"
+    );
+}
+
+/// A key a halt refused, arriving in a 2.0 release in any state, refuses the
+/// whole release.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_halted_key_in_a_2_0_release_is_refused() {
+    let fx = Rotation::new().await;
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    revocation::remember_halted(
+        &ks,
+        &RevokedSet::from_keys([fx.new_ka.get_public_keymultibase().unwrap()]),
+    )
+    .await
+    .unwrap();
+    let before = fx.secret_store.snapshot();
+    let pull = booting(Scripted::sealed(vec![Ok(rotation_release(
+        &fx,
+        1,
+        Vec::new(),
+    )
+    .await)]));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("refuses for good")),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        fx.secret_store.snapshot().key_agreement_key,
+        before.key_agreement_key
+    );
+    assert_eq!(
+        stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+        None
+    );
+}
+
+/// A backup carries the sealed and `bundleVersion` rows, and a restore only
+/// raises a `bundleVersion`.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_restore_carries_the_2_0_rows_and_only_raises_the_bundle_version() {
+    let source = fjall_store().await;
+    let pull = booting(Scripted::sealed(Vec::new()));
+    pull.record_sealed(&source).await.unwrap();
+    record_bundle_version(&source, SVC_DID, 7).await.unwrap();
+    let rows = state_rows(&source.keyspace(KS_IDENTITY).unwrap())
+        .await
+        .unwrap();
+
+    let target = fjall_store().await;
+    record_bundle_version(&target, SVC_DID, 9).await.unwrap();
+    let ks = target.keyspace(KS_IDENTITY).unwrap();
+    restore_state_rows(&ks, &rows).await.unwrap();
+    assert!(pull.sealed_seen(&target).await.unwrap());
+    assert_eq!(
+        stored_bundle_version(&target, SVC_DID).await.unwrap(),
+        Some(9),
+        "never lowered"
+    );
+
+    let fresh = fjall_store().await;
+    restore_state_rows(&fresh.keyspace(KS_IDENTITY).unwrap(), &rows)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_bundle_version(&fresh, SVC_DID).await.unwrap(),
+        Some(7)
+    );
 }

@@ -411,6 +411,34 @@ const EXEMPT: &[Exemption] = &[
          RevokedSet; plan_bundle_import refuses and purges revoked keys",
     ),
     (
+        "did-hosting-common/src/server/key_import.rs::install_bundle",
+        "fn install_bundle(store:&Store",
+        1,
+        "delegates to install_bundle_with, whose plan_bundle_import loads the RevokedSet \
+         and refuses and purges revoked keys",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::released_entries",
+        "fn released_entries(release:&ContextSecretsRelease)",
+        1,
+        "reads a 2.0 release's keys out and derives their public halves; install_release \
+         refuses the release whole if any is in the loaded RevokedSet before any is used",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::hold_retiring",
+        "fn hold_retiring(secrets:&mut ServerSecrets",
+        1,
+        "files retiring keys install_release has already checked against the loaded \
+         RevokedSet; every loader filters the retired set by it again",
+    ),
+    (
+        "did-hosting-common/src/server/identity.rs::store_holds_unloaded_keys",
+        "fn store_holds_unloaded_keys(identity:&ServiceIdentity",
+        1,
+        "compares what secrets_for and held_over_secrets would load, both filtered by the \
+         RevokedSet it is given, with the live set; loads nothing",
+    ),
+    (
         "did-hosting-common/src/server/key_import.rs::holds_identity",
         "fn holds_identity(did:&str",
         1,

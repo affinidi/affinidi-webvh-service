@@ -76,8 +76,9 @@ pub struct IdentityConfig {
     pub auto_publish_sign_in_services: bool,
 
     /// `[identity.key_pull]`: fetching the service's own keys from its VTA at
-    /// runtime (`vta/contexts/secrets/1.0`) when its DID document lists keys
-    /// it does not hold ([`crate::server::key_pull`]).
+    /// runtime (`vta/contexts/secrets`, 2.0 sealed whenever the VTA serves
+    /// it) when its DID document lists keys it does not hold
+    /// ([`crate::server::key_pull`]).
     #[serde(default)]
     pub key_pull: KeyPullConfig,
 }
@@ -89,9 +90,12 @@ pub struct IdentityConfig {
 /// credential (`ServerSecrets::vta_credential`, written by online setup or
 /// `import-secrets --vta-credential`) and `[vta] context_id` is set: the
 /// credential is the context-scoped admin the VTA releases the context's
-/// keys to. Version 1.0 of the task carries keys in the clear inside the
-/// authenticated channel, so a bundle holding any post-quantum private key
-/// is refused whole: those are imported offline with `import-sealed`.
+/// keys to. Version 2.0 of the task, asked whenever the VTA serves it, seals
+/// the keys to a fresh ML-KEM-1024 key, so a hybrid key set is pulled too.
+/// Version 1.0 carries keys in the clear inside the authenticated channel, so
+/// it is asked only for a classical-only DID document of a VTA serving no
+/// 2.0, and a 1.0 bundle holding any post-quantum private key is refused
+/// whole: against such a VTA those are imported offline with `import-sealed`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct KeyPullConfig {

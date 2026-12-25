@@ -141,6 +141,31 @@ pub async fn install_bundle(
     existing: Option<&ServerSecrets>,
     flags: &ImportFlags,
 ) -> Result<ImportPlan, String> {
+    install_bundle_with(
+        store,
+        secret_store,
+        bundle,
+        target,
+        existing,
+        flags,
+        |_, _| {},
+    )
+    .await
+}
+
+/// [`install_bundle`], with `finish` given the planned secrets and notes
+/// before the one write: what the runtime pull's `vta/contexts/secrets/2.0`
+/// install adds beside the plan (a `retiring` key held to decrypt until its
+/// `holdUntil`), so the whole change is still one write.
+pub async fn install_bundle_with(
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+    target: InstallTarget<'_>,
+    existing: Option<&ServerSecrets>,
+    flags: &ImportFlags,
+    finish: impl FnOnce(&mut ServerSecrets, &mut Vec<String>),
+) -> Result<ImportPlan, String> {
     // Everything known revoked for the bundle's identity: every revocation
     // the service remembers, what its hosted log and `document` state, and —
     // when the configured `server_did` names another DID — that one's too. A
@@ -169,7 +194,8 @@ pub async fn install_bundle(
         retain_secs: target.retain_secs,
         revoked_seen,
     };
-    let plan = plan_bundle_import(bundle, &ctx, existing, flags)?;
+    let mut plan = plan_bundle_import(bundle, &ctx, existing, flags)?;
+    finish(&mut plan.secrets, &mut plan.notes);
     secret_store
         .set(&plan.secrets)
         .await

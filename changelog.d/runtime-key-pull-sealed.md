@@ -1,0 +1,28 @@
+### Added — the runtime key pull fetches hybrid post-quantum key sets over `vta/contexts/secrets/2.0`
+
+The runtime key pull now asks `vta/contexts/secrets/2.0` whenever the VTA
+serves it, as read from the VTA's signed discovery answer before anything is
+asked. The keys arrive sealed (sealed transfer v3, ML-KEM-1024) to a fresh key
+the request names, so a service whose DID document lists ML-DSA-65,
+ML-KEM-1024 or X-Wing keys pulls them at runtime instead of waiting for
+`import-sealed`. Version 1.0 is asked only for a classical-only document of a
+VTA serving no 2.0, and never again for a context once asked with 2.0.
+
+A 2.0 release is installed whole or not at all, under the rotation lock: it
+must match the service's own DID document, read fresh; its `bundleVersion` may
+not be lower than the highest installed; and no key in it may be one the
+service has revoked or refused when it halted. `active` keys are installed
+through the same path as an import. `staged` keys the document does not list
+yet decrypt only. `retiring` key-agreement keys decrypt only until their
+`holdUntil`. On a higher `bundleVersion`, every held key the release no longer
+carries is remembered revoked and destroyed at once. After the install the
+reload loads keys the document lists and the live set lacks, even when the
+document itself is unchanged, so post-quantum keys reach the messaging profile
+and the TSP decryption keys as at boot.
+
+A verified `failedPrecondition` withdraws or halts the identity as for 1.0.
+`notReleasable` is a refusal. Key material outside the seal raises a security
+alert telling the operator to rotate the DID's keys. A classical-only proof
+from a VTA whose DID lists an ML-DSA key, or an unsigned reply, fails with a
+security alert and changes nothing. A backup carries the 2.0 marker and the
+installed `bundleVersion`; a restore never lowers it.

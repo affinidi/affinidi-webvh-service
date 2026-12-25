@@ -699,10 +699,26 @@ A control plane, daemon or server provisioned online holds a VTA credential
 When a reload finds keys its DID document lists and it does not hold — a
 rotation it refused for want of the new key, a coverage gap, a signing key the
 document lists and the secret store lacks — it asks its VTA for them with
-`vta/contexts/secrets/1.0` instead of waiting for an `import-secrets`. The
+`vta/contexts/secrets` instead of waiting for an `import-secrets`. The
 fetch runs on its own tick (`identity-key-pull` on the control plane; the
 identity sweep on a server), never inside the reload, on the transport the
 VTA's DID document advertises (TSP, then DIDComm, then REST).
+
+**Which version.** On the same session, the service first reads the VTA's
+signed discovery answer, then asks:
+
+- **`vta/contexts/secrets/2.0` whenever the VTA serves it.** The keys arrive
+  sealed (sealed transfer v3, ML-KEM-1024) to a fresh key the request names,
+  so a hybrid key set (ML-DSA-65, ML-KEM-1024, X-Wing) is pulled at runtime.
+- **`vta/contexts/secrets/1.0` only when the DID document lists classical keys
+  alone** (Ed25519, X25519, P-256) and the VTA serves no 2.0. 1.0 carries keys
+  in the clear inside the authenticated channel, so a hybrid document is never
+  asked over it: against a VTA without 2.0 the service asks nothing, and the
+  key set comes offline (`import-sealed`, §6). Look for `the VTA serves no
+  vta/contexts/secrets/2.0` in the log.
+- **Never 1.0 again for a context once asked with 2.0**, whatever the answer.
+  This is remembered in the store and carried by a backup.
+- A VTA serving neither version is not asked; the attempt counts as refused.
 
 ```toml
 [vta]
@@ -717,18 +733,24 @@ backoff_secs = 30                # doubled after each failure…
 backoff_max_secs = 3600          # …up to this
 ```
 
-A reply is believed only if its proof verifies and is the VTA's own, it is
+A 1.0 reply is believed only if its proof verifies and is the VTA's own, it is
 addressed to the credential's DID, it was issued within 5 minutes of now, and
-its payload matches the pinned `vta/contexts/secrets/1.0` response schema.
-What the service does with the answer:
+its payload matches the pinned `vta/contexts/secrets/1.0` response schema. A
+2.0 reply is bound to its request, verified (with an ML-DSA proof when the
+VTA's DID lists an ML-DSA authentication key) and opened by `vta-sdk` before
+the service reads it. What the service does with the answer:
 
 | Answer | What the service does |
 |---|---|
 | A bundle of classical keys (Ed25519, X25519, P-256) | Installs it through the same path as `import-secrets --vta-bundle` (checked against the current document and the hosted log, revoked keys refused, the document no older than the version the service follows), then reloads. Look for `keys fetched from the VTA and installed`, then `service identity rotated`. It also remembers that this context holds the service's DID. |
 | A bundle with nothing the service lacks | Counted as an attempt and backed off like a failure: a VTA that will not release a key is asked at most `max_attempts` times. |
-| A bundle with **any** post-quantum key | Installs nothing, and logs a security alert. 1.0 carries keys in the clear, so post-quantum keys come offline: `import-sealed` (§6), or wait for `vta/contexts/secrets/2.0`. Health stays degraded while the document advertises keys the service does not hold. |
+| A 1.0 bundle with **any** post-quantum key | Installs nothing, and logs a security alert. 1.0 carries keys in the clear, so post-quantum keys come offline: `import-sealed` (§6), or upgrade the VTA to serve `vta/contexts/secrets/2.0`. Health stays degraded while the document advertises keys the service does not hold. |
+| A 2.0 release | Installed whole or not at all, under the rotation lock. It must match the DID document, read fresh (every `active` key listed in it, every key it lists with its public key), and its `bundleVersion` must be no lower than the highest installed (`a lower bundleVersion`: refused with a security alert). Any key in it that the service has revoked, or refused when it halted, refuses the whole release. `active` keys are installed through the same path as an import; `staged` keys the document does not list yet are installed to decrypt only (they never sign); `retiring` key-agreement keys are kept to decrypt only until their `holdUntil` (a later one extends it), and a retiring signing key is not kept. On a **higher** `bundleVersion`, every key the service holds that the release no longer carries is withdrawn: remembered revoked and destroyed at once (look for `no longer carries`). The first 2.0 release after a 1.0 pull or an offline import has no version to compare with, and destroys nothing. Then the service reloads: post-quantum keys reach the messaging profile and the TSP decryption keys as at boot, and `/health` clears its coverage gap. An empty release is a valid answer: on a higher `bundleVersion` it withdraws every key held. |
+| 2.0 `notReleasable`, `notFound`, `permissionDenied` | Nothing changes. Retried after the backoff, at most `max_attempts` times. |
+| 2.0 answer with key material outside the seal (`KeysExposed`) | Installs nothing, and logs a security alert: treat the keys as exposed and **rotate the DID's keys through the VTA**. |
+| 2.0 answer signed only classically by a VTA whose DID lists an ML-DSA key, unsigned, or not bound to the request | Installs nothing, changes nothing, logs a security alert; counts as a failed attempt. |
 | A reply that does not match the schema (an unknown `keyType`, an extra member) | Installs nothing, logs a security alert, and counts as an attempt. |
-| A refusal `vta/contexts/secrets:failedPrecondition`, believed, from a context the service has seen hold its DID | The keys are withdrawn. At once, the service suspends signing for good and stops its messaging listener. Then, in this order and within `timeout_secs`, it remembers every key it holds as revoked, records that it is withdrawn, and purges the keys from the secret store. Then, whether or not those writes succeeded, it drops every key from memory. A write that failed or stalled is retried every tick. A restart stays withdrawn: the messaging service does not start. For the way back, see below. |
+| A refusal `vta/contexts/secrets:failedPrecondition` (1.0 or 2.0), believed, from a context the service has seen hold its DID | The keys are withdrawn. At once, the service suspends signing for good and stops its messaging listener. Then, in this order and within `timeout_secs`, it remembers every key it holds as revoked, records that it is withdrawn, and purges the keys from the secret store. Then, whether or not those writes succeeded, it drops every key from memory. A write that failed or stalled is retried every tick. A restart stays withdrawn: the messaging service does not start. For the way back, see below. |
 | The same refusal from a context never seen to hold the service's DID | Most likely `[vta] context_id` names the wrong context, or no DID is recorded on it. The service stops as for a withdrawal: it drops every key from memory, suspends signing and stops its listener, with a security alert. The refusal is still believed, so it refuses the keys it held for good: every key-loading and import path refuses them, as it does revoked keys, but no automatic purge destroys them (not the purge at boot, nor the expiry of retired keys). A later verified withdrawal does, since it remembers every key held as revoked; an import that replaces a halted key drops it rather than keeping it retired. A backup carries the halt and its refused keys, so a restored service stays stopped. It records the halt, so a restart stays stopped. Nothing is destroyed, because the keys may have been imported offline; clearing the halt does not lift their refusal. Fix the configuration, import a fresh key set the DID's document lists, stop the service, then run `identity-clear-withdrawal`, which applies the same checks as below. |
 | A refusal or response that is not believed (unsigned, signed by another key, addressed elsewhere, stale) | Logged as a security alert and ignored. |
 | No answer, or any other refusal | Retried after the backoff, at most `max_attempts` times for the same missing keys. |
