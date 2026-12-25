@@ -927,7 +927,7 @@ impl Store {
                 inner: self.inner.clone(),
                 name: Some(name.to_string()),
                 allowed,
-                persist_fails: false,
+                persist_allowed: None,
             }),
         }
     }
@@ -935,12 +935,17 @@ impl Store {
     /// A view of this store whose [`Store::persist`] fails; every keyspace,
     /// write and read is the real one.
     pub fn failing_persist(&self) -> Self {
+        self.failing_persist_after(0)
+    }
+
+    /// [`Self::failing_persist`] once `allowed` persists have succeeded.
+    pub fn failing_persist_after(&self, allowed: usize) -> Self {
         Self {
             inner: Arc::new(FailingKeyspaceBackend {
                 inner: self.inner.clone(),
                 name: None,
                 allowed: Arc::default(),
-                persist_fails: true,
+                persist_allowed: Some(Arc::new(std::sync::atomic::AtomicUsize::new(allowed))),
             }),
         }
     }
@@ -952,7 +957,8 @@ struct FailingKeyspaceBackend {
     /// The keyspace whose writes fail, if any.
     name: Option<String>,
     allowed: Arc<std::sync::atomic::AtomicUsize>,
-    persist_fails: bool,
+    /// How many more persists succeed before each fails; `None`, all do.
+    persist_allowed: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -994,8 +1000,21 @@ impl StorageBackend for FailingKeyspaceBackend {
         self.inner.batch()
     }
     fn persist(&self) -> BoxFuture<'_, Result<(), AppError>> {
-        if self.persist_fails {
-            return Box::pin(async { Err(AppError::Store("injected persist failure".into())) });
+        if let Some(left) = &self.persist_allowed {
+            use std::sync::atomic::Ordering;
+            let mut n = left.load(Ordering::SeqCst);
+            let failed = loop {
+                if n == 0 {
+                    break true;
+                }
+                match left.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break false,
+                    Err(now) => n = now,
+                }
+            };
+            if failed {
+                return Box::pin(async { Err(AppError::Store("injected persist failure".into())) });
+            }
         }
         self.inner.persist()
     }

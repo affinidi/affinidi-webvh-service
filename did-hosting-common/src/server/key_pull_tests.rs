@@ -1002,12 +1002,37 @@ async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_w
     let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
         .await
         .unwrap_err();
-    assert!(refused.contains("could not be destroyed"), "{refused}");
+    assert!(refused.contains("could not be purged"), "{refused}");
+    assert!(refused.contains("stays halted"), "{refused}");
     assert!(holds_halted(&fx.secret_store.snapshot()), "keys intact");
     assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
 
-    // Cleared at last: every halted key the store held is destroyed, the
-    // record is gone, and the fresh set is what is held.
+    // The removal of the record cannot be made durable: the keys are
+    // destroyed, and the error says so.
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    let record = ks
+        .get_raw(WITHDRAWN_KEY.as_bytes().to_vec())
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = clear_withdrawal(
+        &fx.store.failing_persist_after(1),
+        &fx.secret_store,
+        &fx.did,
+        &rotated,
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("could not be made durable"), "{refused}");
+    assert!(refused.contains("halted keys destroyed"), "{refused}");
+    assert!(!holds_halted(&fx.secret_store.snapshot()), "destroyed");
+
+    // The store lost the removal: the record is back, and the clear, run
+    // again, clears it, the keys being gone already.
+    ks.insert_raw(WITHDRAWN_KEY.as_bytes().to_vec(), record)
+        .await
+        .unwrap();
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
     assert_eq!(
         clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
             .await
@@ -1216,7 +1241,7 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     let store = fjall_store().await;
     let ks = store.keyspace(KS_IDENTITY).unwrap();
     assert_eq!(
-        restore_state_rows(&ks, &[withdrawn_row(true), seen_row(SVC_DID)], None)
+        restore_state_rows(&ks, &[withdrawn_row(true), seen_row(SVC_DID)])
             .await
             .unwrap(),
         2,
@@ -1224,7 +1249,7 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     );
     assert_eq!(kind(&ks).await, Some(true));
     assert_eq!(
-        restore_state_rows(&ks, &[withdrawn_row(false), seen_row("did:other")], None)
+        restore_state_rows(&ks, &[withdrawn_row(false), seen_row("did:other")])
             .await
             .unwrap(),
         1,
@@ -1239,7 +1264,7 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
         Some(SVC_DID)
     );
     assert_eq!(
-        restore_state_rows(&ks, &[withdrawn_row(true)], None)
+        restore_state_rows(&ks, &[withdrawn_row(true)])
             .await
             .unwrap(),
         0,
@@ -1247,22 +1272,23 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     );
     assert_eq!(kind(&ks).await, Some(false));
     assert_eq!(
-        restore_state_rows(&ks, &[], None).await.unwrap(),
+        restore_state_rows(&ks, &[]).await.unwrap(),
         0,
         "a backup without a record removes nothing"
     );
     assert!(withdrawal_recorded(&store, SVC_DID).await.unwrap());
     assert_eq!(
-        restore_state_rows(&ks, &[(b"identity:current".to_vec(), b"x".to_vec())], None)
+        restore_state_rows(&ks, &[(b"identity:current".to_vec(), b"x".to_vec())])
             .await
             .unwrap(),
         0,
         "nothing but the key pull's own rows is restored"
     );
 
-    // A record of another DID in the store: the backup's record for the DID
-    // the restored configuration operates as replaces it (it stops nothing),
-    // and one for a third DID does not.
+    // A record of another DID in the store is never replaced by the
+    // backup's: which DID the service operates as is not known to a restore
+    // (an environment override may set it), and replacing the record could
+    // restart the DID it stops.
     let other = |did: &str| {
         (
             WITHDRAWN_KEY.as_bytes().to_vec(),
@@ -1277,30 +1303,21 @@ async fn a_restore_of_the_key_pull_rows_only_adds() {
     };
     let store = fjall_store().await;
     let ks = store.keyspace(KS_IDENTITY).unwrap();
-    restore_state_rows(&ks, &[other("did:other")], None)
+    restore_state_rows(&ks, &[other("did:other")])
         .await
         .unwrap();
-    assert_eq!(
-        restore_state_rows(&ks, &[withdrawn_row(true)], Some("did:third"))
-            .await
-            .unwrap(),
-        0
-    );
+    for carried in [withdrawn_row(true), withdrawn_row(false)] {
+        assert_eq!(restore_state_rows(&ks, &[carried]).await.unwrap(), 0);
+    }
+    assert!(withdrawal_recorded(&store, "did:other").await.unwrap());
     assert!(!withdrawal_recorded(&store, SVC_DID).await.unwrap());
-    assert_eq!(
-        restore_state_rows(&ks, &[withdrawn_row(true)], Some(SVC_DID))
-            .await
-            .unwrap(),
-        1
-    );
-    assert!(withdrawal_recorded(&store, SVC_DID).await.unwrap());
 
     // A record that does not parse is refused, and nothing is written.
     let garbled = (WITHDRAWN_KEY.as_bytes().to_vec(), b"{not json".to_vec());
     let fresh = fjall_store().await;
     let fresh_ks = fresh.keyspace(KS_IDENTITY).unwrap();
     assert!(
-        restore_state_rows(&fresh_ks, &[seen_row(SVC_DID), garbled], None)
+        restore_state_rows(&fresh_ks, &[seen_row(SVC_DID), garbled])
             .await
             .is_err()
     );

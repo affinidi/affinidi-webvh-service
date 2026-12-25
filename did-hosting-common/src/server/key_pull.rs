@@ -114,7 +114,8 @@
 //!   reads like revoked keys — and records it, so a restart stays stopped.
 //!   It destroys nothing: the secret store is not read or purged, since its
 //!   keys may have been imported offline, and the boot purge passes a halted
-//!   key by. The halt keeps the keys, quarantined, until the operator
+//!   key by. A retired entry holding one still expires as usual at the end
+//!   of its grace period (refused until then); nothing else removes them. The halt keeps the keys, quarantined, until the operator
 //!   recovers, and recovery is one explicit act: import a fresh key set the
 //!   document lists, then `identity-clear-withdrawal`, which destroys every
 //!   halted key the service still holds (retired ones too) before it clears
@@ -1398,19 +1399,18 @@ pub fn check_state_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
 /// - A seen row is written where the store has none for that context: the
 ///   store's own is newer, and a seen row only ever makes a later withdrawal
 ///   stricter.
-/// - The withdrawal record is written where the store has none; where the
-///   store records a halt of the same DID and the backup a withdrawal (the
-///   stricter); and where the store's record names another DID and the
-///   backup's names `current_did` (the DID the restored configuration
-///   operates as), since a record of another DID stops nothing. Otherwise
-///   the store's record stays, an unreadable one included.
+/// - The withdrawal record is written where the store has none, or where
+///   the store records a halt of the same DID and the backup a withdrawal
+///   (the stricter). A stored record is never replaced by a record of
+///   another DID: which DID the service will operate as is not known here
+///   (an environment override may set it), and replacing it could restart
+///   the DID it stops. An unreadable stored record stays too.
 /// - A record that does not parse is refused ([`check_state_rows`]).
 ///
 /// Anything else is ignored. Returns how many rows were written.
 pub async fn restore_state_rows(
     identity_ks: &KeyspaceHandle,
     pairs: &[RawKvPair],
-    current_did: Option<&str>,
 ) -> Result<usize, AppError> {
     check_state_rows(pairs)?;
     let mut written = 0;
@@ -1427,8 +1427,7 @@ pub async fn restore_state_rows(
                 Some(held) => match serde_json::from_slice::<WithdrawnRecord>(&held) {
                     // Unreadable: kept, which restore_withdrawal reads as stopped.
                     Err(_) => false,
-                    Ok(held) if held.did == carried.did => held.halt && !carried.halt,
-                    Ok(_) => current_did == Some(carried.did.as_str()),
+                    Ok(held) => held.did == carried.did && held.halt && !carried.halt,
                 },
             }
         } else {
@@ -1587,26 +1586,32 @@ pub async fn clear_withdrawal(
     }
     if !halted_held.is_empty() {
         // Remembered revoked and made durable before they are destroyed, as a
-        // withdrawal is: a failure here destroys nothing and clears nothing.
+        // withdrawal is. A failure from here on clears nothing; the keys may
+        // already be remembered revoked, which a rerun or the next start's
+        // purge completes.
+        let pending = |what: String| {
+            format!(
+                "{what}. The halted keys may now be remembered revoked: a rerun of \
+                 `identity-clear-withdrawal`, or the next start's purge, destroys them. Nothing \
+                 is cleared, and the service stays halted"
+            )
+        };
         revocation::remember(&ks, &RevokedSet::from_keys(&halted_held))
             .await
             .map_err(|e| {
-                format!(
-                    "the halted keys could not be remembered revoked ({e}); nothing is \
-                     destroyed or cleared, and the service stays halted"
-                )
+                pending(format!(
+                    "the halted keys could not be remembered revoked ({e})"
+                ))
             })?;
         store.persist().await.map_err(|e| {
-            format!(
-                "the halted keys' revocation could not be made durable ({e}); nothing is \
-                 destroyed or cleared, and the service stays halted"
-            )
+            pending(format!(
+                "the halted keys' revocation could not be made durable ({e})"
+            ))
         })?;
         secret_store.set(&held).await.map_err(|e| {
-            format!(
-                "the halted keys could not be destroyed ({e}); nothing is cleared and the \
-                 service stays halted"
-            )
+            pending(format!(
+                "the halted keys could not be purged from the secret store ({e})"
+            ))
         })?;
         error!(
             did = %did,
@@ -1619,10 +1624,14 @@ pub async fn clear_withdrawal(
     ks.remove(WITHDRAWN_KEY.as_bytes().to_vec())
         .await
         .map_err(|e| format!("the withdrawal record could not be removed: {e}"))?;
-    store
-        .persist()
-        .await
-        .map_err(|e| format!("the cleared record could not be made durable ({e}); run it again"))?;
+    store.persist().await.map_err(|e| {
+        format!(
+            "the record was removed, and any halted keys destroyed, but the removal could not be \
+             made durable ({e}): if the store loses it, the record comes back and the service \
+             starts stopped again; `identity-clear-withdrawal` then clears it, the keys being \
+             gone already"
+        )
+    })?;
     warn!(
         did = %did,
         security_alert = true,
