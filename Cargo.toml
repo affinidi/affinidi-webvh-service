@@ -822,3 +822,14 @@ codegen-units = 1
 # shows addresses rather than function names. Build with
 # `CARGO_PROFILE_RELEASE_STRIP=none` to debug a release build.
 strip = "symbols"
+
+# TEMPORARY — remove before merge. `vta/contexts/secrets/2.0`'s client
+# (`VtaClient::fetch_context_secrets_sealed`, `ContextSecretsRelease`) is
+# verifiable-trust-infrastructure #3508, not released yet. Pinned to that
+# branch's head so the runtime key pull can be built and tested against it;
+# replace with the released vta-sdk (and drop this block) once it publishes.
+[patch.crates-io]
+vta-sdk = { git = "https://github.com/OpenVTC/verifiable-trust-infrastructure", rev = "7aceb624f9d26dda2ff092b251fef3593b8b3acb" }
+# vti-oob-server depends on vti-specs-core directly; patched with vta-sdk so
+# the graph holds one copy of it.
+vti-specs-core = { git = "https://github.com/OpenVTC/verifiable-trust-infrastructure", rev = "7aceb624f9d26dda2ff092b251fef3593b8b3acb" }
