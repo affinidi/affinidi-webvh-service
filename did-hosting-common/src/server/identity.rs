@@ -4359,6 +4359,26 @@ async fn reload_screened(
     }
 
     if !current.differs_from(&candidate) {
+        // The document is the one followed, but the store may hold keys of it
+        // the live set lacks: a runtime key pull installed them after the
+        // document was first seen (a key published before the service held
+        // it). Loaded in place, as a changed key set is, so they reach the
+        // resolver the listener shares and, through the caller, the TSP
+        // decryption kids. Revoked and halted keys are filtered out by
+        // `revoked`, here and in the load.
+        if store_holds_unloaded_keys(identity, secret_store, &current, revoked).await? {
+            return reload_key_set(
+                identity,
+                store,
+                secret_store,
+                &identity_ks,
+                &current,
+                &candidate,
+                grace_secs,
+                revoked,
+            )
+            .await;
+        }
         // Record a newer version seen, quietly: it changes nothing else.
         if candidate.doc_version > current.doc_version {
             let seen = IdentityGeneration {
@@ -4814,6 +4834,37 @@ async fn reload_key_set(
         metadata_changed,
         held_over,
     })
+}
+
+/// Whether the secret store holds a key `current` would load — its own
+/// keys ([`secrets_for`]) or a held-over one ([`held_over_secrets`]), both
+/// filtered by `revoked` (revoked and halted keys) — that the live set does
+/// not hold (by kid and key).
+async fn store_holds_unloaded_keys(
+    identity: &ServiceIdentity,
+    secret_store: &dyn SecretStore,
+    current: &IdentityGeneration,
+    revoked: &RevokedSet,
+) -> Result<bool, AppError> {
+    let Some(secrets) = secret_store.get().await? else {
+        return Ok(false);
+    };
+    let public = |s: &Secret| s.get_public_keymultibase().ok();
+    let wanted: Vec<Secret> = secrets_for(current, &secrets, revoked)
+        .into_iter()
+        .chain(
+            held_over_secrets(&secrets, now_epoch(), revoked)
+                .into_iter()
+                .map(|(s, _)| s),
+        )
+        .collect();
+    let live = identity.live.read().expect("identity lock");
+    Ok(wanted.iter().any(|w| {
+        !live
+            .secrets
+            .iter()
+            .any(|l| l.id == w.id && public(l) == public(w))
+    }))
 }
 
 /// Record generation 0 for the first time, replacing the boot-time placeholder.

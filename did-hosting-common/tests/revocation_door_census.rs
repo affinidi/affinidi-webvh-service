@@ -417,6 +417,13 @@ const EXEMPT: &[Exemption] = &[
          RevokedSet; plan_bundle_import refuses and purges revoked keys",
     ),
     (
+        "did-hosting-common/src/server/identity.rs::store_holds_unloaded_keys",
+        "fn store_holds_unloaded_keys(identity:&ServiceIdentity",
+        1,
+        "compares what secrets_for and held_over_secrets would load, both filtered by the \
+         RevokedSet it is given, with the live set; loads nothing",
+    ),
+    (
         "did-hosting-common/src/server/key_import.rs::holds_identity",
         "fn holds_identity(did:&str",
         1,
