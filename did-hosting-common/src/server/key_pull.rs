@@ -22,8 +22,14 @@
 //! releases every active key of the context, in the clear, so before any
 //! request the service reads its own DID document and refuses locally if it
 //! lists any method that is not Ed25519, X25519 or P-256 — the boot check
-//! included. A hybrid key set is imported offline (`import-sealed`) until
-//! `vta/contexts/secrets/2.0`.
+//! included (read fresh, never from the resolver's cache). A hybrid key set
+//! is imported offline (`import-sealed`) until `vta/contexts/secrets/2.0`.
+//!
+//! What this cannot see: a post-quantum key the context holds and the
+//! document does not publish yet (one minted ahead of a rotation). 1.0
+//! releases it too, so it crosses the wire before the install refuses the
+//! bundle, with a security alert. Only `vta/contexts/secrets/2.0`, which
+//! seals the bundle, closes that.
 //!
 //! # Who asks
 //!
@@ -100,11 +106,14 @@
 //!   `identity-clear-withdrawal` ([`clear_withdrawal`]), onto a fresh key set
 //!   the current document lists; never the runtime pull.
 //! - **Never seen**: most likely `[vta] context_id` names the wrong context,
-//!   or no DID is recorded on it. The service stops as for a withdrawal —
-//!   every live key out of memory, signing suspended, the listener stopped,
-//!   with a security alert — and records it, so a restart stays stopped; but
-//!   nothing is tombstoned or purged, since the keys may have been imported
-//!   offline. `identity-clear-withdrawal` clears it, under the same rules.
+//!   or no DID is recorded on it. The refusal is still believed, so the
+//!   service stops as for a withdrawal — every live key out of memory,
+//!   signing suspended, the listener stopped, with a security alert — and
+//!   remembers the keys it held live as revoked, never to be used again, and
+//!   records it, so a restart stays stopped. But it destroys nothing: the
+//!   secret store is not read or purged, since its keys may have been
+//!   imported offline. `identity-clear-withdrawal` clears it, under the same
+//!   rules, so only onto a fresh key set the document lists.
 //!
 //! A refusal that is not believed is logged and changes nothing. The code is
 //! the one `vta/contexts/secrets` declares (2.0's `errorCodes`); 1.0 declares
@@ -648,10 +657,13 @@ struct PullState {
 /// ([`KeyPull::persist_withdrawal`]).
 #[derive(Debug, Clone)]
 struct PendingWithdrawal {
-    /// For a withdrawal, the public keys that were live, which the tombstone
-    /// must cover; the held keys are then remembered revoked and purged. For
-    /// a halt, `None`: only the record is written, and no key is destroyed.
-    tombstone: Option<RevokedSet>,
+    /// The public keys that were live, remembered as revoked either way: a
+    /// believed refusal means they may not be used again.
+    tombstone: RevokedSet,
+    /// A withdrawal (`true`): the held keys are remembered revoked too, then
+    /// purged. A halt (`false`): the secret store is neither read nor
+    /// written, since its keys may have been imported offline.
+    destroy: bool,
     /// What the record says, and what a restart reads back.
     reason: String,
 }
@@ -662,6 +674,20 @@ struct WithdrawnRecord {
     did: String,
     at: u64,
     reason: String,
+    /// A halt (a context never seen to hold the DID) rather than a
+    /// withdrawal: the keys were remembered revoked but not destroyed.
+    #[serde(default)]
+    halt: bool,
+}
+
+/// What a cleared record recorded ([`clear_withdrawal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithdrawalKind {
+    /// The keys were withdrawn: remembered revoked and destroyed.
+    Withdrawn,
+    /// The service halted on a context never seen to hold the DID: the keys
+    /// it held live were remembered revoked, and none was destroyed.
+    Halted,
 }
 
 /// The runtime key pull of one service identity.
@@ -853,10 +879,7 @@ impl KeyPull {
         if self.state().pending_withdrawal.is_some() {
             // Out of memory again first: nothing may have put a key back, and
             // if something did, it goes before any write is waited on.
-            {
-                let _rotation = ctx.identity.rotation_guard().await;
-                super::identity::drop_all_live(ctx.identity).await;
-            }
+            drop_every_key(ctx.identity).await;
             return self.persist_withdrawal(ctx, now).await;
         }
         if ctx.identity.withdrawn() || !self.due(now) {
@@ -893,6 +916,9 @@ impl KeyPull {
     /// document that cannot be read is not shown to be classical, and fails.
     async fn classical_only(&self, ctx: &PullContext<'_>) -> Option<PullOutcome> {
         let identity = ctx.identity;
+        // Never a cached copy: a document that has just gained a post-quantum
+        // key must be seen to have.
+        identity.did_resolver.remove(&identity.did).await;
         let Some((document, _)) = super::identity::own_document_versioned(
             ctx.store,
             &identity.did,
@@ -1062,7 +1088,9 @@ impl KeyPull {
         }
         ks.insert(key, &did.to_string())
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        // Durable now: a withdrawal reported after a crash must still find it.
+        store.persist().await.map_err(|e| e.to_string())
     }
 
     /// Whether this context has been seen to return a bundle for the
@@ -1092,24 +1120,17 @@ impl KeyPull {
         let reason = format!(
             "the VTA answered {WITHDRAWN_CODE} for context `{}`, which has never been seen to \
              hold this service's DID{}: most likely `[vta] context_id` names the wrong context, \
-             or no DID is recorded on it. The service has stopped operating as its DID, and \
-             stays stopped across restarts; no key is destroyed. Correct the configuration, \
-             then run `identity-clear-withdrawal`",
+             or no DID is recorded on it. The service has stopped operating as its DID and \
+             stays stopped across restarts. The keys it held are remembered as revoked, never \
+             used again, but not destroyed. Correct the configuration, import a fresh key set \
+             the DID's document lists, then run `identity-clear-withdrawal`",
             self.context_id,
             unreadable
                 .map(|e| format!(" (the record cannot be read: {e})"))
                 .unwrap_or_default()
         );
         error!(did = %identity.did, security_alert = true, "{reason}");
-        identity.withdraw(reason.clone()).await;
-        {
-            let _rotation = identity.rotation_guard().await;
-            self.state().pending_withdrawal = Some(PendingWithdrawal {
-                tombstone: None,
-                reason,
-            });
-            super::identity::drop_all_live(identity).await;
-        }
+        self.stop(identity, false, reason).await;
         self.persist_withdrawal(ctx, now).await
     }
 
@@ -1130,20 +1151,30 @@ impl KeyPull {
         // rotation lock (a reload may hold it, waiting on the network). Then,
         // under the lock so no reload puts a key back, what is live is taken
         // for the tombstone and every key leaves memory — decryption included.
-        identity.withdraw(withdrawn_reason()).await;
-        {
-            let _rotation = identity.rotation_guard().await;
-            let live = super::identity::live_public_keys(identity);
-            self.state().pending_withdrawal = Some(PendingWithdrawal {
-                tombstone: Some(live),
-                reason: withdrawn_reason(),
-            });
-            super::identity::drop_all_live(identity).await;
-        }
+        self.stop(identity, true, withdrawn_reason()).await;
         // Then written down — the tombstone, the record, the purge — so that
         // a restart stays withdrawn and refuses every key. Bounded: a write
         // that stalls counts as one that failed, and is retried every tick.
         self.persist_withdrawal(ctx, now).await
+    }
+
+    /// Stop operating, in memory only, so nothing here can stall: signing
+    /// suspended and the listener flagged to stop, every live key out of the
+    /// resolver, all before waiting for the rotation lock (a reload may hold
+    /// it, waiting on the network); then, under the lock so no reload puts a
+    /// key back, what is live is taken for the tombstone and dropped from the
+    /// live set, with every retired generation.
+    async fn stop(&self, identity: &ServiceIdentity, destroy: bool, reason: String) {
+        identity.withdraw(reason.clone()).await;
+        super::identity::unresolve_live(identity).await;
+        let _rotation = identity.rotation_guard().await;
+        let tombstone = super::identity::live_public_keys(identity);
+        self.state().pending_withdrawal = Some(PendingWithdrawal {
+            tombstone,
+            destroy,
+            reason,
+        });
+        super::identity::drop_all_live(identity).await;
     }
 
     /// Write a withdrawal down: the tombstone first (every key held, in the
@@ -1156,33 +1187,31 @@ impl KeyPull {
         let Some(pending) = self.state().pending_withdrawal.clone() else {
             return PullOutcome::Idle;
         };
-        let halt = pending.tombstone.is_none();
+        let halt = !pending.destroy;
         let identity = ctx.identity;
         let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
         let written = async {
             let _rotation = identity.rotation_guard().await;
-            let held = ctx
-                .secret_store
-                .get()
-                .await
-                .map_err(|e| format!("the held secrets cannot be read: {e}"))?;
+            // A halt neither reads nor writes the secret store.
+            let held = if pending.destroy {
+                ctx.secret_store
+                    .get()
+                    .await
+                    .map_err(|e| format!("the held secrets cannot be read: {e}"))?
+            } else {
+                None
+            };
             let identity_ks = ctx
                 .store
                 .keyspace(KS_IDENTITY)
                 .map_err(|e| format!("the identity keyspace: {e}"))?;
-            // A halt destroys nothing: no tombstone, no purge.
-            let withdrawn = match pending.tombstone {
-                Some(mut withdrawn) => {
-                    if let Some(held) = &held {
-                        withdrawn.union(&revocation::held_keys(held));
-                    }
-                    revocation::remember(&identity_ks, &withdrawn)
-                        .await
-                        .map_err(|e| format!("the withdrawn keys could not be remembered: {e}"))?;
-                    Some(withdrawn)
-                }
-                None => None,
-            };
+            let mut withdrawn = pending.tombstone;
+            if let Some(held) = &held {
+                withdrawn.union(&revocation::held_keys(held));
+            }
+            revocation::remember(&identity_ks, &withdrawn)
+                .await
+                .map_err(|e| format!("the withdrawn keys could not be remembered: {e}"))?;
             identity_ks
                 .insert(
                     WITHDRAWN_KEY.as_bytes().to_vec(),
@@ -1190,6 +1219,7 @@ impl KeyPull {
                         did: identity.did.clone(),
                         at: now,
                         reason: pending.reason.clone(),
+                        halt,
                     },
                 )
                 .await
@@ -1201,7 +1231,7 @@ impl KeyPull {
                 .persist()
                 .await
                 .map_err(|e| format!("the tombstone and record could not be made durable: {e}"))?;
-            if let (Some(mut held), Some(withdrawn)) = (held, withdrawn) {
+            if let Some(mut held) = held {
                 let report = revocation::purge(&mut held, &withdrawn);
                 revocation::alert(&report);
                 ctx.secret_store
@@ -1242,6 +1272,14 @@ impl KeyPull {
             }
         }
     }
+}
+
+/// Every key out of the resolver at once, then out of the live set under the
+/// rotation lock: what a pending stop's retry does before writing again.
+async fn drop_every_key(identity: &ServiceIdentity) {
+    super::identity::unresolve_live(identity).await;
+    let _rotation = identity.rotation_guard().await;
+    super::identity::drop_all_live(identity).await;
 }
 
 /// Held while a tick runs ([`KeyPull::try_begin`]).
@@ -1301,12 +1339,13 @@ pub async fn withdrawal_recorded(store: &Store, did: &str) -> Result<bool, Strin
     Ok(record.is_some_and(|r| r.did == did))
 }
 
-/// Clear the record that `did`'s keys were withdrawn, so the service
-/// operates as the DID again: the operator's way back once the VTA has
-/// rotated the DID to a fresh key set and that set has been imported. Never
-/// done by the runtime pull.
+/// Clear the record that `did`'s keys were withdrawn (or that the service
+/// halted), so the service operates as the DID again: the operator's way back
+/// once the VTA has rotated the DID to a fresh key set and that set has been
+/// imported. Never done by the runtime pull. Answers which the record was.
 ///
-/// Refused unless the secret store now holds a key set that passes the
+/// Refused for a deactivated DID (or a hosted log that does not validate),
+/// and unless the secret store now holds a key set that passes the
 /// revocation gate — no held key is one the service remembers revoked (every
 /// withdrawn key is, for good) or one `document` or the hosted log states
 /// revoked — every held key (operating and retired ones included) is one
@@ -1319,7 +1358,7 @@ pub async fn clear_withdrawal(
     secret_store: &dyn SecretStore,
     did: &str,
     document: &Value,
-) -> Result<(), String> {
+) -> Result<WithdrawalKind, String> {
     let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
     let record = ks
         .get_raw(WITHDRAWN_KEY.as_bytes().to_vec())
@@ -1330,11 +1369,28 @@ pub async fn clear_withdrawal(
             "{did} is not recorded as withdrawn: nothing to clear"
         ));
     }
-    if super::identity::own_log_deactivated(store, did).await {
-        return Err(format!(
-            "{did} is deactivated: its keys are never usable again, and nothing is cleared. \
-             A recovered service needs a new DID"
-        ));
+    // A record that cannot be read is taken as a withdrawal, the stricter.
+    let kind = match ks
+        .get::<WithdrawnRecord>(WITHDRAWN_KEY.as_bytes().to_vec())
+        .await
+    {
+        Ok(Some(record)) if record.halt => WithdrawalKind::Halted,
+        _ => WithdrawalKind::Withdrawn,
+    };
+    match super::identity::own_log_deactivated(store, did).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(format!(
+                "{did} is deactivated: its keys are never usable again, and nothing is \
+                 cleared. A recovered service needs a new DID"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "this store hosts {did}'s log but it cannot be read or validated ({e}), so it is \
+                 not known not to be deactivated; nothing is cleared"
+            ));
+        }
     }
     let held = secret_store
         .get()
@@ -1352,8 +1408,8 @@ pub async fn clear_withdrawal(
         .collect();
     if !tombstoned.is_empty() {
         return Err(format!(
-            "the secret store still holds revoked keys ({}) — the withdrawn ones are never \
-             usable again. Import the DID's new key set (`import-secrets --vta-bundle` or \
+            "the secret store still holds revoked keys ({}) — the keys held when the service \
+             stopped, withdrawn or halted, are never usable again. Import the DID's new key set (`import-secrets --vta-bundle` or \
              `import-sealed`) first",
             tombstoned.join(", ")
         ));
@@ -1390,17 +1446,21 @@ pub async fn clear_withdrawal(
     warn!(
         did = %did,
         security_alert = true,
-        "the record that this service's keys were withdrawn was cleared by the operator; it \
-         will operate as the DID again on the new key set"
+        kind = ?kind,
+        "the record that this service stopped operating as its DID was cleared by the \
+         operator; it will operate as the DID again on the new key set"
     );
-    Ok(())
+    Ok(kind)
 }
 
-/// Every verification method `document` lists — in `verificationMethod` or
-/// embedded in a relationship — that is not a classical key (Ed25519,
-/// X25519, P-256) by its `publicKeyMultibase`, by id. A method with no
-/// `publicKeyMultibase`, or one that does not decode, is named too: it is not
-/// shown to be classical.
+/// Every verification method `document` lists that is not shown to be a
+/// classical key (Ed25519, X25519, P-256) by its `publicKeyMultibase`, by id
+/// — failing closed. Named too: a method with no `publicKeyMultibase` (a
+/// `publicKeyJwk` one, say) or one that does not decode; a string reference
+/// in a relationship that `verificationMethod` does not define (relative
+/// `#fragment`s resolved against the document's `id`); an entry that is
+/// neither a method nor a reference; and a `verificationMethod` or
+/// relationship value that is not an array.
 fn non_classical_methods(document: &Value) -> Vec<String> {
     const RELATIONSHIPS: [&str; 5] = [
         "authentication",
@@ -1409,32 +1469,72 @@ fn non_classical_methods(document: &Value) -> Vec<String> {
         "capabilityInvocation",
         "capabilityDelegation",
     ];
-    let methods = document
-        .get("verificationMethod")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .chain(
-            RELATIONSHIPS
-                .iter()
-                .filter_map(|r| document.get(*r).and_then(Value::as_array))
-                .flatten()
-                .filter(|v| v.is_object()),
-        );
-    let mut out: Vec<String> = methods
-        .filter(|vm| {
-            !vm.get("publicKeyMultibase")
-                .and_then(Value::as_str)
-                .and_then(KeyType::from_public_multibase)
-                .is_some_and(|t| matches!(t, KeyType::Ed25519 | KeyType::X25519 | KeyType::P256))
-        })
-        .map(|vm| {
-            vm.get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("(a method with no id)")
-                .to_string()
-        })
-        .collect();
+    let doc_id = document.get("id").and_then(Value::as_str).unwrap_or("");
+    let absolute = |id: &str| {
+        if id.starts_with('#') {
+            format!("{doc_id}{id}")
+        } else {
+            id.to_string()
+        }
+    };
+    let classical = |vm: &Value| {
+        vm.get("publicKeyMultibase")
+            .and_then(Value::as_str)
+            .and_then(KeyType::from_public_multibase)
+            .is_some_and(|t| matches!(t, KeyType::Ed25519 | KeyType::X25519 | KeyType::P256))
+    };
+    let named = |vm: &Value| {
+        vm.get("id")
+            .and_then(Value::as_str)
+            .map(absolute)
+            .unwrap_or_else(|| "(a method with no id)".to_string())
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut defined: Vec<String> = Vec::new();
+    match document.get("verificationMethod") {
+        None => {}
+        Some(Value::Array(methods)) => {
+            for vm in methods {
+                if !vm.is_object() {
+                    out.push("(a verificationMethod entry that is not a method)".into());
+                    continue;
+                }
+                if let Some(id) = vm.get("id").and_then(Value::as_str) {
+                    defined.push(absolute(id));
+                }
+                if !classical(vm) {
+                    out.push(named(vm));
+                }
+            }
+        }
+        Some(_) => out.push("(verificationMethod is not an array)".into()),
+    }
+    for relationship in RELATIONSHIPS {
+        match document.get(relationship) {
+            None => {}
+            Some(Value::Array(entries)) => {
+                for entry in entries {
+                    match entry {
+                        Value::Object(_) => {
+                            if !classical(entry) {
+                                out.push(named(entry));
+                            }
+                        }
+                        Value::String(reference) => {
+                            let reference = absolute(reference);
+                            if !defined.contains(&reference) {
+                                out.push(format!("{reference} (in {relationship}, not defined)"));
+                            }
+                        }
+                        _ => out.push(format!(
+                            "(an entry of {relationship} that is neither a method nor a reference)"
+                        )),
+                    }
+                }
+            }
+            Some(_) => out.push(format!("({relationship} is not an array)")),
+        }
+    }
     out.sort();
     out.dedup();
     out

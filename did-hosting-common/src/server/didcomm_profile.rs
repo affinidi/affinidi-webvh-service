@@ -645,6 +645,22 @@ pub fn listener_tdk_config(
         .map_err(|e| AppError::Internal(format!("listener TDK config: {e}")))
 }
 
+/// What removing a withdrawn identity's listener came to: done, or already
+/// gone (`ListenerNotFound` — a previous attempt removed it, or it never
+/// started), both success; anything else an error, so the caller does not
+/// record the listener stopped and tries again.
+pub(crate) fn withdrawn_listener_removed(
+    removed: Result<(), affinidi_messaging_didcomm_service::DIDCommServiceError>,
+) -> Result<(), AppError> {
+    use affinidi_messaging_didcomm_service::DIDCommServiceError;
+    match removed {
+        Ok(()) | Err(DIDCommServiceError::ListenerNotFound(_)) => Ok(()),
+        Err(e) => Err(AppError::Internal(format!(
+            "failed to remove the listener of a withdrawn identity: {e}"
+        ))),
+    }
+}
+
 /// Rebuild a running node's own listener against its current live identity.
 ///
 /// Needed when what the listener *carries* changes — its transports, its
@@ -679,11 +695,7 @@ pub async fn rebuild_own_listener(
     if identity.withdrawn() {
         // A failure is returned, not logged past: the caller then does not
         // record the listener stopped, and tries again on its next tick.
-        svc.remove_listener(listener_id).await.map_err(|e| {
-            AppError::Internal(format!(
-                "failed to remove the listener of a withdrawn identity: {e}"
-            ))
-        })?;
+        withdrawn_listener_removed(svc.remove_listener(listener_id).await)?;
         warn!(
             security_alert = true,
             "messaging listener stopped: this service's keys are withdrawn by its VTA"

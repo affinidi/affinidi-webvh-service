@@ -2431,22 +2431,42 @@ pub async fn own_document_versioned(
     serde_json::to_value(&doc).ok().map(|d| (d, None))
 }
 
-/// Whether this store's copy of `did`'s own log ends deactivated. `false`
-/// when the store hosts no readable log for it: a resolved document comes
-/// through the resolver, which refuses a deactivated `did:webvh` outright.
-pub async fn own_log_deactivated(store: &Store, did: &str) -> bool {
-    let OwnLog::Hosted(log) = read_own_log(store, did).await else {
-        return false;
+/// Whether this store's copy of `did`'s own log ends deactivated:
+/// `Ok(false)` when the store hosts no log for it (a resolved document comes
+/// through the resolver, which refuses a deactivated `did:webvh` outright),
+/// and an error when it hosts one that cannot be read or does not validate —
+/// never a fall back to the network.
+pub async fn own_log_deactivated(store: &Store, did: &str) -> Result<bool, String> {
+    let log = match read_own_log(store, did).await {
+        OwnLog::NotHosted => return Ok(false),
+        OwnLog::Unreadable(e) => return Err(e),
+        OwnLog::Hosted(log) => log,
     };
-    super::identity_rotate::load_validated_state(&log)
-        .ok()
-        .and_then(|state| {
-            state
-                .log_entries()
-                .last()
-                .map(|last| last.validated_parameters.deactivated == Some(true))
-        })
-        .unwrap_or(false)
+    let state = super::identity_rotate::load_validated_state(&log)
+        .map_err(|e| format!("the hosted log does not validate: {e}"))?;
+    let last = state
+        .log_entries()
+        .last()
+        .ok_or("the hosted log has no entries")?;
+    Ok(last.validated_parameters.deactivated == Some(true))
+}
+
+/// Every live key out of the secrets resolver the listener shares, without
+/// the rotation lock, so a stop takes effect before waiting on a reload; the
+/// live set is cleared under the lock after ([`drop_all_live`]).
+pub(crate) async fn unresolve_live(identity: &ServiceIdentity) -> usize {
+    let kids: Vec<String> = identity
+        .live
+        .read()
+        .expect("identity lock")
+        .secrets
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    for kid in &kids {
+        identity.secrets_resolver.remove_secret(kid).await;
+    }
+    kids.len()
 }
 
 /// Whether this store holds a log for `did` at all, readable or not.

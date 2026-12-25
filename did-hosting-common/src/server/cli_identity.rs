@@ -197,15 +197,29 @@ pub async fn run_clear_withdrawal(
     let (document, _) = crate::server::identity::own_document_versioned(&store, did, &resolver)
         .await
         .ok_or("the DID's current document cannot be read: nothing is cleared")?;
-    crate::server::key_pull::clear_withdrawal(&store, secret_store.as_ref(), did, &document)
-        .await?;
+    use crate::server::key_pull::WithdrawalKind;
+    let kind =
+        crate::server::key_pull::clear_withdrawal(&store, secret_store.as_ref(), did, &document)
+            .await?;
     store.persist().await?;
     eprintln!();
-    eprintln!("  Cleared the record that {did}'s keys were withdrawn.");
-    eprintln!();
-    eprintln!("  The service will operate as the DID again, on the key set the secret store");
-    eprintln!("  holds now. The withdrawn keys stay remembered as revoked: they are never");
-    eprintln!("  usable again. Start the service.");
+    match kind {
+        WithdrawalKind::Withdrawn => {
+            eprintln!("  Cleared the record that {did}'s keys were withdrawn by its VTA.");
+            eprintln!();
+            eprintln!("  The withdrawn keys were destroyed and stay remembered as revoked: they");
+            eprintln!("  are never usable again.");
+        }
+        WithdrawalKind::Halted => {
+            eprintln!("  Cleared the record that {did} halted on a VTA context never seen to");
+            eprintln!("  hold it.");
+            eprintln!();
+            eprintln!("  The keys it held when it halted were not destroyed, but stay remembered");
+            eprintln!("  as revoked: they are never usable again.");
+        }
+    }
+    eprintln!("  The service will operate as the DID again on the key set the secret store");
+    eprintln!("  holds now, which the DID's current document lists. Start the service.");
     eprintln!();
     Ok(())
 }

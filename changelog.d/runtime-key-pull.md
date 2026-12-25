@@ -21,8 +21,8 @@ the service's DID withdraws the identity. At once the service drops
 every key from memory, suspends signing and stops its messaging listener; then
 it remembers every key it held as revoked, records the withdrawal (so it
 survives a restart) and purges the keys. From a context never seen to hold the
-DID, it stops in the same way and records it, but remembers nothing as revoked
-and purges nothing, and flags the likely misconfiguration. A refusal that is not believed is ignored.
+DID, it stops in the same way, remembers the keys it held as revoked and records
+it, but destroys and purges nothing, and flags the likely misconfiguration. A refusal that is not believed is ignored.
 At boot a service whose document lists only classical keys asks its VTA once,
 whatever is missing, so a withdrawal is learnt again after a restart. The new `identity-clear-withdrawal` command
 is the way back for the same DID once the VTA has rotated it to a fresh key

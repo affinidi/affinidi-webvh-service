@@ -925,8 +925,22 @@ impl Store {
         Self {
             inner: Arc::new(FailingKeyspaceBackend {
                 inner: self.inner.clone(),
-                name: name.to_string(),
+                name: Some(name.to_string()),
                 allowed,
+                persist_fails: false,
+            }),
+        }
+    }
+
+    /// A view of this store whose [`Store::persist`] fails; every keyspace,
+    /// write and read is the real one.
+    pub fn failing_persist(&self) -> Self {
+        Self {
+            inner: Arc::new(FailingKeyspaceBackend {
+                inner: self.inner.clone(),
+                name: None,
+                allowed: Arc::default(),
+                persist_fails: true,
             }),
         }
     }
@@ -935,8 +949,10 @@ impl Store {
 #[cfg(any(test, feature = "test-support"))]
 struct FailingKeyspaceBackend {
     inner: Arc<dyn StorageBackend>,
-    name: String,
+    /// The keyspace whose writes fail, if any.
+    name: Option<String>,
     allowed: Arc<std::sync::atomic::AtomicUsize>,
+    persist_fails: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -947,7 +963,7 @@ impl FailingKeyspaceBackend {
         opened: Result<(String, Arc<dyn KeyspaceOps>), AppError>,
     ) -> Result<(String, Arc<dyn KeyspaceOps>), AppError> {
         let (internal, ops) = opened?;
-        if name != self.name {
+        if self.name.as_deref() != Some(name) {
             return Ok((internal, ops));
         }
         let failing: Arc<dyn KeyspaceOps> = Arc::new(FailingWrites {
@@ -978,6 +994,9 @@ impl StorageBackend for FailingKeyspaceBackend {
         self.inner.batch()
     }
     fn persist(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        if self.persist_fails {
+            return Box::pin(async { Err(AppError::Store("injected persist failure".into())) });
+        }
         self.inner.persist()
     }
     fn probe<'a>(&'a self, ks: &'a dyn KeyspaceOps) -> BoxFuture<'a, Result<(), AppError>> {
