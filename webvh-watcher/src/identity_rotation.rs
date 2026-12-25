@@ -232,17 +232,23 @@ pub fn spawn_mediator_drain(state: &AppState, generation: IdentityGeneration) {
         let shutdown = CancellationToken::new();
         let config = identity_drain::drain_service_config(listener);
 
-        let svc = match if generation.protocols.tsp {
-            DIDCommService::start_with_tsp(
-                config,
-                router,
-                crate::tsp::WatcherTspHandler::new(tsp_state),
-                shutdown.clone(),
-            )
+        let started = {
+            // The on-connect hook names the held TSP decryption keys on the
+            // drain's ATM before it receives anything, as on the main listener.
+            let builder = DIDCommService::builder(config, router).on_connect(
+                did_hosting_common::server::didcomm_profile::identity_connect_hook(Some(
+                    identity.clone(),
+                )),
+            );
+            if generation.protocols.tsp {
+                builder.tsp_handler(crate::tsp::WatcherTspHandler::new(tsp_state))
+            } else {
+                builder
+            }
+            .start(shutdown.clone())
             .await
-        } else {
-            DIDCommService::start(config, router, shutdown.clone()).await
-        } {
+        };
+        let svc = match started {
             Ok(svc) => svc,
             Err(e) => {
                 identity_drain::warn_drain_failed(&generation, &e.to_string());

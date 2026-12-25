@@ -4990,7 +4990,10 @@ async fn tsp_connections_are_keyed_by_alias_and_replaced_on_reconnect() {
         .await
         .unwrap();
     let other = first.profile_add(&other, false).await.unwrap();
-    fx.identity.attach_messaging(&first, &other).await;
+    assert!(
+        !fx.identity.attach_messaging(&first, &other).await,
+        "a profile of another DID is refused before `register_connection`"
+    );
     assert_eq!(
         fx.identity.messaging_aliases(),
         vec!["server".to_string()],
@@ -5205,7 +5208,11 @@ async fn tsp_frames_to_held_keys_open_through_the_services_atm() {
         "no kid named yet: an unlisted key is not tried"
     );
 
-    fx.identity.attach_messaging(&atm, &profile).await;
+    // The on-connect hook, as the messaging framework runs it on a new
+    // listener ATM before the listener receives anything.
+    crate::server::didcomm_profile::on_listener_connect(Some(&fx.identity), &atm, &profile)
+        .await
+        .expect("the hook registers the connection");
     let mut named = vec![fx.xwing.id.clone(), staged.id.clone()];
     named.sort();
     assert_eq!(fx.identity.tsp_decryption_kids(), named);
@@ -5249,10 +5256,19 @@ async fn tsp_frames_to_held_keys_open_through_the_services_atm() {
             .await
             .is_err()
     );
-    // No websocket here, so it is registered as a live reconnect would be.
-    fx.identity
-        .register_connection(&atm2, &profile2, true)
-        .await;
+    // The hook refuses to let a connection with no live transport (none
+    // here: nothing connects) replace the registered one, which fails the
+    // connect attempt for a retry; a live restart is registered.
+    assert!(
+        crate::server::didcomm_profile::on_listener_connect(Some(&fx.identity), &atm2, &profile2)
+            .await
+            .is_err()
+    );
+    assert!(
+        fx.identity
+            .register_connection(&atm2, &profile2, true)
+            .await
+    );
     assert_eq!(
         atm2.tsp()
             .unpack_bytes(&profile2, &staged_frame)
@@ -5322,6 +5338,91 @@ async fn a_failed_replacement_restores_the_displaced_connection() {
     );
 }
 
+/// A registration is reported only once its push has landed: a concurrent
+/// registration of the same connection, arriving while the first push is in
+/// flight, waits for it, and reports false when it fails and the entry is
+/// rolled back (rather than true off the tentative entry), true when it
+/// lands. The first push is held open and then failed (or released) through
+/// the injection seam; the runtime is single-threaded, so the second caller
+/// is parked on the connection's lock before the push is released.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_concurrent_registration_waits_for_the_first_push() {
+    use tokio::sync::oneshot;
+    let fx = PqFixture::new().await;
+
+    for lands in [false, true] {
+        let (atm, profile) = service_connection(&fx.identity, "server").await;
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let first = {
+            let identity = fx.identity.clone();
+            let pusher = fx.identity.clone();
+            let (atm, profile) = (atm.clone(), profile.clone());
+            tokio::spawn(async move {
+                identity
+                    .register_connection_with(
+                        &atm,
+                        &profile,
+                        true,
+                        async move |target: &MessagingTarget, pushed: &mut u64| {
+                            started_tx.send(()).unwrap();
+                            release_rx.await.unwrap();
+                            lands && pusher.push_locked(target, pushed).await
+                        },
+                    )
+                    .await
+            })
+        };
+        started_rx.await.unwrap();
+        assert!(
+            fx.identity.messaging.lock().unwrap()["server"].is(&profile),
+            "the tentative entry is published while its push runs"
+        );
+
+        let second = {
+            let identity = fx.identity.clone();
+            let (atm, profile) = (atm.clone(), profile.clone());
+            tokio::spawn(async move { identity.attach_messaging(&atm, &profile).await })
+        };
+        let direct = {
+            let identity = fx.identity.clone();
+            let (atm, profile) = (atm.clone(), profile.clone());
+            tokio::spawn(async move { identity.register_connection(&atm, &profile, true).await })
+        };
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !second.is_finished() && !direct.is_finished(),
+            "neither concurrent caller reports before the first push settles"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), lands);
+        assert_eq!(
+            second.await.unwrap(),
+            lands,
+            "attach_messaging reports the first push's outcome"
+        );
+        assert_eq!(
+            direct.await.unwrap(),
+            lands,
+            "register_connection reports the first push's outcome"
+        );
+        let registered = fx
+            .identity
+            .messaging
+            .lock()
+            .unwrap()
+            .get("server")
+            .is_some_and(|t| t.is(&profile));
+        assert_eq!(registered, lands, "a failed first push leaves no entry");
+        fx.identity.messaging.lock().unwrap().clear();
+    }
+}
+
 /// A post-quantum key re-issued under its own kid cannot be held over (a kid
 /// names one key): it is reported as not held over, and the old private key
 /// is not kept in the store, where nothing could load it.
@@ -5373,4 +5474,58 @@ async fn a_same_kid_re_key_is_not_held_over() {
         loaded.get_public_keymultibase().unwrap(),
         kem_new.get_public_keymultibase().unwrap()
     );
+}
+
+/// The on-connect hook: nothing to do without an identity or for another
+/// DID's profile; a new listener ATM of the service's DID is registered with
+/// the held keys named before it receives anything; a connection that takes
+/// no list fails the attempt, so the listener retries rather than receive
+/// without them.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_connect_hook_registers_each_new_listener_before_it_receives() {
+    use crate::server::didcomm_profile::on_listener_connect;
+    use affinidi_messaging_sdk::profiles::ATMProfile;
+    let fx = PqFixture::new().await;
+    let (staged, _) = xwing(&format!("{DID}#xwing-next"), 3);
+    fx.identity
+        .live
+        .write()
+        .unwrap()
+        .secrets
+        .push(staged.clone());
+
+    let (atm, profile) = service_connection(&fx.identity, "server").await;
+    on_listener_connect(None, &atm, &profile).await.unwrap();
+    assert!(fx.identity.messaging_aliases().is_empty());
+
+    let other = ATMProfile::new(
+        &atm,
+        Some("o".into()),
+        "did:example:other".into(),
+        Some(test_mediator()),
+    )
+    .await
+    .unwrap();
+    let other = atm.profile_add(&other, false).await.unwrap();
+    on_listener_connect(Some(&fx.identity), &atm, &other)
+        .await
+        .unwrap();
+    assert!(fx.identity.messaging_aliases().is_empty());
+
+    on_listener_connect(Some(&fx.identity), &atm, &profile)
+        .await
+        .unwrap();
+    assert_eq!(fx.identity.messaging_aliases(), vec!["server".to_string()]);
+    assert_eq!(fx.identity.tsp_decryption_kids(), vec![staged.id.clone()]);
+
+    let (drain, gone) = service_connection(&fx.identity, "server-drain-0").await;
+    drain.profile_remove("server-drain-0").await.unwrap();
+    assert!(
+        on_listener_connect(Some(&fx.identity), &drain, &gone)
+            .await
+            .is_err(),
+        "a connection that takes no list fails the attempt"
+    );
+    assert_eq!(fx.identity.messaging_aliases(), vec!["server".to_string()]);
 }

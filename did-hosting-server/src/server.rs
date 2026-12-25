@@ -955,14 +955,19 @@ pub async fn start_didcomm_service(
     // `protocols` gate whether TSP frames reach it, so a service started
     // without one could never dispatch TSP after a rotation rebuilt the
     // listener with TSP on (`rebuild_own_listener`).
-    let svc = DIDCommService::start_with_tsp(
-        config,
-        router,
-        crate::tsp::ServerTspHandler::new(state.clone()),
-        shutdown,
-    )
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))?;
+    // The on-connect hook names the held TSP decryption keys on each new
+    // listener ATM (the first connect, every restart, every rebuild) before
+    // the listener unpacks a TSP frame.
+    let svc = DIDCommService::builder(config, router)
+        .tsp_handler(crate::tsp::ServerTspHandler::new(state.clone()))
+        .on_connect(
+            did_hosting_common::server::didcomm_profile::identity_connect_hook(
+                state.identity.clone(),
+            ),
+        )
+        .start(shutdown)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))?;
 
     info!(
         tsp = tsp_enabled,

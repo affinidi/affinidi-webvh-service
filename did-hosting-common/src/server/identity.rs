@@ -297,6 +297,26 @@ impl IdentityGeneration {
 ///
 /// Split out from [`ServiceIdentity`] because this is the part a rotation
 /// replaces; the resolvers around it survive untouched.
+///
+/// # Key material is wiped when it leaves
+///
+/// The private keys here are held only as types that zeroize on drop:
+/// `Secret` (the TDK's, `#[derive(Zeroize, ZeroizeOnDrop)]` over its
+/// multibase or JWK material and its raw key bytes; ML-DSA and ML-KEM keys
+/// included) in [`Self::secrets`], and [`OperatingKey`](super::secret_store::OperatingKey)
+/// (`ZeroizeOnDrop`) in [`Self::current_extra`]. Every other field holds
+/// kids, generation records (public keys only) and timestamps. So a key that
+/// leaves the live set — an expired generation (`drop_generation_secrets`),
+/// an expired held-over key ([`drop_expired_held_over`]), a revoked one
+/// ([`drop_revoked_live`]), a whole set replaced by a reload — is wiped as it
+/// is dropped, as is every clone [`ServiceIdentity::secrets`] hands out when
+/// its holder drops it. The `const _` assertion below fails the build if
+/// either type stops zeroizing on drop.
+///
+/// The one copy outside this crate's control is the secrets resolver's
+/// (`ThreadedSecretsResolver`, a map of `Secret`s inside the TDK's task):
+/// every key leaving the live set is removed from it in the same step
+/// (`remove_secret`), and the `Secret` it drops is wiped the same way.
 struct LiveSet {
     /// Current generation first, then any live retired ones.
     generations: Vec<IdentityGeneration>,
@@ -334,6 +354,15 @@ struct LiveSet {
     /// while signing is suspended, never carried into a retired generation.
     signing_extra: Vec<String>,
 }
+
+// Pins `LiveSet`'s guarantee that its private keys are wiped on drop: a
+// TDK upgrade, or a change to `OperatingKey`, that dropped `ZeroizeOnDrop`
+// stops this compiling.
+const _: () = {
+    const fn zeroizes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    zeroizes_on_drop::<Secret>();
+    zeroizes_on_drop::<super::secret_store::OperatingKey>();
+};
 
 impl LiveSet {
     /// A live set with no extra key-agreement keys.
@@ -962,58 +991,132 @@ impl ServiceIdentity {
     /// expiry and revocation pushes the recomputed list to it
     /// ([`Self::apply_tsp_decryption_kids`]).
     ///
-    /// The one entry point for a connection, whoever sees it: today the
-    /// router layer and the TSP handlers, from a handler's context (the only
-    /// place `didcomm-service` hands its ATM out), so a new connection is
-    /// registered with its first inbound message; an on-connect hook, when
-    /// the framework has one, calls this directly. Cheap when the connection
-    /// is already registered. Keyed by the profile's alias: the same alias on
-    /// a new ATM (a reconnect, a rebuild) replaces the old entry and releases
-    /// its ATM, but only while the incoming connection's transport is alive
-    /// (a websocket connection state whose sender still runs), so a handler
-    /// still running on a connection that has since closed cannot put its
-    /// dead ATM back over the live one. A profile of another DID is ignored.
+    /// The one entry point for a connection: the service's on-connect hook
+    /// (`didcomm_profile::on_listener_connect`) calls it for every new
+    /// listener ATM, after its websocket is open and before it receives
+    /// anything. Cheap when the connection is already registered. Keyed by
+    /// the profile's alias: the same alias on a new ATM (a restart, a
+    /// rebuild) replaces the old entry and releases its ATM, but only while
+    /// the incoming connection's transport is alive (a websocket connection
+    /// state whose sender still runs), so a connection that has since closed
+    /// cannot put its dead ATM back over the live one.
+    ///
+    /// Whether the connection is now registered with the current list named
+    /// on it; false for a profile of another DID, a dead transport refused,
+    /// or a connection that takes no list.
     pub async fn attach_messaging(
         &self,
         atm: &affinidi_messaging_sdk::ATM,
         profile: &affinidi_messaging_sdk::profiles::ATMProfile,
-    ) {
-        if profile.inner.did != self.did || self.is_registered(profile) {
-            return;
+    ) -> bool {
+        // `register_connection`'s precondition: only this identity's own
+        // connections are ever registered.
+        if profile.inner.did != self.did {
+            return false;
+        }
+        if let Some(target) = self.registered(profile) {
+            return self.settled(&target).await;
         }
         let alive = transport_alive(profile).await;
-        self.register_connection(atm, profile, alive).await;
+        self.register_connection(atm, profile, alive).await
     }
 
-    /// Whether `profile` is the connection registered under its alias.
-    fn is_registered(&self, profile: &affinidi_messaging_sdk::profiles::ATMProfile) -> bool {
+    /// The entry registered under `profile`'s alias, if it is `profile`'s
+    /// connection. Possibly still tentative: see [`Self::settled`].
+    fn registered(
+        &self,
+        profile: &affinidi_messaging_sdk::profiles::ATMProfile,
+    ) -> Option<MessagingTarget> {
         self.messaging
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&profile.inner.alias)
-            .is_some_and(|t| t.is(profile))
+            .filter(|t| t.is(profile))
+            .cloned()
+    }
+
+    /// Whether `target` is registered with a list named on it: waits for
+    /// any push in flight on it, the registering one included, so an entry
+    /// whose first push is still running, or failed and was rolled back,
+    /// never reads as registered. A registration holds the connection's
+    /// `pushed` lock from before it publishes the entry until its push has
+    /// succeeded or its rollback is done, and `pushed` is 0 until a push has
+    /// succeeded. Still the entry under its alias, checked under that lock:
+    /// a rolled-back target another push reached afterwards is not.
+    async fn settled(&self, target: &MessagingTarget) -> bool {
+        let pushed = target.pushed.lock().await;
+        *pushed > 0
+            && self
+                .messaging
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&target.profile.inner.alias)
+                .is_some_and(|t| Arc::ptr_eq(&t.pushed, &target.pushed))
     }
 
     /// [`Self::attach_messaging`], with whether the incoming connection's
     /// transport is alive already known. A first registration under an alias
     /// needs no proof of life; replacing another connection does. If the
     /// incoming connection takes no list (its profile is gone), the entry it
-    /// displaced is put back.
+    /// displaced is put back. Whether the connection is now registered with
+    /// the list named.
+    ///
+    /// # Precondition
+    ///
+    /// `profile` is a profile of this identity's own DID. Its only caller,
+    /// [`Self::attach_messaging`], refuses any other before calling this (as
+    /// does `didcomm_profile::on_listener_connect` before that); the entry
+    /// names this identity's own held keys on the connection, so it must be
+    /// one of this identity's own listeners.
     async fn register_connection(
         &self,
         atm: &affinidi_messaging_sdk::ATM,
         profile: &affinidi_messaging_sdk::profiles::ATMProfile,
         alive: bool,
-    ) {
+    ) -> bool {
+        self.register_connection_with(
+            atm,
+            profile,
+            alive,
+            async |target: &MessagingTarget, pushed: &mut u64| {
+                self.push_locked(target, pushed).await
+            },
+        )
+        .await
+    }
+
+    /// [`Self::register_connection`], with the first push given: the seam a
+    /// test uses to hold a registration's push open.
+    ///
+    /// A caller reports true only once a push for the registration has
+    /// succeeded. The registering caller takes the new connection's `pushed`
+    /// lock before it publishes the entry, and keeps it through the push
+    /// and, when the push fails, through the rollback. A concurrent caller
+    /// for the same connection finds the entry and waits on that lock
+    /// ([`Self::settled`]): true once the push has landed, false once it has
+    /// failed and the entry is gone.
+    async fn register_connection_with(
+        &self,
+        atm: &affinidi_messaging_sdk::ATM,
+        profile: &affinidi_messaging_sdk::profiles::ATMProfile,
+        alive: bool,
+        push: impl AsyncFnOnce(&MessagingTarget, &mut u64) -> bool,
+    ) -> bool {
+        debug_assert_eq!(
+            profile.inner.did, self.did,
+            "register_connection takes only this identity's own connections"
+        );
         let target = MessagingTarget {
             atm: atm.clone(),
             profile: profile.clone(),
             pushed: Arc::new(tokio::sync::Mutex::new(0)),
         };
+        // Uncontended: nothing else can reach this connection's lock yet.
+        let mut pushed = target.pushed.clone().lock_owned().await;
         let displaced = {
             let mut targets = self.messaging.lock().unwrap_or_else(|p| p.into_inner());
             match targets.get(&profile.inner.alias) {
-                Some(t) if t.is(profile) => return,
+                Some(t) if t.is(profile) => Err(t.clone()),
                 Some(_) if !alive => {
                     debug!(
                         did = %self.did,
@@ -1021,13 +1124,25 @@ impl ServiceIdentity {
                         "a connection whose transport is not alive does not replace the \
                          registered one"
                     );
-                    return;
+                    return false;
                 }
-                _ => {}
+                _ => Ok(targets.insert(profile.inner.alias.clone(), target.clone())),
             }
-            targets.insert(profile.inner.alias.clone(), target.clone())
         };
-        if !self.push_tsp_decryption_kids(&target).await {
+        let displaced = match displaced {
+            Ok(displaced) => displaced,
+            // Registered by another caller: registered once its push lands.
+            Err(registered) => {
+                drop(pushed);
+                return self.settled(&registered).await;
+            }
+        };
+        if push(&target, &mut *pushed).await {
+            return true;
+        }
+        // Rolled back while still holding the connection's lock, so a caller
+        // waiting on it finds the entry gone, never a tentative one.
+        {
             let mut targets = self.messaging.lock().unwrap_or_else(|p| p.into_inner());
             if targets
                 .get(&profile.inner.alias)
@@ -1043,6 +1158,8 @@ impl ServiceIdentity {
                 }
             }
         }
+        drop(pushed);
+        false
     }
 
     /// Name the recomputed TSP decryption keys ([`Self::tsp_decryption_kids`])
@@ -1093,6 +1210,12 @@ impl ServiceIdentity {
     /// profile is gone).
     async fn push_tsp_decryption_kids(&self, target: &MessagingTarget) -> bool {
         let mut pushed = target.pushed.lock().await;
+        self.push_locked(target, &mut pushed).await
+    }
+
+    /// [`Self::push_tsp_decryption_kids`], with the connection's `pushed`
+    /// lock already held by the caller (`pushed` is its value).
+    async fn push_locked(&self, target: &MessagingTarget, pushed: &mut u64) -> bool {
         let (version, kids) = self.versioned_tsp_decryption_kids();
         if version <= *pushed {
             return true;

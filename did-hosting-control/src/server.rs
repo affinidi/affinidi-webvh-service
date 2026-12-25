@@ -1193,14 +1193,19 @@ pub async fn start_didcomm_service(
     // rebuilt the listener with TSP on (`rebuild_own_listener`) because the
     // new document advertises `TSPTransport`. A DIDComm-only listener receives
     // no TSP frames, so the idle handler costs nothing.
-    let svc = DIDCommService::start_with_tsp(
-        config,
-        router,
-        crate::tsp::WebvhTspHandler::new(state.clone()),
-        shutdown,
-    )
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))?;
+    // The on-connect hook names the held TSP decryption keys on each new
+    // listener ATM (the first connect, every restart, every rebuild) before
+    // the listener unpacks a TSP frame.
+    let svc = DIDCommService::builder(config, router)
+        .tsp_handler(crate::tsp::WebvhTspHandler::new(state.clone()))
+        .on_connect(
+            did_hosting_common::server::didcomm_profile::identity_connect_hook(
+                state.identity.clone(),
+            ),
+        )
+        .start(shutdown)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))?;
 
     info!(
         tsp = tsp_enabled,

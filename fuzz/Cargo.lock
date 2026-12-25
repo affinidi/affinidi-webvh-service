@@ -379,9 +379,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm-service"
-version = "0.48.0"
+version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8633e3412e22118b2f518b3f10d4276fbb582b7998d3fb76cb316f1992f1f219"
+checksum = "bd26f35a755e8d4ca86b6db022c897217e7ecf8399040b15ebb4ac18a177a0d4"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",

@@ -513,9 +513,6 @@ pub async fn seal_reply(
 /// Every control-plane operation arrives as a signed Trust Task document in
 /// the trust-task envelope; there are no bare-message routes for them.
 pub fn build_server_router(state: AppState) -> Result<Router, DIDCommServiceError> {
-    // Every inbound message hands its listener connection to the identity, so
-    // the held keys TSP decrypts with are named on that connection's ATM.
-    let identity = state.identity.clone();
     Ok(Router::new()
         .extension(state)
         .route(TRUST_PING_TYPE, handler_fn(trust_ping_handler))?
@@ -533,8 +530,7 @@ pub fn build_server_router(state: AppState) -> Result<Router, DIDCommServiceErro
                 .require_encrypted(true)
                 .require_sender_did(true),
         )
-        .layer(middleware_fn(filtered_request_logging))
-        .layer(did_hosting_common::server::didcomm_profile::attach_messaging_layer(identity)))
+        .layer(middleware_fn(filtered_request_logging)))
 }
 
 /// Request logging middleware that silences noisy health/stats messages.

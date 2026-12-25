@@ -569,37 +569,52 @@ pub async fn build_own_listener(
     Ok((listener, transports))
 }
 
-/// A router layer that hands every inbound DIDComm message's listener
-/// connection to the identity ([`ServiceIdentity::attach_messaging`]), so its
-/// TSP decryption keys are named on that connection's ATM. The messaging
-/// framework hands its ATM out only through a handler's context; this layer
-/// and the TSP handlers ([`attach_messaging`]) are where the service sees
-/// it. Passes every message on unchanged. `None` (no identity loaded): does
-/// nothing.
-pub fn attach_messaging_layer(
+/// The on-connect hook every listener of the service's own DID runs with
+/// (`AffinidiMessageService::builder(..).on_connect(..)`): hands each new
+/// listener ATM to the identity ([`on_listener_connect`]) before the listener
+/// receives anything. `None` (no identity loaded): does nothing.
+pub fn identity_connect_hook(
     identity: Option<std::sync::Arc<ServiceIdentity>>,
-) -> impl affinidi_messaging_didcomm_service::MiddlewareHandler {
-    affinidi_messaging_didcomm_service::middleware_fn(move |ctx, message, meta, next| {
-        let identity = identity.clone();
-        async move {
-            attach_messaging(identity.as_deref(), &ctx).await;
-            next.run(ctx, message, meta).await
-        }
-    })
+) -> impl affinidi_messaging_didcomm_service::ConnectHook {
+    affinidi_messaging_didcomm_service::connect_hook_fn(
+        move |ctx: affinidi_messaging_didcomm_service::ConnectContext| {
+            let identity = identity.clone();
+            async move { on_listener_connect(identity.as_deref(), ctx.atm(), ctx.profile()).await }
+        },
+    )
 }
 
-/// Hand a handler context's listener connection to `identity`
-/// ([`ServiceIdentity::attach_messaging`]): what each TSP handler calls on
-/// every inbound frame. Cheap after the first call per connection.
-pub async fn attach_messaging(
+/// What [`identity_connect_hook`] does with a new listener connection:
+/// register it with `identity` ([`ServiceIdentity::attach_messaging`]), which
+/// names the held keys TSP decrypts with on its ATM. The messaging framework
+/// runs this after the ATM and profile are registered and the websocket is
+/// open, and before it unpacks or acknowledges any TSP frame, so the first
+/// frame on every connection (a start, a restart, a rebuild, a drain) is
+/// already read with the held keys. An SDK-internal websocket reconnect keeps
+/// the same ATM and the keys set on it.
+///
+/// An error fails the connect attempt, and the listener's restart policy
+/// retries: a connection that could not be registered never receives, so no
+/// frame is lost to a list that was not set. A profile of another DID has
+/// nothing to register.
+pub async fn on_listener_connect(
     identity: Option<&ServiceIdentity>,
-    ctx: &affinidi_messaging_didcomm_service::HandlerContext,
-) {
-    if let Some(identity) = identity {
-        identity
-            .attach_messaging(&ctx.atm, ctx.profile.as_ref())
-            .await;
+    atm: &affinidi_messaging_sdk::ATM,
+    profile: &affinidi_messaging_sdk::profiles::ATMProfile,
+) -> Result<(), affinidi_messaging_didcomm_service::DIDCommServiceError> {
+    let Some(identity) = identity else {
+        return Ok(());
+    };
+    if profile.inner.did != identity.did || identity.attach_messaging(atm, profile).await {
+        return Ok(());
     }
+    Err(
+        affinidi_messaging_didcomm_service::DIDCommServiceError::Handler(format!(
+            "listener '{}' could not be registered to name its TSP decryption keys; retrying the \
+         connection",
+            profile.inner.alias
+        )),
+    )
 }
 
 /// The TDK configuration a listener for the service's own DID runs on: the
@@ -639,9 +654,9 @@ pub fn listener_tdk_config(
 /// rebuild. The callers rebuild after a generation rotation only when it
 /// moved the mediator or the transports (`Rotated { listener_changed }`),
 /// and after a suspension change, which forces a fresh mediator login. The new listener comes from
-/// [`build_own_listener`], exactly as at boot; its ATM is new, so the TSP
-/// decryption keys are named on it when it first hands its connection to a
-/// handler ([`ServiceIdentity::attach_messaging`]).
+/// [`build_own_listener`], exactly as at boot; its ATM is new, and the
+/// service's on-connect hook ([`identity_connect_hook`]) names the TSP
+/// decryption keys on it before it receives anything.
 ///
 /// Remove-then-add, not add-then-remove: the mediator allows exactly one
 /// connection per DID, and the framework rejects a second listener for a DID it
