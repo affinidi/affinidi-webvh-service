@@ -431,6 +431,13 @@ const EXEMPT: &[Exemption] = &[
          refuses the release whole if any is in the loaded RevokedSet before any is used",
     ),
     (
+        "did-hosting-common/src/server/key_pull.rs::held_active_keys",
+        "fn held_active_keys(held:&ServerSecrets",
+        1,
+        "derives the public halves of held active keys, for install_release to withdraw \
+         the ones a release omits (remembered revoked, then purged); uses no key",
+    ),
+    (
         "did-hosting-common/src/server/key_pull.rs::hold_retiring",
         "fn hold_retiring(secrets:&mut ServerSecrets",
         1,

@@ -3139,9 +3139,9 @@ async fn a_lower_bundle_version_is_refused() {
     );
 }
 
-/// Producer item 7: a key a higher `bundleVersion` no longer carries is
-/// withdrawn — remembered revoked and destroyed at once, whatever hold it
-/// had — and the reload loads it no more.
+/// Holder item 7: a key a higher `bundleVersion` made to the holder of record
+/// (it carries a staged key) no longer carries is withdrawn — remembered
+/// revoked and destroyed at once — and the reload loads it no more.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn a_key_dropped_by_a_higher_bundle_version_is_destroyed() {
@@ -3161,7 +3161,7 @@ async fn a_key_dropped_by_a_higher_bundle_version_is_destroyed() {
             )],
         )
         .await),
-        Ok(rotation_release(&fx, 2, Vec::new()).await),
+        Ok(rotation_release(&fx, 2, vec![next_staged(&fx, "key-4")]).await),
     ]);
     let pull = booting(fetcher.clone());
     assert!(matches!(
@@ -3386,4 +3386,145 @@ async fn a_restore_carries_the_2_0_rows_and_only_raises_the_bundle_version() {
         stored_bundle_version(&fresh, SVC_DID).await.unwrap(),
         Some(7)
     );
+}
+
+/// A fresh staged X25519 key of [`Rotation`]'s DID under `fragment`.
+#[cfg(feature = "store-fjall")]
+fn next_staged(fx: &Rotation, fragment: &str) -> Value {
+    sealed_entry(
+        &format!("{}#{fragment}", fx.did),
+        "x25519",
+        &private_of(&Secret::generate_x25519(None, None).unwrap()),
+        "staged",
+        None,
+    )
+}
+
+/// [`Rotation`]'s old key-agreement key, retiring until `hold`.
+#[cfg(feature = "store-fjall")]
+fn old_retiring(fx: &Rotation, hold: u64) -> Value {
+    sealed_entry(
+        &format!("{}#key-1", fx.did),
+        "x25519",
+        &private_of(&fx.old_ka),
+        "retiring",
+        Some(hold),
+    )
+}
+
+/// Install version 1 (`first`), then version 2 (`second`), a day later.
+#[cfg(feature = "store-fjall")]
+async fn two_releases(fx: &Rotation, first: Vec<Value>, second: ContextSecretsRelease) {
+    let fetcher = Scripted::sealed(vec![Ok(rotation_release(fx, 1, first).await), Ok(second)]);
+    let pull = booting(fetcher);
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    pull.state().probe_pending = true;
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch() + 10_000).await;
+    assert!(
+        matches!(
+            outcome,
+            PullOutcome::Installed { .. } | PullOutcome::NothingNew
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+        Some(2)
+    );
+}
+
+/// trust-tasks-tf#1686: an all-`active` release at a higher `bundleVersion`
+/// does not show holder status, so a held retiring key it omits keeps its
+/// hold until `holdUntil` (a version rise with the same keys is normal for a
+/// non-holder).
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_all_active_higher_release_leaves_a_retiring_key_until_its_hold() {
+    let fx = Rotation::new().await;
+    let hold = now_epoch() + 86_400;
+    let old_kid = format!("{}#key-1", fx.did);
+    two_releases(
+        &fx,
+        vec![old_retiring(&fx, hold)],
+        rotation_release(&fx, 2, Vec::new()).await,
+    )
+    .await;
+    let held = fx.secret_store.snapshot();
+    let entry = held
+        .retired
+        .iter()
+        .find(|r| r.ka_kid == old_kid)
+        .expect("still held");
+    assert_eq!(entry.expires_at, Some(hold), "its hold is not ended early");
+    assert!(
+        !fx.remembered()
+            .await
+            .contains(&fx.old_ka.get_public_keymultibase().unwrap())
+    );
+    let _ = fx.reload().await;
+    assert!(fx.decrypts(&old_kid).await);
+}
+
+/// trust-tasks-tf#1686: a release carrying a staged key was made to the
+/// holder of record, so a held retiring key it omits is withdrawn.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_release_carrying_a_staged_key_withdraws_an_omitted_retiring_key() {
+    let fx = Rotation::new().await;
+    let hold = now_epoch() + 86_400;
+    let old_kid = format!("{}#key-1", fx.did);
+    two_releases(
+        &fx,
+        vec![old_retiring(&fx, hold)],
+        rotation_release(&fx, 2, vec![next_staged(&fx, "key-3")]).await,
+    )
+    .await;
+    let old_public = fx.old_ka.get_public_keymultibase().unwrap();
+    let held = fx.secret_store.snapshot();
+    assert!(!revocation::held_keys(&held).contains(&old_public));
+    assert!(fx.remembered().await.contains(&old_public));
+    let _ = fx.reload().await;
+    assert!(!fx.decrypts(&old_kid).await);
+}
+
+/// trust-tasks-tf#1686: an empty release at a higher `bundleVersion`
+/// withdraws only the held active keys; a held staged key and a key held to
+/// decrypt stay.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_empty_release_destroys_only_the_omitted_active_keys() {
+    let fx = Rotation::new().await;
+    let hold = now_epoch() + 86_400;
+    let staged = next_staged(&fx, "key-3");
+    let staged_public =
+        Secret::from_multibase(staged["privateKeyMultibase"].as_str().unwrap(), None)
+            .unwrap()
+            .get_public_keymultibase()
+            .unwrap();
+    two_releases(
+        &fx,
+        vec![old_retiring(&fx, hold), staged],
+        release(&fx.did, 2, Vec::new()).await,
+    )
+    .await;
+    let held = revocation::held_keys(&fx.secret_store.snapshot());
+    let remembered = fx.remembered().await;
+    for active in [
+        fx.signing.get_public_keymultibase().unwrap(),
+        fx.new_ka.get_public_keymultibase().unwrap(),
+    ] {
+        assert!(
+            !held.contains(&active),
+            "an omitted active key is destroyed"
+        );
+        assert!(remembered.contains(&active));
+    }
+    for kept in [fx.old_ka.get_public_keymultibase().unwrap(), staged_public] {
+        assert!(held.contains(&kept), "a staged or retiring key stays");
+        assert!(!remembered.contains(&kept));
+    }
 }

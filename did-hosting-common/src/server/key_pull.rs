@@ -120,9 +120,15 @@
 //!   (remembered in the store, [`BUNDLE_VERSION_PREFIX`]; an older bundle is
 //!   refused with a security alert);
 //! - none of its keys, in any state, revoked or refused by a halt;
-//! - on a higher `bundleVersion`, every held key of the DID it no longer
-//!   carries remembered revoked, durably, and destroyed (item 7). The first
-//!   2.0 release has nothing to compare with and destroys nothing;
+//! - on a higher `bundleVersion`, held keys it omits remembered revoked,
+//!   durably, and destroyed (holder item 7, as trust-tasks-tf#1686
+//!   clarifies it). A release carrying any `staged` or `retiring` key was
+//!   made to the holder of record, and withdraws every held key it omits;
+//!   any other (all `active`, or empty) withdraws only the held active keys
+//!   it omits, never a held staged key, and never ends a hold before
+//!   `holdUntil`. Only the release in hand shows holder status, and a higher
+//!   `bundleVersion` with the same keys is normal for a non-holder. The
+//!   first 2.0 release has nothing to compare with and destroys nothing;
 //! - `active` keys installed; `staged` keys the document does not list yet
 //!   installed to decrypt only (only keys the document lists ever sign), and
 //!   a staged key the document already lists not loaded until it is released
@@ -2468,6 +2474,47 @@ fn document_lists(document: &Value, kid: &str) -> bool {
     })
 }
 
+/// Whether the release in hand was made to the holder of record: it carries
+/// a `staged` or `retiring` key, which the VTA releases to no one else
+/// (trust-tasks-tf#1686). Nothing else shows it.
+fn holder_of_record(entries: &[ReleasedEntry]) -> bool {
+    entries
+        .iter()
+        .any(|e| !matches!(e.state, ReleasedKeyState::Active))
+}
+
+/// The held keys that are `active` here: the current signing and
+/// key-agreement keys, and the operating keys the DID document lists. Not a
+/// staged key (an operating key the document does not list yet), and not a
+/// key in the retired set (held to decrypt until its hold ends).
+fn held_active_keys(held: &ServerSecrets, document: &Value) -> RevokedSet {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    let mut set = RevokedSet::default();
+    for private in [held.signing_key.as_str(), held.key_agreement_key.as_str()] {
+        if private.is_empty() {
+            continue;
+        }
+        if let Ok(public) =
+            Secret::from_multibase(private, None).and_then(|s| s.get_public_keymultibase())
+        {
+            set.add([public]);
+        }
+    }
+    for key in held
+        .operating_keys
+        .iter()
+        .filter(|k| document_lists(document, &k.kid))
+    {
+        if let Ok(public) = key
+            .to_secret()
+            .and_then(|s| s.get_public_keymultibase().map_err(|e| e.to_string()))
+        {
+            set.add([public]);
+        }
+    }
+    set
+}
+
 /// The highest `bundleVersion` installed for `did`, if any.
 async fn stored_bundle_version(store: &Store, did: &str) -> Result<Option<u64>, String> {
     let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
@@ -2583,10 +2630,15 @@ fn hold_retiring(
 /// 3. its `bundleVersion` no lower than the highest installed for the DID;
 /// 4. no key of it, in any state, one the service refuses (revoked, or
 ///    refused by a halt);
-/// 5. on a `bundleVersion` higher than the one installed, every key of the
-///    DID the service holds and the release does not carry remembered
-///    revoked (made durable first), then purged (2.0 producer item 7): it is
-///    withdrawn, refused at every door from now on, whatever hold it had;
+/// 5. on a `bundleVersion` higher than the one installed, held keys the
+///    release omits withdrawn — remembered revoked (made durable first), then
+///    purged, refused at every door from now on (2.0 holder item 7, as
+///    trust-tasks-tf#1686 clarifies it). Which keys turns on the release in
+///    hand alone ([`holder_of_record`]): one carrying any `staged` or
+///    `retiring` key was made to the holder of record, and every held key it
+///    omits is withdrawn; any other (all `active`, or empty) withdraws only
+///    the held *active* keys it omits ([`held_active_keys`]), never a held
+///    staged key or a key held to decrypt, whose hold runs to its end;
 /// 6. the `active` keys, and the `staged` keys the document does not list
 ///    yet, through the one install path ([`super::key_import::install_bundle_with`]);
 ///    a `staged` key loads to decrypt only and never signs, because only the
@@ -2704,13 +2756,21 @@ async fn install_release(
     // revoked, and made durable, before any write: a crash after it leaves
     // the boot purge to finish what this install began. A key a halt refused
     // is refused already and left for a verified withdrawal to destroy.
+    // Only the release in hand shows holder status: never an earlier
+    // release, never a `changed` notice. A higher `bundleVersion` with the
+    // same keys is normal for a non-holder (it counts the DID's whole set).
     let mut dropped = RevokedSet::default();
     if let (Some(held), Some(installed)) = (&existing, installed)
         && version > installed
     {
         let carried = RevokedSet::from_keys(entries.iter().map(|e| e.public.as_str()));
-        dropped.add(
+        let candidates = if holder_of_record(&entries) {
             revocation::held_keys(held)
+        } else {
+            held_active_keys(held, &document)
+        };
+        dropped.add(
+            candidates
                 .keys()
                 .iter()
                 .filter(|k| !carried.contains(k) && !revoked.is_halted_only(k)),
