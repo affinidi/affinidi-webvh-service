@@ -265,15 +265,14 @@ pub async fn restore_backup(
 
     let mut counts = BTreeMap::new();
     let dids_count = did_hosting_server::backup::restore_dids(&main, &dids_ks, plan).await?;
-    let mut main_counts =
-        restore_store(&main, main_dump, &[KS_DIDS], config.server_did.as_deref()).await?;
+    let mut main_counts = restore_store(&main, main_dump, &[KS_DIDS]).await?;
     main_counts.insert(KS_DIDS.to_string(), dids_count);
     main.persist().await?;
     counts.insert(MAIN_STORE.to_string(), main_counts);
     if let Some(witness) = witness.as_ref() {
         counts.insert(
             WITNESS_STORE.to_string(),
-            restore_store(witness, witness_dump, &[], config.server_did.as_deref()).await?,
+            restore_store(witness, witness_dump, &[]).await?,
         );
         witness.persist().await?;
     }

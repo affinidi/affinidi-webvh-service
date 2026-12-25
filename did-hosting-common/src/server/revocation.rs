@@ -41,7 +41,8 @@ pub const REVOKED_PREFIX: &str = "identity:revoked:";
 
 /// A key a halt ([`crate::server::key_pull`]) refused: refused at every door
 /// like a revoked key. The row is never deleted (clearing the halt leaves
-/// it). No automatic purge destroys the key: the operator's
+/// it). No purge destroys the key (a retired entry holding one still expires
+/// as usual at the end of its grace period): the operator's
 /// `identity-clear-withdrawal` does, as the act that recovers from the halt
 /// ([`crate::server::key_pull::clear_withdrawal`]), and so would a later
 /// verified withdrawal.

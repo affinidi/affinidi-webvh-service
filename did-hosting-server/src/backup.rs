@@ -329,12 +329,7 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     let witnesses_count =
         restore_keyspace(&store, &witnesses_ks, &backup.keyspaces.witnesses).await?;
     let revoked_count = restore_revoked(&store, &backup.keyspaces.revoked).await?;
-    let key_pull_count = restore_key_pull(
-        &store,
-        &backup.keyspaces.key_pull,
-        backup_config.server_did.as_deref(),
-    )
-    .await?;
+    let key_pull_count = restore_key_pull(&store, &backup.keyspaces.key_pull).await?;
     store.persist().await?;
 
     let total = dids_count
@@ -382,21 +377,13 @@ async fn restore_revoked(store: &Store, entries: &[KvEntry]) -> Result<usize, Ap
 
 /// Add a backup's key-pull record and seen rows to the store's, never
 /// removing one: a restored service that had stopped stays stopped.
-async fn restore_key_pull(
-    store: &Store,
-    entries: &[KvEntry],
-    current_did: Option<&str>,
-) -> Result<usize, AppError> {
+async fn restore_key_pull(store: &Store, entries: &[KvEntry]) -> Result<usize, AppError> {
     let pairs = entries
         .iter()
         .map(decode_entry)
         .collect::<Result<Vec<_>, _>>()?;
-    did_hosting_common::server::key_pull::restore_state_rows(
-        &store.keyspace(KS_IDENTITY)?,
-        &pairs,
-        current_did,
-    )
-    .await
+    did_hosting_common::server::key_pull::restore_state_rows(&store.keyspace(KS_IDENTITY)?, &pairs)
+        .await
 }
 
 /// A DID log a restore puts back, checked by
@@ -802,7 +789,7 @@ mod history_tests {
 
         let (_fresh_dir, fresh, _fresh_dids) = store().await;
         assert_eq!(restore_revoked(&fresh, &revoked).await.unwrap(), 2);
-        assert_eq!(restore_key_pull(&fresh, &pulled, None).await.unwrap(), 2);
+        assert_eq!(restore_key_pull(&fresh, &pulled).await.unwrap(), 2);
         let fresh_ks = fresh.keyspace(KS_IDENTITY).unwrap();
         let set = revocation::remembered(&fresh_ks).await.unwrap();
         assert!(
@@ -823,6 +810,33 @@ mod history_tests {
             key_pull::state_rows(&ks).await.unwrap(),
             "the record (a halt) and the seen row come back as they were"
         );
+    }
+
+    /// A deployment whose DID (X) comes from the environment, not the
+    /// backed-up configuration, stays halted when a stale or crafted backup
+    /// names another DID (Y) and carries Y's record: the restore never
+    /// replaces a stored record of another DID, so it reads no DID at all.
+    #[tokio::test]
+    async fn a_backup_naming_another_did_never_replaces_the_halt() {
+        use did_hosting_common::server::key_pull;
+        let (x, y) = ("did:webvh:QmX:example.com", "did:webvh:QmY:example.com");
+        let record = |did: &str, halt: bool| {
+            serde_json::to_vec(&serde_json::json!({
+                "did": did, "at": 1, "reason": "r", "halt": halt
+            }))
+            .unwrap()
+        };
+        let (_dir, store, _dids) = store().await;
+        let ks = store.keyspace(KS_IDENTITY).unwrap();
+        ks.insert_raw(b"key-pull:withdrawn".to_vec(), record(x, true))
+            .await
+            .unwrap();
+        for halt in [true, false] {
+            let carried = encode_pairs(vec![(b"key-pull:withdrawn".to_vec(), record(y, halt))]);
+            assert_eq!(restore_key_pull(&store, &carried).await.unwrap(), 0);
+        }
+        assert!(key_pull::withdrawal_recorded(&store, x).await.unwrap());
+        assert!(!key_pull::withdrawal_recorded(&store, y).await.unwrap());
     }
 
     fn key_of(entry: &KvEntry) -> Vec<u8> {
