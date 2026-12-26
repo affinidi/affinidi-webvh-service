@@ -114,7 +114,13 @@ async fn a_did_web_slot_is_not_rolled_back() {
 /// one-entry log) and set the record's version count to match, so a
 /// rollback has an entry to drop. The registry is left as it is.
 async fn store_two_entry_log(state: &AppState, path: &str, first: &str, second: &str) {
-    let content = format!("{}\n{}", first.trim_end(), second.trim_end());
+    // `second` is built as a genesis entry, so it carries a full parameter set,
+    // updateKeys included. A real second entry that only changes the document
+    // carries none, and a rollback refuses to drop an updateKeys change: clear
+    // them so the second entry is the document-only version these tests mean.
+    let mut second: serde_json::Value = serde_json::from_str(second.trim_end()).unwrap();
+    second["parameters"] = serde_json::json!({});
+    let content = format!("{}\n{}", first.trim_end(), second);
     state
         .dids_ks
         .insert_raw(content_log_key(path), content.as_bytes().to_vec())

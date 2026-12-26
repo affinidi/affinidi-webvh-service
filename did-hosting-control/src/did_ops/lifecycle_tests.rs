@@ -265,3 +265,117 @@ async fn owner_re_register_is_idempotent() {
         "owner re-register must preserve created_at"
     );
 }
+
+/// Store `lines` as the slot's log, with the record's version count to match.
+async fn store_log(state: &AppState, path: &str, lines: &[String]) {
+    let content = lines.join("\n");
+    state
+        .dids_ks
+        .insert_raw(content_log_key(path), content.as_bytes().to_vec())
+        .await
+        .unwrap();
+    let mut record = get_record(state, path).await;
+    record.version_count = lines.len() as u64;
+    record.content_size = content.len() as u64;
+    state.dids_ks.insert(did_key(path), &record).await.unwrap();
+}
+
+/// `genesis` as a second entry carrying `parameters` (only the parameters
+/// matter to the rollback guard, which reads the dropped lines).
+fn second_entry(genesis: &str, parameters: serde_json::Value) -> String {
+    let mut entry: serde_json::Value = serde_json::from_str(genesis).unwrap();
+    entry["versionId"] = serde_json::json!("2-QmSecondEntry");
+    entry["parameters"] = parameters;
+    entry.to_string()
+}
+
+/// A rollback can undo a document change, but never a deactivation or a
+/// change to the log's parameters (update keys, pre-rotation commitment,
+/// witness rule, watchers, portability, or one not known here): serving the
+/// log without that entry would undo the controller's own act. A `ttl`
+/// change is a cache hint and rolls back. Owner and admin alike are refused,
+/// and the log is left as it was.
+#[tokio::test]
+async fn rollback_keeps_deactivation_and_control_changes() {
+    let (state, _dir) = test_state().await;
+    let owner = "did:example:owner";
+    let admin = "did:example:admin";
+
+    let (_, v2) = build_test_did_log_and_extension("control.test", "doc-only").await;
+    create_did(&owner_auth(owner), &state, Some("doc-only"), false, None)
+        .await
+        .unwrap();
+    let lines: Vec<String> = v2.lines().map(str::to_string).collect();
+    store_log(&state, "doc-only", &lines).await;
+    let (_, _, removed) = rollback_did_to(&owner_auth(owner), &state, "doc-only", None)
+        .await
+        .expect("a document-only entry rolls back");
+    assert_eq!(removed, 1);
+
+    let genesis = build_test_did_log("unused", "control.test", "ttl-only").await;
+    create_did(&owner_auth(owner), &state, Some("ttl-only"), false, None)
+        .await
+        .unwrap();
+    let lines = vec![
+        genesis.clone(),
+        second_entry(&genesis, serde_json::json!({ "ttl": 300 })),
+    ];
+    store_log(&state, "ttl-only", &lines).await;
+    let (_, _, removed) = rollback_did_to(&owner_auth(owner), &state, "ttl-only", Some(1))
+        .await
+        .expect("an entry that changes only the ttl rolls back");
+    assert_eq!(removed, 1);
+
+    for (path, parameters) in [
+        (
+            "deactivated",
+            serde_json::json!({ "deactivated": true, "updateKeys": [] }),
+        ),
+        (
+            "rotated",
+            serde_json::json!({ "updateKeys": ["z6MkNewUpdateKey"] }),
+        ),
+        (
+            "prerotation",
+            serde_json::json!({ "nextKeyHashes": ["QmNextKeyHash"] }),
+        ),
+        (
+            "witnessed",
+            serde_json::json!({ "witness": { "threshold": 1, "witnesses": [{ "id": "did:key:z6MkWitness" }] } }),
+        ),
+        (
+            "watched",
+            serde_json::json!({ "watchers": ["https://watcher.example"] }),
+        ),
+        ("pinned", serde_json::json!({ "portable": false })),
+        ("newrule", serde_json::json!({ "laterRule": true })),
+    ] {
+        let genesis = build_test_did_log("unused", "control.test", path).await;
+        create_did(&owner_auth(owner), &state, Some(path), false, None)
+            .await
+            .unwrap();
+        let lines = vec![genesis.clone(), second_entry(&genesis, parameters)];
+        store_log(&state, path, &lines).await;
+
+        for auth in [owner_auth(owner), admin_auth(admin)] {
+            let refused = rollback_did_to(&auth, &state, path, Some(1)).await;
+            assert!(
+                matches!(refused, Err(AppError::Validation { .. })),
+                "{path}: rollback was not refused: {:?}",
+                refused.map(|(_, _, removed)| removed)
+            );
+        }
+        let held = state
+            .dids_ks
+            .get_raw(content_log_key(path))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(held).unwrap(),
+            lines.join("\n"),
+            "{path}: log changed"
+        );
+        assert_eq!(get_record(&state, path).await.version_count, 2, "{path}");
+    }
+}
