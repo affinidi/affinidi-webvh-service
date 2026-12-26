@@ -38,6 +38,7 @@ pub mod identity_rotate;
 pub mod identity_scid_alias;
 pub mod init;
 pub mod key_import;
+pub mod key_pull;
 pub mod listener;
 pub mod log_limit;
 #[cfg(feature = "metrics")]

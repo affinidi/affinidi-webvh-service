@@ -1,0 +1,2671 @@
+//! Tests for [`super`]: the runtime key pull, against an injected fetcher
+//! answering with reply documents a test VTA (a `did:key`) signs.
+
+// The tests that open a store are fjall-only (a fresh temp-dir store each);
+// what only they use is unused on other backends.
+#![cfg_attr(not(feature = "store-fjall"), allow(unused_imports, dead_code))]
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+use affinidi_tdk::secrets_resolver::SecretsResolver;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::server::auth::session::now_epoch;
+use crate::server::config::{StoreConfig, VtaConfig};
+use crate::server::error::AppError;
+use crate::server::identity::{
+    self, ProtocolSet, ServiceIdentity, load_identity, reload_service_identity,
+};
+use crate::server::secret_store::{BoxFuture, ServerSecrets};
+
+/// The DID the service's credential authenticates as (the reply's
+/// `recipient`).
+/// The service DID of the tests that host no log.
+const SVC_DID: &str = "did:webvh:QmSvc:example.com:svc";
+
+const ADMIN_DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+/// The test VTA's key: its DID is that key's `did:key`.
+fn vta_secret() -> Secret {
+    Secret::generate_ed25519(None, Some(&[9u8; 32]))
+}
+
+fn did_key_of(secret: &Secret) -> String {
+    format!("did:key:{}", secret.get_public_keymultibase().unwrap())
+}
+
+fn vta_did() -> String {
+    did_key_of(&vta_secret())
+}
+
+/// `body` with a Data Integrity proof by `signer` (a `did:key`).
+async fn signed_by(signer: &Secret, body: Value) -> Value {
+    let pk = signer.get_public_keymultibase().unwrap();
+    let mut key = signer.clone();
+    key.id = format!("did:key:{pk}#{pk}");
+    let proof = DataIntegrityProof::sign(&body, &key, SignOptions::new())
+        .await
+        .expect("sign");
+    let mut doc = body;
+    doc["proof"] = serde_json::to_value(&proof).unwrap();
+    doc
+}
+
+/// An unsigned reply envelope from the VTA to [`ADMIN_DID`], issued at `at`.
+fn envelope(kind: &str, payload: Value, at: u64) -> Value {
+    json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": kind,
+        "issuer": vta_did(),
+        "recipient": ADMIN_DID,
+        "issuedAt": crate::server::time::rfc3339_at(at),
+        "payload": payload,
+    })
+}
+
+/// A `vta/contexts/secrets/1.0` response, signed by the VTA, issued now.
+async fn response(did: &str, secrets: &[(String, &str, &Secret)]) -> Value {
+    let entries: Vec<Value> = secrets
+        .iter()
+        .map(|(kid, kind, secret)| {
+            json!({
+                "keyId": kid,
+                "keyType": kind,
+                "privateKeyMultibase": secret.get_private_keymultibase().unwrap(),
+            })
+        })
+        .collect();
+    signed_by(
+        &vta_secret(),
+        envelope(
+            &format!("{TASK}#response"),
+            json!({ "did": did, "secrets": entries }),
+            now_epoch(),
+        ),
+    )
+    .await
+}
+
+/// A `trust-task-error` refusal with `code`, signed by the VTA, issued now.
+async fn refusal(code: &str) -> Value {
+    signed_by(&vta_secret(), refusal_body(code, now_epoch())).await
+}
+
+fn refusal_body(code: &str, at: u64) -> Value {
+    envelope(
+        trust_tasks_rs::TRUST_TASK_ERROR_TYPE_URI,
+        json!({ "code": code, "message": "refused" }),
+        at,
+    )
+}
+
+/// In-memory `SecretStore` with the real backends' whole-blob `set`. A clone
+/// shares the same secrets. `failing_sets` writes fail before one succeeds.
+#[derive(Clone)]
+struct MemSecretStore {
+    secrets: Arc<StdMutex<Option<ServerSecrets>>>,
+    failing_sets: Arc<AtomicUsize>,
+    /// Run at each `set`, before it lands: what a test checks the order of
+    /// writes with. Returning `true` makes that `set` never complete, as a
+    /// stalled remote store would.
+    on_set: SetHook,
+    /// The next `get` pauses on it: what a test holds a reload mid-way with.
+    get_gate: Arc<StdMutex<Option<Arc<Gate>>>>,
+}
+
+/// A deterministic barrier: `reached` once the paused call is there,
+/// `release` to let it go on.
+#[derive(Default)]
+struct Gate {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+type SetHook = Arc<StdMutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>>;
+
+impl MemSecretStore {
+    fn new(secrets: ServerSecrets) -> Self {
+        Self {
+            secrets: Arc::new(StdMutex::new(Some(secrets))),
+            failing_sets: Arc::new(AtomicUsize::new(0)),
+            on_set: Arc::default(),
+            get_gate: Arc::default(),
+        }
+    }
+    fn snapshot(&self) -> ServerSecrets {
+        self.secrets
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("secrets present")
+    }
+    fn replace(&self, secrets: ServerSecrets) {
+        *self.secrets.lock().unwrap() = Some(secrets);
+    }
+}
+
+impl SecretStore for MemSecretStore {
+    fn get(&self) -> BoxFuture<'_, Result<Option<ServerSecrets>, AppError>> {
+        let v = self.secrets.lock().unwrap().clone();
+        let gate = self.get_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.reached.notify_one();
+                gate.release.notified().await;
+            }
+            Ok(v)
+        })
+    }
+    fn set(&self, secrets: &ServerSecrets) -> BoxFuture<'_, Result<(), AppError>> {
+        let stall = self
+            .on_set
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|hook| hook());
+        if stall {
+            return Box::pin(std::future::pending());
+        }
+        let left = self.failing_sets.load(Ordering::SeqCst);
+        let fail = left > 0;
+        if fail {
+            self.failing_sets.store(left - 1, Ordering::SeqCst);
+        }
+        if !fail {
+            *self.secrets.lock().unwrap() = Some(secrets.clone());
+        }
+        Box::pin(async move {
+            if fail {
+                Err(AppError::Internal("the secret store is unavailable".into()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn get_bootstrap_seed(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<crate::server::vta_setup::BootstrapSeed>, AppError>> {
+        Box::pin(async move { Ok(None) })
+    }
+    fn set_bootstrap_seed(
+        &self,
+        _seed: &[u8; 32],
+        _suite: crate::server::vta_setup::SealedSuite,
+    ) -> BoxFuture<'_, Result<(), AppError>> {
+        Box::pin(async move { Ok(()) })
+    }
+    fn clear_bootstrap_seed(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+/// Answers every fetch with what `reply` makes, counting the calls.
+struct Scripted {
+    reply: Box<dyn Fn() -> Result<Fetched, String> + Send + Sync>,
+    calls: AtomicUsize,
+}
+
+impl Scripted {
+    fn new(reply: impl Fn() -> Result<Fetched, String> + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            reply: Box::new(reply),
+            calls: AtomicUsize::new(0),
+        })
+    }
+    /// Always the document `doc`.
+    fn document(doc: Value) -> Arc<Self> {
+        Self::new(move || Ok(Fetched::Reply(ReplyDocument::new(doc.clone()))))
+    }
+    fn failing(why: &'static str) -> Arc<Self> {
+        Self::new(move || Err(why.to_string()))
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl KeyFetcher for Scripted {
+    async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String> {
+        assert_eq!(request.context_id, "svc-context");
+        assert_eq!(request.credential.vta_did, vta_did());
+        assert_eq!(request.credential.did, ADMIN_DID);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        (self.reply)()
+    }
+}
+
+/// Never answers within the pull's timeout.
+struct Silent;
+
+#[async_trait::async_trait]
+impl KeyFetcher for Silent {
+    async fn fetch(&self, _request: &FetchRequest) -> Result<Fetched, String> {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        Err("unreachable".into())
+    }
+}
+
+fn config(max_attempts: u32) -> KeyPullConfig {
+    KeyPullConfig {
+        enabled: true,
+        interval_secs: 0,
+        timeout_secs: 1,
+        max_attempts,
+        backoff_secs: 30,
+        backoff_max_secs: 100,
+    }
+}
+
+fn vta() -> VtaConfig {
+    VtaConfig {
+        url: None,
+        did: Some(vta_did()),
+        context_id: Some("svc-context".into()),
+    }
+}
+
+/// A pull whose boot pull has already run, so a test looks at one trigger at
+/// a time (the boot pull has tests of its own, below).
+fn pull_with(fetcher: Arc<dyn KeyFetcher>, max_attempts: u32) -> Arc<KeyPull> {
+    let pull = KeyPull::new(&config(max_attempts), &vta(), fetcher).expect("configured");
+    pull.state().probe_pending = false;
+    pull
+}
+
+fn credential() -> String {
+    let admin = Secret::generate_ed25519(None, None);
+    crate::server::vta_setup::build_vta_credential_b64(
+        ADMIN_DID,
+        &admin.get_private_keymultibase().unwrap(),
+        &vta_did(),
+        None,
+    )
+    .unwrap()
+}
+
+fn refused() -> identity::ReloadOutcome {
+    identity::ReloadOutcome::Refused {
+        reason: format!("no key for {SVC_DID}#key-2"),
+    }
+}
+
+#[cfg(feature = "store-fjall")]
+async fn fjall_store() -> Store {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = StoreConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..StoreConfig::default()
+    };
+    std::mem::forget(dir);
+    Store::open(&cfg).await.expect("open fjall")
+}
+
+/// A bare identity with only a credential held, for the tests that never
+/// reach an install. Its DID document — hosted, level 1, classical — is what
+/// the pull reads before asking the VTA anything.
+#[cfg(feature = "store-fjall")]
+struct Bare {
+    did: String,
+    store: Store,
+    identity: Arc<ServiceIdentity>,
+    secret_store: MemSecretStore,
+}
+
+#[cfg(feature = "store-fjall")]
+impl Bare {
+    async fn new(credential: Option<String>) -> Self {
+        Self::with_document(credential, |_, _| {}).await
+    }
+
+    /// [`Self::new`], its document then changed by `change` (given the
+    /// document and the DID) and published as version 2.
+    async fn with_document(
+        credential: Option<String>,
+        change: impl FnOnce(&mut Value, &str),
+    ) -> Self {
+        use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
+        let signing = Secret::generate_ed25519(None, None);
+        let ka = Secret::generate_x25519(None, None).unwrap();
+        let doc = build_did_document(
+            "example.com",
+            "bare",
+            &signing.get_public_keymultibase().unwrap(),
+            &DidDocumentOptions {
+                key_agreement_multibase: Some(&ka.get_public_keymultibase().unwrap()),
+                ..DidDocumentOptions::default()
+            },
+        );
+        let (_scid, v1) = create_log_entry(&doc, &signing).await.unwrap();
+        let head = crate::server::own_did_entry::own_log_head(&v1, &signing).unwrap();
+        let did = head.document["id"].as_str().unwrap().to_string();
+        let store = fjall_store().await;
+        let mut changed = head.document.clone();
+        change(&mut changed, &did);
+        if changed == head.document {
+            host(&store, &did, &v1).await;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            let (v2, _) =
+                crate::server::own_did_entry::append_own_document_entry(&v1, &signing, &changed)
+                    .await
+                    .unwrap();
+            host(&store, &did, &v2).await;
+        }
+        let identity =
+            ServiceIdentity::from_signing_secret(&did, Secret::generate_ed25519(None, None))
+                .await
+                .unwrap();
+        Self {
+            did,
+            store,
+            identity,
+            secret_store: MemSecretStore::new(ServerSecrets {
+                signing_key: String::new(),
+                key_agreement_key: String::new(),
+                jwt_signing_key: String::new(),
+                vta_credential: credential,
+                retired: Vec::new(),
+                operating_keys: Default::default(),
+            }),
+        }
+    }
+
+    fn ctx(&self) -> PullContext<'_> {
+        PullContext {
+            identity: &self.identity,
+            store: &self.store,
+            secret_store: &self.secret_store,
+            server_did: Some(&self.did),
+            retain_secs: 3600,
+        }
+    }
+}
+
+/// A level-1 service identity whose hosted log then rotates its
+/// key-agreement key onto `#key-2`, a key the service does not hold: the
+/// case the runtime pull exists for.
+#[cfg(feature = "store-fjall")]
+struct Rotation {
+    did: String,
+    /// The level-1 update and signing key (`#key-0`).
+    signing: Secret,
+    old_ka: Secret,
+    new_ka: Secret,
+    store: Store,
+    secret_store: MemSecretStore,
+    identity: Arc<ServiceIdentity>,
+}
+
+#[cfg(feature = "store-fjall")]
+impl Rotation {
+    async fn new() -> Self {
+        Self::with(false).await
+    }
+
+    /// `additive`: the new document lists the new key-agreement key beside
+    /// the held one (`#key-1` stays), instead of replacing it.
+    async fn with(additive: bool) -> Self {
+        use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
+        let signing = Secret::generate_ed25519(None, None);
+        let old_ka = Secret::generate_x25519(None, None).unwrap();
+        let new_ka = Secret::generate_x25519(None, None).unwrap();
+        let ka_pub = old_ka.get_public_keymultibase().unwrap();
+        let doc = build_did_document(
+            "example.com",
+            "svc",
+            &signing.get_public_keymultibase().unwrap(),
+            &DidDocumentOptions {
+                key_agreement_multibase: Some(&ka_pub),
+                ..DidDocumentOptions::default()
+            },
+        );
+        let (_scid, v1) = create_log_entry(&doc, &signing).await.unwrap();
+        let head = crate::server::own_did_entry::own_log_head(&v1, &signing).unwrap();
+        let did = head.document["id"].as_str().unwrap().to_string();
+        let store = fjall_store().await;
+        host(&store, &did, &v1).await;
+        let secrets = ServerSecrets {
+            signing_key: signing.get_private_keymultibase().unwrap(),
+            key_agreement_key: old_ka.get_private_keymultibase().unwrap(),
+            jwt_signing_key: Secret::generate_ed25519(None, None)
+                .get_private_keymultibase()
+                .unwrap(),
+            vta_credential: Some(credential()),
+            retired: Vec::new(),
+            operating_keys: Default::default(),
+        };
+        let identity = load_identity(Some(&did), None, protocols(), &secrets, &store)
+            .await
+            .expect("boots at level 1");
+        let secret_store = MemSecretStore::new(secrets);
+        reload_service_identity(&identity, &store, &secret_store, None, protocols(), 3600)
+            .await
+            .expect("establishes generation 0");
+
+        // The VTA rotates the key-agreement key onto a fresh fragment.
+        let mut v2_doc = head.document.clone();
+        let new_kid = format!("{did}#key-2");
+        if additive {
+            let added = json!({
+                "id": new_kid, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": new_ka.get_public_keymultibase().unwrap(),
+            });
+            v2_doc["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(added);
+            v2_doc["keyAgreement"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(new_kid));
+        } else {
+            for vm in v2_doc["verificationMethod"].as_array_mut().unwrap() {
+                if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-1")) {
+                    vm["id"] = json!(new_kid);
+                    vm["publicKeyMultibase"] = json!(new_ka.get_public_keymultibase().unwrap());
+                }
+            }
+            v2_doc["keyAgreement"] = json!([new_kid]);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (v2, _) =
+            crate::server::own_did_entry::append_own_document_entry(&v1, &signing, &v2_doc)
+                .await
+                .unwrap();
+        host(&store, &did, &v2).await;
+        Self {
+            did,
+            signing,
+            old_ka,
+            new_ka,
+            store,
+            secret_store,
+            identity,
+        }
+    }
+
+    /// Reload; a pull attached to the identity is told what is missing.
+    async fn reload(&self) -> identity::ReloadOutcome {
+        reload_service_identity(
+            &self.identity,
+            &self.store,
+            &self.secret_store,
+            None,
+            protocols(),
+            3600,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn ctx(&self) -> PullContext<'_> {
+        PullContext {
+            identity: &self.identity,
+            store: &self.store,
+            secret_store: &self.secret_store,
+            server_did: Some(&self.did),
+            retain_secs: 3600,
+        }
+    }
+
+    /// What the VTA releases after the rotation: the signing key and the new
+    /// key-agreement key, both classical.
+    async fn bundle(&self) -> Value {
+        response(
+            &self.did,
+            &[
+                (format!("{}#key-0", self.did), "ed25519", &self.signing),
+                (format!("{}#key-2", self.did), "x25519", &self.new_ka),
+            ],
+        )
+        .await
+    }
+
+    /// Attach `fetcher`'s pull, reload onto the rotated document (refused:
+    /// the new key is not held) and return the pull.
+    async fn wanting(&self, fetcher: Arc<dyn KeyFetcher>) -> Arc<KeyPull> {
+        let pull = pull_with(fetcher, 3);
+        self.identity.attach_key_pull(pull.clone());
+        let outcome = self.reload().await;
+        assert!(
+            matches!(outcome, identity::ReloadOutcome::Refused { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            pull.state().want.is_some(),
+            "the reload marks the keys wanted"
+        );
+        pull
+    }
+
+    async fn decrypts(&self, kid: &str) -> bool {
+        self.identity
+            .secrets_resolver
+            .get_secret(kid)
+            .await
+            .is_some()
+    }
+
+    async fn remembered(&self) -> RevokedSet {
+        revocation::remembered(&self.store.keyspace(KS_IDENTITY).unwrap())
+            .await
+            .unwrap()
+    }
+}
+
+#[cfg(feature = "store-fjall")]
+fn protocols() -> ProtocolSet {
+    ProtocolSet {
+        didcomm: true,
+        tsp: false,
+    }
+}
+
+#[cfg(feature = "store-fjall")]
+async fn host(store: &Store, did: &str, log: &str) {
+    let mnemonic = identity::mnemonic_from_did(did).unwrap();
+    let ks = store.keyspace(crate::server::store::KS_DIDS).unwrap();
+    ks.insert_raw(
+        crate::did_ops::content_log_key(&mnemonic),
+        log.as_bytes().to_vec(),
+    )
+    .await
+    .unwrap();
+    let record: crate::did_ops::DidRecord = serde_json::from_value(json!({
+        "owner": "did:key:zOwner",
+        "mnemonic": mnemonic,
+        "created_at": 1,
+        "updated_at": 1,
+        "version_count": 1,
+        "did_id": did,
+        "content_size": log.len(),
+        "disabled": false,
+        "deleted_at": null,
+        "method": "webvh",
+        "domain": "example.com",
+    }))
+    .unwrap();
+    ks.insert(crate::did_ops::did_key(&mnemonic), &record)
+        .await
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Installing
+// ---------------------------------------------------------------------------
+
+/// A classical bundle goes through the shared install path, the reload after
+/// it rotates onto the fetched key, and the context is remembered as holding
+/// the service's DID.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_classical_bundle_installs_through_the_shared_path_and_the_reload_picks_it_up() {
+    let fx = Rotation::new().await;
+    let fetcher = Scripted::document(fx.bundle().await);
+    let pull = fx.wanting(fetcher.clone()).await;
+
+    let now = now_epoch();
+    let outcome = pull.tick_at(&fx.ctx(), now).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fetcher.calls(), 1);
+    let held = fx.secret_store.snapshot();
+    assert_eq!(
+        held.key_agreement_key,
+        fx.new_ka.get_private_keymultibase().unwrap(),
+        "the plan installed the new key-agreement key as the current one"
+    );
+    assert!(
+        held.retired
+            .iter()
+            .any(|r| r.key_agreement_key == fx.old_ka.get_private_keymultibase().unwrap()),
+        "the replaced key is retired for its grace period, as an offline import does"
+    );
+    assert!(held.vta_credential.is_some(), "the credential is kept");
+    assert!(pull.seen_holding(&fx.ctx()).await.unwrap());
+
+    let reloaded = fx.reload().await;
+    assert!(
+        matches!(reloaded, identity::ReloadOutcome::Rotated { .. }),
+        "{reloaded:?}"
+    );
+    assert!(fx.decrypts(&format!("{}#key-2", fx.did)).await);
+    assert!(
+        pull.state().want.is_none(),
+        "nothing is missing after the reload"
+    );
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now + 1).await,
+        PullOutcome::Idle,
+        "nothing is fetched again"
+    );
+    assert_eq!(fetcher.calls(), 1);
+}
+
+/// A document already followed that lists a key the service did not hold
+/// yet: after the 1.0 install, the reload finds the document unchanged but
+/// the store holding a key of it the live set lacks, and loads the key set
+/// in place, so the key decrypts. A halted key is never loaded that way.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_install_under_an_unchanged_document_reaches_the_resolver() {
+    for halted in [false, true] {
+        let fx = Rotation::with(true).await;
+        let new_kid = format!("{}#key-2", fx.did);
+        // The service follows the document, which lists a key-agreement key
+        // beside the held one that the service does not hold yet.
+        let first = fx.reload().await;
+        assert!(!fx.decrypts(&new_kid).await, "{first:?}");
+        assert_eq!(
+            fx.reload().await,
+            identity::ReloadOutcome::Unchanged,
+            "the document is the one followed"
+        );
+
+        // The 1.0 path's install (`install_fetched` → `install_bundle`).
+        let (document, _) =
+            identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+                .await
+                .unwrap();
+        let entry =
+            |kid: &str, key_type: KeyType, key: &Secret| vta_sdk::did_secrets::SecretEntry {
+                key_id: format!("{}{kid}", fx.did),
+                key_type,
+                private_key_multibase: key.get_private_keymultibase().unwrap(),
+            };
+        let bundle = DidSecretsBundle {
+            did: fx.did.clone(),
+            secrets: vec![
+                entry("#key-0", KeyType::Ed25519, &fx.signing),
+                entry("#key-1", KeyType::X25519, &fx.old_ka),
+                entry("#key-2", KeyType::X25519, &fx.new_ka),
+            ],
+        };
+        let held = fx.secret_store.snapshot();
+        crate::server::key_import::install_bundle(
+            &fx.store,
+            &fx.secret_store,
+            &bundle,
+            crate::server::key_import::InstallTarget {
+                document: Some(&document),
+                server_did: Some(&fx.did),
+                now: now_epoch(),
+                retain_secs: 3600,
+            },
+            Some(&held),
+            &Default::default(),
+        )
+        .await
+        .expect("installs");
+        if halted {
+            let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+            revocation::remember_halted(
+                &ks,
+                &RevokedSet::from_keys([fx.new_ka.get_public_keymultibase().unwrap()]),
+            )
+            .await
+            .unwrap();
+        }
+
+        let reloaded = fx.reload().await;
+        if halted {
+            assert!(!fx.decrypts(&new_kid).await, "a halted key is never loaded");
+            assert!(fx.identity.secret(&new_kid).is_none(), "{reloaded:?}");
+            assert_eq!(
+                reloaded,
+                identity::ReloadOutcome::Unchanged,
+                "a halted key held is not a key to load"
+            );
+            assert_eq!(fx.reload().await, identity::ReloadOutcome::Unchanged);
+        } else {
+            assert!(
+                matches!(reloaded, identity::ReloadOutcome::KeySetChanged { .. }),
+                "{reloaded:?}"
+            );
+            assert!(fx.decrypts(&new_kid).await, "the installed key decrypts");
+            assert_eq!(
+                fx.reload().await,
+                identity::ReloadOutcome::Unchanged,
+                "and nothing more is loaded"
+            );
+        }
+    }
+}
+
+/// 1.0 is for classical keys only: one post-quantum key in the bundle and
+/// nothing is installed.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_bundle_with_any_post_quantum_key_installs_nothing() {
+    let fx = Rotation::new().await;
+    let before = fx.secret_store.snapshot();
+    let pq = Secret::generate_ml_dsa_65(None, None);
+    let doc = response(
+        &fx.did,
+        &[
+            (format!("{}#key-0", fx.did), "ed25519", &fx.signing),
+            (format!("{}#key-2", fx.did), "x25519", &fx.new_ka),
+            (format!("{}#op-pq", fx.did), "mldsa65", &pq),
+        ],
+    )
+    .await;
+    let pull = fx.wanting(Scripted::document(doc)).await;
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    let PullOutcome::Refused { reason } = outcome else {
+        panic!("refused whole: {outcome:?}");
+    };
+    assert!(reason.contains("import-sealed"), "names the fix: {reason}");
+    let after = fx.secret_store.snapshot();
+    assert_eq!(after.key_agreement_key, before.key_agreement_key);
+    assert_eq!(after.signing_key, before.signing_key);
+    assert!(after.operating_keys.is_empty() && after.retired.is_empty());
+    assert!(!fx.decrypts(&format!("{}#key-2", fx.did)).await);
+    assert!(
+        pull.state().want.is_some(),
+        "still wanting the key, so health stays degraded on the gap"
+    );
+}
+
+/// The screen reads the key itself, not only its label: a post-quantum key
+/// stated as Ed25519, or a key that does not decode, is refused too.
+#[test]
+fn the_classical_screen_reads_the_key_not_only_its_label() {
+    let key = |id: &str, key_type: KeyType, private: String| FetchedKey {
+        key_id: id.into(),
+        key_type,
+        private_key_multibase: Zeroizing::new(private),
+    };
+    let private = |s: &Secret| s.get_private_keymultibase().unwrap();
+    let bundle = |secrets| FetchedBundle {
+        did: "did:webvh:x:example.com:svc".into(),
+        secrets,
+    };
+    let ed = Secret::generate_ed25519(None, None);
+    let x = Secret::generate_x25519(None, None).unwrap();
+    let pq = Secret::generate_ml_dsa_65(None, None);
+    assert!(
+        non_classical_keys(&bundle(vec![
+            key("#a", KeyType::Ed25519, private(&ed)),
+            key("#b", KeyType::X25519, private(&x)),
+        ]))
+        .is_empty()
+    );
+    assert_eq!(
+        non_classical_keys(&bundle(vec![key(
+            "#mislabelled",
+            KeyType::Ed25519,
+            private(&pq)
+        )])),
+        vec!["#mislabelled".to_string()]
+    );
+    assert_eq!(
+        non_classical_keys(&bundle(vec![key(
+            "#kem",
+            KeyType::MlKem1024,
+            private(&Secret::generate_ml_kem_1024(None, None))
+        )])),
+        vec!["#kem".to_string()]
+    );
+    assert_eq!(
+        non_classical_keys(&bundle(vec![key(
+            "#garbled",
+            KeyType::Ed25519,
+            "not a key".into()
+        )])),
+        vec!["#garbled".to_string()]
+    );
+}
+
+/// A key the service knows revoked is refused in a fetched bundle as in an
+/// offline import: nothing is stored.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_revoked_key_in_a_fetched_bundle_is_refused() {
+    let fx = Rotation::new().await;
+    revocation::remember(
+        &fx.store.keyspace(KS_IDENTITY).unwrap(),
+        &RevokedSet::from_keys([fx.new_ka.get_public_keymultibase().unwrap()]),
+    )
+    .await
+    .unwrap();
+    let before = fx.secret_store.snapshot();
+    let pull = fx.wanting(Scripted::document(fx.bundle().await)).await;
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    let PullOutcome::Failed { reason } = outcome else {
+        panic!("refused: {outcome:?}");
+    };
+    assert!(reason.contains("revoked"), "{reason}");
+    let after = fx.secret_store.snapshot();
+    assert_eq!(after.key_agreement_key, before.key_agreement_key);
+    assert!(after.retired.is_empty());
+    assert!(!fx.decrypts(&format!("{}#key-2", fx.did)).await);
+}
+
+/// A reply that does not conform to the pinned schema — here a `keyType` the
+/// schema does not list — installs nothing and is refused (with a security
+/// alert), not retried silently.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_bundle_that_does_not_match_the_schema_is_refused() {
+    let fx = Bare::new(Some(credential())).await;
+    let unknown = signed_by(
+        &vta_secret(),
+        envelope(
+            &format!("{TASK}#response"),
+            json!({ "did": fx.did, "secrets": [{
+                "keyId": format!("{}#key-0", fx.did),
+                "keyType": "rsa4096",
+                "privateKeyMultibase": "z1111",
+            }] }),
+            now_epoch(),
+        ),
+    )
+    .await;
+    let pull = pull_with(Scripted::document(unknown), 3);
+    pull.note_reload(&fx.identity, Some(&refused()));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("schema")),
+        "{outcome:?}"
+    );
+    assert_eq!(pull.state().attempts, 1, "counted, and so bounded");
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Withdrawal
+// ---------------------------------------------------------------------------
+
+/// A believed `failedPrecondition` from a context seen to hold this DID
+/// withdraws the keys: every live key dropped (one only memory held
+/// included), every key remembered revoked, the store purged, the
+/// withdrawal recorded, signing suspended for good, health degraded and the
+/// listener to be stopped.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_believed_failed_precondition_from_a_context_seen_to_hold_the_did_destroys_the_keys() {
+    let fx = Rotation::new().await;
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+    let pull = fx.wanting(fetcher.clone()).await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    // The store no longer holds the key-agreement key; memory still does.
+    let mut held = fx.secret_store.snapshot();
+    held.key_agreement_key = String::new();
+    fx.secret_store.replace(held);
+    let old_ka_kid = format!("{}#key-1", fx.did);
+    assert!(fx.decrypts(&old_ka_kid).await);
+
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+
+    let held = fx.secret_store.snapshot();
+    assert!(held.signing_key.is_empty(), "the signing key is destroyed");
+    assert!(held.retired.is_empty() && held.operating_keys.is_empty());
+    let remembered = fx.remembered().await;
+    for key in [&fx.signing, &fx.old_ka] {
+        assert!(
+            remembered.contains(&key.get_public_keymultibase().unwrap()),
+            "never stored or used again, the key only memory held included"
+        );
+    }
+    assert!(!fx.decrypts(&old_ka_kid).await, "out of memory at once");
+    assert!(
+        !fx.decrypts(&format!("{}#key-0", fx.did)).await,
+        "every live key goes"
+    );
+    assert!(fx.identity.withdrawn());
+    assert!(fx.identity.suspended_for_revocation());
+    assert!(!ServiceIdentity::healthy(Some(&fx.identity), true));
+    assert!(pull.listener_needs_stopping(&fx.identity));
+    pull.note_listener_stopped();
+    assert!(!pull.listener_needs_stopping(&fx.identity));
+    assert!(
+        !fx.identity.resume_signing(Some(u64::MAX)).await,
+        "no document resumes it"
+    );
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch() + 5_000).await,
+        PullOutcome::Idle,
+        "a withdrawn identity asks for nothing"
+    );
+    assert_eq!(fetcher.calls(), 1);
+}
+
+/// The same refusal from a context never seen to hold this DID (most likely
+/// a misconfigured `context_id`) stops operating as a withdrawal does —
+/// every key out of memory, recorded so a restart stays stopped — but
+/// destroys nothing until the operator recovers: `identity-clear-withdrawal`,
+/// onto a fresh key set, destroys every halted key held (retired ones too),
+/// and fails closed.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_failed_precondition_from_a_context_never_seen_to_hold_the_did_halts_without_destroying()
+{
+    let fx = Rotation::new().await;
+    let before = fx.secret_store.snapshot();
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Halted { reason } if reason.contains("context_id")),
+        "{outcome:?}"
+    );
+    assert!(fx.identity.withdrawn());
+    assert!(fx.identity.signing_suspension().is_some());
+    assert!(pull.listener_needs_stopping(&fx.identity));
+    for kid in ["#key-0", "#key-1"] {
+        let kid = format!("{}{kid}", fx.did);
+        assert!(fx.identity.secret(&kid).is_none(), "{kid} still live");
+        assert!(!fx.decrypts(&kid).await, "{kid} still decrypts");
+    }
+    let after = fx.secret_store.snapshot();
+    assert_eq!(after.signing_key, before.signing_key, "nothing destroyed");
+    assert_eq!(after.key_agreement_key, before.key_agreement_key);
+    let remembered = fx.remembered().await;
+    for key in [&fx.signing, &fx.old_ka] {
+        let public = key.get_public_keymultibase().unwrap();
+        assert!(remembered.contains(&public), "the halted keys are refused");
+        assert!(
+            !remembered.keys().contains(&revocation::canonical(&public)),
+            "but never remembered revoked, which the boot purge destroys"
+        );
+    }
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // The next boot's purge leaves the halted keys in the secret store.
+    let booted = ServiceIdentity::from_signing_secret(&fx.did, fx.signing.clone())
+        .await
+        .unwrap();
+    identity::enforce_revocations_at_boot(
+        Some(&booted),
+        &fx.store,
+        Ok(Box::new(fx.secret_store.clone())),
+    )
+    .await;
+    let after_boot = fx.secret_store.snapshot();
+    assert_eq!(
+        after_boot.signing_key, before.signing_key,
+        "not destroyed at boot"
+    );
+    assert_eq!(after_boot.key_agreement_key, before.key_agreement_key);
+    // A full boot load refuses them: nothing loaded, and the service halted.
+    let loaded = load_identity(Some(&fx.did), None, protocols(), &after_boot, &fx.store)
+        .await
+        .expect("the identity loads, without its halted keys");
+    for kid in ["#key-0", "#key-1"] {
+        let kid = format!("{}{kid}", fx.did);
+        assert!(loaded.secret(&kid).is_none(), "{kid} loaded");
+        assert!(
+            loaded.secrets_resolver.get_secret(&kid).await.is_none(),
+            "{kid} resolvable"
+        );
+    }
+    assert!(restore_withdrawal(&loaded, &fx.store).await);
+
+    // A restart stays halted, on the keys it still holds.
+    let restarted = ServiceIdentity::from_signing_secret(&fx.did, fx.signing.clone())
+        .await
+        .unwrap();
+    assert!(
+        restore_withdrawal(&restarted, &fx.store).await,
+        "a restart stays halted"
+    );
+    assert!(restarted.withdrawn());
+    assert!(restarted.secret(&format!("{}#key-0", fx.did)).is_none());
+
+    // Cleared under the same rules, so never back onto the halted keys:
+    // the held pair is refused as revoked, and so is the document's own
+    // signing key, which was live when the service halted.
+    let (document, _) =
+        identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+            .await
+            .unwrap();
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("revoked"), "{refused}");
+    let mut onto_halted = fx.secret_store.snapshot();
+    onto_halted.key_agreement_key = fx.new_ka.get_private_keymultibase().unwrap();
+    fx.secret_store.replace(onto_halted);
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("revoked"), "{refused}");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // Still refused after a restart: the refusal is in the store.
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("revoked"), "{refused}");
+
+    // A fresh key set the rotated document lists: cleared, and the service
+    // operates again.
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let mut rotated = document.clone();
+    for vm in rotated["verificationMethod"].as_array_mut().unwrap() {
+        let id = vm["id"].as_str().unwrap().to_string();
+        let key = if id.ends_with("#key-0") {
+            &signing
+        } else {
+            &ka
+        };
+        vm["publicKeyMultibase"] = json!(key.get_public_keymultibase().unwrap());
+    }
+    // The import kept the halted pair as a retired entry: it does not block
+    // the clear, which destroys it.
+    let halted_publics: Vec<String> = [&fx.signing, &fx.old_ka]
+        .iter()
+        .map(|k| revocation::canonical(&k.get_public_keymultibase().unwrap()))
+        .collect();
+    fx.secret_store.replace(ServerSecrets {
+        signing_key: signing.get_private_keymultibase().unwrap(),
+        key_agreement_key: ka.get_private_keymultibase().unwrap(),
+        jwt_signing_key: String::new(),
+        vta_credential: Some(credential()),
+        retired: vec![crate::server::secret_store::RetiredKeys {
+            ka_kid: format!("{}#key-1", fx.did),
+            key_agreement_key: fx.old_ka.get_private_keymultibase().unwrap(),
+            signing_kid: format!("{}#key-0", fx.did),
+            signing_key: fx.signing.get_private_keymultibase().unwrap(),
+            operating_keys: Default::default(),
+            expires_at: Some(now_epoch() + 3600),
+        }],
+        operating_keys: Default::default(),
+    });
+    let with_halted = fx.secret_store.snapshot();
+    let holds_halted = |secrets: &ServerSecrets| {
+        let held = revocation::held_keys(secrets);
+        halted_publics.iter().any(|k| held.keys().contains(k))
+    };
+    assert!(holds_halted(&with_halted));
+
+    // A store that cannot be made durable: nothing destroyed, still halted.
+    let refused = clear_withdrawal(
+        &fx.store.failing_persist(),
+        &fx.secret_store,
+        &fx.did,
+        &rotated,
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("stays halted"), "{refused}");
+    assert!(holds_halted(&fx.secret_store.snapshot()), "keys intact");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // A secret store that refuses the write: nothing destroyed, still halted.
+    fx.secret_store.failing_sets.store(1, Ordering::SeqCst);
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("could not be purged"), "{refused}");
+    assert!(refused.contains("stays halted"), "{refused}");
+    assert!(holds_halted(&fx.secret_store.snapshot()), "keys intact");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // The removal of the record cannot be made durable: the keys are
+    // destroyed, and the error says so.
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    let record = ks
+        .get_raw(WITHDRAWN_KEY.as_bytes().to_vec())
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = clear_withdrawal(
+        &fx.store.failing_persist_after(1),
+        &fx.secret_store,
+        &fx.did,
+        &rotated,
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("could not be made durable"), "{refused}");
+    assert!(refused.contains("halted keys destroyed"), "{refused}");
+    assert!(!holds_halted(&fx.secret_store.snapshot()), "destroyed");
+
+    // The store lost the removal: the record is back, and the clear, run
+    // again, clears it, the keys being gone already.
+    ks.insert_raw(WITHDRAWN_KEY.as_bytes().to_vec(), record)
+        .await
+        .unwrap();
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert_eq!(
+        clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
+            .await
+            .expect("cleared"),
+        WithdrawalKind::Halted,
+        "the record said a halt"
+    );
+    assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    let cleared = fx.secret_store.snapshot();
+    assert!(!holds_halted(&cleared), "the halted keys are destroyed");
+    assert!(cleared.retired.is_empty(), "{:?}", cleared.retired.len());
+    assert_eq!(
+        cleared.signing_key,
+        signing.get_private_keymultibase().unwrap()
+    );
+    assert_eq!(
+        cleared.key_agreement_key,
+        ka.get_private_keymultibase().unwrap()
+    );
+    let remembered = fx.remembered().await;
+    for key in &halted_publics {
+        assert!(
+            remembered.keys().contains(key),
+            "remembered revoked too: {key}"
+        );
+    }
+    assert!(!remembered.contains(&signing.get_public_keymultibase().unwrap()));
+    let corrected = ServiceIdentity::from_signing_secret(&fx.did, signing.clone())
+        .await
+        .unwrap();
+    assert!(
+        !restore_withdrawal(&corrected, &fx.store).await,
+        "operates again"
+    );
+    // The halt rows stay: the halted keys are refused for good.
+    assert!(
+        fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap())
+    );
+}
+
+/// A halt whose record cannot be written is retried every tick, the keys out
+/// of memory meanwhile, and still destroys nothing.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_halt_that_cannot_be_recorded_is_retried() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    let allowed = Arc::new(AtomicUsize::new(0));
+    let failing = fx.store.failing_writes_in(KS_IDENTITY, allowed.clone());
+    let ctx = PullContext {
+        store: &failing,
+        ..fx.ctx()
+    };
+    let first = pull.tick_at(&ctx, now_epoch()).await;
+    assert!(matches!(first, PullOutcome::Failed { .. }), "{first:?}");
+    assert!(fx.identity.withdrawn());
+    assert!(fx.identity.secret(&format!("{}#key-0", fx.did)).is_none());
+    assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    allowed.store(usize::MAX, Ordering::SeqCst);
+    let second = pull.tick_at(&ctx, now_epoch()).await;
+    assert!(matches!(second, PullOutcome::Halted { .. }), "{second:?}");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert!(
+        !fx.remembered().await.is_empty(),
+        "the halted keys remembered"
+    );
+    assert!(
+        !fx.secret_store.snapshot().signing_key.is_empty(),
+        "nothing purged"
+    );
+}
+
+/// A refusal that is not believed changes nothing: a signer other than the
+/// VTA here (the other cases are [`replies_are_believed_only_from_the_vta_to_us_now`]).
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_failed_precondition_that_is_not_believed_is_ignored() {
+    let fx = Rotation::new().await;
+    let before = fx.secret_store.snapshot();
+    let forged = signed_by(
+        &Secret::generate_ed25519(None, None),
+        refusal_body(WITHDRAWN_CODE, now_epoch()),
+    )
+    .await;
+    let pull = fx.wanting(Scripted::document(forged)).await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("not believed")),
+        "{outcome:?}"
+    );
+    let after = fx.secret_store.snapshot();
+    assert_eq!(after.signing_key, before.signing_key);
+    assert_eq!(after.key_agreement_key, before.key_agreement_key);
+    assert!(!fx.identity.withdrawn());
+    assert!(!fx.identity.suspended_for_revocation());
+    assert!(fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    assert!(fx.remembered().await.is_empty());
+}
+
+/// An answer the SDK refused as unsigned is logged as such and changes
+/// nothing.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unsigned_answer_is_ignored() {
+    let fx = Bare::new(Some(credential())).await;
+    let pull = pull_with(
+        Scripted::new(|| Ok(Fetched::Unsigned("no proof on the reply".into()))),
+        3,
+    );
+    pull.note_reload(&fx.identity, Some(&refused()));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("unsigned")),
+        "{outcome:?}"
+    );
+    assert!(!fx.identity.withdrawn());
+}
+
+/// A withdrawal whose writing-down fails is in force in memory at once, and
+/// retried on the next tick — never Idle — until it holds, while the keys
+/// leave memory regardless; the tombstone is written before the store is
+/// touched.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_that_cannot_be_written_down_is_retried_until_it_is() {
+    let fx = Rotation::new().await;
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+    let pull = fx.wanting(fetcher.clone()).await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    fx.secret_store.failing_sets.store(1, Ordering::SeqCst);
+    let now = now_epoch();
+
+    let first = pull.tick_at(&fx.ctx(), now).await;
+    assert!(matches!(first, PullOutcome::Failed { .. }), "{first:?}");
+    assert!(
+        fx.identity.withdrawn(),
+        "a write failing still fails closed in memory"
+    );
+    assert!(!fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    assert!(
+        pull.listener_needs_stopping(&fx.identity),
+        "and the listener is still stopped"
+    );
+    assert!(
+        fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap()),
+        "the tombstone was written first"
+    );
+    assert!(
+        !fx.secret_store.snapshot().signing_key.is_empty(),
+        "the purge did not land"
+    );
+
+    let second = pull.tick_at(&fx.ctx(), now).await;
+    assert_eq!(second, PullOutcome::Withdrawn, "retried at once, not Idle");
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+    assert_eq!(
+        fetcher.calls(),
+        1,
+        "the retry writes; it does not ask again"
+    );
+    assert_eq!(pull.tick_at(&fx.ctx(), now).await, PullOutcome::Idle);
+}
+
+/// A restore of the key pull's rows only ever adds: a record comes back
+/// where the store has none, a withdrawal replaces a halt of the same DID
+/// (the stricter), a halt never replaces a withdrawal, nothing is removed,
+/// and a seen row never overwrites the store's own.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_restore_of_the_key_pull_rows_only_adds() {
+    let record = |halt: bool| {
+        serde_json::to_vec(&WithdrawnRecord {
+            did: SVC_DID.into(),
+            at: 1,
+            reason: "r".into(),
+            halt,
+        })
+        .unwrap()
+    };
+    let kind = |ks: &KeyspaceHandle| {
+        let ks = ks.clone();
+        async move {
+            ks.get::<WithdrawnRecord>(WITHDRAWN_KEY.as_bytes().to_vec())
+                .await
+                .unwrap()
+                .map(|r| r.halt)
+        }
+    };
+    let withdrawn_row = |halt| (WITHDRAWN_KEY.as_bytes().to_vec(), record(halt));
+    let seen_row = |did: &str| {
+        (
+            format!("{SEEN_PREFIX}ctx").into_bytes(),
+            serde_json::to_vec(did).unwrap(),
+        )
+    };
+
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    assert_eq!(
+        restore_state_rows(&ks, &[withdrawn_row(true), seen_row(SVC_DID)])
+            .await
+            .unwrap()
+            .written,
+        2,
+        "into an empty store, both come back"
+    );
+    assert_eq!(kind(&ks).await, Some(true));
+    assert_eq!(
+        restore_state_rows(&ks, &[withdrawn_row(false), seen_row("did:other")])
+            .await
+            .unwrap()
+            .written,
+        1,
+        "a withdrawal replaces the halt; the store's seen row stays"
+    );
+    assert_eq!(kind(&ks).await, Some(false));
+    assert_eq!(
+        ks.get::<String>(format!("{SEEN_PREFIX}ctx").into_bytes())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(SVC_DID)
+    );
+    assert_eq!(
+        restore_state_rows(&ks, &[withdrawn_row(true)])
+            .await
+            .unwrap()
+            .written,
+        0,
+        "a halt never replaces a withdrawal"
+    );
+    assert_eq!(kind(&ks).await, Some(false));
+    assert_eq!(
+        restore_state_rows(&ks, &[]).await.unwrap().written,
+        0,
+        "a backup without a record removes nothing"
+    );
+    assert!(withdrawal_recorded(&store, SVC_DID).await.unwrap());
+    assert_eq!(
+        restore_state_rows(&ks, &[(b"identity:current".to_vec(), b"x".to_vec())])
+            .await
+            .unwrap()
+            .written,
+        0,
+        "nothing but the key pull's own rows is restored"
+    );
+
+    // A record of another DID in the store is never replaced by the
+    // backup's: which DID the service operates as is not known to a restore
+    // (an environment override may set it), and replacing the record could
+    // restart the DID it stops.
+    let other = |did: &str| {
+        (
+            WITHDRAWN_KEY.as_bytes().to_vec(),
+            serde_json::to_vec(&WithdrawnRecord {
+                did: did.into(),
+                at: 2,
+                reason: "r".into(),
+                halt: true,
+            })
+            .unwrap(),
+        )
+    };
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    restore_state_rows(&ks, &[other("did:other")])
+        .await
+        .unwrap();
+    for carried in [withdrawn_row(true), withdrawn_row(false)] {
+        assert_eq!(
+            restore_state_rows(&ks, &[carried]).await.unwrap().written,
+            0
+        );
+    }
+    assert!(withdrawal_recorded(&store, "did:other").await.unwrap());
+    assert!(!withdrawal_recorded(&store, SVC_DID).await.unwrap());
+
+    // A record that does not parse is refused, and nothing is written.
+    let garbled = (WITHDRAWN_KEY.as_bytes().to_vec(), b"{not json".to_vec());
+    let fresh = fjall_store().await;
+    let fresh_ks = fresh.keyspace(KS_IDENTITY).unwrap();
+    assert!(
+        restore_state_rows(&fresh_ks, &[seen_row(SVC_DID), garbled])
+            .await
+            .is_err()
+    );
+    assert!(state_rows(&fresh_ks).await.unwrap().is_empty());
+}
+
+/// A restart after a withdrawal stays withdrawn: the record is read at boot,
+/// before any listener, and the identity stops operating again.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_restart_after_a_withdrawal_stays_withdrawn() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+
+    let restarted = ServiceIdentity::from_signing_secret(&fx.did, fx.signing.clone())
+        .await
+        .unwrap();
+    assert!(!restarted.withdrawn());
+    let identity_config = crate::server::config::IdentityConfig {
+        mode: crate::server::config::IdentityMode::Vta,
+        ..Default::default()
+    };
+    attach(&restarted, &identity_config, &vta(), &fx.store).await;
+    assert!(restarted.withdrawn());
+    assert!(restarted.suspended_for_revocation());
+    assert!(
+        restarted.secret(&format!("{}#key-0", fx.did)).is_none(),
+        "no live key survives the restart"
+    );
+    assert!(
+        restarted
+            .key_pull()
+            .unwrap()
+            .listener_needs_stopping(&restarted)
+    );
+
+    let other = ServiceIdentity::from_signing_secret(SVC_DID, Secret::generate_ed25519(None, None))
+        .await
+        .unwrap();
+    assert!(
+        !restore_withdrawal(&other, &fx.store).await,
+        "the record is for the withdrawn DID only"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Backoff and limits
+// ---------------------------------------------------------------------------
+
+/// Failed attempts back off, doubling to the cap, and stop at the bound; a
+/// reload that finds a different set missing starts again.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn failed_attempts_back_off_and_are_bounded() {
+    let fx = Bare::new(Some(credential())).await;
+    let ctx = fx.ctx();
+    let fetcher = Scripted::failing("the VTA is unreachable");
+    let pull = pull_with(fetcher.clone(), 3);
+
+    assert_eq!(
+        pull.tick_at(&ctx, 1_000).await,
+        PullOutcome::Idle,
+        "nothing wanted"
+    );
+    pull.note_reload(&fx.identity, Some(&refused()));
+
+    let failed = |o: &PullOutcome| matches!(o, PullOutcome::Failed { .. });
+    assert!(failed(&pull.tick_at(&ctx, 1_000).await)); // 1st; next at +30
+    assert_eq!(pull.tick_at(&ctx, 1_029).await, PullOutcome::Idle);
+    assert!(failed(&pull.tick_at(&ctx, 1_030).await)); // 2nd; next at +60
+    assert_eq!(pull.tick_at(&ctx, 1_089).await, PullOutcome::Idle);
+    assert!(failed(&pull.tick_at(&ctx, 1_090).await)); // 3rd; capped at +100
+    assert_eq!(fetcher.calls(), 3);
+    assert_eq!(
+        pull.tick_at(&ctx, 10_000).await,
+        PullOutcome::Idle,
+        "bounded: no fourth attempt for the same missing keys"
+    );
+    assert_eq!(fetcher.calls(), 3);
+
+    // The same keys missing again: still exhausted.
+    pull.note_reload(&fx.identity, Some(&refused()));
+    assert_eq!(pull.tick_at(&ctx, 10_001).await, PullOutcome::Idle);
+    // A different set missing: a new question.
+    let other = identity::ReloadOutcome::Refused {
+        reason: format!("no key for {}#key-3", fx.did),
+    };
+    pull.note_reload(&fx.identity, Some(&other));
+    assert!(failed(&pull.tick_at(&ctx, 10_002).await));
+    assert_eq!(fetcher.calls(), 4);
+}
+
+/// A VTA that legitimately withholds the wanted key answers with nothing
+/// new: that counts and backs off like a failure, so it is asked at most
+/// `max_attempts` times — not every tick, each a full key export.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_bundle_with_nothing_new_backs_off_and_is_bounded() {
+    let fx = Rotation::new().await;
+    let doc = response(
+        &fx.did,
+        &[
+            (format!("{}#key-0", fx.did), "ed25519", &fx.signing),
+            (format!("{}#key-1", fx.did), "x25519", &fx.old_ka),
+        ],
+    )
+    .await;
+    let fetcher = Scripted::document(doc);
+    let pull = fx.wanting(fetcher.clone()).await;
+    let now = now_epoch();
+
+    assert_eq!(pull.tick_at(&fx.ctx(), now).await, PullOutcome::NothingNew);
+    assert_eq!(pull.tick_at(&fx.ctx(), now + 15).await, PullOutcome::Idle);
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now + 30).await,
+        PullOutcome::NothingNew
+    );
+    // The reload still finds the same key missing: the count stands.
+    fx.reload().await;
+    assert_eq!(pull.state().attempts, 2);
+    assert_eq!(pull.tick_at(&fx.ctx(), now + 60).await, PullOutcome::Idle);
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now + 90).await,
+        PullOutcome::NothingNew
+    );
+    assert_eq!(pull.tick_at(&fx.ctx(), now + 290).await, PullOutcome::Idle);
+    assert_eq!(fetcher.calls(), 3, "bounded at max_attempts");
+}
+
+/// An install counts against the question too: only a reload that finds
+/// nothing missing ends it.
+#[test]
+fn an_install_the_next_reload_still_finds_short_counts_as_an_attempt() {
+    let pull = pull_with(Scripted::failing("unused"), 3);
+    pull.state().want = Some(BTreeSet::from([
+        "did:webvh:x:example.com:svc#key-2".to_string()
+    ]));
+    pull.record(&PullOutcome::Installed { notes: Vec::new() }, 1_000);
+    assert_eq!(pull.state().attempts, 1);
+    assert_eq!(pull.state().not_before, 1_030);
+    pull.record(&PullOutcome::NothingNew, 1_030);
+    assert_eq!(pull.state().attempts, 2);
+    assert_eq!(pull.state().not_before, 1_090);
+    // Nothing wanted: an attempt on `interval_secs` neither counts nor waits.
+    pull.state().want = None;
+    pull.state().attempts = 0;
+    pull.state().not_before = 0;
+    pull.record(&PullOutcome::NothingNew, 2_000);
+    assert_eq!(pull.state().attempts, 0);
+    assert_eq!(pull.state().not_before, 0);
+}
+
+/// A fetch that does not answer is abandoned at the timeout, never waited on.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_fetch_that_does_not_answer_times_out() {
+    let fx = Bare::new(Some(credential())).await;
+    let pull = pull_with(Arc::new(Silent), 3);
+    pull.note_reload(&fx.identity, Some(&refused()));
+    let started = std::time::Instant::now();
+    let outcome = pull.tick_at(&fx.ctx(), 1_000).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("did not answer")),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// Without a held VTA credential the pull never fetches.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn without_a_credential_nothing_is_fetched() {
+    let fx = Bare::new(None).await;
+    let fetcher = Scripted::failing("never asked");
+    let pull = pull_with(fetcher.clone(), 3);
+    pull.note_reload(&fx.identity, Some(&refused()));
+    assert_eq!(pull.tick_at(&fx.ctx(), 1_000).await, PullOutcome::Idle);
+    assert_eq!(fetcher.calls(), 0);
+}
+
+/// One tick at a time.
+#[test]
+fn ticks_do_not_overlap() {
+    let pull = pull_with(Scripted::failing("unused"), 3);
+    let first = pull.try_begin().expect("free");
+    assert!(pull.try_begin().is_none());
+    drop(first);
+    assert!(pull.try_begin().is_some());
+}
+
+/// Turned off, or with no context to ask for, there is no pull.
+#[test]
+fn the_pull_needs_to_be_on_and_to_know_its_context() {
+    let off = KeyPullConfig {
+        enabled: false,
+        ..KeyPullConfig::default()
+    };
+    assert!(KeyPull::for_vta(&off, &vta()).is_none());
+    assert!(KeyPull::for_vta(&KeyPullConfig::default(), &VtaConfig::default()).is_none());
+    assert!(KeyPull::for_vta(&KeyPullConfig::default(), &vta()).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Reading a reply
+// ---------------------------------------------------------------------------
+
+fn expectation(vta: &str, now: u64) -> ReplyExpectation<'_> {
+    ReplyExpectation {
+        vta_did: vta,
+        requester_did: ADMIN_DID,
+        now,
+    }
+}
+
+async fn read(doc: Value, now: u64) -> Result<Reply, ReadError> {
+    let vta = vta_did();
+    read_reply(
+        ReplyDocument::new(doc),
+        &expectation(&vta, now),
+        &TrustTaskVmResolver::did_key_only(),
+    )
+    .await
+}
+
+fn unbelieved(reply: Result<Reply, ReadError>) -> Option<String> {
+    match reply {
+        Ok(Reply::Refused { unbelieved, .. }) => unbelieved,
+        Ok(Reply::Bundle(_)) => None,
+        Err(ReadError::Unbelieved(why)) => Some(why),
+        Err(ReadError::Nonconformant(why)) => panic!("nonconformant: {why}"),
+    }
+}
+
+/// The invariants "verified" rests on, checked here over the document as
+/// received (the SDK checks the first two too): a proof that verifies, by
+/// the VTA's DID; the requester as `recipient`; a fresh `issuedAt`.
+#[tokio::test]
+async fn replies_are_believed_only_from_the_vta_to_us_now() {
+    let now = now_epoch();
+    let ed = Secret::generate_ed25519(None, None);
+    let did = "did:webvh:QmSvc:example.com:svc";
+    let good = response(did, &[(format!("{did}#key-0"), "ed25519", &ed)]).await;
+
+    let Ok(Reply::Bundle(bundle)) = read(good.clone(), now).await else {
+        panic!("a reply from the VTA to us, now, is read");
+    };
+    assert_eq!(bundle.did, did);
+    assert_eq!(
+        bundle.secrets[0].private_key_multibase.as_str(),
+        ed.get_private_keymultibase().unwrap()
+    );
+    let Ok(Reply::Refused {
+        code,
+        unbelieved: None,
+    }) = read(refusal(WITHDRAWN_CODE).await, now).await
+    else {
+        panic!("a refusal from the VTA to us, now, is believed");
+    };
+    assert_eq!(code, WITHDRAWN_CODE);
+
+    let mut unsigned = good.clone();
+    unsigned.as_object_mut().unwrap().remove("proof");
+    let why = unbelieved(read(unsigned, now).await).expect("no proof");
+    assert!(why.contains("no proof"), "{why}");
+    let why = unbelieved(read(refusal_body(WITHDRAWN_CODE, now), now).await).expect("no proof");
+    assert!(why.contains("no proof"), "{why}");
+
+    let mut tampered = good.clone();
+    tampered["payload"]["did"] = json!("did:webvh:QmOther:example.com:other");
+    let why = unbelieved(read(tampered, now).await).expect("tampered");
+    assert!(why.contains("does not verify"), "{why}");
+
+    let other = Secret::generate_ed25519(None, None);
+    let forged = signed_by(&other, refusal_body(WITHDRAWN_CODE, now)).await;
+    let why = unbelieved(read(forged, now).await).expect("another signer");
+    assert!(why.contains("not the VTA"), "{why}");
+
+    let mut misaddressed = refusal_body(WITHDRAWN_CODE, now);
+    misaddressed["recipient"] = json!("did:key:z6MkSomeoneElse");
+    let misaddressed = signed_by(&vta_secret(), misaddressed).await;
+    let why = unbelieved(read(misaddressed, now).await).expect("another recipient");
+    assert!(why.contains("addressed to"), "{why}");
+
+    let stale = signed_by(&vta_secret(), refusal_body(WITHDRAWN_CODE, now - 3_600)).await;
+    let why = unbelieved(read(stale, now).await).expect("stale");
+    assert!(why.contains("issued at"), "{why}");
+}
+
+/// A believed reply is still checked against the pinned 1.0 response schema
+/// before anything reads it.
+#[tokio::test]
+async fn a_believed_reply_must_match_the_pinned_schema() {
+    let now = now_epoch();
+    let did = "did:webvh:QmSvc:example.com:svc";
+    let extra = signed_by(
+        &vta_secret(),
+        envelope(
+            &format!("{TASK}#response"),
+            json!({ "did": did, "secrets": [], "note": "unexpected" }),
+            now,
+        ),
+    )
+    .await;
+    assert!(matches!(
+        read(extra, now).await,
+        Err(ReadError::Nonconformant(why)) if why.contains("schema")
+    ));
+    let other = signed_by(
+        &vta_secret(),
+        envelope("https://example.com/other/1.0#response", json!({}), now),
+    )
+    .await;
+    assert!(matches!(
+        read(other, now).await,
+        Err(ReadError::Nonconformant(_))
+    ));
+    let empty = signed_by(
+        &vta_secret(),
+        envelope(
+            &format!("{TASK}#response"),
+            json!({ "did": did, "secrets": [] }),
+            now,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(read(empty, now).await, Ok(Reply::Bundle(b)) if b.secrets.is_empty()),
+        "an empty bundle is not an error (the spec says MAY be empty)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The boot pull, the way back, what is counted
+// ---------------------------------------------------------------------------
+
+/// At boot the pull asks once whatever is wanted, so a withdrawal the VTA
+/// still asserts is learnt again after a restart — even one the service
+/// crashed before writing down.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_boot_pull_runs_whatever_is_wanted() {
+    let fx = Rotation::new().await;
+    // Nothing wanted: the reload before the rotation was published.
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+    let pull = KeyPull::new(&config(3), &vta(), fetcher.clone()).unwrap();
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    assert!(pull.state().want.is_none());
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn,
+        "the restart learnt the withdrawal again"
+    );
+    assert_eq!(fetcher.calls(), 1);
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+}
+
+/// The boot pull ends on a believed answer, and retries a failure under the
+/// same backoff and bound.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_boot_pull_backs_off_and_ends_on_an_answer() {
+    let fx = Bare::new(Some(credential())).await;
+    let failing = Scripted::failing("the VTA is unreachable");
+    let pull = KeyPull::new(&config(2), &vta(), failing.clone()).unwrap();
+    let failed = |o: &PullOutcome| matches!(o, PullOutcome::Failed { .. });
+    assert!(failed(&pull.tick_at(&fx.ctx(), 1_000).await));
+    assert_eq!(pull.tick_at(&fx.ctx(), 1_010).await, PullOutcome::Idle);
+    assert!(failed(&pull.tick_at(&fx.ctx(), 1_030).await));
+    assert_eq!(pull.tick_at(&fx.ctx(), 5_000).await, PullOutcome::Idle);
+    assert_eq!(failing.calls(), 2, "bounded");
+
+    let fx = Bare::new(Some(credential())).await;
+    let answering = Scripted::document(refusal("vta/contexts/secrets:notReleasable").await);
+    let pull = KeyPull::new(&config(3), &vta(), answering.clone()).unwrap();
+    let now = now_epoch();
+    assert_ne!(pull.tick_at(&fx.ctx(), now).await, PullOutcome::Idle);
+    assert!(!pull.state().probe_pending, "a believed answer ends it");
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now + 1_000).await,
+        PullOutcome::Idle
+    );
+    assert_eq!(answering.calls(), 1);
+}
+
+/// The way back for the same DID once the VTA has rotated it to a fresh key
+/// set: refused while the store holds a withdrawn (tombstoned) key or keys
+/// the current document does not list, done once it holds the new set.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_is_cleared_only_onto_a_fresh_key_set_the_document_lists() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    let (document, _) =
+        identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+            .await
+            .unwrap();
+    let held = |signing: &Secret, ka: &Secret| ServerSecrets {
+        signing_key: signing.get_private_keymultibase().unwrap(),
+        key_agreement_key: ka.get_private_keymultibase().unwrap(),
+        jwt_signing_key: String::new(),
+        vta_credential: Some(credential()),
+        retired: Vec::new(),
+        operating_keys: Default::default(),
+    };
+
+    // Nothing held (the purge): refused.
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("signing and key-agreement"), "{refused}");
+
+    // The withdrawn keys put back: refused, they are tombstoned for good.
+    fx.secret_store.replace(held(&fx.signing, &fx.new_ka));
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("revoked"), "{refused}");
+
+    // A fresh set the document does not list: refused.
+    let (signing, ka) = (
+        Secret::generate_ed25519(None, None),
+        Secret::generate_x25519(None, None).unwrap(),
+    );
+    fx.secret_store.replace(held(&signing, &ka));
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("current"), "{refused}");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // The VTA rotates the DID onto that fresh set.
+    let mut rotated = document.clone();
+    for vm in rotated["verificationMethod"].as_array_mut().unwrap() {
+        let id = vm["id"].as_str().unwrap().to_string();
+        if id.ends_with("#key-0") {
+            vm["publicKeyMultibase"] = json!(signing.get_public_keymultibase().unwrap());
+        } else {
+            vm["publicKeyMultibase"] = json!(ka.get_public_keymultibase().unwrap());
+        }
+    }
+
+    // An old messaging key the document no longer lists, held beside the
+    // fresh pair: refused, by name — it must not come back to decrypt.
+    let mut with_old = held(&signing, &ka);
+    with_old.operating_keys = vec![crate::server::secret_store::OperatingKey {
+        kid: format!("{}#old-messaging", fx.did),
+        role: crate::server::secret_store::OperatingKeyRole::Messaging,
+        key_type: KeyType::X25519,
+        private: Secret::generate_x25519(None, None)
+            .unwrap()
+            .get_private_keymultibase()
+            .unwrap(),
+    }]
+    .into();
+    fx.secret_store.replace(with_old);
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("#old-messaging"), "{refused}");
+
+    // A document whose signing key carries no publicKeyMultibase: refused,
+    // never taken as unchecked.
+    fx.secret_store.replace(held(&signing, &ka));
+    let mut unkeyed = rotated.clone();
+    for vm in unkeyed["verificationMethod"].as_array_mut().unwrap() {
+        if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-0")) {
+            vm.as_object_mut().unwrap().remove("publicKeyMultibase");
+        }
+    }
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &unkeyed)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("signing key"), "{refused}");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+
+    // The fresh pair alone, which the document lists: cleared.
+    clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
+        .await
+        .expect("cleared onto the fresh set");
+    assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    let restarted = ServiceIdentity::from_signing_secret(&fx.did, signing.clone())
+        .await
+        .unwrap();
+    assert!(!restore_withdrawal(&restarted, &fx.store).await);
+    assert!(
+        fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap()),
+        "the withdrawn keys stay revoked"
+    );
+    assert!(
+        clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &rotated)
+            .await
+            .is_err(),
+        "nothing left to clear"
+    );
+}
+
+/// A withdrawn identity reloads nothing, whatever a document says.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawn_identity_reloads_nothing() {
+    let fx = Rotation::new().await;
+    fx.identity.withdraw("test".into()).await;
+    let outcome = fx.reload().await;
+    assert!(
+        matches!(&outcome, identity::ReloadOutcome::Refused { reason } if reason.contains("stopped operating")),
+        "{outcome:?}"
+    );
+    assert!(!fx.decrypts(&format!("{}#key-2", fx.did)).await);
+}
+
+/// What is wanted is the set of missing kids, not the reload's words.
+#[test]
+fn the_missing_kids_are_read_out_of_the_reasons() {
+    let did = "did:webvh:QmSvc:example.com:svc";
+    assert_eq!(
+        kids_named(
+            did,
+            &format!("no key for {did}#key-2 (version 7); {did}#op-1. and `{did}#key-2`")
+        ),
+        BTreeSet::from([format!("{did}#key-2"), format!("{did}#op-1")])
+    );
+    assert!(kids_named(did, "did:webvh:QmOther:example.com:x#key-0").is_empty());
+}
+
+/// A withdrawal takes what is live for the tombstone, drops every key and
+/// suspends signing, then writes it down: when the secret store is written
+/// (the purge, the last write) the identity is withdrawn and holds no key,
+/// and the record is in the store once the tick returns.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_drops_the_keys_before_it_is_written_down() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    let seen_live = Arc::new(StdMutex::new(None));
+    {
+        let identity = fx.identity.clone();
+        let kids = [format!("{}#key-0", fx.did), format!("{}#key-1", fx.did)];
+        let seen_live = seen_live.clone();
+        *fx.secret_store.on_set.lock().unwrap() = Some(Box::new(move || {
+            let any_live = kids.iter().any(|kid| identity.secret(kid).is_some());
+            *seen_live.lock().unwrap() = Some((any_live, identity.withdrawn()));
+            false
+        }));
+    }
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    assert_eq!(
+        *seen_live.lock().unwrap(),
+        Some((false, true)),
+        "at the purge every key has already left memory and signing is suspended: \
+         capture, drop, then persist"
+    );
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert!(fx.identity.secret(&format!("{}#key-0", fx.did)).is_none());
+    assert!(fx.identity.withdrawn());
+}
+
+/// A write that never completes (a stalled remote store) does not hold the
+/// keys open: the persist gives up within `timeout_secs`, the keys are
+/// dropped, and the withdrawal stays pending, retried on the next tick.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_whose_writes_stall_still_drops_the_keys() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    *fx.secret_store.on_set.lock().unwrap() = Some(Box::new(|| true));
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    assert!(fx.identity.withdrawn());
+    assert!(fx.identity.secret(&format!("{}#key-0", fx.did)).is_none());
+    assert!(!fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    assert!(pull.state().pending_withdrawal.is_some(), "still pending");
+
+    // The store recovers: the retry writes it down.
+    *fx.secret_store.on_set.lock().unwrap() = None;
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+}
+
+/// The tombstone write itself failing: nothing is recorded or purged, the
+/// keys still leave memory at once, and the next tick writes it all down.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_whose_tombstone_cannot_be_written_is_retried() {
+    let fx = Rotation::new().await;
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+    let pull = fx.wanting(fetcher.clone()).await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    let allowed = Arc::new(AtomicUsize::new(0));
+    let failing = fx.store.failing_writes_in(KS_IDENTITY, allowed.clone());
+    let ctx = PullContext {
+        store: &failing,
+        ..fx.ctx()
+    };
+    let now = now_epoch();
+
+    let first = pull.tick_at(&ctx, now).await;
+    assert!(
+        matches!(&first, PullOutcome::Failed { reason } if reason.contains("remembered")),
+        "{first:?}"
+    );
+    assert!(fx.identity.withdrawn());
+    assert!(fx.identity.secret(&format!("{}#key-0", fx.did)).is_none());
+    assert!(!fx.decrypts(&format!("{}#key-1", fx.did)).await);
+    assert!(
+        !fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap()),
+        "the tombstone did not land"
+    );
+    assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert!(
+        !fx.secret_store.snapshot().signing_key.is_empty(),
+        "nothing purged before the tombstone holds"
+    );
+
+    allowed.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(pull.tick_at(&ctx, now).await, PullOutcome::Withdrawn);
+    assert_eq!(
+        fetcher.calls(),
+        1,
+        "the retry writes; it does not ask again"
+    );
+    assert!(
+        fx.remembered()
+            .await
+            .contains(&fx.signing.get_public_keymultibase().unwrap())
+    );
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+}
+
+/// A withdrawal whose writes are cancelled part-way — the service shutting
+/// down mid-persist — leaves no key in the resolver: every key left memory
+/// before anything was waited on, decryption keys included.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_cancelled_mid_persist_leaves_no_key_live() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    *fx.secret_store.on_set.lock().unwrap() = Some(Box::new(|| true));
+    let ctx = fx.ctx();
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        pull.tick_at(&ctx, now_epoch()),
+    )
+    .await;
+    assert!(cancelled.is_err(), "cancelled while the purge hung");
+    assert!(fx.identity.withdrawn());
+    for kid in ["#key-0", "#key-1"] {
+        let kid = format!("{}{kid}", fx.did);
+        assert!(fx.identity.secret(&kid).is_none(), "{kid} still live");
+        assert!(!fx.decrypts(&kid).await, "{kid} still decrypts");
+    }
+    assert!(pull.state().pending_withdrawal.is_some());
+}
+
+/// While the DID document lists a post-quantum key, `vta/contexts/secrets/1.0`
+/// is never asked — neither for keys that are wanted nor at boot: it would
+/// release that key in the clear before it could be refused.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_hybrid_document_never_sends_a_1_0_request() {
+    let pq = Secret::generate_ml_dsa_65(None, None);
+    let pq_public = pq.get_public_keymultibase().unwrap();
+    let fx = Bare::with_document(Some(credential()), |doc, did| {
+        let kid = format!("{did}#op-pq");
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": kid,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": pq_public,
+            }));
+        doc["authentication"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(kid));
+    })
+    .await;
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+
+    // Keys wanted.
+    let pull = pull_with(fetcher.clone(), 3);
+    pull.note_reload(&fx.identity, Some(&refused()));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("#op-pq")),
+        "{outcome:?}"
+    );
+
+    // The boot check, nothing wanted.
+    let boot = KeyPull::new(&config(3), &vta(), fetcher.clone()).unwrap();
+    let outcome = boot.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(outcome, PullOutcome::Refused { .. }),
+        "{outcome:?}"
+    );
+    assert!(!boot.state().probe_pending, "the boot check is over");
+    assert_eq!(
+        boot.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Idle
+    );
+
+    assert_eq!(fetcher.calls(), 0, "nothing was sent to the VTA");
+    assert!(!fx.identity.withdrawn());
+}
+
+/// A withdrawal is never cleared for a deactivated DID.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_is_not_cleared_for_a_deactivated_did() {
+    use didwebvh_rs::log_entry::LogEntryMethods;
+    use didwebvh_rs::parameters::Parameters;
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    let mnemonic = identity::mnemonic_from_did(&fx.did).unwrap();
+    let log = String::from_utf8(
+        fx.store
+            .keyspace(crate::server::store::KS_DIDS)
+            .unwrap()
+            .get_raw(crate::did_ops::content_log_key(&mnemonic))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut state = crate::server::identity_rotate::load_validated_state(&log).unwrap();
+    let document = state
+        .log_entries()
+        .last()
+        .unwrap()
+        .log_entry
+        .get_state()
+        .clone();
+    let mut signer = fx.signing.clone();
+    let pk = signer.get_public_keymultibase().unwrap();
+    signer.id = format!("did:key:{pk}#{pk}");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    state
+        .create_log_entry(
+            None,
+            &document,
+            &Parameters {
+                deactivated: Some(true),
+                update_keys: Some(Arc::new(Vec::new())),
+                ..Default::default()
+            },
+            &signer,
+        )
+        .await
+        .unwrap();
+    let deactivated = state
+        .log_entries()
+        .iter()
+        .map(|e| serde_json::to_string(&e.log_entry).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    host(&fx.store, &fx.did, &deactivated).await;
+
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("deactivated"), "{refused}");
+    assert!(withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// The classical-only gate, the listener stop, durability, the lock
+// ---------------------------------------------------------------------------
+
+fn multikey(codec: u64, len: usize) -> String {
+    affinidi_encoding::encode_multikey(codec, &vec![7u8; len])
+}
+
+fn doc_with(methods: Value, relationships: Value) -> Value {
+    let mut doc = json!({ "id": "did:example:svc", "verificationMethod": methods });
+    for (k, v) in relationships.as_object().unwrap() {
+        doc[k] = v.clone();
+    }
+    doc
+}
+
+/// Only methods shown to be Ed25519, X25519 or P-256 by their
+/// `publicKeyMultibase` pass; everything else, and every malformed shape, is
+/// named — failing closed.
+#[test]
+fn the_classical_only_check_fails_closed() {
+    let ed = Secret::generate_ed25519(None, None)
+        .get_public_keymultibase()
+        .unwrap();
+    let x = Secret::generate_x25519(None, None)
+        .unwrap()
+        .get_public_keymultibase()
+        .unwrap();
+    let vm = |frag: &str, key: Value| {
+        let mut m = json!({ "id": format!("did:example:svc#{frag}"), "type": "Multikey" });
+        if !key.is_null() {
+            m["publicKeyMultibase"] = key;
+        }
+        m
+    };
+
+    // All classical, references relative and absolute: nothing named.
+    let classical = doc_with(
+        json!([vm("a", json!(ed)), vm("b", json!(x))]),
+        json!({ "authentication": ["#a"], "keyAgreement": ["did:example:svc#b"] }),
+    );
+    assert!(non_classical_methods(&classical).is_empty());
+
+    let named = |doc: Value, expect: &str| {
+        let listed = non_classical_methods(&doc);
+        assert!(
+            listed.iter().any(|l| l.contains(expect)),
+            "{expect} not named in {listed:?}"
+        );
+    };
+    // A publicKeyJwk method.
+    let mut jwk = vm("jwk", Value::Null);
+    jwk["publicKeyJwk"] = json!({ "kty": "OKP", "crv": "Ed25519", "x": "AAAA" });
+    named(doc_with(json!([jwk]), json!({})), "#jwk");
+    // A JWK beside a classical multibase: not shown to be only that key.
+    let mut both = vm("both", json!(ed));
+    both["publicKeyJwk"] = json!({ "kty": "OKP", "crv": "Ed25519", "x": "AAAA" });
+    named(doc_with(json!([both]), json!({})), "#both");
+    // A missing and an undecodable multibase.
+    named(
+        doc_with(json!([vm("none", Value::Null)]), json!({})),
+        "#none",
+    );
+    named(
+        doc_with(json!([vm("bad", json!("z!!!"))]), json!({})),
+        "#bad",
+    );
+    // secp256k1 and P-384.
+    named(
+        doc_with(
+            json!([vm(
+                "k1",
+                json!(multikey(affinidi_encoding::SECP256K1_PUB, 33))
+            )]),
+            json!({}),
+        ),
+        "#k1",
+    );
+    named(
+        doc_with(
+            json!([vm("p384", json!(multikey(affinidi_encoding::P384_PUB, 49)))]),
+            json!({}),
+        ),
+        "#p384",
+    );
+    // A post-quantum method embedded in a relationship.
+    let pq = Secret::generate_ml_dsa_65(None, None)
+        .get_public_keymultibase()
+        .unwrap();
+    named(
+        doc_with(
+            json!([]),
+            json!({ "authentication": [vm("pq", json!(pq))] }),
+        ),
+        "#pq",
+    );
+    // A reference nothing defines.
+    named(
+        doc_with(
+            json!([vm("a", json!(ed))]),
+            json!({ "assertionMethod": ["#ghost"] }),
+        ),
+        "#ghost",
+    );
+    // Values that are not arrays, and an entry that is neither shape.
+    named(
+        doc_with(json!({ "id": "x" }), json!({})),
+        "verificationMethod is not an array",
+    );
+    named(
+        doc_with(json!([vm("a", json!(ed))]), json!({ "keyAgreement": "#a" })),
+        "keyAgreement is not an array",
+    );
+    named(
+        doc_with(
+            json!([vm("a", json!(ed))]),
+            json!({ "authentication": [42] }),
+        ),
+        "neither a method nor a reference",
+    );
+}
+
+/// Removing a withdrawn identity's listener: done or already gone is
+/// success; anything else is an error, so the stop is retried.
+#[test]
+fn a_withdrawn_listener_that_cannot_be_removed_is_an_error() {
+    use crate::server::didcomm_profile::withdrawn_listener_removed;
+    use affinidi_messaging_didcomm_service::DIDCommServiceError;
+    assert!(withdrawn_listener_removed(Ok(())).is_ok());
+    assert!(
+        withdrawn_listener_removed(Err(DIDCommServiceError::ListenerNotFound("l".into()))).is_ok(),
+        "already gone"
+    );
+    assert!(withdrawn_listener_removed(Err(DIDCommServiceError::Handler("boom".into()))).is_err());
+}
+
+/// The tombstone and record are made durable before the purge: a store
+/// whose persist fails leaves the keys in the secret store, and the
+/// withdrawal pending.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_is_made_durable_before_the_purge() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    let failing = fx.store.failing_persist();
+    let ctx = PullContext {
+        store: &failing,
+        ..fx.ctx()
+    };
+    let first = pull.tick_at(&ctx, now_epoch()).await;
+    assert!(
+        matches!(&first, PullOutcome::Failed { reason } if reason.contains("durable")),
+        "{first:?}"
+    );
+    assert!(
+        !fx.secret_store.snapshot().signing_key.is_empty(),
+        "no purge before the persist"
+    );
+    assert!(pull.state().pending_withdrawal.is_some());
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    assert!(fx.secret_store.snapshot().signing_key.is_empty());
+}
+
+/// A reload that was waiting for the rotation lock when the identity was
+/// withdrawn loads nothing.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_reload_waiting_for_the_lock_loads_nothing_once_withdrawn() {
+    let fx = Rotation::new().await;
+    let guard = fx.identity.rotation_guard().await;
+    let reload = reload_service_identity(
+        &fx.identity,
+        &fx.store,
+        &fx.secret_store,
+        None,
+        protocols(),
+        3600,
+    );
+    let withdraw = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        fx.identity.withdraw("test".into()).await;
+        drop(guard);
+    };
+    let (outcome, ()) = tokio::join!(reload, withdraw);
+    assert!(
+        matches!(&outcome, Ok(identity::ReloadOutcome::Refused { reason }) if reason.contains("stopped operating")),
+        "{outcome:?}"
+    );
+}
+
+/// A withdrawal drops every retired generation with the keys, so their
+/// mediator drains stop.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_forgets_the_retired_generations() {
+    let fx = Rotation::new().await;
+    let pull = fx.wanting(Scripted::document(fx.bundle().await)).await;
+    assert!(matches!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Installed { .. }
+    ));
+    fx.reload().await;
+    assert!(fx.identity.generations().len() >= 2, "a retired generation");
+    pull.begin_withdrawal(&fx.ctx(), now_epoch()).await;
+    assert_eq!(fx.identity.generations().len(), 1, "only the current one");
+}
+
+/// A document that cannot be read is not shown to be classical: the pull
+/// fails without asking the VTA.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unreadable_document_asks_nothing() {
+    let store = fjall_store().await;
+    let identity = ServiceIdentity::from_signing_secret(
+        "did:example:unhosted",
+        Secret::generate_ed25519(None, None),
+    )
+    .await
+    .unwrap();
+    let secret_store = MemSecretStore::new(ServerSecrets {
+        signing_key: String::new(),
+        key_agreement_key: String::new(),
+        jwt_signing_key: String::new(),
+        vta_credential: Some(credential()),
+        retired: Vec::new(),
+        operating_keys: Default::default(),
+    });
+    let ctx = PullContext {
+        identity: &identity,
+        store: &store,
+        secret_store: &secret_store,
+        server_did: Some("did:example:unhosted"),
+        retain_secs: 3600,
+    };
+    let fetcher = Scripted::document(refusal(WITHDRAWN_CODE).await);
+    let pull = pull_with(fetcher.clone(), 3);
+    pull.note_reload(&identity, Some(&refused()));
+    let outcome = pull.tick_at(&ctx, now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("cannot be read")),
+        "{outcome:?}"
+    );
+    assert_eq!(fetcher.calls(), 0);
+}
+
+/// A hosted log that does not validate is not taken as "not deactivated":
+/// the clear refuses rather than falling back to the network.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_hosted_log_that_does_not_validate_refuses_the_clear() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    pull.record_seen(&fx.store, &fx.did).await.unwrap();
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Withdrawn
+    );
+    let (document, _) =
+        identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+            .await
+            .unwrap();
+    host(&fx.store, &fx.did, "{\"not\": \"a log\"}").await;
+    assert!(
+        identity::own_log_deactivated(&fx.store, &fx.did)
+            .await
+            .is_err()
+    );
+    let refused = clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("cannot be read or validated"), "{refused}");
+}
+
+/// Every door that loads or installs a key refuses a key a halt refused —
+/// they all read it through the remembered set (`revocation::remembered`,
+/// under `RevokedSet::load*`) — and nothing destroys it: `purge` with that
+/// set strips nothing.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn every_door_refuses_a_halted_key_and_none_destroys_it() {
+    let fx = Rotation::new().await;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    assert!(matches!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Halted { .. }
+    ));
+    let signing = fx.signing.get_public_keymultibase().unwrap();
+    let (document, _) =
+        identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+            .await
+            .unwrap();
+
+    // The loaders every door uses: rotation, import-log and the SCID alias
+    // (`load`), the clear (`load_for`), import-secrets and import-sealed
+    // (`load_for_import`, also `install_bundle`'s).
+    let loaded = RevokedSet::load(&fx.store, Some(&document), None)
+        .await
+        .unwrap();
+    assert!(loaded.contains(&signing));
+    let for_did = RevokedSet::load_for(&fx.store, Some(&fx.did), Some(&document))
+        .await
+        .unwrap();
+    assert!(for_did.contains(&signing));
+    let for_import =
+        RevokedSet::load_for_import(&fx.store, &fx.did, Some(&document), Some(&fx.did), true)
+            .await
+            .unwrap();
+    assert!(for_import.contains(&signing));
+
+    // Nothing destroys it.
+    let mut held = fx.secret_store.snapshot();
+    let report = revocation::purge(&mut held, &for_did);
+    assert!(!report.changed(), "a halted key is never purged");
+    assert!(!held.signing_key.is_empty());
+
+    // install_bundle, end to end: a bundle with the halted signing key is
+    // refused.
+    let entry = |kid: &str, key_type: KeyType, key: &Secret| vta_sdk::did_secrets::SecretEntry {
+        key_id: format!("{}{kid}", fx.did),
+        key_type,
+        private_key_multibase: key.get_private_keymultibase().unwrap(),
+    };
+    let bundle = DidSecretsBundle {
+        did: fx.did.clone(),
+        secrets: vec![
+            entry("#key-0", KeyType::Ed25519, &fx.signing),
+            entry("#key-2", KeyType::X25519, &fx.new_ka),
+        ],
+    };
+    let refused = crate::server::key_import::install_bundle(
+        &fx.store,
+        &fx.secret_store,
+        &bundle,
+        crate::server::key_import::InstallTarget {
+            document: Some(&document),
+            server_did: Some(&fx.did),
+            now: now_epoch(),
+            retain_secs: 3600,
+        },
+        Some(&held),
+        &Default::default(),
+    )
+    .await;
+    assert!(refused.is_err(), "the halted key is not installed");
+
+    // A reload of an identity that is not (yet) withdrawn loads none of them.
+    let restarted = load_identity(Some(&fx.did), None, protocols(), &held, &fx.store)
+        .await
+        .expect("the identity loads, without its halted keys");
+    let _ = reload_service_identity(
+        &restarted,
+        &fx.store,
+        &fx.secret_store,
+        None,
+        protocols(),
+        3600,
+    )
+    .await;
+    assert!(restarted.secret(&format!("{}#key-0", fx.did)).is_none());
+    assert!(
+        restarted
+            .secrets_resolver
+            .get_secret(&format!("{}#key-0", fx.did))
+            .await
+            .is_none()
+    );
+}
+
+/// A reload already holding the rotation lock when the service stops puts no
+/// key back: `stop` takes every key out of the resolver before the lock, and
+/// a withdrawn identity's `secrets()` and rotation insert nothing. Held
+/// mid-reload by a barrier on its secret-store read, not a sleep.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_reload_mid_way_when_the_service_stops_puts_no_key_back() {
+    let fx = Rotation::new().await;
+    // The new key-agreement key is installed but not yet loaded: the reload
+    // below would rotate onto it and put it in the resolver.
+    let pull = fx.wanting(Scripted::document(fx.bundle().await)).await;
+    assert!(matches!(
+        pull.tick_at(&fx.ctx(), now_epoch()).await,
+        PullOutcome::Installed { .. }
+    ));
+    let gate = Arc::new(Gate::default());
+    *fx.secret_store.get_gate.lock().unwrap() = Some(gate.clone());
+    let reload = {
+        let identity = fx.identity.clone();
+        let store = fx.store.clone();
+        let secret_store = fx.secret_store.clone();
+        tokio::spawn(async move {
+            reload_service_identity(&identity, &store, &secret_store, None, protocols(), 3600).await
+        })
+    };
+    // The reload holds the rotation lock, paused in its secret-store read.
+    gate.reached.notified().await;
+
+    // What `stop` does before it waits for the lock.
+    fx.identity.withdraw("test".into()).await;
+    identity::unresolve_live(&fx.identity).await;
+    let kids: Vec<String> = ["#key-0", "#key-1", "#key-2"]
+        .iter()
+        .map(|k| format!("{}{k}", fx.did))
+        .collect();
+    for kid in &kids {
+        assert!(!fx.decrypts(kid).await, "{kid} decrypts after the stop");
+    }
+
+    // The reload goes on and finishes: it re-adds nothing.
+    gate.release.notify_one();
+    let _ = reload.await.unwrap();
+    for kid in &kids {
+        assert!(!fx.decrypts(kid).await, "the reload put {kid} back");
+    }
+    assert!(fx.identity.secrets().is_empty());
+}

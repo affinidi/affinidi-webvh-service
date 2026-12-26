@@ -538,6 +538,65 @@ fn a_revoked_key_agreement_key_is_never_held_over() {
     assert!(err.contains("revoked"), "{err}");
 }
 
+/// A replaced key a halt refused is never filed into the retired set, where
+/// its grace period's expiry would delete it: it never decrypts again, and
+/// the import replacing it drops it, as it drops a replaced signing key.
+#[test]
+fn a_halted_key_is_never_retired_by_an_import() {
+    let l2 = Level2::new();
+    let doc = l2.doc();
+    let mut existing = l2.existing();
+    // Ties the held secrets to the identity: the bundle carries it too.
+    existing.operating_keys.push(OperatingKey {
+        kid: kid("msg"),
+        role: super::super::secret_store::OperatingKeyRole::Messaging,
+        key_type: KeyType::X25519,
+        private: sk(&l2.msg),
+    });
+    // A held key-agreement operating key the bundle drops, halted too.
+    let old_msg = Secret::generate_x25519(None, None).unwrap();
+    existing.operating_keys.push(OperatingKey {
+        kid: kid("old-msg"),
+        role: super::super::secret_store::OperatingKeyRole::Messaging,
+        key_type: KeyType::X25519,
+        private: sk(&old_msg),
+    });
+    let mut halted = RevokedSet::default();
+    halted.add_halted([pk(&l2.old_ka), pk(&old_msg)]);
+    let plan = plan_bundle_import(
+        &l2.bundle(),
+        &ImportContext {
+            revoked_seen: halted,
+            ..ctx(Some(&doc))
+        },
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .expect("imports");
+    assert!(
+        !plan
+            .secrets
+            .retired
+            .iter()
+            .any(|r| r.key_agreement_key == sk(&l2.old_ka)
+                || r.operating_keys.iter().any(|k| k.private == sk(&old_msg))),
+        "{:?}",
+        plan.secrets.retired.len()
+    );
+    assert!(
+        !plan
+            .secrets
+            .operating_keys
+            .iter()
+            .any(|k| k.private == sk(&old_msg))
+    );
+    assert!(
+        plan.notes.iter().any(|n| n.contains("a halt refused")),
+        "{:?}",
+        plan.notes
+    );
+}
+
 /// LOW: a held post-quantum key is found in the update keys and the
 /// commitment under either of its encodings (`u` / `z`).
 #[test]

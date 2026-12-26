@@ -247,6 +247,8 @@ pub async fn restore_backup(
         ));
     }
 
+    did_hosting_common::server::backup::check_store_dump(main_dump)?;
+    did_hosting_common::server::backup::check_store_dump(witness_dump)?;
     let dids_ks = main.keyspace(KS_DIDS)?;
     let dids = main_dump.get(KS_DIDS).map(Vec::as_slice).unwrap_or(&[]);
     let plan = did_hosting_server::backup::plan_dids_restore(&dids_ks, dids).await?;
@@ -505,6 +507,138 @@ watcher = true
             set.contains("z6LSlater"),
             "the later revocation survives: {set:?}"
         );
+    }
+
+    /// The identity keyspace is carried whole, so a halted service restored
+    /// into fresh stores stays halted: the keys its halt refused are refused
+    /// (as halted, never revoked, so nothing destroys them) and the record
+    /// that it stopped comes back.
+    #[tokio::test]
+    async fn a_restore_of_a_halted_service_stays_halted() {
+        use did_hosting_common::server::key_pull;
+        use did_hosting_common::server::revocation::{self, RevokedSet};
+        let did = "did:webvh:QmScid:daemon.example.com";
+        let dir = tempfile::tempdir().unwrap();
+        let (main_dir, witness_dir) = (dir.path().join("main"), dir.path().join("witness"));
+        let text = config_text(&main_dir, &witness_dir);
+        let config_file = dir.path().join("config.toml");
+        let config = DaemonConfig::from_toml(&text, config_file.clone()).unwrap();
+        {
+            let (main, _witness) = open_stores(&config).await.unwrap();
+            let ks = main.keyspace(KS_IDENTITY).unwrap();
+            revocation::remember_halted(&ks, &RevokedSet::from_keys(["z6MkHalted"]))
+                .await
+                .unwrap();
+            ks.insert_raw(
+                b"key-pull:withdrawn".to_vec(),
+                serde_json::to_vec(&serde_json::json!({
+                    "did": did, "at": 1, "reason": "halted", "halt": true
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            main.persist().await.unwrap();
+        }
+        let backup = build_backup(config_file.clone(), text.clone())
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&main_dir).unwrap();
+        std::fs::remove_dir_all(&witness_dir).unwrap();
+        restore_backup(&backup, config_file).await.unwrap();
+        let (main, _witness) = open_stores(&config).await.unwrap();
+        let set = revocation::remembered(&main.keyspace(KS_IDENTITY).unwrap())
+            .await
+            .unwrap();
+        assert!(set.contains("z6MkHalted"), "{set:?}");
+        assert!(!set.destroyable().contains("z6MkHalted"), "{set:?}");
+        assert!(key_pull::withdrawal_recorded(&main, did).await.unwrap());
+    }
+
+    /// Restoring into a store that already holds the key pull's rows only
+    /// adds: a stale backup's halt never downgrades the store's withdrawal,
+    /// its seen row never replaces the store's, its record of another DID
+    /// never unhalts the store's, and a record that does not parse is
+    /// refused before anything is written.
+    #[tokio::test]
+    async fn a_restore_into_a_used_store_never_unhalts_or_downgrades() {
+        use did_hosting_common::server::key_pull;
+        let did = "did:webvh:QmScid:daemon.example.com";
+        let record = |did: &str, halt: bool| {
+            serde_json::to_vec(&serde_json::json!({
+                "did": did, "at": 1, "reason": "r", "halt": halt
+            }))
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (main_dir, witness_dir) = (dir.path().join("main"), dir.path().join("witness"));
+        let text = config_text(&main_dir, &witness_dir);
+        let config_file = dir.path().join("config.toml");
+        let config = DaemonConfig::from_toml(&text, config_file.clone()).unwrap();
+        async fn write(config: &DaemonConfig, key: &[u8], value: Vec<u8>) {
+            let (main, _witness) = open_stores(config).await.unwrap();
+            let ks = main.keyspace(KS_IDENTITY).unwrap();
+            ks.insert_raw(key.to_vec(), value).await.unwrap();
+            main.persist().await.unwrap();
+        }
+        // The backup: a halt of another DID and a seen row naming it.
+        let other = "did:webvh:QmOther:x";
+        write(&config, b"key-pull:withdrawn", record(other, true)).await;
+        write(
+            &config,
+            b"key-pull:seen:ctx",
+            serde_json::to_vec(other).unwrap(),
+        )
+        .await;
+        let backup = build_backup(config_file.clone(), text.clone())
+            .await
+            .unwrap();
+        // Since: the store withdrew this DID and saw the context hold it.
+        write(&config, b"key-pull:withdrawn", record(did, false)).await;
+        write(
+            &config,
+            b"key-pull:seen:ctx",
+            serde_json::to_vec(did).unwrap(),
+        )
+        .await;
+        let held = {
+            let (main, _witness) = open_stores(&config).await.unwrap();
+            key_pull::state_rows(&main.keyspace(KS_IDENTITY).unwrap())
+                .await
+                .unwrap()
+        };
+        restore_backup(&backup, config_file.clone()).await.unwrap();
+        {
+            let (main, _witness) = open_stores(&config).await.unwrap();
+            assert!(key_pull::withdrawal_recorded(&main, did).await.unwrap());
+            assert_eq!(
+                key_pull::state_rows(&main.keyspace(KS_IDENTITY).unwrap())
+                    .await
+                    .unwrap(),
+                held,
+                "the store's record and seen row stay"
+            );
+        }
+
+        // A backup whose record does not parse writes nothing.
+        use did_hosting_common::server::backup::{decode_entry, encode_pairs};
+        let mut garbled = backup.clone();
+        let entries = garbled
+            .stores
+            .get_mut(MAIN_STORE)
+            .unwrap()
+            .get_mut(KS_IDENTITY)
+            .unwrap();
+        for entry in entries.iter_mut() {
+            let (key, _) = decode_entry(entry).unwrap();
+            if key == b"key-pull:withdrawn" {
+                *entry = encode_pairs(vec![(key, b"{not json".to_vec())])
+                    .pop()
+                    .unwrap();
+            }
+        }
+        let err = restore_backup(&garbled, config_file).await.unwrap_err();
+        assert!(err.to_string().contains("does not parse"), "{err}");
     }
 
     /// A backup of another binary, or holding a keyspace this binary does not

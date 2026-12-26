@@ -93,6 +93,7 @@
 "did-management/stats/get" = "0.1"
 "did-management/stats/set-resolution" = "0.1"
 "did-management/stats/timeseries" = "0.2"
+"vta/contexts/secrets" = "1.0"
 "webvh/sync/batch" = "0.1"
 "webvh/sync/delete" = "0.2"
 "webvh/sync/update" = "0.2"

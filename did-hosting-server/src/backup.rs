@@ -26,16 +26,25 @@ use std::path::PathBuf;
 ///   timeseries, meta, witnesses }` — every keyspace introduced by the
 ///   multi-domain rollout (T18/T27/T28/T29/T30) plus the previously-undumped
 ///   bookkeeping keyspaces (registry, timeseries, meta, witnesses).
-/// - **v3** (current): drops `acl` and `sessions` — the edge's own auth and
+/// - **v3**: drops `acl` and `sessions` — the edge's own auth and
 ///   ACL were deleted (its only authority is `control_did`, checked on each
 ///   Trust Task's proof), so both keyspaces are permanently empty on this
 ///   binary and never worth a backup entry. Restoring an older backup still
 ///   works; its `acl`/`sessions` data, if any, is simply not restored.
 ///
+/// - **v4** (current): `revoked` also carries the keys a halt refused
+///   (`identity:halted:*`), and `key_pull` carries the runtime key pull's
+///   record that the service stopped (withdrawn or halted) and which DID each
+///   context was seen to hold. Bumped so a binary that would drop them
+///   refuses the backup instead.
+///
 /// Any version may carry `revoked`: the keys the service's own identity has
-/// seen revoked (`identity:revoked:*` rows), so a restore never forgets a
-/// revocation. Restored only by adding rows, never by deleting one.
-const BACKUP_VERSION: u32 = 3;
+/// seen revoked (`identity:revoked:*` rows), so a restore never forgets one.
+/// `revoked` and `key_pull` are restored only by adding, never by deleting,
+/// so a restored service that had stopped stays stopped. A backup is trusted
+/// operator input; even a stale or crafted one can stop a service or mark
+/// keys refused, but never restart one.
+const BACKUP_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct Backup {
@@ -76,6 +85,10 @@ struct BackupKeyspaces {
     /// ([`did_hosting_common::server::revocation::rows`]).
     #[serde(default)]
     revoked: Vec<KvEntry>,
+    /// The runtime key pull's own rows
+    /// ([`did_hosting_common::server::key_pull::state_rows`]).
+    #[serde(default)]
+    key_pull: Vec<KvEntry>,
 }
 
 pub async fn run_backup(config_path: Option<PathBuf>, output: String) -> Result<(), AppError> {
@@ -105,9 +118,10 @@ pub async fn run_backup(config_path: Option<PathBuf>, output: String) -> Result<
     let timeseries = encode_pairs(timeseries_ks.iter_all().await?);
     let meta = encode_pairs(meta_ks.iter_all().await?);
     let witnesses = encode_pairs(witnesses_ks.iter_all().await?);
-    let revoked = encode_pairs(
-        did_hosting_common::server::revocation::rows(&store.keyspace(KS_IDENTITY)?).await?,
-    );
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let revoked = encode_pairs(did_hosting_common::server::revocation::rows(&identity_ks).await?);
+    let key_pull =
+        encode_pairs(did_hosting_common::server::key_pull::state_rows(&identity_ks).await?);
 
     let backup = Backup {
         version: BACKUP_VERSION,
@@ -125,6 +139,7 @@ pub async fn run_backup(config_path: Option<PathBuf>, output: String) -> Result<
             meta,
             witnesses,
             revoked,
+            key_pull,
         },
     };
 
@@ -148,7 +163,8 @@ pub async fn run_backup(config_path: Option<PathBuf>, output: String) -> Result<
         + backup.keyspaces.timeseries.len()
         + backup.keyspaces.meta.len()
         + backup.keyspaces.witnesses.len()
-        + backup.keyspaces.revoked.len();
+        + backup.keyspaces.revoked.len()
+        + backup.keyspaces.key_pull.len();
 
     eprintln!();
     eprintln!("  Backup complete!");
@@ -180,6 +196,14 @@ pub async fn run_backup(config_path: Option<PathBuf>, output: String) -> Result<
         "  witnesses:      {} entries",
         backup.keyspaces.witnesses.len()
     );
+    eprintln!(
+        "  revoked keys:   {} entries",
+        backup.keyspaces.revoked.len()
+    );
+    eprintln!(
+        "  key pull:       {} entries",
+        backup.keyspaces.key_pull.len()
+    );
     eprintln!("  total:          {total} entries");
     eprintln!();
     if output != "-" {
@@ -210,9 +234,9 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
             backup.version
         )));
     }
-    if backup.version < BACKUP_VERSION {
+    if backup.version < 3 {
         eprintln!(
-            "  Note: restoring v{} backup with v{BACKUP_VERSION} binary. \
+            "  Note: restoring v{} backup with a v{BACKUP_VERSION} binary. \
              Missing keyspaces ({{domains, assignments, ...}}) will be \
              populated by first-boot seed on next daemon startup, and any \
              `acl`/`sessions` data in the backup is not restored — this \
@@ -266,6 +290,13 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     // the history this store has served, before anything is written: a
     // refused restore changes nothing, config.toml included.
     let dids_plan = plan_dids_restore(&dids_ks, &backup.keyspaces.dids).await?;
+    let key_pull_pairs = backup
+        .keyspaces
+        .key_pull
+        .iter()
+        .map(decode_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    did_hosting_common::server::key_pull::check_state_rows(&key_pull_pairs)?;
 
     std::fs::write(&config_file_path, &config_toml).map_err(|e| {
         AppError::Config(format!(
@@ -298,6 +329,9 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     let witnesses_count =
         restore_keyspace(&store, &witnesses_ks, &backup.keyspaces.witnesses).await?;
     let revoked_count = restore_revoked(&store, &backup.keyspaces.revoked).await?;
+    let key_pull = restore_key_pull(&store, &backup.keyspaces.key_pull).await?;
+    let key_pull_count = key_pull.written;
+    store.persist().await?;
 
     let total = dids_count
         + stats_count
@@ -308,7 +342,8 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
         + timeseries_count
         + meta_count
         + witnesses_count
-        + revoked_count;
+        + revoked_count
+        + key_pull_count;
 
     eprintln!();
     eprintln!("  Restore complete!");
@@ -323,6 +358,11 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
     eprintln!("  meta:           {meta_count} entries");
     eprintln!("  witnesses:      {witnesses_count} entries");
     eprintln!("  revoked keys:   {revoked_count} entries");
+    eprintln!("  key pull:       {key_pull_count} entries");
+    eprintln!(
+        "  key pull dropped (another DID's record): {}",
+        key_pull.dropped_other_did
+    );
     eprintln!("  total:          {total} entries");
     eprintln!();
 
@@ -337,6 +377,20 @@ async fn restore_revoked(store: &Store, entries: &[KvEntry]) -> Result<usize, Ap
         .map(decode_entry)
         .collect::<Result<Vec<_>, _>>()?;
     did_hosting_common::server::revocation::restore_rows(&store.keyspace(KS_IDENTITY)?, &pairs)
+        .await
+}
+
+/// Add a backup's key-pull record and seen rows to the store's, never
+/// removing one: a restored service that had stopped stays stopped.
+async fn restore_key_pull(
+    store: &Store,
+    entries: &[KvEntry],
+) -> Result<did_hosting_common::server::key_pull::StateRestore, AppError> {
+    let pairs = entries
+        .iter()
+        .map(decode_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    did_hosting_common::server::key_pull::restore_state_rows(&store.keyspace(KS_IDENTITY)?, &pairs)
         .await
 }
 
@@ -706,6 +760,95 @@ mod history_tests {
         );
     }
 
+    /// A halted service's backup, restored into a fresh store (the same
+    /// secret store beside it), leaves the service halted: the keys the halt
+    /// refused are refused there too, kept apart from the revoked ones (so
+    /// nothing destroys them), and the record that it stopped comes back.
+    #[tokio::test]
+    async fn a_restore_of_a_halted_service_stays_halted() {
+        use did_hosting_common::server::key_pull;
+        use did_hosting_common::server::revocation::{self, RevokedSet};
+        let did = "did:webvh:QmScid:example.com";
+        let (_dir, source, _dids) = store().await;
+        let ks = source.keyspace(KS_IDENTITY).unwrap();
+        revocation::remember_halted(&ks, &RevokedSet::from_keys(["z6MkHalted"]))
+            .await
+            .unwrap();
+        revocation::remember(&ks, &RevokedSet::from_keys(["z6LSrevoked"]))
+            .await
+            .unwrap();
+        ks.insert_raw(
+            b"key-pull:withdrawn".to_vec(),
+            serde_json::to_vec(&serde_json::json!({
+                "did": did, "at": 1, "reason": "halted", "halt": true
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        ks.insert_raw(
+            b"key-pull:seen:ctx".to_vec(),
+            serde_json::to_vec(did).unwrap(),
+        )
+        .await
+        .unwrap();
+        let revoked = encode_pairs(revocation::rows(&ks).await.unwrap());
+        let pulled = encode_pairs(key_pull::state_rows(&ks).await.unwrap());
+
+        let (_fresh_dir, fresh, _fresh_dids) = store().await;
+        assert_eq!(restore_revoked(&fresh, &revoked).await.unwrap(), 2);
+        assert_eq!(restore_key_pull(&fresh, &pulled).await.unwrap().written, 2);
+        let fresh_ks = fresh.keyspace(KS_IDENTITY).unwrap();
+        let set = revocation::remembered(&fresh_ks).await.unwrap();
+        assert!(
+            set.contains("z6MkHalted"),
+            "the halted key is refused: {set:?}"
+        );
+        assert!(set.contains("z6LSrevoked"), "{set:?}");
+        assert!(
+            !set.destroyable().contains("z6MkHalted"),
+            "a halted key is restored as halted, never as revoked: {set:?}"
+        );
+        assert!(
+            key_pull::withdrawal_recorded(&fresh, did).await.unwrap(),
+            "the restored service stays stopped"
+        );
+        assert_eq!(
+            key_pull::state_rows(&fresh_ks).await.unwrap(),
+            key_pull::state_rows(&ks).await.unwrap(),
+            "the record (a halt) and the seen row come back as they were"
+        );
+    }
+
+    /// A deployment whose DID (X) comes from the environment, not the
+    /// backed-up configuration, stays halted when a stale or crafted backup
+    /// names another DID (Y) and carries Y's record: the restore never
+    /// replaces a stored record of another DID, so it reads no DID at all.
+    #[tokio::test]
+    async fn a_backup_naming_another_did_never_replaces_the_halt() {
+        use did_hosting_common::server::key_pull;
+        let (x, y) = ("did:webvh:QmX:example.com", "did:webvh:QmY:example.com");
+        let record = |did: &str, halt: bool| {
+            serde_json::to_vec(&serde_json::json!({
+                "did": did, "at": 1, "reason": "r", "halt": halt
+            }))
+            .unwrap()
+        };
+        let (_dir, store, _dids) = store().await;
+        let ks = store.keyspace(KS_IDENTITY).unwrap();
+        ks.insert_raw(b"key-pull:withdrawn".to_vec(), record(x, true))
+            .await
+            .unwrap();
+        for halt in [true, false] {
+            let carried = encode_pairs(vec![(b"key-pull:withdrawn".to_vec(), record(y, halt))]);
+            let restored = restore_key_pull(&store, &carried).await.unwrap();
+            assert_eq!(restored.written, 0);
+            assert_eq!(restored.dropped_other_did, 1, "counted, and logged");
+        }
+        assert!(key_pull::withdrawal_recorded(&store, x).await.unwrap());
+        assert!(!key_pull::withdrawal_recorded(&store, y).await.unwrap());
+    }
+
     fn key_of(entry: &KvEntry) -> Vec<u8> {
         BASE64.decode(&entry.key).unwrap()
     }
@@ -848,6 +991,7 @@ mod history_tests {
                 meta: vec![],
                 witnesses: vec![],
                 revoked: vec![],
+                key_pull: vec![],
             },
         };
         let work = tempfile::tempdir().unwrap();
@@ -979,6 +1123,7 @@ mod tests {
                 meta: entry.clone(),
                 witnesses: entry.clone(),
                 revoked: vec![],
+                key_pull: vec![],
             },
         };
 

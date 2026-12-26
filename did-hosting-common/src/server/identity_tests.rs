@@ -113,6 +113,8 @@ async fn identity_with(
         advertised: std::sync::Mutex::new(Vec::new()),
         messaging: std::sync::Mutex::new(Default::default()),
         kids_version: std::sync::atomic::AtomicU64::new(0),
+        withdrawn: std::sync::atomic::AtomicBool::new(false),
+        key_pull: std::sync::OnceLock::new(),
     })
 }
 
@@ -349,6 +351,71 @@ fn generation_keys_sort_in_id_order() {
     let mut keys = [gen_key(10), gen_key(9), gen_key(100)];
     keys.sort();
     assert_eq!(keys, [gen_key(9), gen_key(10), gen_key(100)]);
+}
+
+/// A withdrawal landing after the check and during the inserts takes the
+/// keys out again: the check after the inserts is what catches it.
+#[tokio::test]
+async fn a_withdrawal_during_the_inserts_takes_the_keys_out_again() {
+    let signing = Secret::generate_ed25519(Some(&format!("{DID}#key-0")), None);
+    let identity = ServiceIdentity::from_signing_secret(DID, signing.clone())
+        .await
+        .unwrap();
+    identity.secrets_resolver.remove_secret(&signing.id).await;
+    let key = Secret::generate_x25519(Some(&format!("{DID}#key-9")), None).unwrap();
+    resolve_unless_withdrawn_then(
+        &identity,
+        std::slice::from_ref(&key),
+        identity.withdraw("stopped".into()),
+    )
+    .await;
+    assert!(identity.withdrawn());
+    assert!(
+        identity
+            .secrets_resolver
+            .get_secret(&key.id)
+            .await
+            .is_none()
+    );
+
+    // Without a withdrawal, the key stays.
+    let other = ServiceIdentity::from_signing_secret(DID, signing)
+        .await
+        .unwrap();
+    resolve_unless_withdrawn_then(&other, std::slice::from_ref(&key), async {}).await;
+    assert!(other.secrets_resolver.get_secret(&key.id).await.is_some());
+}
+
+/// A retired generation whose key-agreement key a halt refused keeps its
+/// record (a halted key is refused, never destroyed); one whose key is
+/// revoked loses it; the current generation is never touched.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_halted_generation_is_not_purged_and_a_revoked_one_is() {
+    let store = fjall_store().await;
+    let ks = store.keyspace(KS_IDENTITY).expect("identity keyspace");
+    let ka = Secret::generate_x25519(None, Some(&[11u8; 32])).unwrap();
+    let public = ka.get_public_keymultibase().unwrap();
+    for id in [1, 2] {
+        let mut record = generation(id, &format!("{DID}#ka-{id}"));
+        record.ka_public_multibase = Some(public.clone());
+        ks.insert(gen_key(id), &record).await.unwrap();
+    }
+    let mut halted = RevokedSet::default();
+    halted.add_halted([public.as_str()]);
+    assert_eq!(purge_revoked_generations(&ks, &halted, 2).await.unwrap(), 0);
+    assert!(ks.get_raw(gen_key(1)).await.unwrap().is_some());
+    assert_eq!(
+        purge_revoked_generations(&ks, &RevokedSet::from_keys([public.as_str()]), 2)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(ks.get_raw(gen_key(1)).await.unwrap().is_none());
+    assert!(
+        ks.get_raw(gen_key(2)).await.unwrap().is_some(),
+        "the current generation stays"
+    );
 }
 
 #[cfg(feature = "store-fjall")]

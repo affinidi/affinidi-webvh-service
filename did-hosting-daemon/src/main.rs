@@ -360,7 +360,7 @@ async fn main() {
 /// `did-hosting-control` runs here, built by the same functions the
 /// standalone binaries use; `task_parity_tests` checks that each one is
 /// either run or named here.
-const DAEMON_SKIPPED_TASKS: [&str; 7] = [
+const DAEMON_SKIPPED_TASKS: [&str; 8] = [
     // The daemon is its own control plane: it registers nowhere…
     did_hosting_server::server::tasks::KEEP_REGISTERED,
     // …reconciles with no one (the embedded server reads the control
@@ -373,6 +373,8 @@ const DAEMON_SKIPPED_TASKS: [&str; 7] = [
     // The daemon's identity is the control plane's: the embedded server runs
     // no listener, so its rotation path is inert by construction.
     did_hosting_server::server::tasks::IDENTITY_SWEEP,
+    // Likewise its key pull: the control plane's `identity-key-pull` runs.
+    did_hosting_server::server::tasks::IDENTITY_KEY_PULL,
     // The registry is empty in a default daemon deployment.
     did_hosting_control::server::tasks::REGISTRY_HEALTH_CHECK,
     // Superseded by the server's `purge-sweep`, which deletes a disabled
@@ -1884,6 +1886,14 @@ mod parity_tests {
         assert_eq!(
             names(&did_hosting_control::server::background_tasks(&state)),
             control_tasks::PERIODIC
+        );
+
+        // The control plane's runtime key pull is a worker of its own
+        // (`spawn_workers`, not a periodic tick): the daemon runs it, so the
+        // skip list it hands `spawn_workers` must not name it.
+        assert!(
+            !DAEMON_SKIPPED_TASKS.contains(&control_tasks::IDENTITY_KEY_PULL),
+            "the daemon must run the control plane's identity-key-pull worker"
         );
 
         // What the daemon runs: its storage task, and the control plane's

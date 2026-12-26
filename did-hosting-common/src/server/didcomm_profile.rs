@@ -551,6 +551,13 @@ pub async fn build_own_listener(
     ),
     AppError,
 > {
+    // A service that stopped operating as its DID (`key_pull`) builds no
+    // listener, whatever path asks.
+    if identity.withdrawn() {
+        return Err(AppError::Config(
+            "this service has stopped operating as its DID: no listener is built".into(),
+        ));
+    }
     let mediator = discover_mediator(Some(mediator_did), Some(&identity.did_resolver)).await;
     // No secrets in the profile: the listener reads them from the identity's
     // own resolver, which it shares (`listener_tdk_config`).
@@ -638,6 +645,22 @@ pub fn listener_tdk_config(
         .map_err(|e| AppError::Internal(format!("listener TDK config: {e}")))
 }
 
+/// What removing a withdrawn identity's listener came to: done, or already
+/// gone (`ListenerNotFound` — a previous attempt removed it, or it never
+/// started), both success; anything else an error, so the caller does not
+/// record the listener stopped and tries again.
+pub(crate) fn withdrawn_listener_removed(
+    removed: Result<(), affinidi_messaging_didcomm_service::DIDCommServiceError>,
+) -> Result<(), AppError> {
+    use affinidi_messaging_didcomm_service::DIDCommServiceError;
+    match removed {
+        Ok(()) | Err(DIDCommServiceError::ListenerNotFound(_)) => Ok(()),
+        Err(e) => Err(AppError::Internal(format!(
+            "failed to remove the listener of a withdrawn identity: {e}"
+        ))),
+    }
+}
+
 /// Rebuild a running node's own listener against its current live identity.
 ///
 /// Needed when what the listener *carries* changes — its transports, its
@@ -667,6 +690,19 @@ pub async fn rebuild_own_listener(
     // Taken before the secrets are read: a suspend or resume racing this
     // build leaves the listener marked stale, and it is rebuilt again.
     let mark = identity.signing_state_mark();
+    // Keys withdrawn by the VTA (`key_pull`): the listener is stopped, never
+    // rebuilt — not even with the decrypt-only keys, which are destroyed.
+    if identity.withdrawn() {
+        // A failure is returned, not logged past: the caller then does not
+        // record the listener stopped, and tries again on its next tick.
+        withdrawn_listener_removed(svc.remove_listener(listener_id).await)?;
+        warn!(
+            security_alert = true,
+            "messaging listener stopped: this service's keys are withdrawn by its VTA"
+        );
+        identity.note_listener_built(mark);
+        return Ok(crate::server::identity::ProtocolSet::default());
+    }
     let (listener, transports) =
         build_own_listener(listener_id, identity, mediator_did, store).await?;
 

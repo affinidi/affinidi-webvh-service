@@ -74,6 +74,78 @@ pub struct IdentityConfig {
     /// never changed here: its VTA holds the log and publishes it.
     #[serde(default = "default_true")]
     pub auto_publish_sign_in_services: bool,
+
+    /// `[identity.key_pull]`: fetching the service's own keys from its VTA at
+    /// runtime (`vta/contexts/secrets/1.0`) when its DID document lists keys
+    /// it does not hold ([`crate::server::key_pull`]).
+    #[serde(default)]
+    pub key_pull: KeyPullConfig,
+}
+
+/// `[identity.key_pull]`: when, and how hard, the service asks its VTA for
+/// the keys its DID document lists and it does not hold.
+///
+/// On by default, but it does anything only when the service holds a VTA
+/// credential (`ServerSecrets::vta_credential`, written by online setup or
+/// `import-secrets --vta-credential`) and `[vta] context_id` is set: the
+/// credential is the context-scoped admin the VTA releases the context's
+/// keys to. Version 1.0 of the task carries keys in the clear inside the
+/// authenticated channel, so a bundle holding any post-quantum private key
+/// is refused whole: those are imported offline with `import-sealed`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KeyPullConfig {
+    /// Whether the runtime pull runs at all.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Also fetch every this many seconds, whatever a reload saw; `0` (the
+    /// default) fetches only when a reload finds keys it does not hold.
+    #[serde(default)]
+    pub interval_secs: u64,
+    /// How long one fetch may take, connection included, before it is
+    /// abandoned and counted as a failed attempt.
+    #[serde(default = "default_key_pull_timeout")]
+    pub timeout_secs: u64,
+    /// Failed attempts after which the pull stops asking for the same
+    /// missing keys, until a reload finds a different set missing.
+    #[serde(default = "default_key_pull_attempts")]
+    pub max_attempts: u32,
+    /// The wait after the first failed attempt; doubled after each further
+    /// one, up to `backoff_max_secs`.
+    #[serde(default = "default_key_pull_backoff")]
+    pub backoff_secs: u64,
+    /// The longest wait between attempts.
+    #[serde(default = "default_key_pull_backoff_max")]
+    pub backoff_max_secs: u64,
+}
+
+fn default_key_pull_timeout() -> u64 {
+    30
+}
+
+fn default_key_pull_attempts() -> u32 {
+    6
+}
+
+fn default_key_pull_backoff() -> u64 {
+    30
+}
+
+fn default_key_pull_backoff_max() -> u64 {
+    3600
+}
+
+impl Default for KeyPullConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 0,
+            timeout_secs: default_key_pull_timeout(),
+            max_attempts: default_key_pull_attempts(),
+            backoff_secs: default_key_pull_backoff(),
+            backoff_max_secs: default_key_pull_backoff_max(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -96,6 +168,7 @@ impl Default for IdentityConfig {
             mode: IdentityMode::default(),
             rotation_grace_period: default_rotation_grace_period(),
             auto_publish_sign_in_services: true,
+            key_pull: KeyPullConfig::default(),
         }
     }
 }

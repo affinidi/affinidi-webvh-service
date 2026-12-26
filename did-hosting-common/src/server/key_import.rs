@@ -37,7 +37,8 @@ use super::identity::{
     separates_keys_by_role, signing_secret_matches,
 };
 use super::identity_import_log::UpdateKeyMaterial;
-use super::secret_store::{OperatingKey, OperatingKeys, RetiredKeys, ServerSecrets};
+use super::secret_store::{OperatingKey, OperatingKeys, RetiredKeys, SecretStore, ServerSecrets};
+use super::store::Store;
 use crate::server::revocation::{self, RevokedSet};
 
 /// What the operator asked of an import.
@@ -88,6 +89,110 @@ pub struct ImportContext<'a> {
 pub struct ImportPlan {
     pub secrets: ServerSecrets,
     pub notes: Vec<String>,
+}
+
+/// The update-key material of the log `store` hosts for `did`, or why it
+/// cannot be read.
+pub async fn hosted_update_keys(store: &Store, did: &str) -> Result<UpdateKeyMaterial, String> {
+    let mnemonic = super::identity::mnemonic_from_did(did)
+        .ok_or_else(|| format!("{did} is not a did:webvh identifier this service hosts"))?;
+    let bytes = store
+        .keyspace(super::store::KS_DIDS)
+        .map_err(|e| format!("the DID keyspace: {e}"))?
+        .get_raw(crate::did_ops::content_log_key(&mnemonic))
+        .await
+        .map_err(|e| format!("the hosted DID log: {e}"))?
+        .ok_or_else(|| "this store hosts no DID log for it".to_string())?;
+    let log =
+        String::from_utf8(bytes).map_err(|_| "the hosted DID log is not UTF-8".to_string())?;
+    UpdateKeyMaterial::of_log(&log)
+}
+
+/// What [`install_bundle`] checks a bundle against, besides the store.
+#[derive(Debug, Clone, Copy)]
+pub struct InstallTarget<'a> {
+    /// The identity's current DID document, when read.
+    pub document: Option<&'a serde_json::Value>,
+    /// The configured `server_did`, if any.
+    pub server_did: Option<&'a str>,
+    /// The current Unix second.
+    pub now: u64,
+    /// How long keys this import retires are kept.
+    pub retain_secs: u64,
+}
+
+/// Install `bundle` over `existing` (the secrets held now): the context read
+/// from `store` (the revocations it remembers and the hosted log's update
+/// keys), the plan ([`plan_bundle_import`]:
+/// whose keys, which keys, the revocation gate), then one write of the whole
+/// blob. Returns the plan written, for its notes.
+///
+/// The one install path for a VTA secrets bundle: `import-secrets
+/// --vta-bundle`, `import-sealed` and the runtime pull
+/// ([`crate::server::key_pull`]) differ only in where the bundle and the
+/// document come from. A caller that runs beside a live identity holds its
+/// rotation lock across this ([`super::identity::ServiceIdentity::rotation_guard`]),
+/// since the secret store has no compare-and-swap.
+pub async fn install_bundle(
+    store: &Store,
+    secret_store: &dyn SecretStore,
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+    target: InstallTarget<'_>,
+    existing: Option<&ServerSecrets>,
+    flags: &ImportFlags,
+) -> Result<ImportPlan, String> {
+    // Everything known revoked for the bundle's identity: every revocation
+    // the service remembers, what its hosted log and `document` state, and —
+    // when the configured `server_did` names another DID — that one's too. A
+    // remembered set that cannot be read, or a hosted log that does not
+    // validate, refuses: an import could otherwise store a key revoked
+    // before.
+    let revoked_seen = RevokedSet::load_for_import(
+        store,
+        &bundle.did,
+        target.document,
+        target.server_did,
+        flags.offline,
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "the revoked keys this service has seen cannot be read ({e}). Nothing was \
+             written: an import could otherwise store a key revoked before"
+        )
+    })?;
+    let ctx = ImportContext {
+        server_did: target.server_did,
+        document: target.document,
+        hosted_log: hosted_update_keys(store, &bundle.did).await,
+        now: target.now,
+        retain_secs: target.retain_secs,
+        revoked_seen,
+    };
+    let plan = plan_bundle_import(bundle, &ctx, existing, flags)?;
+    secret_store
+        .set(&plan.secrets)
+        .await
+        .map_err(|e| format!("the secret store could not be written: {e}"))?;
+    Ok(plan)
+}
+
+/// Whether `held` already holds every key `bundle` carries, under any kid:
+/// a fetch that would install nothing new (the runtime pull's interval, or
+/// a VTA that has not released the missing key yet). Compares key material
+/// only, and uses none.
+pub fn holds_every_key(
+    held: &ServerSecrets,
+    bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+) -> bool {
+    let held_privates: Vec<&str> = [held.signing_key.as_str(), held.key_agreement_key.as_str()]
+        .into_iter()
+        .chain(held.operating_keys.iter().map(|k| k.private.as_str()))
+        .collect();
+    bundle
+        .secrets
+        .iter()
+        .all(|e| held_privates.contains(&e.private_key_multibase.as_str()))
 }
 
 /// Plan the import of `bundle` over `existing` (the secrets held now).
@@ -162,6 +267,7 @@ pub fn plan_bundle_import(
             held,
             &ka,
             &operating_keys,
+            &RevokedSet::from_keys(ctx.revoked_seen.halted()),
             ctx.now.saturating_add(ctx.retain_secs),
             &mut retired,
             &mut notes,
@@ -203,20 +309,36 @@ fn refuse_revoked_bundle_keys(
     if revoked.is_empty() {
         return Ok(());
     }
-    let refused = |what: &str| {
-        format!(
-            "the bundle carries {what}, which the DID document marks revoked; a revoked key is \
-             never used"
-        )
+    let refused = |what: &str, public: Option<String>| {
+        if public.is_some_and(|p| revoked.is_halted_only(&p)) {
+            format!(
+                "the bundle carries {what}, which this service refused for good when it halted \
+                 (its VTA context refused its keys); a refused key is never used"
+            )
+        } else {
+            format!(
+                "the bundle carries {what}, which the DID document marks revoked; a revoked key \
+                 is never used"
+            )
+        }
+    };
+    let public_of = |secret: &affinidi_tdk::secrets_resolver::secrets::Secret| {
+        secret.get_public_keymultibase().ok()
     };
     for (what, private) in [("the signing key", signing), ("the key-agreement key", ka)] {
         if revoked.contains_private(private) {
-            return Err(refused(what));
+            let public =
+                affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(private, None)
+                    .ok()
+                    .and_then(|s| public_of(&s));
+            return Err(refused(what, public));
         }
     }
     for key in operating_keys {
-        if key.to_secret().is_ok_and(|s| revoked.contains_secret(&s)) {
-            return Err(refused(&key.kid));
+        if let Ok(secret) = key.to_secret()
+            && revoked.contains_secret(&secret)
+        {
+            return Err(refused(&key.kid, public_of(&secret)));
         }
     }
     Ok(())
@@ -378,7 +500,9 @@ fn refuse_retired_kid_reuse(
 /// File the held identity's key-agreement keys the import replaces into
 /// `retired`, under the kids its current document gives them, until
 /// `expires_at`. Retired material only ever decrypts, so signing keys are
-/// not kept.
+/// not kept; nor is a key in `halted` (one a halt refused), which never
+/// decrypts again and, retired, would be deleted when its grace period
+/// expires — the import replacing it is what drops it.
 #[allow(clippy::too_many_arguments)]
 fn retire_replaced(
     did: &str,
@@ -386,6 +510,7 @@ fn retire_replaced(
     held: &ServerSecrets,
     ka: &str,
     new_keys: &[OperatingKey],
+    halted: &RevokedSet,
     expires_at: u64,
     retired: &mut Vec<RetiredKeys>,
     notes: &mut Vec<String>,
@@ -403,6 +528,7 @@ fn retire_replaced(
     let mut lost = held.operating_keys.clone();
     let mut replaced_in_place = 0;
     let mut signing_dropped = 0;
+    let mut halted_dropped = 0;
     lost.retain(|k| {
         if new_keys
             .iter()
@@ -414,6 +540,10 @@ fn retire_replaced(
             signing_dropped += 1;
             return false;
         }
+        if k.to_secret().is_ok_and(|s| halted.contains_secret(&s)) {
+            halted_dropped += 1;
+            return false;
+        }
         if reused(&k.kid) {
             replaced_in_place += 1;
             return false;
@@ -422,9 +552,18 @@ fn retire_replaced(
     });
     let held_ka = held.key_agreement_key_for(&ka_kid).to_string();
     let ka_changed = held_ka != ka;
-    let ka_kept = ka_changed && !reused(&ka_kid);
-    if ka_changed && !ka_kept {
+    let ka_halted = ka_changed && halted.contains_private(&held_ka);
+    let ka_kept = ka_changed && !ka_halted && !reused(&ka_kid);
+    if ka_halted {
+        halted_dropped += 1;
+    } else if ka_changed && !ka_kept {
         replaced_in_place += 1;
+    }
+    if halted_dropped > 0 {
+        notes.push(format!(
+            "{halted_dropped} replaced key-agreement key(s) a halt refused are not kept in the \
+             retired set: a halted key never decrypts again."
+        ));
     }
     if replaced_in_place > 0 {
         notes.push(format!(

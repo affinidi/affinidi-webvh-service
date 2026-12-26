@@ -282,6 +282,17 @@ impl AppState {
         let trust_tasks_verifier =
             did_hosting_common::server::trust_tasks::build_verifier(did_resolver.as_ref());
         let jwt_keys = secrets.and_then(init::init_jwt_keys);
+        // The runtime pull of the identity's keys from its VTA, which every
+        // reload feeds and the `identity-key-pull` tick runs.
+        if let Some(identity) = identity.as_deref() {
+            did_hosting_common::server::key_pull::attach(
+                identity,
+                &config.identity,
+                &config.vta,
+                &store,
+            )
+            .await;
+        }
 
         let webauthn = config.public_url.as_ref().and_then(|url| {
             match did_hosting_common::server::passkey::build_webauthn(url) {
@@ -447,6 +458,12 @@ pub mod tasks {
     /// The service re-resolves its own DID document (a backstop for changes
     /// that did not come through its own publish).
     pub const IDENTITY_RELOAD: &str = "identity-reload";
+    /// The service fetches from its VTA the keys its DID document lists and
+    /// it does not hold (`did_hosting_common::server::key_pull`): a
+    /// supervised worker of its own ([`super::spawn_workers`]), not a
+    /// periodic tick, so a fetch waiting on the VTA holds up no other task
+    /// and is cancelled at shutdown.
+    pub const IDENTITY_KEY_PULL: &str = "identity-key-pull";
     /// Registered instances are pinged and their status re-evaluated.
     pub const REGISTRY_HEALTH_CHECK: &str = "registry-health-check";
     /// The GeoIP database is reloaded when its file changes.
@@ -803,6 +820,22 @@ pub fn spawn_workers(state: &AppState, sup: &mut Supervisor, skip: &'static [&'s
             sd.watch(),
         )
     });
+    // The runtime key pull, its own worker: a fetch waits on the VTA for up
+    // to its timeout, which must hold up no periodic tick.
+    if !skip.contains(&tasks::IDENTITY_KEY_PULL)
+        && state
+            .identity
+            .as_ref()
+            .is_some_and(|i| i.key_pull().is_some())
+    {
+        let pull_state = state.clone();
+        sup.spawn(
+            Stage::Workers,
+            tasks::IDENTITY_KEY_PULL,
+            Policy::Restart,
+            move |sd| crate::identity_rotation::run_key_pull_loop(pull_state.clone(), sd.watch()),
+        );
+    }
     let periodic_state = state.clone();
     sup.spawn(
         Stage::Workers,
@@ -1076,6 +1109,17 @@ pub async fn start_didcomm_service(
             return Ok(None);
         }
     };
+
+    // Keys withdrawn by the VTA (`key_pull`), or the identity halted: no
+    // listener, at boot as after a rebuild.
+    if identity.withdrawn() {
+        warn!(
+            security_alert = true,
+            "this service has stopped operating as its DID (see the key pull's alert); the \
+             messaging service is not started"
+        );
+        return Ok(None);
+    }
 
     let mediator_did = match identity.mediator_did() {
         Some(did) => did,

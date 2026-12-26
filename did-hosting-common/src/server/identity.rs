@@ -490,6 +490,19 @@ pub struct ServiceIdentity {
     /// set. A connection takes a list only if it is newer than the last one
     /// it took, so an older list never lands over a newer one.
     kids_version: std::sync::atomic::AtomicU64,
+
+    /// Set when the VTA answered a key fetch with a proof-verified refusal
+    /// saying this service's keys are withdrawn
+    /// ([`crate::server::key_pull`]): its keys are destroyed, signing is
+    /// suspended for good, and the messaging listener is stopped and never
+    /// rebuilt (`didcomm_profile::rebuild_own_listener`). Sticky: only a
+    /// restart onto a newly imported identity clears it.
+    withdrawn: std::sync::atomic::AtomicBool,
+
+    /// The runtime pull of this identity's keys from its VTA, when the
+    /// service runs one ([`Self::attach_key_pull`]): every reload tells it
+    /// what the document lists that is not held.
+    key_pull: std::sync::OnceLock<Arc<super::key_pull::KeyPull>>,
 }
 
 /// A listener connection [`ServiceIdentity::apply_tsp_decryption_kids`]
@@ -628,6 +641,60 @@ impl ServiceIdentity {
         self.suspend(reason, None, true).await;
     }
 
+    /// Stop signing because a halt ([`super::key_pull`]) refused this
+    /// service's current `keys` for good: kept in the secret store, never
+    /// used. Suspended as for a revoked key: no document resumes it.
+    pub async fn suspend_for_halt(&self, keys: &[&str]) {
+        let reason = format!(
+            "this service's current {} key was refused for good when the service halted (its \
+             VTA context refused its keys); it is kept but never used. Import a fresh key set \
+             the DID's document lists, run `identity-clear-withdrawal`, then restart",
+            keys.join(" and ")
+        );
+        self.suspend(reason, None, true).await;
+    }
+
+    /// Hold the rotation lock: for a write of the secret store beside the
+    /// live identity (the runtime key pull's install and withdrawal), which
+    /// must not interleave with a reload's own write — the secret store has
+    /// no compare-and-swap, and `set` replaces the whole blob.
+    pub async fn rotation_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.rotation.lock().await
+    }
+
+    /// Stop operating as this DID, for the rest of this process: signing is
+    /// suspended as for a revoked current key (no document resumes it), and
+    /// the messaging listener is stopped and never rebuilt
+    /// ([`Self::withdrawn`]). The runtime key pull calls it when the VTA has
+    /// said, by a refusal whose proof verifies against its DID, that the keys
+    /// may not be used, and then drops every live key (`drop_all_live`);
+    /// the held keys are destroyed only when the context was seen to hold
+    /// the DID ([`super::key_pull`]).
+    pub async fn withdraw(&self, reason: String) {
+        self.withdrawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.suspend(reason, None, true).await;
+    }
+
+    /// Run `pull` for this identity: every reload from now on tells it which
+    /// keys the DID document lists that are not held
+    /// ([`super::key_pull::KeyPull::note_reload`]). Once; a second pull is
+    /// ignored.
+    pub fn attach_key_pull(&self, pull: Arc<super::key_pull::KeyPull>) {
+        let _ = self.key_pull.set(pull);
+    }
+
+    /// The runtime key pull attached to this identity, if any.
+    pub fn key_pull(&self) -> Option<&Arc<super::key_pull::KeyPull>> {
+        self.key_pull.get()
+    }
+
+    /// Whether the service has stopped operating as its DID
+    /// ([`Self::withdraw`]).
+    pub fn withdrawn(&self) -> bool {
+        self.withdrawn.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Whether a health probe may report this service healthy. Not while
     /// signing is suspended because a current key is revoked, nor while the
     /// current key-agreement key is missing ([`Self::key_agreement_missing`]),
@@ -728,8 +795,8 @@ impl ServiceIdentity {
                 warn!(
                     did = %self.did,
                     security_alert = true,
-                    "signing stays suspended: a current key is revoked and deleted; import a new \
-                     identity and restart"
+                    "signing stays suspended: a current key is revoked, or was refused for good \
+                     by a halt; import a new identity and restart"
                 );
                 return false;
             }
@@ -752,11 +819,12 @@ impl ServiceIdentity {
             self.signing_state
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        for kid in self.signing_kids() {
-            if let Some(secret) = self.secret(&kid) {
-                self.secrets_resolver.insert(secret).await;
-            }
-        }
+        let signing: Vec<Secret> = self
+            .signing_kids()
+            .iter()
+            .filter_map(|kid| self.secret(kid))
+            .collect();
+        resolve_unless_withdrawn(self, &signing).await;
         info!(did = %self.did, "signing resumed: the DID document lists the signing key");
         true
     }
@@ -773,7 +841,13 @@ impl ServiceIdentity {
     }
 
     /// Key material for every live generation — the listener profile's secrets.
+    /// None once the identity is withdrawn ([`Self::withdrawn`]): a reload
+    /// that already held the rotation lock when the service stopped cannot
+    /// put a key back into the resolver through it.
     pub fn secrets(&self) -> Vec<Secret> {
+        if self.withdrawn() {
+            return Vec::new();
+        }
         let secrets = self.live.read().expect("identity lock").secrets.clone();
         if self.signing_suspension().is_none() {
             return secrets;
@@ -1283,6 +1357,8 @@ impl ServiceIdentity {
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
             kids_version: std::sync::atomic::AtomicU64::new(0),
+            withdrawn: std::sync::atomic::AtomicBool::new(false),
+            key_pull: std::sync::OnceLock::new(),
         }))
     }
 
@@ -1360,6 +1436,8 @@ impl ServiceIdentity {
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
             kids_version: std::sync::atomic::AtomicU64::new(0),
+            withdrawn: std::sync::atomic::AtomicBool::new(false),
+            key_pull: std::sync::OnceLock::new(),
         }))
     }
 
@@ -1389,6 +1467,8 @@ impl ServiceIdentity {
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
             kids_version: std::sync::atomic::AtomicU64::new(0),
+            withdrawn: std::sync::atomic::AtomicBool::new(false),
+            key_pull: std::sync::OnceLock::new(),
         })
     }
 }
@@ -1915,6 +1995,56 @@ fn accepts(endpoint: Option<&serde_json::Value>, profile: &str) -> bool {
     }
 }
 
+/// The public keys of every key the identity holds live (in its secrets
+/// resolver), whatever the secret store says: what a withdrawal remembers as
+/// revoked beside what the store holds.
+pub(crate) fn live_public_keys(identity: &ServiceIdentity) -> RevokedSet {
+    let live = identity.live.read().expect("identity lock");
+    let mut set = RevokedSet::from_keys(
+        live.secrets
+            .iter()
+            .filter_map(|s| s.get_public_keymultibase().ok()),
+    );
+    set.add(live.current_extra.iter().filter_map(|k| {
+        k.to_secret()
+            .ok()
+            .and_then(|s| s.get_public_keymultibase().ok())
+    }));
+    set
+}
+
+/// Drop every key the identity holds live — from the live set and from the
+/// secrets resolver the listener shares — whatever the secret store holds:
+/// a withdrawal ([`super::key_pull`]) leaves nothing that decrypts or signs.
+/// Every retired generation goes too, and with it its mediator drain.
+/// Returns how many keys were dropped.
+pub(crate) async fn drop_all_live(identity: &ServiceIdentity) -> usize {
+    let (doomed, retired): (Vec<String>, Vec<u64>) = {
+        let mut live = identity.live.write().expect("identity lock");
+        let doomed = live.secrets.iter().map(|s| s.id.clone()).collect();
+        live.secrets.clear();
+        live.held_over.clear();
+        live.signing_extra.clear();
+        live.current_extra.clear();
+        // Only the current generation stays (the identity is never without
+        // one): a retired generation's drain stops once it is not live
+        // (`identity_drain::wait_until_generation_retires`).
+        let retired = live.generations.iter().skip(1).map(|g| g.id).collect();
+        live.generations.truncate(1);
+        (doomed, retired)
+    };
+    for generation in retired {
+        identity.forget_drain(generation);
+    }
+    for kid in &doomed {
+        identity.secrets_resolver.remove_secret(kid).await;
+    }
+    identity
+        .signing_state
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    doomed.len()
+}
+
 /// Drop every live key a document marks revoked — from the live set, the
 /// held-over keys, the current generation's extras and the resolver, which
 /// the listener shares, so the running connection stops using them at once.
@@ -2319,6 +2449,74 @@ pub async fn own_document_versioned(
     }
     let doc = did_resolver.resolve(did).await.ok()?.doc;
     serde_json::to_value(&doc).ok().map(|d| (d, None))
+}
+
+/// Whether this store's copy of `did`'s own log ends deactivated:
+/// `Ok(false)` when the store hosts no log for it (a resolved document comes
+/// through the resolver, which refuses a deactivated `did:webvh` outright),
+/// and an error when it hosts one that cannot be read or does not validate —
+/// never a fall back to the network.
+pub async fn own_log_deactivated(store: &Store, did: &str) -> Result<bool, String> {
+    let log = match read_own_log(store, did).await {
+        OwnLog::NotHosted => return Ok(false),
+        OwnLog::Unreadable(e) => return Err(e),
+        OwnLog::Hosted(log) => log,
+    };
+    let state = super::identity_rotate::load_validated_state(&log)
+        .map_err(|e| format!("the hosted log does not validate: {e}"))?;
+    let last = state
+        .log_entries()
+        .last()
+        .ok_or("the hosted log has no entries")?;
+    Ok(last.validated_parameters.deactivated == Some(true))
+}
+
+/// Put `secrets` into the identity's resolver unless it is withdrawn. A
+/// withdrawal landing between the check and the inserts is caught by the
+/// check after them, which takes them out again: `withdraw` sets the flag
+/// before [`unresolve_live`] runs, and these keys may not be in the live set
+/// that it reads yet.
+async fn resolve_unless_withdrawn(identity: &ServiceIdentity, secrets: &[Secret]) {
+    resolve_unless_withdrawn_then(identity, secrets, async {}).await;
+}
+
+/// [`resolve_unless_withdrawn`], awaiting `between` after the inserts and
+/// before the second check: where a test lands a withdrawal.
+async fn resolve_unless_withdrawn_then(
+    identity: &ServiceIdentity,
+    secrets: &[Secret],
+    between: impl std::future::Future<Output = ()>,
+) {
+    if identity.withdrawn() {
+        return;
+    }
+    for secret in secrets {
+        identity.secrets_resolver.insert(secret.clone()).await;
+    }
+    between.await;
+    if identity.withdrawn() {
+        for secret in secrets {
+            identity.secrets_resolver.remove_secret(&secret.id).await;
+        }
+    }
+}
+
+/// Every live key out of the secrets resolver the listener shares, without
+/// the rotation lock, so a stop takes effect before waiting on a reload; the
+/// live set is cleared under the lock after ([`drop_all_live`]).
+pub(crate) async fn unresolve_live(identity: &ServiceIdentity) -> usize {
+    let kids: Vec<String> = identity
+        .live
+        .read()
+        .expect("identity lock")
+        .secrets
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    for kid in &kids {
+        identity.secrets_resolver.remove_secret(kid).await;
+    }
+    kids.len()
 }
 
 /// Whether this store holds a log for `did` at all, readable or not.
@@ -3327,6 +3525,8 @@ pub async fn load_identity(
         advertised: std::sync::Mutex::new(Vec::new()),
         messaging: std::sync::Mutex::new(Default::default()),
         kids_version: std::sync::atomic::AtomicU64::new(0),
+        withdrawn: std::sync::atomic::AtomicBool::new(false),
+        key_pull: std::sync::OnceLock::new(),
     });
     // A key the document advertises but this service does not hold: degraded,
     // loudly, rather than advertising what cannot be served. Only against a
@@ -3550,6 +3750,16 @@ pub async fn reload_service_identity(
     protocols: ProtocolSet,
     grace_secs: u64,
 ) -> Result<ReloadOutcome, AppError> {
+    // A service that has stopped operating as its DID (`key_pull`) loads no
+    // key, whatever a document says: defence in depth behind the dropped live
+    // set and the purged store.
+    if identity.withdrawn() {
+        return Ok(ReloadOutcome::Refused {
+            reason: "this service has stopped operating as its DID (see the key pull's \
+                     alert); nothing is reloaded"
+                .into(),
+        });
+    }
     let outcome = reload_service_identity_locked(
         identity,
         store,
@@ -3563,6 +3773,13 @@ pub async fn reload_service_identity(
     // first eviction and now could have cached the document from before.
     identity.did_resolver.remove(&identity.did).await;
     identity.apply_tsp_decryption_kids().await;
+    // What the document lists that is not held, for the runtime key pull to
+    // fetch on its own tick: nothing here waits on the network.
+    // A reload that failed (the document unreadable) says nothing about what
+    // is missing: what is wanted stays as it was.
+    if let (Some(pull), Ok(reloaded)) = (identity.key_pull(), outcome.as_ref()) {
+        pull.note_reload(identity, Some(reloaded));
+    }
     outcome
 }
 
@@ -3578,6 +3795,12 @@ async fn reload_service_identity_locked(
     // Serialise rotations. A burst of publishes coalesces here; whoever loses
     // the race re-resolves below and finds nothing left to do.
     let _guard = identity.rotation.lock().await;
+    // Withdrawn while this reload waited for the lock: it loads nothing.
+    if identity.withdrawn() {
+        return Ok(ReloadOutcome::Refused {
+            reason: "this service has stopped operating as its DID; nothing is reloaded".into(),
+        });
+    }
 
     // Our own document is the one entry in the cache we must never serve stale
     // — the whole point is to notice it changed. The 300s TTL is far too slow.
@@ -3889,10 +4112,17 @@ pub(crate) async fn enforce_revocations(
         known.union(remembered);
     }
     // Read before the drop, which takes the live keys this looks at.
-    let current_revoked = current_keys_revoked(identity, &known);
+    let current_revoked = current_keys_revoked(identity, &known.destroyable());
+    let current_halted: Vec<&str> =
+        current_keys_revoked(identity, &RevokedSet::from_keys(known.halted()))
+            .into_iter()
+            .filter(|k| !current_revoked.contains(k))
+            .collect();
     drop_revoked_live(identity, &known).await;
     if !current_revoked.is_empty() {
         identity.suspend_for_revocation(&current_revoked).await;
+    } else if !current_halted.is_empty() {
+        identity.suspend_for_halt(&current_halted).await;
     }
 
     in_log?;
@@ -3984,6 +4214,8 @@ async fn purge_revoked_generations(
     revoked: &RevokedSet,
     current_id: u64,
 ) -> Result<usize, AppError> {
+    // A halted key is refused, never destroyed: its generation stays.
+    let revoked = &revoked.destroyable();
     if revoked.is_empty() {
         return Ok(0);
     }
@@ -4127,6 +4359,40 @@ async fn reload_screened(
     }
 
     if !current.differs_from(&candidate) {
+        // The document is the one followed, but the store may hold keys of it
+        // the live set lacks: a runtime key pull installed them after the
+        // document was first seen (a key published before the service held
+        // it). Loaded in place, as a changed key set is, so they reach the
+        // resolver the listener shares and, through the caller, the TSP
+        // decryption kids. Revoked and halted keys are filtered out by
+        // `revoked`, here and in the load.
+        if store_holds_unloaded_keys(identity, secret_store, &current, revoked).await? {
+            // The signing key the store now holds must still be the one the
+            // document gives (VTI-KEY-081), as for a changed document.
+            let Some(stored) = secret_store.get().await? else {
+                return Ok(ReloadOutcome::Refused {
+                    reason: "secret store holds no server secrets".into(),
+                });
+            };
+            if let Err(reason) = signing_secret_matches(
+                stored.signing_key_for(&candidate.signing_kid),
+                &candidate.signing_kid,
+                doc.signing_public_multibase.as_deref(),
+            ) {
+                return Ok(ReloadOutcome::Refused { reason });
+            }
+            return reload_key_set(
+                identity,
+                store,
+                secret_store,
+                &identity_ks,
+                &current,
+                &candidate,
+                grace_secs,
+                revoked,
+            )
+            .await;
+        }
         // Record a newer version seen, quietly: it changes nothing else.
         if candidate.doc_version > current.doc_version {
             let seen = IdentityGeneration {
@@ -4289,9 +4555,8 @@ async fn reload_screened(
     // secrets resolver — it takes `&self`, so every `AppState` holding a clone
     // of the Arc sees them immediately, with no state to re-thread.
     let new_secrets = secrets_for(&candidate, &secrets, revoked);
-    for secret in &new_secrets {
-        identity.secrets_resolver.insert(secret.clone()).await;
-    }
+    // Withdrawn while this rotation held the lock: nothing goes back in.
+    resolve_unless_withdrawn(identity, &new_secrets).await;
     let new_extra_kids = extra_kids_for(&candidate, &secrets, revoked);
     let new_current_extra: Vec<_> = extra_ka_keys(&candidate, &secrets, revoked)
         .into_iter()
@@ -4585,6 +4850,37 @@ async fn reload_key_set(
     })
 }
 
+/// Whether the secret store holds a key `current` would load — its own
+/// keys ([`secrets_for`]) or a held-over one ([`held_over_secrets`]), both
+/// filtered by `revoked` (revoked and halted keys) — that the live set does
+/// not hold: its own keys by kid and key, a held-over one by kid alone, as
+/// `carry_held_over` keeps the live key where a kid is shared (so a
+/// differing held-over key cannot make every reload reload again).
+async fn store_holds_unloaded_keys(
+    identity: &ServiceIdentity,
+    secret_store: &dyn SecretStore,
+    current: &IdentityGeneration,
+    revoked: &RevokedSet,
+) -> Result<bool, AppError> {
+    let Some(secrets) = secret_store.get().await? else {
+        return Ok(false);
+    };
+    let public = |s: &Secret| s.get_public_keymultibase().ok();
+    let own = secrets_for(current, &secrets, revoked);
+    let held_over = held_over_secrets(&secrets, now_epoch(), revoked);
+    let live = identity.live.read().expect("identity lock");
+    let own_missing = own.iter().any(|w| {
+        !live
+            .secrets
+            .iter()
+            .any(|l| l.id == w.id && public(l) == public(w))
+    });
+    let held_over_missing = held_over
+        .iter()
+        .any(|(w, _)| !live.secrets.iter().any(|l| l.id == w.id));
+    Ok(own_missing || held_over_missing)
+}
+
 /// Record generation 0 for the first time, replacing the boot-time placeholder.
 ///
 /// The placeholder's kids were guessed (`#key-0` / `#key-1`), so the secrets
@@ -4645,9 +4941,7 @@ async fn establish_generation(
 
     let previously = identity.live_kids();
     let new_secrets = secrets_for(generation, &secrets, revoked);
-    for secret in &new_secrets {
-        identity.secrets_resolver.insert(secret.clone()).await;
-    }
+    resolve_unless_withdrawn(identity, &new_secrets).await;
 
     {
         let mut live = identity.live.write().expect("identity lock");

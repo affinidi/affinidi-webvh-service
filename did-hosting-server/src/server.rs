@@ -223,17 +223,21 @@ pub mod tasks {
     pub const STATS_SYNC: &str = "stats-sync";
     /// The edge's own identity expiry and reload.
     pub const IDENTITY_SWEEP: &str = "identity-sweep";
+    /// The edge fetches from its VTA the keys its DID document lists and it
+    /// does not hold (`did_hosting_common::server::key_pull`).
+    pub const IDENTITY_KEY_PULL: &str = "edge-identity-key-pull";
 
     /// Every storage tick ([`super::storage_tasks`]).
     pub const STORAGE: [&str; 3] = [EMPTY_DID_CLEANUP, DID_COUNT_RECONCILE, PURGE_SWEEP];
     /// Every task that talks to the control plane or runs the edge's own
     /// identity: all need the edge's own messaging service.
-    pub const MESSAGING: [&str; 5] = [
+    pub const MESSAGING: [&str; 6] = [
         KEEP_REGISTERED,
         REPLICATION_RECONCILE,
         CONTROL_TSP_RELATIONSHIP,
         STATS_SYNC,
         IDENTITY_SWEEP,
+        IDENTITY_KEY_PULL,
     ];
 }
 
@@ -582,6 +586,17 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         Arc::new(collector)
     };
 
+    // The runtime pull of the identity's keys from its VTA, which every
+    // reload feeds and the identity sweep's tick runs.
+    if let Some(identity) = identity.as_deref() {
+        did_hosting_common::server::key_pull::attach(
+            identity,
+            &config.identity,
+            &config.vta,
+            &store,
+        )
+        .await;
+    }
     let mut state = AppState::new(store.clone(), config)?.with_identity(identity);
     state.stats_collector = Some(stats_collector.clone());
     // Every change an edge serves arrives as a directive it applies in this
@@ -672,6 +687,22 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
             crate::identity_rotation::run_identity_sweep_loop(identity_state.clone(), sd.watch())
         },
     );
+
+    // The runtime key pull, its own task: a fetch waits on the VTA for up to
+    // its timeout, which must hold up neither the sweep nor anything else.
+    if state
+        .identity
+        .as_ref()
+        .is_some_and(|i| i.key_pull().is_some())
+    {
+        let pull_state = state.clone();
+        sup.spawn(
+            Stage::Workers,
+            tasks::IDENTITY_KEY_PULL,
+            Policy::Restart,
+            move |sd| crate::identity_rotation::run_key_pull_loop(pull_state.clone(), sd.watch()),
+        );
+    }
 
     // 5. The mediator messaging service (DIDComm and/or TSP) — one connection
     //    for both receiving and sending, retried with backoff while it fails.
@@ -855,6 +886,17 @@ pub async fn start_didcomm_service(
             return Ok(None);
         }
     };
+
+    // Keys withdrawn by the VTA (`key_pull`), or the identity halted: no
+    // listener, at boot as after a rebuild.
+    if identity.withdrawn() {
+        warn!(
+            security_alert = true,
+            "this service has stopped operating as its DID (see the key pull's alert); the \
+             messaging service is not started"
+        );
+        return Ok(None);
+    }
 
     let mediator_did = match identity.mediator_did() {
         Some(did) => did,
