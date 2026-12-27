@@ -53,6 +53,7 @@ pub mod path_locks;
 pub mod pending_purge;
 pub mod probes;
 pub mod problem_report;
+pub(crate) mod published_key;
 pub mod rate_limit;
 pub mod replay;
 pub mod revocation;

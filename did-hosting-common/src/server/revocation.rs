@@ -34,9 +34,12 @@
 //! `tests/revocation_door_census.rs` lists every function that reads the
 //! secret store's keys and fails on one that does not come through here.
 //!
-//! Only `publicKeyMultibase` is read from a revoked method: the service holds
-//! only multikeys, so a method giving only `publicKeyJwk` names no key it
-//! holds.
+//! A revoked method's key is read from every form it is published in and
+//! compared by key material ([`super::published_key`]). A method whose key
+//! cannot be read is never taken for one that revokes nothing
+//! ([`RevokedSet::require_readable`]): in a validated history it is an error,
+//! and in an unverified document, where anyone serving it could put one, it is
+//! reported with a security alert and changes nothing.
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use didwebvh_rs::log_entry::LogEntryMethods;
@@ -100,6 +103,9 @@ pub struct RevokedSet {
     keys: Vec<String>,
     halted: Vec<String>,
     suspended: Vec<String>,
+    /// The methods a validated history revokes whose key cannot be read, and
+    /// why: a key is revoked, and which is unknown.
+    unreadable: Vec<String>,
 }
 
 impl RevokedSet {
@@ -117,24 +123,75 @@ impl RevokedSet {
     /// What `document`, the DID document of `did`, states revoked: revoked
     /// when `did`'s history is validated ([`history_is_validated`]), else
     /// (an unverified method, or no `did` to tell by) suspended.
+    ///
+    /// A revoked method whose key cannot be read is kept for
+    /// [`Self::require_readable`] to refuse when the history is validated, so
+    /// a caller can act on the keys that were read first. In any other
+    /// document it raises a security alert and is left out: a row for it
+    /// would name no key, and an error would let anyone serving the document
+    /// stop the service.
     pub fn in_document(did: Option<&str>, document: Option<&serde_json::Value>) -> Self {
-        let keys = document.map(revoked_keys).unwrap_or_default();
+        let Some(document) = document else {
+            return Self::default();
+        };
+        let (keys, unreadable) = revoked_in(document);
         if did.is_some_and(history_is_validated) {
-            return Self::from_keys(keys);
+            let mut set = Self::from_keys(keys);
+            set.add_unreadable(unreadable);
+            return set;
         }
+        alert_unreadable(did, &unreadable);
         let mut set = Self::default();
-        // A string that is no multikey names no key this service holds, and a
-        // row for it would read back as damage: anyone serving the document
-        // could stop the service with it.
-        set.add_suspended(keys.iter().filter(|key| is_multikey(key)));
+        set.add_suspended(keys);
         set
+    }
+
+    /// What every entry of a did:webvh log states revoked: a key once revoked
+    /// stays revoked, though a later entry drops its method. An error when
+    /// the log does not validate: what it revokes is unknown, never
+    /// "nothing". A revoked method whose key cannot be read is kept for
+    /// [`Self::require_readable`].
+    pub fn in_log(log: &str) -> Result<Self, AppError> {
+        let state = super::identity_rotate::load_validated_state(log).map_err(|e| {
+            AppError::Config(format!(
+                "the hosted DID log does not validate, so the keys it revokes cannot be read: {e}"
+            ))
+        })?;
+        Ok(Self::in_validated_log(&state))
+    }
+
+    /// [`Self::in_log`] of a log already validated.
+    pub(crate) fn in_validated_log(state: &didwebvh_rs::DIDWebVHState) -> Self {
+        let mut set = Self::default();
+        for entry in state.log_entries() {
+            let (keys, unreadable) = revoked_in(entry.log_entry.get_state());
+            set.add(keys);
+            set.add_unreadable(unreadable);
+        }
+        set
+    }
+
+    /// An error when a validated history revokes a key that cannot be read:
+    /// the set does not hold every key that is revoked, so nothing is loaded,
+    /// signed, exported or imported by it.
+    pub fn require_readable(&self) -> Result<(), AppError> {
+        if self.unreadable.is_empty() {
+            return Ok(());
+        }
+        Err(AppError::Config(format!(
+            "the DID's own validated history marks a verification method revoked whose public \
+             key cannot be read, so not every revoked key is known: {}",
+            listed(&self.unreadable)
+        )))
     }
 
     /// What `document` (of `did`) and `hosted_log` state, without the
     /// remembered set: for a caller with no store, or as the first step
     /// before reading it. What a hosted log states is revoked: it is
     /// validated here. One that does not validate is an error: what it
-    /// states cannot be known, and is never read as "nothing".
+    /// states cannot be known, and is never read as "nothing". So is a
+    /// revoked method neither names a readable key for, in a validated
+    /// history ([`Self::require_readable`]).
     pub fn stated(
         did: Option<&str>,
         document: Option<&serde_json::Value>,
@@ -142,8 +199,9 @@ impl RevokedSet {
     ) -> Result<Self, AppError> {
         let mut set = Self::in_document(did, document);
         if let Some(log) = hosted_log {
-            set.add(revoked_keys_in_log(log)?);
+            set.union(&Self::in_log(log)?);
         }
+        set.require_readable()?;
         Ok(set)
     }
 
@@ -256,12 +314,21 @@ impl RevokedSet {
         }
     }
 
-    /// Add everything in `other`, halted keys as halted and suspended ones
-    /// as suspended.
+    fn add_unreadable(&mut self, methods: Vec<String>) {
+        for method in methods {
+            if !self.unreadable.contains(&method) {
+                self.unreadable.push(method);
+            }
+        }
+    }
+
+    /// Add everything in `other`, halted keys as halted, suspended ones as
+    /// suspended, and what it could not read as unreadable.
     pub fn union(&mut self, other: &RevokedSet) {
         self.add(other.keys.iter());
         self.add_halted(other.halted.iter());
         self.add_suspended(other.suspended.iter());
+        self.add_unreadable(other.unreadable.clone());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -346,11 +413,15 @@ impl RevokedSet {
 }
 
 /// The canonical encoding of a public multikey: the one did:key requires
-/// (base64url for a post-quantum key, base58btc otherwise). A string that
-/// does not decode is its own canonical form.
+/// (base64url for a post-quantum key, base58btc otherwise), with an elliptic
+/// curve point compressed. A string that does not decode is its own canonical
+/// form.
 pub fn canonical(multikey: &str) -> String {
     match affinidi_encoding::decode_multikey_with_codec(multikey) {
-        Ok((codec, bytes)) => affinidi_encoding::encode_multikey_canonical(codec, &bytes),
+        Ok((codec, bytes)) => affinidi_encoding::encode_multikey_canonical(
+            codec,
+            &super::published_key::compressed(codec, bytes),
+        ),
         Err(_) => multikey.to_string(),
     }
 }
@@ -719,10 +790,11 @@ async fn write_rows(identity_ks: &KeyspaceHandle, set: &RevokedSet) -> Result<()
 // What a document states
 // ---------------------------------------------------------------------------
 
-/// The `publicKeyMultibase` of every verification method `document` marks
-/// `revoked` (a `revoked` property present and not null), whether listed
-/// under `verificationMethod` or embedded in a relationship.
-pub fn revoked_keys(document: &serde_json::Value) -> Vec<String> {
+/// The key of every verification method `document` marks `revoked` (a
+/// `revoked` property present and not null), whether listed under
+/// `verificationMethod` or embedded in a relationship, whichever form it is
+/// published in; and the methods whose key cannot be read, each with why.
+fn revoked_in(document: &serde_json::Value) -> (Vec<String>, Vec<String>) {
     const LISTS: [&str; 6] = [
         "verificationMethod",
         "authentication",
@@ -731,43 +803,80 @@ pub fn revoked_keys(document: &serde_json::Value) -> Vec<String> {
         "capabilityInvocation",
         "capabilityDelegation",
     ];
-    let mut out: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
     for list in LISTS {
-        let Some(entries) = document.get(list).and_then(|v| v.as_array()) else {
-            continue;
+        let entries = match document.get(list) {
+            Some(serde_json::Value::Array(entries)) => entries.as_slice(),
+            // One method, not in a list.
+            Some(entry) => std::slice::from_ref(entry),
+            None => continue,
         };
         for method in entries.iter().filter_map(|e| e.as_object()) {
             if method.get("revoked").is_none_or(|r| r.is_null()) {
                 continue;
             }
-            if let Some(public) = method.get("publicKeyMultibase").and_then(|v| v.as_str())
-                && !out.iter().any(|k| k == public)
-            {
-                out.push(public.to_string());
+            let (read, why) = super::published_key::published_keys(method);
+            keys.extend(read);
+            if !why.is_empty() {
+                // The id is the document's: bounded, and escaped by `{:?}`.
+                let id: String = method
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("(no id)")
+                    .chars()
+                    .take(200)
+                    .collect();
+                unreadable.push(format!("{id:?}: {}", why.join("; ")));
             }
         }
+    }
+    (keys, unreadable)
+}
+
+/// The first few of `methods`, for a message, and how many more there are.
+fn listed(methods: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut out = methods[..methods.len().min(SHOWN)].join(", ");
+    if methods.len() > SHOWN {
+        out.push_str(&format!(" and {} more", methods.len() - SHOWN));
     }
     out
 }
 
-/// [`revoked_keys`] over every entry of a did:webvh log: a key once revoked
-/// stays revoked, though a later entry drops its method. An error when the
-/// log does not validate: what it revokes is unknown, never "nothing".
-pub fn revoked_keys_in_log(log: &str) -> Result<Vec<String>, AppError> {
-    let state = super::identity_rotate::load_validated_state(log).map_err(|e| {
-        AppError::Config(format!(
-            "the hosted DID log does not validate, so the keys it revokes cannot be read: {e}"
-        ))
-    })?;
-    let mut out: Vec<String> = Vec::new();
-    for entry in state.log_entries() {
-        for public in revoked_keys(entry.log_entry.get_state()) {
-            if !out.contains(&public) {
-                out.push(public);
-            }
-        }
+/// Report the methods an unverified document of `did` marks revoked whose key
+/// cannot be read. Not repeated while the document says the same: it is read
+/// several times by one reload, and again by the next.
+fn alert_unreadable(did: Option<&str>, unreadable: &[String]) {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    if unreadable.is_empty() {
+        return;
     }
-    Ok(out)
+    let did = did.unwrap_or("(unknown DID)");
+    let methods = listed(unreadable);
+    let said = format!("{did} {methods}");
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == said {
+            return;
+        }
+        *last = said;
+    }
+    error!(
+        security_alert = true,
+        did = did,
+        "UNREADABLE REVOCATION: a DID document this service cannot verify marks a verification \
+         method revoked whose public key cannot be read, so no key is refused for it: {methods}. \
+         Check the served document; if one of this service's keys is meant, import a new key set"
+    );
+}
+
+/// The keys every entry of a did:webvh log revokes ([`RevokedSet::in_log`]).
+/// An error when the log does not validate or a key it revokes cannot be read.
+pub fn revoked_keys_in_log(log: &str) -> Result<Vec<String>, AppError> {
+    let set = RevokedSet::in_log(log)?;
+    set.require_readable()?;
+    Ok(set.keys)
 }
 
 /// Every string a did:webvh update key or hashed next key may hold for

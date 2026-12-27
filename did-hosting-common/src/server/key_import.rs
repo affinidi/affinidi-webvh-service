@@ -253,6 +253,7 @@ pub fn plan_bundle_import(
         revoked.add(&hosted.revoked_keys);
     }
     revoked.union(&ctx.revoked_seen);
+    revoked.require_readable().map_err(|e| e.to_string())?;
     refuse_revoked_bundle_keys(&revoked, &signing, &ka, &operating_keys)?;
 
     let mut retired = existing.map(|e| e.retired.clone()).unwrap_or_default();

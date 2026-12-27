@@ -670,6 +670,21 @@ every path that uses a held key goes through it:
   did:webs event log), or on its owner's authenticated instruction (the VTA's
   signed withdrawal, an operator's command). Anything else suspends the key
   instead: see [below](#a-suspended-key).
+- **How a revoked key is recognised.** By its key material, whichever form the
+  document gives it in: `publicKeyMultibase`, `publicKeyJwk` (the form of
+  every did:webs key), `publicKeyBase58` or `publicKeyHex`, for every key type
+  the service holds, the post-quantum ones included.
+- **A revoked key that cannot be read.** A method marked `revoked` whose public
+  key is missing, malformed or in another form revokes a key, but which one is
+  unknown. In a validated history the service fails closed, as for a log that
+  does not validate: the identity does not load at start, the CLI doors above
+  refuse, and a reload first acts on every revoked key it could read, then
+  fails. The error names the method. A did:webvh log keeps every entry, so a
+  later entry does not clear it: set the service up with a new DID, and have whoever published
+  the entry correct their tooling. In an unverified (did:web) document,
+  anyone serving it could write such a method, so it stops nothing: a
+  `security_alert` (`UNREADABLE REVOCATION`) names it, and the keys that could
+  be read are suspended.
 
 #### A suspended key
 
@@ -724,6 +739,8 @@ Serve a did:web identity only from a host you control, or use did:webvh.
 | Output | Means |
 |---|---|
 | `KEY SUSPENDED: a DID document this service cannot verify …`, or `the <key> is suspended: …` | An unverified (did:web) document marks the key revoked. It is refused and kept: see [A suspended key](#a-suspended-key). |
+| `UNREADABLE REVOCATION: a DID document this service cannot verify …` | An unverified (did:web) document marks a method revoked whose public key cannot be read. No key is refused for it and nothing stops. Check who changed the served document, and correct it; if one of this service's keys is meant, import a new key set. |
+| `the DID's own validated history marks a verification method revoked whose public key cannot be read …` | A key is revoked and which is unknown, so nothing loads: see "A revoked key that cannot be read" above. |
 | `a suspended key's row names no key …` | The identity store is damaged, so which key is suspended is unknown, and nothing loads. Restore the store from a backup. |
 | `the secret store does not hold <kid>, which the new DID document names as this service's signing (operational) key … Run, with the service stopped: $BIN import-secrets --vta-bundle <bundle> --force` | Step 2 was skipped, or the bundle came from another context or identity. Run step 2 (either form), then step 3 again. Nothing was written. |
 | `… names as this service's key-agreement (messaging) key …` or `… as this service's messaging key …` | As above, for a messaging key (the ML-KEM one included). If the reason is `the document gives no public key for it`, the document cannot be checked. Ask the VTA for a document that publishes it. |

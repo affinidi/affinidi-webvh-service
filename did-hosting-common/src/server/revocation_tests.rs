@@ -244,13 +244,14 @@ fn only_a_validated_history_revokes_for_good() {
     }
 }
 
-/// Whoever serves the document cannot make the store unreadable with a
-/// `publicKeyMultibase` that is no key.
+/// Whoever serves the document cannot stop the service, or make the store
+/// unreadable, with a `publicKeyMultibase` that is no key.
 #[test]
 fn an_unverified_document_naming_no_key_suspends_nothing() {
     let did = "did:web:example.com";
     let set = RevokedSet::in_document(Some(did), Some(&revoking(did, "not a key")));
     assert!(set.is_empty(), "{set:?}");
+    set.require_readable().unwrap();
 }
 
 /// Refused by every refusing function, by key material whatever its
@@ -426,4 +427,164 @@ async fn an_operator_lifts_a_suspension_only_when_nothing_else_refuses_the_key()
     let set = remembered(&ks).await.unwrap();
     assert!(!set.contains(&key), "usable again: {set:?}");
     assert!(set.contains(&revoked) && set.contains(&halted));
+}
+
+// ---------------------------------------------------------------------------
+// Keys published as JWKs, and revoked keys that cannot be read
+// ---------------------------------------------------------------------------
+
+/// The JWK a did:webs document gives a key.
+fn jwk(secret: &Secret) -> serde_json::Value {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let raw = secret.get_public_bytes();
+    let kid = secret.id.clone();
+    match raw.len() {
+        65 => serde_json::json!({
+            "kty": "EC", "crv": "P-256", "x": b64(&raw[1..33]), "y": b64(&raw[33..]), "kid": kid,
+        }),
+        1952 => serde_json::json!({ "kty": "AKP", "alg": "ML-DSA-65", "pub": b64(raw) }),
+        _ => {
+            let x25519 = public(secret).starts_with("z6LS");
+            let crv = if x25519 { "X25519" } else { "Ed25519" };
+            serde_json::json!({ "kty": "OKP", "crv": crv, "x": b64(raw), "kid": kid })
+        }
+    }
+}
+
+fn revoking_jwks(did: &str, jwks: &[serde_json::Value]) -> serde_json::Value {
+    let methods: Vec<_> = jwks
+        .iter()
+        .enumerate()
+        .map(|(i, jwk)| {
+            serde_json::json!({
+                "id": format!("#jwk-{i}"), "type": "JsonWebKey", "controller": did,
+                "publicKeyJwk": jwk, "revoked": "2026-12-26T00:00:00Z",
+            })
+        })
+        .collect();
+    serde_json::json!({ "id": did, "verificationMethod": methods })
+}
+
+/// A key revoked as a JWK is the key the service holds: destroyed on a
+/// validated history, refused and kept on any other.
+#[test]
+fn a_key_revoked_as_a_jwk_is_the_held_multikey() {
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let retired = Secret::generate_x25519(None, None).unwrap();
+    let p256 = Secret::generate_p256(None, None).unwrap();
+    let pq = Secret::generate_ml_dsa_65(None, None);
+    let jwks = [&signing, &ka, &retired, &p256, &pq].map(jwk);
+    let held = || ServerSecrets {
+        signing_key: private(&signing),
+        key_agreement_key: private(&ka),
+        jwt_signing_key: String::new(),
+        vta_credential: None,
+        retired: vec![RetiredKeys {
+            ka_kid: "did:x#old".into(),
+            key_agreement_key: private(&retired),
+            signing_kid: String::new(),
+            signing_key: String::new(),
+            operating_keys: Default::default(),
+            expires_at: None,
+        }],
+        operating_keys: Default::default(),
+    };
+
+    let did = "did:webs:example.com:EAid";
+    let revoked = RevokedSet::in_document(Some(did), Some(&revoking_jwks(did, &jwks)));
+    revoked.require_readable().unwrap();
+    let mut secrets = held();
+    let report = purge(&mut secrets, &revoked);
+    assert_eq!(report.stripped, 3);
+    assert!(secrets.signing_key.is_empty() && secrets.key_agreement_key.is_empty());
+    assert!(secrets.retired.is_empty());
+
+    let did = "did:web:example.com";
+    let suspended = RevokedSet::in_document(Some(did), Some(&revoking_jwks(did, &jwks)));
+    let mut secrets = held();
+    assert_eq!(purge(&mut secrets, &suspended), PurgeReport::default());
+    assert_eq!(secrets.retired.len(), 1);
+
+    for secret in [&signing, &ka, &retired, &p256, &pq] {
+        assert!(revoked.destroyable().contains_secret(secret));
+        assert!(suspended.contains_secret(secret));
+        assert!(suspended.is_suspended_only(&public(secret)));
+        assert!(refuse_secret_if_revoked("key", secret, &revoked).is_err());
+        assert!(refuse_secret_if_revoked("key", secret, &suspended).is_err());
+    }
+}
+
+/// What a security alert says, captured.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An undecodable revoked method in a validated history is an error at every
+/// door that reads the set, with what could be read still in it. In an
+/// unverified document it is an alert, and stops nothing.
+#[test]
+fn a_revoked_key_that_cannot_be_read_refuses_or_alerts_by_the_evidence() {
+    let key = Secret::generate_ed25519(None, None);
+    let junk = serde_json::json!({ "kty": "OKP", "crv": "Ed25519", "x": "AAAA" });
+    let jwks = [jwk(&key), junk];
+
+    let did = "did:webs:example.com:EAid";
+    let document = revoking_jwks(did, &jwks);
+    let set = RevokedSet::in_document(Some(did), Some(&document));
+    assert!(set.contains_secret(&key), "what could be read is kept");
+    let why = set.require_readable().unwrap_err().to_string();
+    assert!(why.contains("#jwk-1") && !why.contains("#jwk-0"), "{why}");
+    assert!(RevokedSet::stated(Some(did), Some(&document), None).is_err());
+    let mut joined = RevokedSet::default();
+    joined.union(&set);
+    assert!(joined.require_readable().is_err(), "a union keeps it");
+
+    let did = "did:web:unreadable-revocation.example";
+    let document = revoking_jwks(did, &jwks);
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let set = tracing::subscriber::with_default(subscriber, || {
+        RevokedSet::stated(Some(did), Some(&document), None).unwrap()
+    });
+    assert!(set.is_suspended_only(&public(&key)));
+    assert_eq!(set.len(), 1, "no row names the other: {set:?}");
+    let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(said.contains("security_alert=true"), "{said}");
+    assert!(said.contains("UNREADABLE REVOCATION") && said.contains("#jwk-1"));
+    assert!(!said.contains("#jwk-0"), "{said}");
+}
+
+/// An unreadable revoked key a document names does not grow the message with
+/// the document.
+#[test]
+fn an_unreadable_method_is_named_briefly() {
+    let method = |i: usize| {
+        serde_json::json!({
+            "id": format!("#{i}\n{}", "x".repeat(10_000)), "revoked": true, "publicKeyJwk": {},
+        })
+    };
+    let methods: Vec<_> = (0..500).map(method).collect();
+    let did = "did:webs:example.com:EAid";
+    let document = serde_json::json!({ "id": did, "verificationMethod": methods });
+    let why = RevokedSet::in_document(Some(did), Some(&document))
+        .require_readable()
+        .unwrap_err()
+        .to_string();
+    assert!(why.len() < 2_000 && !why.contains('\n'), "{}", why.len());
+    assert!(why.contains("and 497 more"), "{why}");
 }

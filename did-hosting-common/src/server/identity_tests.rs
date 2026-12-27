@@ -4279,6 +4279,106 @@ async fn an_invalid_hosted_log_fails_enforcement_closed() {
     );
 }
 
+/// A validated history revoking a method whose key cannot be read revokes an
+/// unknown key: what can be read is dropped and deleted, then the reload
+/// fails. The same method in a did:web document fails nothing.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unreadable_revoked_key_fails_a_reload_only_on_a_validated_history() {
+    let revoking = |did: &str, key: &Secret| {
+        let document = serde_json::json!({ "id": did, "verificationMethod": [
+            { "id": "#a", "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+              "revoked": "2026-12-26T00:00:00Z" },
+            { "id": "#b", "publicKeyJwk": { "kty": "OKP", "crv": "Ed25519" },
+              "revoked": "2026-12-26T00:00:00Z" },
+        ]});
+        RevokedSet::in_document(Some(did), Some(&document))
+    };
+    let fx = RevokedFixture::new().await;
+    let mut doc = fx.doc(Vec::new());
+    doc.revoked = revoking("did:webs:example.com:EAid", &fx.old_ka);
+    let err = fx.reload(&doc).await.unwrap_err().to_string();
+    assert!(
+        err.contains("cannot be read") && err.contains("#b"),
+        "{err}"
+    );
+    assert!(!fx.decrypts(&fx.old.ka_kid).await, "dropped first");
+    assert!(fx.secret_store.snapshot().retired.is_empty(), "and deleted");
+
+    let fx = RevokedFixture::new().await;
+    let mut doc = fx.doc(Vec::new());
+    doc.revoked = revoking("did:web:reload.example", &fx.old_ka);
+    let _ = fx.reload(&doc).await.expect("nothing is stopped");
+    assert!(!fx.decrypts(&fx.old.ka_kid).await, "suspended");
+    assert_eq!(fx.secret_store.snapshot().retired.len(), 1, "kept");
+    assert!(fx.identity.signing_suspension().is_none());
+    assert!(fx.restart().await.is_some(), "and it starts");
+}
+
+/// The service's own hosted log: a held key it revokes as a JWK is never
+/// loaded, and one it revokes that cannot be read refuses the start and every
+/// CLI door.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_hosted_log_revoking_by_jwk_is_followed_and_an_unreadable_one_refuses() {
+    use crate::did::{DidDocumentOptions, build_did_document, create_log_entry};
+    use base64::Engine;
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let old = Secret::generate_x25519(None, None).unwrap();
+    let ka_public = ka.get_public_keymultibase().unwrap();
+    let options = DidDocumentOptions {
+        key_agreement_multibase: Some(&ka_public),
+        ..DidDocumentOptions::default()
+    };
+    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(old.get_public_bytes());
+    for (x, readable) in [(x.as_str(), true), ("AAAA", false)] {
+        let mut doc = build_did_document(
+            "example.com",
+            "svc",
+            &signing.get_public_keymultibase().unwrap(),
+            &options,
+        );
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "did:webvh:{SCID}:example.com:svc#old", "type": "JsonWebKey",
+                "controller": "did:webvh:{SCID}:example.com:svc",
+                "publicKeyJwk": { "kty": "OKP", "crv": "X25519", "x": x },
+                "revoked": "2026-12-26T00:00:00Z",
+            }));
+        let (scid, log) = create_log_entry(&doc, &signing).await.unwrap();
+        let did = format!("did:webvh:{scid}:example.com:svc");
+        let store = fjall_store().await;
+        store
+            .keyspace(super::super::store::KS_DIDS)
+            .unwrap()
+            .insert_raw(crate::did_ops::content_log_key("svc"), log.into_bytes())
+            .await
+            .unwrap();
+        let mut secrets = server_secrets(&signing, &ka, Vec::new());
+        secrets.operating_keys = vec![crate::server::secret_store::OperatingKey {
+            kid: format!("{did}#old"),
+            role: OperatingKeyRole::Messaging,
+            key_type: vta_sdk::keys::KeyType::X25519,
+            private: old.get_private_keymultibase().unwrap(),
+        }]
+        .into();
+        let identity =
+            load_identity(Some(&did), None, ProtocolSet::default(), &secrets, &store).await;
+        let door = RevokedSet::load_current(&store, &did, false).await;
+        if readable {
+            let identity = identity.expect("loads");
+            assert!(identity.secret(&format!("{did}#old")).is_none());
+            assert!(door.unwrap().destroyable().contains_secret(&old));
+        } else {
+            assert!(identity.is_none(), "refuses to start");
+            assert!(door.unwrap_err().to_string().contains("cannot be read"));
+        }
+    }
+}
+
 /// MUST-1: a store failure on reload never leaves a revoked key live: the
 /// document's revoked keys leave memory before the remembered set is read
 /// or written, and the reload then fails closed.

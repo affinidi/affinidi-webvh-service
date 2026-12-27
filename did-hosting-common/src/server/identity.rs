@@ -1657,11 +1657,9 @@ pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<Res
     resolved.version = version_number(last.log_entry.get_version_id());
     // A key once revoked stays revoked, though a later entry drops its method.
     // The log validated, whatever DID it is read for.
-    for entry in state.log_entries() {
-        resolved
-            .revoked
-            .add(super::revocation::revoked_keys(entry.log_entry.get_state()));
-    }
+    resolved
+        .revoked
+        .union(&RevokedSet::in_validated_log(&state));
     debug!(
         did = did,
         signing = %resolved.signing_kid,
@@ -3321,6 +3319,16 @@ pub async fn load_identity(
             return None;
         }
     };
+    // Remembered what could be read; a revoked key that could not be may be
+    // one of those about to load.
+    if let Err(e) = revoked.require_readable() {
+        error!(
+            did = did,
+            security_alert = true,
+            "{e}; refusing to start rather than load a key that may be revoked"
+        );
+        return None;
+    }
 
     let current =
         resolve_current_generation(did, mediator_did, protocols, resolved, stored.first(), now)
@@ -4126,6 +4134,9 @@ async fn reload_against_document(
 ///    only after step 1.
 /// 5. Purge the secret store — the current keys included, when revoked — and
 ///    the generation records. A key only suspended stays in both.
+/// 6. A revoked key a validated history gives in a form that cannot be read
+///    is an error (fail closed), after everything that could be read has been
+///    acted on.
 pub(crate) async fn enforce_revocations(
     identity: &ServiceIdentity,
     store: &Store,
@@ -4134,7 +4145,7 @@ pub(crate) async fn enforce_revocations(
 ) -> Result<RevokedSet, AppError> {
     let mut stated = document_revoked.clone();
     let in_log = match read_own_log(store, &identity.did).await {
-        OwnLog::Hosted(log) => RevokedSet::stated(None, None, Some(&log)),
+        OwnLog::Hosted(log) => RevokedSet::in_log(&log),
         OwnLog::NotHosted => Ok(RevokedSet::default()),
         OwnLog::Unreadable(e) => Err(AppError::Internal(format!(
             "the hosted DID log cannot be read, so the keys it revokes are unknown: {e}"
@@ -4192,6 +4203,7 @@ pub(crate) async fn enforce_revocations(
         super::revocation::alert(&report);
     }
     purge_revoked_generations(&identity_ks, &known, identity.current().id).await?;
+    stated.require_readable()?;
     Ok(known)
 }
 
