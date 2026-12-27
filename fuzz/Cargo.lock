@@ -323,24 +323,6 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-delivery"
-version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee2273af523d887b367b57832a62d8cdefab2346b6789e62bad936ab90ae7793"
-dependencies = [
- "affinidi-did-common",
- "affinidi-messaging-core",
- "async-trait",
- "futures-util",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "affinidi-messaging-delivery"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f999700017f4516cad5c96bb607070696e08955f8608cadffcc20b0626220060"
@@ -386,7 +368,7 @@ dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
  "affinidi-messaging-didcomm",
- "affinidi-messaging-sdk 0.60.1",
+ "affinidi-messaging-sdk",
  "affinidi-secrets-resolver",
  "affinidi-tdk-common",
  "affinidi-tsp",
@@ -417,9 +399,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.59.4"
+version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34c4a895e3591ce89f74b554723630dc87847c29767d0593df194488bf570447"
+checksum = "f6bdd8800e39bd3ac34cde6f190229a772fd91e5badf6ae9a8b7b39980e467ce"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -427,50 +409,7 @@ dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-encoding",
  "affinidi-messaging-core",
- "affinidi-messaging-delivery 0.3.5",
- "affinidi-messaging-didcomm",
- "affinidi-messaging-mediator-types",
- "affinidi-secrets-resolver",
- "affinidi-task-utils",
- "affinidi-tdk-common",
- "affinidi-time",
- "affinidi-tsp",
- "ahash",
- "async-trait",
- "base64 0.23.1",
- "futures-util",
- "hyper",
- "rand 0.10.3",
- "reqwest",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "sha256",
- "thiserror",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "trust-tasks-build",
- "trust-tasks-proof",
- "trust-tasks-rs",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "affinidi-messaging-sdk"
-version = "0.60.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0f6ff5654677c6837ed0785d81614765b64ea08dfde5d389509337b1e190607"
-dependencies = [
- "affinidi-crypto",
- "affinidi-did-authentication",
- "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
- "affinidi-encoding",
- "affinidi-messaging-core",
- "affinidi-messaging-delivery 0.4.0",
+ "affinidi-messaging-delivery",
  "affinidi-messaging-didcomm",
  "affinidi-messaging-mediator-types",
  "affinidi-secrets-resolver",
@@ -656,9 +595,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.61.0"
+version = "0.62.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a7990e855d905d781c18b104b3f4deb84d05f79be9a0a2a3ed6ba989cd93ff4"
+checksum = "ff3d6dee4379b7a20d02326425ea1473a87b3d619b6ba3a950b36d0987be0654"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -666,7 +605,7 @@ dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-didcomm",
- "affinidi-messaging-sdk 0.59.4",
+ "affinidi-messaging-sdk",
  "affinidi-secrets-resolver",
  "affinidi-tdk-common",
  "affinidi-tsp",
@@ -1867,7 +1806,7 @@ dependencies = [
  "affinidi-encoding",
  "affinidi-messaging-didcomm",
  "affinidi-messaging-didcomm-service",
- "affinidi-messaging-sdk 0.60.1",
+ "affinidi-messaging-sdk",
  "affinidi-net-guard",
  "affinidi-rate-limit",
  "affinidi-secrets-resolver",
@@ -5666,9 +5605,9 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vta-sdk"
-version = "0.118.0"
+version = "0.120.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "978c426f76da3992bb4cec457d6ef8ab20081621b6e24c6a4199eacbee033e6d"
+checksum = "dc9474d88e78f35c10b43aa671d5fbd3a1254e0460c7a16e4e4dbc5d3623caca"
 dependencies = [
  "aes-gcm",
  "affinidi-crypto",
@@ -5677,9 +5616,9 @@ dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-did-resolver-traits",
  "affinidi-messaging-core",
- "affinidi-messaging-delivery 0.3.5",
+ "affinidi-messaging-delivery",
  "affinidi-messaging-didcomm",
- "affinidi-messaging-sdk 0.59.4",
+ "affinidi-messaging-sdk",
  "affinidi-openid4vci",
  "affinidi-openid4vp",
  "affinidi-secrets-resolver",
@@ -5700,6 +5639,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
  "sha2 0.11.1",
  "thiserror",
  "tokio",
@@ -5716,9 +5656,9 @@ dependencies = [
 
 [[package]]
 name = "vta-signing"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d787cd471542e4ef56af1640dfb01b19ef947416e717dee4cbb1795621ee5322"
+checksum = "d9e775883e38b0e9a51e803f99fadec1ae476652e06ac0503c9fb8d0242f04f6"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -5733,13 +5673,13 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.94.0"
+version = "0.96.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "295fb24f23200f903a398be85b636279d46daa95ae228f7b34fe945801360080"
+checksum = "69db51c3c74be8b1711243398aa199d12b9344a7845ea20aaaa212ce933e1b61"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
- "affinidi-messaging-delivery 0.3.5",
+ "affinidi-messaging-delivery",
  "affinidi-secrets-resolver",
  "affinidi-tdk",
  "affinidi-time",
@@ -5778,9 +5718,9 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.67.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "041bce083aaa678b9eb0ad8bb5194d106cb94018a5d23baedfc80a6b6cabc199"
+checksum = "330ac043cfa3c6cc4170978155d99d4997362bdf7cb3ceb745de93980d98d782"
 dependencies = [
  "aes-gcm",
  "argon2 0.6.0",
@@ -5797,9 +5737,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.37.0"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b031e1958c3aca3f7063f0323af81db71611806de1e602b32a2d0ea647870120"
+checksum = "753619957c97951433d97c8de9d2f1ea88adc5f9d8a079910cd7039c209b1453"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -5812,9 +5752,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-core"
-version = "0.18.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25d2e81ab971e79feb9514976ef25e304843e400cabee3ad7cf9423e4c9b0d77"
+checksum = "353cef0f7e64333c243ef6e1bee221a68572a1695635eebe2ab9a59f0717aa25"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5842,9 +5782,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vta"
-version = "0.26.0"
+version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f115ffaee81a4ec5edcb75a22fcb47a3b507395fbfba22f4e7bbf528923cb2c"
+checksum = "91fb58db5ed1f41a77389bbd37bc307b712027e1ecdd1ad101e77ec9519db654"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
