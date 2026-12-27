@@ -60,17 +60,38 @@ as unroutable. TSP-capable peers therefore reach each other over TSP.
 
 ## Configuration
 
-`features.tsp` (config `[features] tsp = true`, env `<PREFIX>_FEATURES_TSP`)
-toggles the TSP *listener*. It **tracks `features.didcomm` by default**:
-whenever a mediator is configured, TSP is enabled alongside DIDComm.
+`features.tsp` and `features.didcomm` (config `[features]`, env
+`<PREFIX>_FEATURES_TSP` and `<PREFIX>_FEATURES_DIDCOMM`) each have three
+settings, compared with the node's own DID document at start and at every
+reload:
 
-This default is deliberate. With `[identity].transport = "both"` (the
-default) the node's DID advertises `TSPTransport` alongside
-`DIDCommMessaging` (both point at the same mediator), and peers prefer
-TSP — so a mediator-connected node must listen on TSP to be reachable
-consistently. Turning the *listener* off does not remove a service the DID
-document already advertises; change the advertised transports at setup
-(`transport = "didcomm"`) rather than only the listener.
+| Setting | What the node does |
+|---|---|
+| not set | Follows the document: a transport it starts to list is served with no restart, and one it stops listing is served until the old keys' grace period ends. |
+| `true` | Serves the transport whatever the document lists. |
+| `false` | Off on purpose. The document does not turn it on. |
+
+Setup writes `true` for the transports it chose and leaves the others out.
+
+**No message is lost to the setting.** Peers deliver over whatever the
+document lists, and the messaging framework acknowledges, and so deletes, a
+frame of a protocol its listener does not carry. So every listener carries
+both protocols, always, and the setting is applied per message
+(`did-hosting-common/src/server/own_messaging.rs`):
+
+- a transport that is not set is served from the first message, before the
+  reload that notices the document lists it;
+- on a transport set to `false`, a request is refused with an answer: a
+  retryable `unavailable` Trust Task error, or over DIDComm a problem report
+  `e.p.msg.transport-off` when the message is not a Trust Task. The refusal is
+  logged. Answers to what the node itself sent are still taken.
+
+While the document lists a transport that is `false`, the node logs an error
+once, `GET /api/health` answers `200` with
+`"warnings": ["tspListedButOff"]` (or `didcommListedButOff`), and the
+`health` command says what to change: remove the setting, or publish a document
+without the service. The status stays `ok`, so a load balancer does not
+take a working node out of service over it.
 
 Nodes with no mediator (HTTP-only) speak neither DIDComm nor TSP over the
 mediator; they serve DID resolution and the HTTPS Trust-Task endpoint
@@ -80,8 +101,8 @@ only.
 
 Two different facts get displayed, and they are not interchangeable:
 
-- **Enabled** — `features.didcomm` / `features.tsp`. What the operator
-  turned on in config; what this process *listens* for.
+- **Enabled** — what this process *serves* now: `features.didcomm` /
+  `features.tsp` where they are set, its DID document where they are not.
 - **Advertised** — the `service[].type` entries in the node's own DID
   document. What peers *see* when they resolve it, and therefore what
   they will try.
@@ -91,9 +112,9 @@ they disagree, because each direction is a distinct fault:
 
 - *enabled but not advertised* — peers never discover the transport and
   will never use it;
-- *advertised but not enabled* — peers try it and get nothing. This is
-  exactly the state the Configuration note above describes when the
-  listener is turned off for a DID that still advertises `TSPTransport`.
+- *advertised but not enabled* — peers try it and are refused. This is the
+  state the Configuration section above describes for a transport set to
+  `false` that the DID still advertises.
 
 When the control plane's own DID cannot be resolved (or no DID resolver is
 configured) the comparison is impossible; the UI reports "unknown" rather

@@ -67,8 +67,8 @@ Below, `<P>` stands for a binary's env prefix.
 
 | Key | Default | Env | Meaning |
 | --- | --- | --- | --- |
-| `didcomm` | `false` | `<P>_FEATURES_DIDCOMM` | Carry DIDComm on the mediator connection (needs `mediator_did`). |
-| `tsp` | `false` | `<P>_FEATURES_TSP` | Carry TSP on the same mediator socket; the DID advertises `TSPTransport`. Preferred over DIDComm when a peer advertises both. |
+| `didcomm` | not set | `<P>_FEATURES_DIDCOMM` | Serve DIDComm on the mediator connection. Not set: served while the node's own DID document lists `DIDCommMessaging`, with no restart when that changes. `false`: off on purpose; requests are refused with an answer, and health warns while the document lists it ([TSP transport](tsp-transport.md#configuration)). |
+| `tsp` | not set | `<P>_FEATURES_TSP` | Serve TSP on the same mediator socket; not set and `false` as for `didcomm`, for the `TSPTransport` service. Preferred over DIDComm when a peer advertises both. |
 | `http_listener` | `false` | `<P>_FEATURES_HTTP_LISTENER` (former `<P>_FEATURES_REST_API` still read; the new name wins) | Run the HTTP listener: the UI, `POST /api/trust-tasks`, `/api/health`, `/livez`, `/readyz`, and a witness's or watcher's public routes. Read by control, witness and watcher. A control plane needs at least one of `http_listener`, `didcomm`, `tsp`. The edge and the daemon always serve HTTP and do not read it. Alias: `rest_api`. |
 | `agent_names` | `true` | `<P>_FEATURES_AGENT_NAMES` | Serve the `/@{name}` redirects. Off: every `/@…` path is 404. |
 | `deployment_mode` | `standalone` | — | Set to `daemon` by the daemon itself; changes only UI behaviour. |

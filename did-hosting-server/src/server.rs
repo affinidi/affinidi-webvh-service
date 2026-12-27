@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use affinidi_messaging_didcomm_service::{DIDCommService, DIDCommServiceConfig, ListenerEvent};
+use affinidi_messaging_didcomm_service::{DIDCommService, ListenerEvent};
 use affinidi_tdk::secrets_resolver::ThreadedSecretsResolver;
 use axum::routing::get;
 use did_hosting_common::server::store::KS_DIDS;
@@ -432,19 +432,22 @@ fn spawn_messaging_tasks(state: &AppState, svc: &DIDCommService, sup: &mut Super
     // fire on every (re)connect, not just first boot: a control-plane restart,
     // or a handshake that never completed, is repaired on the edge's next
     // connect. See docs/tsp-transport.md.
-    if let Some(control_did) = state.config.control_did.clone()
-        && state.config.features.tsp
-    {
+    //
+    // Started whatever is served now: the DID document can turn TSP on at any
+    // reload, and the rebuild that follows is a connect.
+    if let Some(control_did) = state.config.control_did.clone() {
         let svc = svc.clone();
+        let identity = state.identity.clone();
         sup.spawn(
             Stage::Workers,
             tasks::CONTROL_TSP_RELATIONSHIP,
             Policy::Restart,
             move |sd| {
-                let (svc, control_did) = (svc.clone(), control_did.clone());
+                let (svc, control_did, identity) =
+                    (svc.clone(), control_did.clone(), identity.clone());
                 async move {
                     tokio::select! {
-                        _ = ensure_control_tsp_relationship(svc, control_did) => {}
+                        _ = ensure_control_tsp_relationship(svc, control_did, identity) => {}
                         _ = sd.stopped() => {}
                     }
                 }
@@ -532,10 +535,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     let identity = identity::load_identity(
         config.server_did.as_deref(),
         config.mediator_did.as_deref(),
-        identity::ProtocolSet {
-            didcomm: config.features.didcomm,
-            tsp: config.features.tsp,
-        },
+        &config.features,
         &secrets,
         &store,
     )
@@ -610,12 +610,9 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     // Log startup configuration
     info!("--- enabled services ---");
     info!(
-        "  DIDComm  : {}",
-        if state.config.features.didcomm {
-            "enabled"
-        } else {
-            "disabled"
-        }
+        "  messaging    : DIDComm {}, TSP {}",
+        did_hosting_common::server::own_messaging::setting_label(state.config.features.didcomm),
+        did_hosting_common::server::own_messaging::setting_label(state.config.features.tsp)
     );
     if let Some(ref did) = state.config.server_did {
         info!("  server DID   : {did}");
@@ -708,7 +705,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     //    for both receiving and sending, retried with backoff while it fails.
     //    TSP-only deployments (didcomm off, tsp on) must still start it.
     let mut interrupted = false;
-    if state.config.features.didcomm || state.config.features.tsp {
+    if state.config.features.may_message() {
         tokio::select! {
             svc = start_messaging(&state, sup.signal(Stage::Workers).token()) => {
                 if let Some(svc) = svc {
@@ -826,7 +823,11 @@ async fn keep_registered(state: AppState, svc: DIDCommService) {
     }
 }
 
-async fn ensure_control_tsp_relationship(svc: DIDCommService, control_did: String) {
+async fn ensure_control_tsp_relationship(
+    svc: DIDCommService,
+    control_did: String,
+    identity: Option<Arc<ServiceIdentity>>,
+) {
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
     // Subscribe before the initial wait so a reconnect that races the first
@@ -840,13 +841,13 @@ async fn ensure_control_tsp_relationship(svc: DIDCommService, control_did: Strin
         .await
         .is_ok()
     {
-        ensure_control_tsp_relationship_once(&svc, &control_did).await;
+        ensure_control_tsp_relationship_once(&svc, &control_did, identity.as_deref()).await;
     }
 
     loop {
         match events.recv().await {
             Ok(ListenerEvent::Connected { listener_id }) if listener_id == SERVER_LISTENER_ID => {
-                ensure_control_tsp_relationship_once(&svc, &control_did).await;
+                ensure_control_tsp_relationship_once(&svc, &control_did, identity.as_deref()).await;
             }
             Ok(_) => {}
             // A lagged receiver only means we missed some events; the next
@@ -858,7 +859,14 @@ async fn ensure_control_tsp_relationship(svc: DIDCommService, control_did: Strin
     }
 }
 
-async fn ensure_control_tsp_relationship_once(svc: &DIDCommService, control_did: &str) {
+async fn ensure_control_tsp_relationship_once(
+    svc: &DIDCommService,
+    control_did: &str,
+    identity: Option<&ServiceIdentity>,
+) {
+    if !identity.is_some_and(|i| i.protocols().tsp) {
+        return;
+    }
     match svc
         .tsp_ensure_relationship(SERVER_LISTENER_ID, control_did)
         .await
@@ -873,6 +881,28 @@ async fn ensure_control_tsp_relationship_once(svc: &DIDCommService, control_did:
              dropped until the next reconnect"
         ),
     }
+}
+
+/// Start a messaging service for this service's own DID with `listeners`: the
+/// main one at boot, or one draining an old mediator. Both take the same
+/// handlers, behind the same transport gate
+/// (`did_hosting_common::server::own_messaging`).
+pub(crate) async fn start_own_service(
+    state: &AppState,
+    listeners: Vec<affinidi_messaging_didcomm_service::ListenerConfig>,
+    shutdown: CancellationToken,
+) -> Result<DIDCommService, AppError> {
+    let router = messaging::build_server_router(state.clone())
+        .map_err(|e| AppError::Internal(format!("failed to build DIDComm router: {e}")))?;
+    did_hosting_common::server::own_messaging::own_service_builder(
+        listeners,
+        router,
+        crate::tsp::ServerTspHandler::new(state.clone()),
+        state.identity.clone(),
+    )
+    .start(shutdown)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))
 }
 
 pub async fn start_didcomm_service(
@@ -943,31 +973,7 @@ pub async fn start_didcomm_service(
     .await?;
     let tsp_enabled = transports.tsp;
 
-    let router = messaging::build_server_router(state.clone())
-        .map_err(|e| AppError::Internal(format!("failed to build DIDComm router: {e}")))?;
-
-    let config = DIDCommServiceConfig {
-        listeners: vec![listener],
-    };
-
-    // The TSP handler is installed whether or not this listener carries TSP
-    // yet: the service holds one handler for its lifetime and the listener's
-    // `protocols` gate whether TSP frames reach it, so a service started
-    // without one could never dispatch TSP after a rotation rebuilt the
-    // listener with TSP on (`rebuild_own_listener`).
-    // The on-connect hook names the held TSP decryption keys on each new
-    // listener ATM (the first connect, every restart, every rebuild) before
-    // the listener unpacks a TSP frame.
-    let svc = DIDCommService::builder(config, router)
-        .tsp_handler(crate::tsp::ServerTspHandler::new(state.clone()))
-        .on_connect(
-            did_hosting_common::server::didcomm_profile::identity_connect_hook(
-                state.identity.clone(),
-            ),
-        )
-        .start(shutdown)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))?;
+    let svc = start_own_service(state, vec![listener], shutdown).await?;
 
     info!(
         tsp = tsp_enabled,

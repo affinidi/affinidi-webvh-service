@@ -1306,9 +1306,10 @@ pub async fn run_tick(state: &AppState) -> TickReport {
 
     // Control's own configured mediator, used as the send fallback when a
     // target's document advertises no transport.
-    let fallback = TransportFallback::from_config(
+    let fallback = TransportFallback::of_service(
+        state.identity.as_deref(),
         state.config.mediator_did.as_deref(),
-        state.config.features.tsp,
+        &state.config.features,
     );
     let ctx = Arc::new(SendCtx {
         svc,

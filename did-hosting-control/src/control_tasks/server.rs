@@ -119,9 +119,15 @@ pub(crate) async fn config(
     if let Some(mediator) = &c.mediator_did {
         body.insert("mediatorDid".into(), json!(mediator));
     }
+    // What is served now: the DID document decides where the config is silent.
+    let transports = match state.identity.as_deref() {
+        Some(identity) => identity.protocols(),
+        None => did_hosting_common::server::own_messaging::TransportPolicy::from(&c.features)
+            .resolve(None, Default::default()),
+    };
     body.insert(
         "transports".into(),
-        json!({ "tsp": c.features.tsp, "didcomm": c.features.didcomm }),
+        json!({ "tsp": transports.tsp, "didcomm": transports.didcomm }),
     );
     if let Some(services) = super::queries::control_advertised_services(state).await {
         body.insert("advertisedServices".into(), json!(services));

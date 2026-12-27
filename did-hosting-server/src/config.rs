@@ -554,8 +554,8 @@ mod tests {
         config.public_url = Some("https://server.example.com".into());
         config.control_did = Some("did:webvh:def:control.example.com".into());
         config.mediator_did = Some("did:webvh:ghi:mediator.example.com".into());
-        config.features.didcomm = true;
-        config.features.tsp = true;
+        config.features.didcomm = Some(true);
+        config.features.tsp = Some(true);
         config.hosting.unassigned_purge_grace =
             did_hosting_common::server::config::GracePeriod::parse("45m").unwrap();
         config.store.dynamodb_billing_mode = Some("provisioned".into());
@@ -564,7 +564,7 @@ mod tests {
         std::fs::write(&path, toml::to_string_pretty(&config).unwrap()).unwrap();
         let loaded = AppConfig::load(Some(path.clone())).expect("written config loads");
         assert_eq!(loaded.hosting.unassigned_purge_grace.as_secs(), 45 * 60);
-        assert!(loaded.features.didcomm && loaded.features.tsp);
+        assert!(loaded.features.didcomm_on() && loaded.features.tsp_on());
         assert_eq!(loaded.store.dynamodb_auto_create, Some(false));
         assert_eq!(loaded.store.cosmosdb_container.as_deref(), Some("kv2"));
 

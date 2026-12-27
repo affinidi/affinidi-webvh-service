@@ -47,6 +47,7 @@ pub mod migrations;
 pub mod mnemonic;
 pub mod operator_messages;
 pub mod own_did_entry;
+pub mod own_messaging;
 #[cfg(feature = "passkey")]
 pub mod passkey;
 pub mod path_locks;

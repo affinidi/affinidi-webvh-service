@@ -128,15 +128,6 @@ pub fn drain_listener_config(
         }
     };
 
-    // The transports this generation was *serving* when it was current — not the
-    // union. A peer still talking to the old mediator is a peer with the old
-    // document, so it will use what that document advertised.
-    let protocols = match (generation.protocols.didcomm, generation.protocols.tsp) {
-        (true, true) => Protocols::BOTH,
-        (false, true) => Protocols::TSP_ONLY,
-        _ => Protocols::DIDCOMM_ONLY,
-    };
-
     Some(ListenerConfig {
         id: format!("{alias}-drain-{}", generation.id),
         profile,
@@ -144,7 +135,9 @@ pub fn drain_listener_config(
             backoff: RetryConfig::default(),
         },
         auto_delete: true,
-        protocols,
+        // Both, as the main listener: what is served is decided per message
+        // (`own_messaging`), and a frame the listener does not carry is lost.
+        protocols: Protocols::BOTH,
         tdk_config: Some(tdk_config),
         ..Default::default()
     })

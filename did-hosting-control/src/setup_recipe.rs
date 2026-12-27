@@ -205,6 +205,8 @@ pub async fn apply_recipe(
         .unwrap_or_else(|| SetupRecipe::default_data_dir(ServiceKind::Control));
 
     let (didcomm, tsp) = recipe.identity.transport_flags()?;
+    let (didcomm, tsp) =
+        did_hosting_common::server::config::FeaturesConfig::transport_choice(didcomm, tsp);
     let config = AppConfig {
         features: FeaturesConfig {
             didcomm,

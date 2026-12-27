@@ -193,8 +193,8 @@ pub async fn run_wizard(
     // 10. Build and write config
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm,
-            tsp,
+            didcomm: FeaturesConfig::transport_choice(didcomm, tsp).0,
+            tsp: FeaturesConfig::transport_choice(didcomm, tsp).1,
             http_listener: false,
             ..Default::default()
         },
@@ -792,8 +792,8 @@ pub async fn run_setup_offline_complete(
         .as_flags();
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm,
-            tsp,
+            didcomm: FeaturesConfig::transport_choice(didcomm, tsp).0,
+            tsp: FeaturesConfig::transport_choice(didcomm, tsp).1,
             http_listener: false,
             ..Default::default()
         },

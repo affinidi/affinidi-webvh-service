@@ -160,8 +160,8 @@ impl Topology {
             .expect("open control store");
         let control_config = did_hosting_control::config::AppConfig {
             features: FeaturesConfig {
-                didcomm: true,
-                tsp: control_protocols.tsp,
+                didcomm: Some(true),
+                tsp: Some(control_protocols.tsp),
                 ..FeaturesConfig::default()
             },
             server_did: Some(control_did.clone()),
@@ -751,82 +751,75 @@ async fn distributed_lifecycle_over_tsp() {
     run_lifecycle(Via::Tsp).await;
 }
 
-/// A control plane that boots with TSP off — its identity is DIDComm-only and
-/// its DID document advertises no `TSPTransport`, so its listener carries
-/// DIDComm alone — gains TSP when an identity change rebuilds the listener
-/// with it on (`rebuild_own_listener`), with no restart: an admin's request
-/// over TSP after the rebuild is dispatched and answered. This is the shape of
-/// a rotation to a document that starts advertising `TSPTransport`; a service
-/// started without a TSP handler could never dispatch it.
+/// A control plane whose DID document did not list TSP when it started, and
+/// whose config says nothing about it, answers a request over TSP all the
+/// same, on the connection it booted with: no reload, rebuild or restart
+/// stands between a peer that has seen the new document and an answer. The
+/// messaging framework would otherwise acknowledge the frame and drop it.
 #[tokio::test]
-async fn control_dispatches_tsp_after_a_rebuild_turns_it_on() {
+async fn control_takes_tsp_not_set_in_its_config_with_no_restart() {
     let topo = Topology::build_with(ProtocolSet {
         didcomm: true,
         tsp: false,
     })
     .await;
-    let svc = topo
-        .control
-        .didcomm_service
-        .get()
-        .expect("control messaging service")
-        .clone();
+    for via in [Via::Didcomm, Via::Tsp] {
+        let reply = topo
+            .admin
+            .call(
+                via,
+                &topo.control_did,
+                &topo.control_https_url,
+                domain::list::v0_1::Payload::TYPE_URI,
+                json!({}),
+            )
+            .await;
+        ok(&reply, domain::list::v0_1::Payload::TYPE_URI);
+    }
+    topo.teardown().await;
+}
 
-    // DIDComm works on the listener the control plane booted with.
-    let reply = topo
-        .admin
-        .call(
-            Via::Didcomm,
-            &topo.control_did,
-            &topo.control_https_url,
-            domain::create::v0_1::Payload::TYPE_URI,
-            json!({ "name": EDGE_HOST, "setAsDefault": false }),
-        )
-        .await;
-    ok(&reply, domain::create::v0_1::Payload::TYPE_URI);
+/// With a transport off on purpose, a request over it is not lost in silence:
+/// the sender gets a retryable refusal, health carries the count's cause, and
+/// turning the transport on serves the same request on the same connection.
+#[tokio::test]
+async fn control_refuses_a_transport_off_on_purpose_and_never_drops_it() {
+    use did_hosting_common::server::own_messaging::{Transport, TransportPolicy};
 
-    // The identity now carries TSP — what a rotation to a TSP-advertising
-    // document yields — and the listener is rebuilt on it, as
-    // `identity_rotation::rebuild_listener` does.
-    let (signing, ka) = topo.control_secrets.clone();
-    let rotated = ServiceIdentity::for_didcomm_test(
-        &topo.control_did,
-        signing,
-        ka,
-        topo.mediator.did(),
-        ProtocolSet {
-            didcomm: true,
-            tsp: true,
-        },
-    )
-    .await
-    .expect("rotated control identity");
-    let transports = did_hosting_common::server::didcomm_profile::rebuild_own_listener(
-        &svc,
-        "control",
-        &rotated,
-        topo.mediator.did(),
-        &topo.control.store,
-    )
-    .await
-    .expect("rebuild the control listener");
-    assert!(transports.tsp, "the rebuilt listener carries TSP");
-    svc.wait_connected("control", CONNECT_TIMEOUT)
-        .await
-        .expect("rebuilt control listener reconnects");
-
-    // A TSP request is now dispatched and answered.
-    let reply = topo
-        .admin
-        .call(
-            Via::Tsp,
+    let topo = Topology::build_with(ProtocolSet {
+        didcomm: true,
+        tsp: false,
+    })
+    .await;
+    let own = topo.control.identity.as_ref().unwrap().own_messaging();
+    let list = |via| {
+        topo.admin.call(
+            via,
             &topo.control_did,
             &topo.control_https_url,
             domain::list::v0_1::Payload::TYPE_URI,
             json!({}),
         )
-        .await;
-    ok(&reply, domain::list::v0_1::Payload::TYPE_URI);
+    };
 
+    own.set_policy_for_tests(TransportPolicy {
+        didcomm: Some(true),
+        tsp: Some(false),
+    });
+    let reply = list(Via::Tsp).await;
+    assert_eq!(reply.payload["code"], "unavailable", "{:?}", reply.payload);
+    assert_eq!(reply.payload["retryable"], true);
+    assert_eq!(own.refused(Transport::Tsp), 1);
+    ok(
+        &list(Via::Didcomm).await,
+        domain::list::v0_1::Payload::TYPE_URI,
+    );
+
+    own.set_policy_for_tests(TransportPolicy {
+        didcomm: Some(true),
+        tsp: None,
+    });
+    ok(&list(Via::Tsp).await, domain::list::v0_1::Payload::TYPE_URI);
+    assert_eq!(own.refused(Transport::Tsp), 1);
     topo.teardown().await;
 }

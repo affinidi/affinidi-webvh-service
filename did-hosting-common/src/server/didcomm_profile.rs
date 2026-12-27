@@ -340,6 +340,24 @@ pub struct TransportFallback {
 }
 
 impl TransportFallback {
+    /// This service's fallback as it stands now: the mediator it is connected
+    /// to and TSP if it serves TSP, both of which follow its DID document
+    /// while it runs ([`super::own_messaging`]). From the config when no
+    /// identity is loaded.
+    pub fn of_service(
+        identity: Option<&ServiceIdentity>,
+        mediator_did: Option<&str>,
+        features: &crate::server::config::FeaturesConfig,
+    ) -> Self {
+        match identity {
+            Some(identity) => Self::from_config(
+                identity.mediator_did().as_deref().or(mediator_did),
+                identity.protocols().tsp,
+            ),
+            None => Self::from_config(mediator_did, features.tsp_on()),
+        }
+    }
+
     /// Build from a node's configured mediator and transport preference.
     ///
     /// `prefer_tsp` should track `features.tsp`; when the node advertises both
@@ -425,95 +443,6 @@ fn decide_binding(
     None
 }
 
-/// The messaging transports a DID document advertises, as a [`ProtocolSet`](crate::server::identity::ProtocolSet).
-///
-/// Resolves `did` and maps its services: a `TSPTransport` service ⇒ `tsp`, a
-/// `DIDCommMessaging` service ⇒ `didcomm`. Returns `None` when the document
-/// can't be resolved — the caller decides how to degrade.
-pub async fn advertised_protocols(
-    did: &str,
-    did_resolver: Option<&DIDCacheClient>,
-) -> Option<crate::server::identity::ProtocolSet> {
-    let owned;
-    let resolver = match did_resolver {
-        Some(r) => r,
-        None => match DIDCacheClient::new(DIDCacheConfigBuilder::default().build()).await {
-            Ok(r) => {
-                owned = r;
-                &owned
-            }
-            Err(e) => {
-                warn!("failed to create DID resolver for advertised-transport check: {e}");
-                return None;
-            }
-        },
-    };
-    let doc = match resolver.resolve(did).await {
-        Ok(response) => response.doc,
-        Err(e) => {
-            warn!("failed to resolve {did} for advertised-transport check: {e}");
-            return None;
-        }
-    };
-    let advertises = |type_name: &str| {
-        doc.service
-            .iter()
-            .any(|s| s.type_.iter().any(|t| t == type_name))
-    };
-    Some(crate::server::identity::ProtocolSet {
-        didcomm: advertises("DIDCommMessaging"),
-        tsp: advertises("TSPTransport"),
-    })
-}
-
-/// Reconcile a node's config-derived listener protocols with what its own DID
-/// document advertises, returning the set the listener must carry.
-///
-/// The DID document is **authoritative for reachability**: peers route to a
-/// node over exactly the transport services its document advertises, so the
-/// listener has to accept every one of them. Otherwise inbound frames on an
-/// advertised-but-unhandled transport are silently dropped *and acked* — the
-/// mediator considers them delivered and the sender never learns otherwise,
-/// which is how a `features.tsp = false` node whose DID advertises
-/// `TSPTransport` loses every control→server push without an error.
-///
-/// This unions `config` (which also carries the rotation grace window across
-/// live generations) with `advertised`, and logs when the document advertises
-/// a transport the config left off — the "which must agree" invariant
-/// (`identity::IdentityGeneration`), now enforced and visible. When
-/// `advertised` is `None` (document unresolvable) the config set is returned
-/// unchanged, with a warning that the two can no longer be cross-checked.
-pub fn reconcile_listener_protocols(
-    config: crate::server::identity::ProtocolSet,
-    advertised: Option<crate::server::identity::ProtocolSet>,
-    did: &str,
-) -> crate::server::identity::ProtocolSet {
-    let Some(advertised) = advertised else {
-        warn!(
-            did = %did,
-            "could not resolve own DID document — deriving listener transports from config \
-             only; if the published DID advertises a transport this node has disabled, peers' \
-             messages on it will be dropped"
-        );
-        return config;
-    };
-    if advertised.tsp && !config.tsp {
-        warn!(
-            did = %did,
-            "DID document advertises TSPTransport but features.tsp is off — enabling the TSP \
-             listener to match the document (set features.tsp = true to silence this)"
-        );
-    }
-    if advertised.didcomm && !config.didcomm {
-        warn!(
-            did = %did,
-            "DID document advertises DIDCommMessaging but features.didcomm is off — enabling \
-             the DIDComm listener to match the document"
-        );
-    }
-    config.union(advertised)
-}
-
 /// Build the main listener a node runs for its *own* DID.
 ///
 /// The one function every node (server, control, witness, watcher) uses both at
@@ -527,18 +456,14 @@ pub fn reconcile_listener_protocols(
 ///   reload, an expiry, a revocation, a suspension — reaches the running
 ///   connection at once, on the same websocket, and no copy taken at build
 ///   time can put a dropped key back on a reconnect;
-/// - the transports are the live generations' union **reconciled against what
-///   our own DID document advertises** ([`reconcile_listener_protocols`]) —
-///   otherwise frames on an advertised transport the listener does not carry
-///   are dropped and acked;
-/// - with TSP on, the listener persists its TSP relationships in `store`, so a
-///   rebuild does not forget every peer.
+/// - the listener carries both protocols whatever is served: the framework
+///   acknowledges and drops frames of one it does not carry, and what to serve
+///   is decided per message ([`super::own_messaging`]);
+/// - the listener persists its TSP relationships in `store`, so a rebuild does
+///   not forget every peer.
 ///
-/// Returns the listener and the transports it carries. The caller starts the
-/// service with its TSP handler *always* installed (`start_with_tsp`), not only
-/// when `transports.tsp` is set: the listener's `protocols` gate TSP dispatch,
-/// and the service keeps one handler for its lifetime, so only a service that
-/// has one can pick up TSP when [`rebuild_own_listener`] turns it on later.
+/// Returns the listener and the transports the service serves. The caller
+/// starts the service with [`super::own_messaging::own_service_builder`].
 pub async fn build_own_listener(
     listener_id: &str,
     identity: &ServiceIdentity,
@@ -562,11 +487,9 @@ pub async fn build_own_listener(
     // No secrets in the profile: the listener reads them from the identity's
     // own resolver, which it shares (`listener_tdk_config`).
     let profile = TDKProfile::new(listener_id, &identity.did, mediator.as_deref(), Vec::new());
-    let advertised = advertised_protocols(&identity.did, Some(&identity.did_resolver)).await;
-    let transports = reconcile_listener_protocols(identity.protocols(), advertised, &identity.did);
-    let mut listener = own_listener_config(listener_id, profile, transports, store)?;
+    let mut listener = own_listener_config(listener_id, profile, store)?;
     listener.tdk_config = Some(listener_tdk_config(identity)?);
-    Ok((listener, transports))
+    Ok((listener, identity.protocols()))
 }
 
 /// The on-connect hook every listener of the service's own DID runs with
@@ -722,45 +645,38 @@ pub async fn rebuild_own_listener(
     Ok(transports)
 }
 
-/// The listener config [`build_own_listener`] assembles, once the profile and
-/// the reconciled transports are known. Split out so the shape is testable
-/// without resolving a DID.
+/// The listener config [`build_own_listener`] assembles, once the profile is
+/// known. Split out so the shape is testable without resolving a DID.
 fn own_listener_config(
     listener_id: &str,
     profile: TDKProfile,
-    transports: crate::server::identity::ProtocolSet,
     store: &crate::server::store::Store,
 ) -> Result<affinidi_messaging_didcomm_service::ListenerConfig, AppError> {
     use affinidi_messaging_didcomm_service::{
         ListenerConfig, Protocols, RestartPolicy, RetryConfig,
     };
 
-    // "Neither flag set but a mediator is configured" defaults to DIDComm-only
-    // for back-compat.
-    let protocols = match (transports.didcomm, transports.tsp) {
-        (true, true) => Protocols::BOTH,
-        (false, true) => Protocols::TSP_ONLY,
-        _ => Protocols::DIDCOMM_ONLY,
-    };
-    let mut listener = ListenerConfig {
+    Ok(ListenerConfig {
         id: listener_id.into(),
         profile,
         restart_policy: RestartPolicy::Always {
             backoff: RetryConfig::default(),
         },
         auto_delete: true,
-        protocols,
+        // Always both: a frame of a protocol the listener does not carry is
+        // acknowledged and dropped by the framework, so it would be lost in
+        // silence. `own_messaging` decides what is served.
+        protocols: Protocols::BOTH,
+        // Persist this listener's TSP relationships (Rev 3 §7.2.2) across
+        // restarts and rebuilds. The default store is in-memory, so without
+        // this every peer's relationship is forgotten and its application
+        // traffic silently dropped until a re-handshake. See
+        // docs/tsp-transport.md.
+        relationship_store: Some(
+            crate::server::tsp_relationship_store::build_relationship_store(store)?,
+        ),
         ..Default::default()
-    };
-    // Persist this listener's TSP relationships (Rev 3 §7.2.2) across restarts
-    // and rebuilds. The default store is in-memory, so without this every
-    // peer's relationship is forgotten and its application traffic silently
-    // dropped until a re-handshake. See docs/tsp-transport.md.
-    if transports.tsp {
-        listener.relationship_store =
-            Some(crate::server::tsp_relationship_store::build_relationship_store(store)?);
-    }
-    Ok(listener)
+    })
 }
 
 /// Wait until a DID resolves, retrying with exponential backoff.
@@ -1037,41 +953,12 @@ mod tests {
         );
     }
 
-    fn pset(didcomm: bool, tsp: bool) -> crate::server::identity::ProtocolSet {
-        crate::server::identity::ProtocolSet { didcomm, tsp }
-    }
-
-    #[test]
-    fn reconcile_enables_advertised_transport_config_left_off() {
-        // The bug: config is DIDComm-only but the DID advertises both, so the
-        // listener must carry TSP too or silently drop (and ack) inbound TSP.
-        let got = reconcile_listener_protocols(pset(true, false), Some(pset(true, true)), "did:x");
-        assert_eq!(got, pset(true, true));
-    }
-
-    #[test]
-    fn reconcile_keeps_config_transports_not_advertised() {
-        // Config runs both (e.g. a retiring generation's grace window); the
-        // document advertises only DIDComm. The union still carries TSP — don't
-        // drop a transport peers may still deliver on.
-        let got = reconcile_listener_protocols(pset(true, true), Some(pset(true, false)), "did:x");
-        assert_eq!(got, pset(true, true));
-    }
-
-    #[test]
-    fn reconcile_falls_back_to_config_when_document_unresolvable() {
-        let cfg = pset(true, false);
-        assert_eq!(reconcile_listener_protocols(cfg, None, "did:x"), cfg);
-    }
-
-    /// The listener boot and every identity rebuild share: the reconciled
-    /// transports map onto the framework's protocols, and a TSP listener always
-    /// carries the persistent relationship store (a rebuild that dropped it
-    /// would forget every TSP peer).
-    #[cfg(feature = "store-fjall")]
+    /// The listener boot and every identity rebuild share carries both
+    /// protocols, whatever is served, and the persistent relationship store
+    /// (a rebuild that dropped it would forget every TSP peer).
     #[cfg(feature = "store-fjall")]
     #[tokio::test]
-    async fn own_listener_config_carries_the_transports_and_tsp_relationship_store() {
+    async fn own_listener_config_always_carries_both_protocols_and_the_relationship_store() {
         use affinidi_messaging_didcomm_service::Protocols;
 
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1081,23 +968,10 @@ mod tests {
         })
         .await
         .expect("open store");
-        let profile = || TDKProfile::new("node", "did:example:node", Some(CFG_MED), vec![]);
-
-        for (transports, protocols, persists) in [
-            (pset(true, true), Protocols::BOTH, true),
-            (pset(false, true), Protocols::TSP_ONLY, true),
-            (pset(true, false), Protocols::DIDCOMM_ONLY, false),
-            (pset(false, false), Protocols::DIDCOMM_ONLY, false),
-        ] {
-            let listener =
-                own_listener_config("node", profile(), transports, &store).expect("listener");
-            assert_eq!(listener.id, "node");
-            assert_eq!(listener.protocols, protocols, "{transports:?}");
-            assert_eq!(
-                listener.relationship_store.is_some(),
-                persists,
-                "{transports:?}: a TSP listener must persist its relationships"
-            );
-        }
+        let profile = TDKProfile::new("node", "did:example:node", Some(CFG_MED), vec![]);
+        let listener = own_listener_config("node", profile, &store).expect("listener");
+        assert_eq!(listener.id, "node");
+        assert_eq!(listener.protocols, Protocols::BOTH);
+        assert!(listener.relationship_store.is_some());
     }
 }

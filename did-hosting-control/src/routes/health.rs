@@ -14,6 +14,11 @@ pub struct HealthResponse {
     pub status: &'static str,
     pub service: &'static str,
     pub version: &'static str,
+    /// Where the config overrules the service's own DID document, as codes
+    /// (`ServiceIdentity::health_warnings`); absent when nowhere. The service
+    /// is healthy all the same.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<&'static str>,
 }
 
 /// Unauthenticated health: the own-DID local-resolution check and the
@@ -43,6 +48,9 @@ pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRe
             status: if ok { "ok" } else { "degraded" },
             service: "did-hosting-control",
             version: env!("CARGO_PKG_VERSION"),
+            warnings: did_hosting_common::server::identity::ServiceIdentity::health_warnings(
+                state.identity.as_deref(),
+            ),
         }),
     )
 }

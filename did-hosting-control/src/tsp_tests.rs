@@ -27,7 +27,7 @@ async fn test_state() -> (AppState, tempfile::TempDir) {
     let store = Store::open(&store_config).await.expect("open store");
     let config = AppConfig {
         features: FeaturesConfig {
-            tsp: true,
+            tsp: Some(true),
             ..Default::default()
         },
         server_did: Some(SERVICE_DID.into()),

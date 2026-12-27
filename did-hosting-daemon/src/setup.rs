@@ -149,8 +149,7 @@ pub async fn run_wizard(
     } else {
         (false, false)
     };
-    features.didcomm = didcomm;
-    features.tsp = tsp;
+    (features.didcomm, features.tsp) = FeaturesConfig::transport_choice(didcomm, tsp);
 
     // 5. Host / port / log / data
     let host = setup_prompts::prompt_listen_host("0.0.0.0")?;
@@ -951,8 +950,7 @@ async fn run_self_managed_setup(
     //     locally-built DID document advertises below.
     if mediator_did.is_some() {
         let (didcomm, tsp) = setup_prompts::prompt_transport_selection()?.as_flags();
-        features.didcomm = didcomm;
-        features.tsp = tsp;
+        (features.didcomm, features.tsp) = FeaturesConfig::transport_choice(didcomm, tsp);
     }
 
     // 4. Host / port / log / data dir.
@@ -1009,12 +1007,12 @@ async fn run_self_managed_setup(
             key_agreement_multibase: Some(&ka_pub_mb),
             // Advertise each transport's service entry per the operator's
             // selection; both point at the same mediator socket.
-            mediator_endpoint: if features.didcomm {
+            mediator_endpoint: if features.didcomm_on() {
                 mediator_did.as_deref()
             } else {
                 None
             },
-            tsp_endpoint: if features.tsp {
+            tsp_endpoint: if features.tsp_on() {
                 mediator_did.as_deref()
             } else {
                 None
@@ -1280,11 +1278,10 @@ pub async fn run_setup_offline_prepare(
     // `TSPTransport`).
     if mediator_did.is_some() {
         let (didcomm, tsp) = setup_prompts::prompt_transport_selection()?.as_flags();
-        features.didcomm = didcomm;
-        features.tsp = tsp;
+        (features.didcomm, features.tsp) = FeaturesConfig::transport_choice(didcomm, tsp);
     } else {
-        features.didcomm = false;
-        features.tsp = false;
+        features.didcomm = None;
+        features.tsp = None;
     }
 
     let host = setup_prompts::prompt_listen_host("0.0.0.0")?;
@@ -1321,7 +1318,7 @@ pub async fn run_setup_offline_prepare(
         mediator_did: mediator_did.as_deref(),
         // Offline daemon derives transport from features (set from mediator
         // presence above); default Both if somehow unset with a mediator.
-        transport: TransportSelection::from_flags(features.didcomm, features.tsp)
+        transport: TransportSelection::from_flags(features.didcomm_on(), features.tsp_on())
             .unwrap_or(TransportSelection::Both),
         remote: None,
     };
@@ -1571,8 +1568,8 @@ fn prompt_enable_and_features() -> Result<(EnableConfig, FeaturesConfig), Box<dy
         // enabled, it still serves DID resolution and `/api/health`, so
         // default it on.
         http_listener: enable.control || enable.server,
-        // The caller flips this to true once a mediator has been chosen.
-        didcomm: false,
+        // The caller sets the transports once a mediator has been chosen.
+        didcomm: None,
         ..Default::default()
     };
 

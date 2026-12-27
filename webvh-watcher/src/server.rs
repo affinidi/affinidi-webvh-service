@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use affinidi_messaging_didcomm_service::{DIDCommService, DIDCommServiceConfig};
+use affinidi_messaging_didcomm_service::DIDCommService;
 use axum::routing::get;
 use did_hosting_common::server::didcomm_profile::build_own_listener;
 use did_hosting_common::server::identity::{self, ServiceIdentity};
@@ -131,10 +131,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     let identity = identity::load_identity(
         config.server_did.as_deref(),
         config.mediator_did.as_deref(),
-        identity::ProtocolSet {
-            didcomm: config.features.didcomm,
-            tsp: config.features.tsp,
-        },
+        &config.features,
         &secrets,
         &store,
     )
@@ -282,6 +279,28 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     Ok(())
 }
 
+/// Start a messaging service for this service's own DID with `listeners`: the
+/// main one at boot, or one draining an old mediator. Both take the same
+/// handlers, behind the same transport gate
+/// (`did_hosting_common::server::own_messaging`).
+pub(crate) async fn start_own_service(
+    state: &AppState,
+    listeners: Vec<affinidi_messaging_didcomm_service::ListenerConfig>,
+    shutdown: CancellationToken,
+) -> Result<DIDCommService, AppError> {
+    let router = crate::messaging::build_watcher_router(state.clone())
+        .map_err(|e| AppError::Internal(format!("failed to build DIDComm router: {e}")))?;
+    did_hosting_common::server::own_messaging::own_service_builder(
+        listeners,
+        router,
+        crate::tsp::WatcherTspHandler::new(state.clone()),
+        state.identity.clone(),
+    )
+    .start(shutdown)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))
+}
+
 /// Start the Trust Task listener on the mediator connection, carrying every
 /// transport the watcher's own DID document advertises.
 async fn start_messaging_service(
@@ -306,29 +325,7 @@ async fn start_messaging_service(
     )
     .await?;
     let tsp_enabled = transports.tsp;
-    let router = crate::messaging::build_watcher_router(state.clone())
-        .map_err(|e| AppError::Internal(format!("failed to build DIDComm router: {e}")))?;
-    let config = DIDCommServiceConfig {
-        listeners: vec![listener],
-    };
-    // The TSP handler is installed whether or not this listener carries TSP
-    // yet: the service holds one handler for its lifetime and the listener's
-    // `protocols` gate whether TSP frames reach it, so a service started
-    // without one could never dispatch TSP after a rotation rebuilt the
-    // listener with TSP on (`rebuild_own_listener`).
-    // The on-connect hook names the held TSP decryption keys on each new
-    // listener ATM (the first connect, every restart, every rebuild) before
-    // the listener unpacks a TSP frame.
-    let svc = DIDCommService::builder(config, router)
-        .tsp_handler(crate::tsp::WatcherTspHandler::new(state.clone()))
-        .on_connect(
-            did_hosting_common::server::didcomm_profile::identity_connect_hook(
-                state.identity.clone(),
-            ),
-        )
-        .start(shutdown)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))?;
+    let svc = start_own_service(state, vec![listener], shutdown).await?;
     info!(tsp = tsp_enabled, watcher_did = %identity.did, "messaging service started");
     Ok(Some(svc))
 }

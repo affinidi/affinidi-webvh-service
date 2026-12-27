@@ -99,6 +99,7 @@ async fn identity_with(
         secrets_resolver.insert(s.clone()).await;
     }
     Arc::new(ServiceIdentity {
+        own_messaging: Default::default(),
         did: DID.to_string(),
         did_resolver,
         secrets_resolver: Arc::new(secrets_resolver),
@@ -1348,6 +1349,7 @@ async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_o
     let mediator = current.mediator_did.clone();
 
     let doc_with = |signing_kid: &str, public: Option<String>, version: u64| ResolvedIdentityDoc {
+        messaging: Default::default(),
         signing_kid: signing_kid.to_string(),
         ka_kid: current.ka_kid.clone(),
         ka_public_multibase: None,
@@ -3385,6 +3387,7 @@ async fn a_revoked_outgoing_key_gets_no_grace_period() {
         let new_kid = format!("{DID}#z6LSnew");
         let secret_store = MockSecretStore::new(server_secrets(&signing, &new_ka, Vec::new()));
         let doc = ResolvedIdentityDoc {
+            messaging: Default::default(),
             signing_kid: current.signing_kid.clone(),
             ka_kid: new_kid.clone(),
             ka_public_multibase: Some(new_ka.get_public_keymultibase().unwrap()),
@@ -3667,6 +3670,7 @@ async fn a_revoked_retired_key_is_deleted_by_an_unchanged_reload() {
     )
     .await;
     let doc = |revoked: Vec<String>, ka_public: Option<String>| ResolvedIdentityDoc {
+        messaging: Default::default(),
         signing_kid: current.signing_kid.clone(),
         ka_kid: current.ka_kid.clone(),
         ka_public_multibase: ka_public,
@@ -3754,6 +3758,7 @@ async fn a_revoked_signing_key_does_not_cost_the_key_agreement_key_its_grace() {
     let new_signing_kid = format!("{DID}#z6Mknew");
     let secret_store = MockSecretStore::new(server_secrets(&new_signing, &new_ka, Vec::new()));
     let doc = ResolvedIdentityDoc {
+        messaging: Default::default(),
         signing_kid: new_signing_kid,
         ka_kid: format!("{DID}#z6LSnew"),
         ka_public_multibase: Some(new_ka.get_public_keymultibase().unwrap()),
@@ -3906,6 +3911,7 @@ impl RevokedFixture {
 
     fn doc(&self, revoked: Vec<String>) -> ResolvedIdentityDoc {
         ResolvedIdentityDoc {
+            messaging: Default::default(),
             signing_kid: self.current.signing_kid.clone(),
             ka_kid: self.current.ka_kid.clone(),
             ka_public_multibase: None,
@@ -5216,6 +5222,7 @@ impl PqFixture {
     /// The document of the current generation, with `key_agreement_set`.
     fn doc(&self, key_agreement_set: Vec<MethodRef>, revoked: Vec<String>) -> ResolvedIdentityDoc {
         ResolvedIdentityDoc {
+            messaging: Default::default(),
             signing_kid: self.current.signing_kid.clone(),
             ka_kid: self.current.ka_kid.clone(),
             ka_public_multibase: self.current.ka_public_multibase.clone(),

@@ -502,10 +502,7 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
     let identity = did_hosting_common::server::identity::load_identity(
         config.server_did.as_deref(),
         config.mediator_did.as_deref(),
-        did_hosting_common::server::identity::ProtocolSet {
-            didcomm: config.features.didcomm,
-            tsp: config.features.tsp,
-        },
+        &config.features,
         &secrets,
         &main_store,
     )
@@ -806,7 +803,7 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
         // via the control plane), retried with backoff while it fails. Stored
         // in the control state so server_push and handlers can send through
         // the same connection. TSP-only deployments must still start it.
-        if config.features.didcomm || config.features.tsp {
+        if config.features.may_message() {
             info!(
                 server_did = ?state.config.server_did,
                 mediator_did = ?state.config.mediator_did,
@@ -835,7 +832,7 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
         // notably resuming any old-mediator drain a previous process left
         // running.
         did_hosting_control::server::post_listener_startup(state);
-    } else if config.features.didcomm || config.features.tsp {
+    } else if config.features.didcomm_on() || config.features.tsp_on() {
         warn!("DIDComm enabled but control plane not enabled — skipping");
     }
 
@@ -1296,8 +1293,20 @@ async fn run_health(
     health::print_feature("witness", config.enable.witness);
     health::print_feature("watcher", config.enable.watcher);
     health::print_feature("control", config.enable.control);
-    health::print_feature("didcomm", config.features.didcomm);
-    health::print_feature("tsp", config.features.tsp);
+    health::check_value(
+        "didcomm",
+        &Some(
+            did_hosting_common::server::own_messaging::setting_label(config.features.didcomm)
+                .to_string(),
+        ),
+    );
+    health::check_value(
+        "tsp",
+        &Some(
+            did_hosting_common::server::own_messaging::setting_label(config.features.tsp)
+                .to_string(),
+        ),
+    );
 
     // ── Secrets ────────────────────────────────────────────────────
     health::section("Secrets");
@@ -1356,6 +1365,8 @@ async fn run_health(
     if let Some(ref did) = config.server_did {
         health::section("DID Resolution");
         health::check_did_resolution(&mut report, "Server DID resolves", did).await;
+        did_hosting_common::server::own_messaging::check_health(&mut report, did, &config.features)
+            .await;
     }
 
     if let Some(ref did) = config.mediator_did {
@@ -1388,14 +1399,17 @@ async fn daemon_health(
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        status,
-        axum::Json(serde_json::json!({
-            "status": if ok { "ok" } else { "degraded" },
-            "service": "did-hosting-daemon",
-            "version": env!("CARGO_PKG_VERSION"),
-        })),
-    )
+    let mut body = serde_json::json!({
+        "status": if ok { "ok" } else { "degraded" },
+        "service": "did-hosting-daemon",
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    // Where the config overrules the DID document, as codes with no detail.
+    let warnings = ServiceIdentity::health_warnings(identity);
+    if !warnings.is_empty() {
+        body["warnings"] = serde_json::json!(warnings);
+    }
+    (status, axum::Json(body))
 }
 
 /// The daemon's `/readyz` check: every store it serves from (the main one,

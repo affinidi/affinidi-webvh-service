@@ -185,8 +185,8 @@ pub async fn apply_recipe(
 
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm: recipe.identity.mediator_did.is_some(),
-            tsp: recipe.identity.mediator_did.is_some(),
+            didcomm: recipe.identity.mediator_did.as_ref().map(|_| true),
+            tsp: recipe.identity.mediator_did.as_ref().map(|_| true),
             http_listener: true,
             ..Default::default()
         },

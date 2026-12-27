@@ -12,7 +12,6 @@
 
 use std::time::Duration;
 
-use affinidi_messaging_didcomm_service::DIDCommService;
 use did_hosting_common::server::didcomm_profile::rebuild_own_listener;
 use did_hosting_common::server::identity::{
     self, DEFAULT_RELOAD_INTERVAL, DEFAULT_SWEEP_INTERVAL, IdentityGeneration, ReloadOutcome,
@@ -23,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::error::AppError;
-use crate::messaging;
 use crate::secret_store::create_secret_store;
 use crate::server::AppState;
 
@@ -50,12 +48,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
         &state.store,
         secret_store.as_ref(),
         state.config.mediator_did.as_deref(),
-        // The same set the witness loads its identity with at boot: it runs its
-        // own TSP listener (`WitnessTspHandler`) when `features.tsp` is on.
-        identity::ProtocolSet {
-            didcomm: state.config.features.didcomm,
-            tsp: state.config.features.tsp,
-        },
+        &state.config.features,
         state.config.identity.rotation_grace_secs(),
     )
     .await;
@@ -216,17 +209,9 @@ pub fn spawn_mediator_drain(state: &AppState, generation: IdentityGeneration) {
         return;
     };
 
-    let router = match messaging::build_witness_router(state.clone()) {
-        Ok(r) => r,
-        Err(e) => {
-            identity_drain::warn_drain_failed(&generation, &e.to_string());
-            return;
-        }
-    };
-
+    let drain_state = state.clone();
     let mediator = generation.mediator_did.clone().unwrap_or_default();
     let generation_id = generation.id;
-    let tsp_state = state.clone();
 
     tokio::spawn(async move {
         info!(
@@ -236,25 +221,9 @@ pub fn spawn_mediator_drain(state: &AppState, generation: IdentityGeneration) {
         );
 
         let shutdown = CancellationToken::new();
-        let config = identity_drain::drain_service_config(listener);
-
-        let started = {
-            // The on-connect hook names the held TSP decryption keys on the
-            // drain's ATM before it receives anything, as on the main listener.
-            let builder = DIDCommService::builder(config, router).on_connect(
-                did_hosting_common::server::didcomm_profile::identity_connect_hook(Some(
-                    identity.clone(),
-                )),
-            );
-            if generation.protocols.tsp {
-                builder.tsp_handler(crate::tsp::WitnessTspHandler::new(tsp_state))
-            } else {
-                builder
-            }
-            .start(shutdown.clone())
-            .await
-        };
-        let svc = match started {
+        let svc =
+            crate::server::start_own_service(&drain_state, vec![listener], shutdown.clone()).await;
+        let svc = match svc {
             Ok(svc) => svc,
             Err(e) => {
                 identity_drain::warn_drain_failed(&generation, &e.to_string());

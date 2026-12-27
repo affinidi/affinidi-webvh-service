@@ -199,8 +199,8 @@ pub async fn run_wizard(
     // 14. Build and write config
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm: enable_didcomm,
-            tsp: enable_didcomm,
+            didcomm: enable_didcomm.then_some(true),
+            tsp: enable_didcomm.then_some(true),
             http_listener: enable_http_listener,
             ..Default::default()
         },
@@ -834,8 +834,8 @@ pub async fn run_setup_offline_complete(
 
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm: state.enable_didcomm,
-            tsp: state.enable_didcomm,
+            didcomm: state.enable_didcomm.then_some(true),
+            tsp: state.enable_didcomm.then_some(true),
             http_listener: state.enable_http_listener,
             ..Default::default()
         },

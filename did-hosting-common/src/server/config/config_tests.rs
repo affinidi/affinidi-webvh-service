@@ -311,8 +311,8 @@ fn agent_names_default_on_for_absent_and_empty_config() {
     let cfg: FeaturesConfig = toml::from_str("").unwrap();
     assert!(cfg.agent_names);
     // Sibling flags stay opt-in — this changes one default, not all of them.
-    assert!(!cfg.didcomm);
-    assert!(!cfg.tsp);
+    assert_eq!(cfg.didcomm, None, "the DID document decides");
+    assert_eq!(cfg.tsp, None);
     assert!(!cfg.http_listener);
 }
 
@@ -545,7 +545,7 @@ fn boolean_env_overrides_refuse_unrecognised_values() {
         std::env::set_var("ENVBOOLTEST_FEATURES_HTTP_LISTENER", "off");
     }
     apply(&mut features).unwrap();
-    assert!(features.didcomm);
+    assert_eq!(features.didcomm, Some(true));
     assert!(!features.http_listener, "the current name wins");
 
     unsafe { std::env::set_var("ENVBOOLTEST_FEATURES_DIDCOMM", "maybe") };

@@ -44,6 +44,8 @@ pub async fn run_health(config_path: Option<PathBuf>) -> Result<HealthReport, Bo
     if let Some(ref did) = config.server_did {
         health::section("DID Resolution");
         health::check_did_resolution(&mut report, "Server DID resolves", did).await;
+        did_hosting_common::server::own_messaging::check_health(&mut report, did, &config.features)
+            .await;
     }
 
     if let Some(ref did) = config.mediator_did {

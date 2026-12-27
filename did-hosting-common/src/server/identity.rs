@@ -70,11 +70,10 @@ fn gen_key(id: u64) -> String {
     format!("{GEN_PREFIX}{id:020}")
 }
 
-/// The inbound transports a listener carries.
+/// The messaging transports a service serves, or a DID document lists.
 ///
-/// Note the framework currently reads only `tsp` — `TSP_ONLY` still dispatches
-/// inbound DIDComm if any shows up. We track both anyway rather than depend on
-/// that, since it reads like an upstream oversight rather than a guarantee.
+/// Not what a listener carries: every listener carries both, and a message on
+/// one that is off is refused ([`super::own_messaging`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolSet {
     pub didcomm: bool,
@@ -86,6 +85,13 @@ impl ProtocolSet {
         Self {
             didcomm: self.didcomm || other.didcomm,
             tsp: self.tsp || other.tsp,
+        }
+    }
+
+    pub fn has(self, transport: super::own_messaging::Transport) -> bool {
+        match transport {
+            super::own_messaging::Transport::Didcomm => self.didcomm,
+            super::own_messaging::Transport::Tsp => self.tsp,
         }
     }
 }
@@ -510,6 +516,10 @@ pub struct ServiceIdentity {
     /// service runs one ([`Self::attach_key_pull`]): every reload tells it
     /// what the document lists that is not held.
     key_pull: std::sync::OnceLock<Arc<super::key_pull::KeyPull>>,
+
+    /// Which transports the config allows, and where the DID document
+    /// disagrees with it.
+    own_messaging: super::own_messaging::OwnMessaging,
 }
 
 /// A listener connection [`ServiceIdentity::apply_tsp_decryption_kids`]
@@ -1022,6 +1032,25 @@ impl ServiceIdentity {
             .fold(ProtocolSet::default(), |acc, g| acc.union(g.protocols))
     }
 
+    /// Which transports the config allows, where the DID document disagrees,
+    /// and what was refused for it.
+    pub fn own_messaging(&self) -> &super::own_messaging::OwnMessaging {
+        &self.own_messaging
+    }
+
+    /// What a health answer warns about, as codes with no detail: the DID
+    /// document says something the config overrules. Not a reason to report
+    /// the service degraded, which would take a working node out of service
+    /// over a setting its operator chose.
+    pub fn health_warnings(identity: Option<&Self>) -> Vec<&'static str> {
+        identity
+            .map(|i| i.own_messaging.disagreements())
+            .unwrap_or_default()
+            .iter()
+            .map(super::own_messaging::Disagreement::code)
+            .collect()
+    }
+
     /// The mediator the live listener connects to.
     pub fn mediator_did(&self) -> Option<String> {
         self.current().mediator_did
@@ -1498,6 +1527,7 @@ impl ServiceIdentity {
             kids_version: std::sync::atomic::AtomicU64::new(0),
             withdrawn: std::sync::atomic::AtomicBool::new(false),
             key_pull: std::sync::OnceLock::new(),
+            own_messaging: Default::default(),
         }))
     }
 
@@ -1578,6 +1608,7 @@ impl ServiceIdentity {
             kids_version: std::sync::atomic::AtomicU64::new(0),
             withdrawn: std::sync::atomic::AtomicBool::new(false),
             key_pull: std::sync::OnceLock::new(),
+            own_messaging: Default::default(),
         }))
     }
 
@@ -1610,6 +1641,7 @@ impl ServiceIdentity {
             kids_version: std::sync::atomic::AtomicU64::new(0),
             withdrawn: std::sync::atomic::AtomicBool::new(false),
             key_pull: std::sync::OnceLock::new(),
+            own_messaging: Default::default(),
         })
     }
 }
@@ -1701,6 +1733,8 @@ pub struct ResolvedIdentityDoc {
     pub key_agreement_set: Vec<MethodRef>,
     /// [`IdentityGeneration::pq_signing_set`], as this document gives it.
     pub pq_signing_set: Vec<MethodRef>,
+    /// What the document says about reaching the service over messaging.
+    pub messaging: super::own_messaging::ListedMessaging,
     /// The keys this document makes peers rely on beyond the X25519 key
     /// (which `ka_kid` names): what [`ServiceIdentity::check_coverage`]
     /// requires the service to hold ([`required_keys`]).
@@ -1880,6 +1914,7 @@ pub fn kids_from_document_checked(
         key_agreement_set: key_agreement_set(did, current),
         pq_signing_set: pq_signing_set(did, current),
         required: required_keys(did, current),
+        messaging: super::own_messaging::ListedMessaging::from_document(current),
         signing_kid,
         ka_kid,
     }))
@@ -3333,10 +3368,11 @@ fn extra_kids_for(
 pub async fn load_identity(
     server_did: Option<&str>,
     mediator_did: Option<&str>,
-    protocols: ProtocolSet,
+    transports: impl Into<super::own_messaging::TransportPolicy>,
     secrets: &ServerSecrets,
     store: &Store,
 ) -> Option<Arc<ServiceIdentity>> {
+    let policy = transports.into();
     let did = match server_did {
         Some(did) => did,
         None => {
@@ -3462,6 +3498,13 @@ pub async fn load_identity(
         return None;
     }
 
+    // The transports to serve: the config's, and where it is silent the
+    // document's (or, unread, what was served last).
+    let messaging = resolved.as_ref().map(|d| d.messaging.clone());
+    let protocols = policy.resolve(
+        messaging.as_ref().map(|m| m.transports),
+        stored.first().map(|g| g.protocols).unwrap_or_default(),
+    );
     let current =
         resolve_current_generation(did, mediator_did, protocols, resolved, stored.first(), now)
             .await;
@@ -3725,12 +3768,18 @@ pub async fn load_identity(
         kids_version: std::sync::atomic::AtomicU64::new(0),
         withdrawn: std::sync::atomic::AtomicBool::new(false),
         key_pull: std::sync::OnceLock::new(),
+        own_messaging: super::own_messaging::OwnMessaging::new(policy),
     });
     // A key the document advertises but this service does not hold: degraded,
     // loudly, rather than advertising what cannot be served. Only against a
     // document read; a stored generation says nothing about the services.
     if let Some(required) = required {
         identity.check_coverage(&required);
+    }
+    if let Some(messaging) = messaging {
+        identity
+            .own_messaging
+            .note_disagreements(did, super::own_messaging::disagreements(policy, &messaging));
     }
     Some(identity)
 }
@@ -3945,7 +3994,7 @@ pub async fn reload_service_identity(
     store: &Store,
     secret_store: &dyn SecretStore,
     mediator_did: Option<&str>,
-    protocols: ProtocolSet,
+    transports: impl Into<super::own_messaging::TransportPolicy>,
     grace_secs: u64,
 ) -> Result<ReloadOutcome, AppError> {
     // A service that has stopped operating as its DID (`key_pull`) loads no
@@ -3963,7 +4012,7 @@ pub async fn reload_service_identity(
         store,
         secret_store,
         mediator_did,
-        protocols,
+        transports.into(),
         grace_secs,
     )
     .await;
@@ -3987,7 +4036,7 @@ async fn reload_service_identity_locked(
     store: &Store,
     secret_store: &dyn SecretStore,
     mediator_did: Option<&str>,
-    protocols: ProtocolSet,
+    policy: super::own_messaging::TransportPolicy,
     grace_secs: u64,
 ) -> Result<ReloadOutcome, AppError> {
     // Serialise rotations. A burst of publishes coalesces here; whoever loses
@@ -4044,6 +4093,15 @@ async fn reload_service_identity_locked(
             return Ok(outcome);
         }
     };
+
+    // The document was read and is followed: what it lists is served from now
+    // on unless the config says otherwise, whatever becomes of its keys.
+    identity.own_messaging.set_policy(policy);
+    identity.own_messaging.note_disagreements(
+        &identity.did,
+        super::own_messaging::disagreements(policy, &doc.messaging),
+    );
+    let protocols = policy.resolve(Some(doc.messaging.transports), identity.current().protocols);
 
     let outcome = reload_against(
         identity,

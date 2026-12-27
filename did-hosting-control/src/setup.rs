@@ -322,8 +322,8 @@ fn online_config(
     let (didcomm, tsp) = did_shape.transport.as_flags();
     AppConfig {
         features: FeaturesConfig {
-            didcomm,
-            tsp,
+            didcomm: FeaturesConfig::transport_choice(didcomm, tsp).0,
+            tsp: FeaturesConfig::transport_choice(didcomm, tsp).1,
             http_listener: true,
             ..Default::default()
         },
@@ -1033,8 +1033,8 @@ pub async fn run_setup_offline_complete(
     let (didcomm, tsp) = TransportSelection::parse(&state.transport)?.as_flags();
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm,
-            tsp,
+            didcomm: FeaturesConfig::transport_choice(didcomm, tsp).0,
+            tsp: FeaturesConfig::transport_choice(didcomm, tsp).1,
             http_listener: true,
             ..Default::default()
         },

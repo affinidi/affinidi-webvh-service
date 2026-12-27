@@ -221,6 +221,8 @@ pub async fn apply_recipe(
     // `both`); both ride the mediator socket, so a mediator-less identity
     // is HTTP-only. Applies to both VTA-provisioned and self-managed modes.
     let (didcomm, tsp) = recipe.identity.transport_flags()?;
+    let (didcomm, tsp) =
+        did_hosting_common::server::config::FeaturesConfig::transport_choice(didcomm, tsp);
     let features = did_hosting_common::server::config::FeaturesConfig {
         http_listener: enable.control || enable.server,
         didcomm,

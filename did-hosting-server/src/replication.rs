@@ -188,9 +188,10 @@ async fn exchange_over_messaging(
         .lock()
         .map_err(|_| "reply table poisoned")?
         .insert(doc.id.clone(), tx);
-    let fallback = TransportFallback::from_config(
+    let fallback = TransportFallback::of_service(
+        state.identity.as_deref(),
         state.config.mediator_did.as_deref(),
-        state.config.features.tsp,
+        &state.config.features,
     );
     let sent = send_trust_task(
         svc,

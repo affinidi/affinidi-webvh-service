@@ -12,6 +12,11 @@ use crate::server::AppState;
 pub struct HealthResponse {
     status: &'static str,
     version: &'static str,
+    /// Where the config overrules the service's own DID document, as codes
+    /// (`ServiceIdentity::health_warnings`); absent when nowhere. The service
+    /// is healthy all the same.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<&'static str>,
 }
 
 /// Unauthenticated health check; degraded while the service's own DID is
@@ -64,6 +69,9 @@ pub async fn health(state: AppState) -> (StatusCode, Json<HealthResponse>) {
         Json(HealthResponse {
             status: if ok { "ok" } else { "degraded" },
             version: env!("CARGO_PKG_VERSION"),
+            warnings: did_hosting_common::server::identity::ServiceIdentity::health_warnings(
+                state.identity.as_deref(),
+            ),
         }),
     )
 }
