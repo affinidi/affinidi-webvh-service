@@ -669,7 +669,9 @@ every path that uses a held key goes through it:
   validated by this service, revokes it (did:webvh and its did:scid form, the
   did:webs event log), or on its owner's authenticated instruction (the VTA's
   signed withdrawal, an operator's command). Anything else suspends the key
-  instead: see [below](#a-suspended-key).
+  instead: see [below](#a-suspended-key). Documents are always read from this
+  service's store or resolved and verified in its own process; no setting makes
+  it take them from a remote resolver.
 - **How a revoked key is recognised.** By its key material, whichever form the
   document gives it in: `publicKeyMultibase`, `publicKeyJwk` (the form of
   every did:webs key), `publicKeyBase58` or `publicKeyHex`, for every key type

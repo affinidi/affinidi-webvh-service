@@ -890,7 +890,7 @@ fn has_token(hay: &str, token: &str) -> bool {
 /// refuse or purge by one. Everything else in the module consults no set —
 /// `default`, `canonical`, `hosts_log`, `current_document`,
 /// `require_resolved`, `remember`, `lift_suspension`, `alert`, … — and a call to it routes
-/// nothing. Nor do `from_keys`, `in_document`, `revoked_keys` and
+/// nothing. Nor do `from_keys`, `in_document`, `in_log` and
 /// `revoked_keys_in_log`: they build a set, or list keys, from whatever keys
 /// or document the caller hands them, so a door could pass them nothing.
 const CONSULTING: &[&str] = &[
@@ -1174,4 +1174,63 @@ async fn every_consulting_call_refuses_a_suspended_key() {
         );
         assert!(set.destroyable().is_empty(), "{item} destroys nothing");
     }
+}
+
+/// `revocation::history_is_validated` counts a resolved document as evidence
+/// for deleting a key because this process verified its history. That holds
+/// while the service resolves with its own in-process resolver. The resolver
+/// SDK also has a network mode, which asks a remote cache server (its feature
+/// is on in this workspace, through vta-sdk), and vta-sdk builds such a
+/// client from `PNM_RESOLVER_URL` for its own use: no code here may select
+/// either, replace a method's resolver, or put a document into a cache that
+/// could then pass for a resolved one.
+///
+/// Before allowing one, make `history_is_validated` depend on where the
+/// document came from.
+#[test]
+fn did_documents_come_only_from_the_in_process_resolver() {
+    const REMOTE_OR_REPLACED: [&str; 7] = [
+        "with_network_mode(",
+        "vta_sdk::resolver",
+        "shared_did_resolver(",
+        "build_did_cache_config(",
+        "build_verifier_did_cache_config(",
+        "set_resolver(",
+        "add_did_document(",
+    ];
+    // A resolver of its own, holding the one document a signature is checked
+    // against; no identity's keys are read from it.
+    const ALLOWED: [(&str, &str); 1] = [(
+        "did-hosting-control/src/self_certify.rs",
+        "add_did_document(",
+    )];
+    let root = workspace_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let (mut found, mut resolvers) = (Vec::new(), 0);
+    for file in files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = std::fs::read_to_string(&file).unwrap();
+        let text = compact(&without_test_items(&strip(&source)));
+        resolvers += text.matches("DIDCacheClient::new(").count();
+        found.extend(
+            REMOTE_OR_REPLACED
+                .iter()
+                .filter(|call| text.contains(*call) && !ALLOWED.contains(&(rel.as_str(), call)))
+                .map(|call| format!("{rel}: {call}")),
+        );
+    }
+    assert!(
+        resolvers >= 5,
+        "the census sees the resolvers built: {resolvers}"
+    );
+    assert!(
+        found.is_empty(),
+        "a DID document could come from somewhere this process did not verify:\n  {}",
+        found.join("\n  ")
+    );
 }

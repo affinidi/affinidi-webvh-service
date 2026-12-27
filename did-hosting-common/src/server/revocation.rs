@@ -82,6 +82,12 @@ pub const SUSPENDED_PREFIX: &str = "identity:suspended:";
 ///   disagrees with it.
 /// - Not `did:web`: a file on a web server, with no history and no
 ///   signature.
+///
+/// This holds because every document comes from this store or the in-process
+/// resolver: no setting selects the resolver SDK's network mode, and
+/// `tests/revocation_door_census.rs` fails if code does. (Even there the SDK
+/// takes no unverified document of these methods from the server: it verifies
+/// a did:webvh log itself, and resolves the others locally.)
 pub fn history_is_validated(did: &str) -> bool {
     ["did:webvh:", "did:scid:vh:", "did:webs:", "did:scid:ke:"]
         .iter()
