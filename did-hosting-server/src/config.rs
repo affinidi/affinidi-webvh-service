@@ -577,7 +577,7 @@ mod tests {
 
     /// A malformed `trusted_proxy_cidrs` entry or `rotation_grace_period`
     /// stops the load, naming the key and the value, instead of being
-    /// dropped (the CIDR) or read as an hour (the grace period).
+    /// dropped (the CIDR) or read as the default (the grace period).
     #[test]
     fn a_bad_proxy_cidr_or_grace_period_is_refused_at_load() {
         let dir = tempfile::tempdir().unwrap();

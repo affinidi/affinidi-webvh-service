@@ -360,8 +360,15 @@ fn hosting_grace_periods_are_parsed_at_load() {
 /// quietly read as an hour.
 #[test]
 fn rotation_grace_period_is_parsed_at_load() {
+    use crate::server::hold::KeyHold;
+
     let identity: IdentityConfig = toml::from_str("").unwrap();
-    assert_eq!(identity.rotation_grace_secs(), 3600, "default is 1h");
+    assert_eq!(identity.rotation_hold(), KeyHold::Document);
+    assert_eq!(identity.rotation_grace_secs(), 8 * 86_400);
+    assert_eq!(
+        toml::from_str::<IdentityConfig>(&toml::to_string(&identity).unwrap()).unwrap(),
+        identity
+    );
 
     let identity: IdentityConfig = toml::from_str("rotation_grace_period = \"30m\"").unwrap();
     assert_eq!(identity.rotation_grace_secs(), 1800);

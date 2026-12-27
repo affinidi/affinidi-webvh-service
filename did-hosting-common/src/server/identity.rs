@@ -2605,6 +2605,17 @@ pub async fn own_document_versioned(
     serde_json::to_value(&doc).ok().map(|d| (d, None))
 }
 
+/// The cache time (`ttl`, seconds) the current entry of `did`'s own log states;
+/// `None` when it states none, or the store holds no readable log for it.
+pub(crate) async fn own_log_ttl(store: &Store, did: &str) -> Option<u64> {
+    let OwnLog::Hosted(log) = read_own_log(store, did).await else {
+        return None;
+    };
+    let state = super::identity_rotate::load_validated_state(&log).ok()?;
+    let ttl = state.log_entries().last()?.validated_parameters.ttl?;
+    Some(ttl.into())
+}
+
 /// Whether this store's copy of `did`'s own log ends deactivated:
 /// `Ok(false)` when the store hosts no log for it (a resolved document comes
 /// through the resolver, which refuses a deactivated `did:webvh` outright),
@@ -3478,7 +3489,8 @@ pub async fn load_identity(
         super::own_mediator::choose(policy, mediator_did, &messaging.clone().unwrap_or_default());
     let stored_mediator = stored.first().and_then(|g| g.mediator_did.clone());
     let mediator = wanted_mediator.clone().or_else(|| stored_mediator.clone());
-    let drains = match boot_drains(&identity_ks, &stored, mediator.as_deref(), now).await {
+    let hold = super::hold::document_hold_secs(store, did, true).await;
+    let drains = match boot_drains(&identity_ks, &stored, mediator.as_deref(), now, hold).await {
         Ok(drains) => drains,
         Err(e) => {
             // The service still runs, on its current mediator.
@@ -3965,8 +3977,9 @@ async fn boot_drains(
     stored: &[IdentityGeneration],
     mediator: Option<&str>,
     now: u64,
+    hold: u64,
 ) -> Result<Vec<super::own_mediator::MediatorDrain>, AppError> {
-    use super::own_mediator::{MediatorDrain, after_move, drain_hold_secs};
+    use super::own_mediator::{MediatorDrain, after_move};
     let recorded: Option<Vec<MediatorDrain>> =
         identity_ks.get(KEY_DRAINS.as_bytes().to_vec()).await?;
     let held = recorded.clone().unwrap_or_else(|| {
@@ -3985,7 +3998,7 @@ async fn boot_drains(
         return Ok(held);
     };
     let old = stored.first().and_then(|g| g.mediator_did.as_deref());
-    let drains = after_move(held, old, mediator, now, drain_hold_secs());
+    let drains = after_move(held, old, mediator, now, hold);
     if recorded.as_ref() != Some(&drains) {
         identity_ks
             .insert(KEY_DRAINS.as_bytes().to_vec(), &drains)
@@ -4002,7 +4015,7 @@ pub(crate) async fn adopt_mediator(
     store: &Store,
     mediator: &str,
 ) -> Result<(), AppError> {
-    use super::own_mediator::{after_move, drain_hold_secs};
+    use super::own_mediator::after_move;
     let _guard = identity.rotation.lock().await;
     if identity.withdrawn() {
         return Err(AppError::Config(
@@ -4017,7 +4030,7 @@ pub(crate) async fn adopt_mediator(
         old.as_deref(),
         mediator,
         now_epoch(),
-        drain_hold_secs(),
+        super::hold::document_hold_secs(store, &identity.did, true).await,
     );
     let mut batch = store.batch();
     batch.insert(&identity_ks, KEY_DRAINS.as_bytes().to_vec(), &drains)?;
@@ -4084,7 +4097,7 @@ pub async fn reload_service_identity(
     secret_store: &dyn SecretStore,
     mediator_did: Option<&str>,
     transports: impl Into<super::own_messaging::TransportPolicy>,
-    grace_secs: u64,
+    hold: impl Into<super::hold::KeyHold>,
 ) -> Result<ReloadOutcome, AppError> {
     // A service that has stopped operating as its DID (`key_pull`) loads no
     // key, whatever a document says: defence in depth behind the dropped live
@@ -4102,7 +4115,7 @@ pub async fn reload_service_identity(
         secret_store,
         mediator_did,
         transports.into(),
-        grace_secs,
+        hold.into(),
     )
     .await;
     // Evicted again now the new keys are installed: a resolution between the
@@ -4126,7 +4139,7 @@ async fn reload_service_identity_locked(
     secret_store: &dyn SecretStore,
     mediator_did: Option<&str>,
     policy: super::own_messaging::TransportPolicy,
-    grace_secs: u64,
+    hold: super::hold::KeyHold,
 ) -> Result<ReloadOutcome, AppError> {
     // Serialise rotations. A burst of publishes coalesces here; whoever loses
     // the race re-resolves below and finds nothing left to do.
@@ -4197,6 +4210,13 @@ async fn reload_service_identity_locked(
     identity.own_messaging.set_wanted_mediator(wanted);
     let in_use = identity.mediator_did();
     let protocols = policy.resolve(Some(doc.messaging.transports), identity.current().protocols);
+
+    let grace_secs = match hold {
+        super::hold::KeyHold::Fixed(secs) => secs,
+        super::hold::KeyHold::Document => {
+            super::hold::document_hold_secs(store, &identity.did, in_use.is_some()).await
+        }
+    };
 
     let outcome = reload_against(
         identity,

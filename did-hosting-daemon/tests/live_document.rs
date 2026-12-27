@@ -35,7 +35,7 @@ use trust_tasks_rs::Payload;
 
 #[path = "support/mod.rs"]
 mod support;
-use support::{AdminClient, Via, ok};
+use support::{AdminClient, Via, ok, wait_until};
 
 const HOST: &str = "service.example";
 const MNEMONIC: &str = "node";
@@ -334,6 +334,10 @@ impl Service {
     /// notice, as its publish hook or its timer does.
     async fn publish(&mut self, services: Value) {
         self.own.relist(services).await;
+        self.reload().await;
+    }
+
+    async fn reload(&mut self) {
         self.own.store(&self.state.store).await;
         *self.seeded.lock().unwrap() = self.own.document();
         // A mediator the document does not list still has the old one cached:
@@ -578,4 +582,63 @@ async fn a_newly_listed_transport_is_served_or_refused_and_never_dropped() {
         service.answers(&peer, Via::Didcomm).await;
         service.stop().await;
     }
+}
+
+/// The document names a new key-agreement key: the running service decrypts
+/// with it at once, and with the old one for eight days, as a peer may use a
+/// cached document for a day and a mediator keep its message for seven.
+#[tokio::test]
+async fn a_superseded_key_decrypts_for_the_cache_time_and_the_mediators_expiry() {
+    let mut service = Service::start(false, None, FeaturesConfig::default()).await;
+    service.connected().await;
+    let stale = service.peer(0).await;
+
+    let new = Secret::generate_x25519(None, None).unwrap();
+    let store = did_hosting_control::secret_store::create_secret_store(&service.config).unwrap();
+    let mut secrets = store.get().await.unwrap().unwrap();
+    secrets.key_agreement_key = new.get_private_keymultibase().unwrap();
+    store.set(&secrets).await.unwrap();
+    let mut document = service.own.document();
+    let id = format!("{}#key-2", service.own.did);
+    document["verificationMethod"][1]["id"] = json!(id);
+    document["verificationMethod"][1]["publicKeyMultibase"] =
+        json!(new.get_public_keymultibase().unwrap());
+    document["keyAgreement"] = json!([id]);
+    service.own.append(document).await;
+    service.reload().await;
+
+    let generations = service.identity().generations();
+    assert_eq!(generations[0].ka_kid, id);
+    let retired = &generations[1];
+    assert_eq!(
+        retired.expires_at.unwrap() - retired.retired_at.unwrap(),
+        8 * 86_400
+    );
+    // Sealed to the old key. What the request did is checked, not its answer:
+    // that is sealed from the new key, which the peer's messaging SDK does not
+    // find in the document it has cached.
+    let domain = "sealed-to-the-old-key.example";
+    let create = stale.call(
+        Via::Didcomm,
+        &service.own.did,
+        "",
+        domain::create::v0_1::Payload::TYPE_URI,
+        json!({ "name": domain, "setAsDefault": false }),
+    );
+    let created = wait_until(
+        || async {
+            let found =
+                did_hosting_common::server::domain::get_domain(&service.state.store, domain);
+            found.await.unwrap().is_some()
+        },
+        CONNECT,
+        "the request sealed to the old key to be handled",
+    );
+    tokio::select! {
+        reply = create => { ok(&reply, domain::create::v0_1::Payload::TYPE_URI); }
+        () = created => {}
+    }
+    let fresh = service.peer(0).await;
+    service.answers(&fresh, Via::Didcomm).await;
+    service.stop().await;
 }

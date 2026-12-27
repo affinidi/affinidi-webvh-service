@@ -31,6 +31,7 @@ pub mod domain;
 pub mod domain_purge;
 pub mod error;
 pub mod health;
+pub mod hold;
 pub mod identity;
 pub mod identity_import_log;
 pub mod identity_rotate;

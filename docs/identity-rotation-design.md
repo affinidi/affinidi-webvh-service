@@ -531,7 +531,7 @@ main reason the lever exists.
 
 ```toml
 [identity]
-rotation_grace_period = "1h"   # "0" = retire immediately
+# rotation_grace_period = "1h"  # not set: 8 days; "0" = retire immediately
 ```
 
 A duration **string**, matching the `unassigned_purge_grace` /

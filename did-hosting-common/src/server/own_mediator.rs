@@ -18,7 +18,7 @@
 //!    the service stays where it is, health warns, and the next reload tries
 //!    again;
 //! 2. records the new mediator as current and the old one as draining until
-//!    messages queued there have expired ([`drain_hold_secs`]), in one write;
+//!    messages queued there have expired ([`super::hold`]), in one write;
 //! 3. closes the trial session and points the main listener at the new
 //!    mediator, which queues what arrives in between;
 //! 4. attaches a drain listener to the old mediator. A peer with a cached copy
@@ -63,14 +63,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often a drain checks whether its time is up.
 const DRAIN_POLL: Duration = Duration::from_secs(15);
-
-/// How long a mediator that was moved away from is drained: as long as a peer
-/// may go on using a cached copy of the old DID document (a day), and then as
-/// long as a mediator keeps a message queued. A mediator does not publish its
-/// expiry; seven days is the Affinidi mediator's default.
-pub const fn drain_hold_secs() -> u64 {
-    (1 + 7) * 86_400
-}
 
 /// A mediator this service moved away from and still collects from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

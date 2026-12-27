@@ -917,16 +917,20 @@ fn the_grace_period_is_read_from_the_parsed_config() {
     use crate::server::config::{GracePeriod, IdentityConfig};
 
     let cfg = IdentityConfig::default();
-    assert_eq!(cfg.rotation_grace_secs(), 3600, "default is 1h");
+    assert_eq!(
+        cfg.rotation_grace_secs(),
+        8 * 86_400,
+        "a day and seven more"
+    );
 
     let cfg = IdentityConfig {
-        rotation_grace_period: GracePeriod::parse("30m").unwrap(),
+        rotation_grace_period: GracePeriod::parse("30m").ok(),
         ..Default::default()
     };
     assert_eq!(cfg.rotation_grace_secs(), 1800);
 
     let cfg = IdentityConfig {
-        rotation_grace_period: GracePeriod::parse("0").unwrap(),
+        rotation_grace_period: GracePeriod::parse("0").ok(),
         ..Default::default()
     };
     assert_eq!(cfg.rotation_grace_secs(), 0, "0 retires immediately");

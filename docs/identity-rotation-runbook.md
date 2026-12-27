@@ -111,7 +111,7 @@ This is the one that must be seamless, and there is now a single command for it.
 
 ```bash
 # Service STOPPED (the store is exclusively locked).
-did-hosting-daemon --config config.toml identity-rotate-keys --grace 1h
+did-hosting-daemon --config config.toml identity-rotate-keys
 ```
 
 It generates a new X25519 key-agreement key, publishes a signed v2 webvh log
@@ -169,11 +169,14 @@ did-hosting-daemon --config config.toml send-trust-task --key admin-key.json \
 ```
 
 - Generation 1: `current`, new fragment.
-- Generation 0: `retiredAt` set, `expiresAt ≈ retiredAt + 1h`.
+- Generation 0: `retiredAt` set, `expiresAt ≈ retiredAt + 8 days` (or the `--grace` given).
 
 **The behaviour that matters:** a peer whose cached DID document still names the
 *old* key can still reach you. Verify by sending from a peer that has not
-re-resolved — it should be delivered *and answered*, not dropped.
+re-resolved — it should be delivered and acted on, not dropped. The answer is
+sealed from the *new* key: a peer whose messaging library does not fetch the
+document again when it meets an unknown sender key cannot read it until its
+copy expires.
 
 ### Failure signatures
 
@@ -359,7 +362,7 @@ key.
 
 ## 5. Expiry
 
-Leave generation 0 alone for `rotation_grace_period` (default `1h`; set
+Leave generation 0 alone for `rotation_grace_period` (eight days when not set; set
 `[identity] rotation_grace_period = "3m"` to test quickly).
 
 Within 60s of expiry:

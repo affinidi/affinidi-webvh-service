@@ -53,7 +53,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
         secret_store.as_ref(),
         state.config.mediator_did.as_deref(),
         &state.config.features,
-        state.config.identity.rotation_grace_secs(),
+        state.config.identity.rotation_hold(),
     )
     .await;
     // Signing suspended or resumed since the listener was last built,

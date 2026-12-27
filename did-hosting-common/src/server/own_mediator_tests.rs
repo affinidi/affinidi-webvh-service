@@ -81,7 +81,7 @@ fn a_mediator_is_read_from_every_endpoint_form_and_a_url_is_none() {
 
 #[test]
 fn moving_drains_the_old_mediator_and_moving_back_ends_that() {
-    let hold = drain_hold_secs();
+    let hold = 8 * 86_400;
     let drains = after_move(Vec::new(), Some(A), B, 100, hold);
     assert_eq!(
         drains,
