@@ -4076,3 +4076,161 @@ async fn own_document(fx: &Rotation) -> Value {
         .unwrap()
         .0
 }
+
+// ---------------------------------------------------------------------------
+// A reply answers the request it was sent for
+// ---------------------------------------------------------------------------
+
+/// What the stub VTA puts in its reply's `threadId`.
+#[cfg(feature = "store-fjall")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Thread {
+    /// The request's `id`, as every VTA release sets it on results and
+    /// refusals alike.
+    Request,
+    Another,
+    Absent,
+}
+
+/// The fetcher's own exchange ([`exchange`]) with a VTA at `url`, over the
+/// SDK's client as in service; only the session set-up is left out.
+#[cfg(feature = "store-fjall")]
+struct OverHttp(String);
+
+#[cfg(feature = "store-fjall")]
+#[async_trait::async_trait]
+impl KeyFetcher for OverHttp {
+    async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String> {
+        let (url, versions, did) = (
+            self.0.clone(),
+            request.versions,
+            request.expected_did.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let admin = Secret::generate_ed25519(None, Some(&[9u8; 32]));
+                    let identity = vta_sdk::client::ClientIdentity::did_key(
+                        did_key_of(&admin),
+                        private_of(&admin),
+                        vta_did(),
+                    );
+                    let client =
+                        vta_sdk::client::VtaClient::authenticated(&url, identity, "token".into())
+                            .await;
+                    exchange(
+                        &client,
+                        "svc-context",
+                        &did,
+                        versions,
+                        Duration::from_secs(10),
+                    )
+                    .await
+                })
+        })
+        .await
+        .unwrap()
+    }
+}
+
+/// A VTA over HTTP serving `vta/contexts/secrets/1.0`, answering it with
+/// `kind` and `payload`, signed, addressed to the requester and fresh, its
+/// `threadId` as `thread` says. Its URL.
+#[cfg(feature = "store-fjall")]
+async fn stub_vta(kind: String, payload: Value, thread: Thread) -> String {
+    let answer = move |axum::Json(request): axum::Json<Value>| {
+        let (kind, payload) = (kind.clone(), payload.clone());
+        async move {
+            let asked = request["type"].as_str().unwrap().to_string();
+            let discovery = asked != TASK;
+            let (kind, payload) = if discovery {
+                (
+                    format!("{asked}#response"),
+                    json!({ "supportedTypes": [TASK], "frameworkVersion": "0.2.0" }),
+                )
+            } else {
+                (kind, payload)
+            };
+            let mut reply = envelope(&kind, payload, now_epoch());
+            reply["recipient"] = request["issuer"].clone();
+            match thread {
+                _ if discovery => reply["threadId"] = request["id"].clone(),
+                Thread::Request => reply["threadId"] = request["id"].clone(),
+                Thread::Another => reply["threadId"] = json!("urn:uuid:another-request"),
+                Thread::Absent => {}
+            }
+            axum::Json(signed_by(&vta_secret(), reply).await)
+        }
+    };
+    let app = axum::Router::new().route("/trust-tasks", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+/// A signed, fresh reply addressed to this service is still not believed when
+/// it does not name the request in its `threadId`: a refusal then neither
+/// halts the service nor destroys a key, and a result installs nothing. It is
+/// a failed attempt, retried. The same replies, naming the request, act.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_reply_that_does_not_name_the_request_changes_nothing() {
+    let admin = Secret::generate_ed25519(None, Some(&[9u8; 32]));
+    let credential = BASE64.encode(
+        serde_json::to_vec(&json!({
+            "did": did_key_of(&admin),
+            "privateKeyMultibase": private_of(&admin),
+            "vtaDid": vta_did(),
+        }))
+        .unwrap(),
+    );
+    for thread in [Thread::Another, Thread::Absent, Thread::Request] {
+        for refuses in [true, false] {
+            let fx = Rotation::new().await;
+            let mut secrets = fx.secret_store.snapshot();
+            secrets.vta_credential = Some(credential.clone());
+            fx.secret_store.replace(secrets);
+            let (kind, payload) = if refuses {
+                (
+                    trust_tasks_rs::TRUST_TASK_ERROR_TYPE_URI.to_string(),
+                    json!({ "code": WITHDRAWN_CODE, "message": "refused", "retryable": false }),
+                )
+            } else {
+                let mut bundle = fx.bundle().await;
+                (format!("{TASK}#response"), bundle["payload"].take())
+            };
+            let pull = booting(Arc::new(OverHttp(stub_vta(kind, payload, thread).await)));
+            // As if the context had held the DID: a believed refusal would
+            // destroy the keys, the worst a wrong one could do.
+            pull.record_seen(&fx.store, &fx.did).await.unwrap();
+            let before = fx.secret_store.snapshot();
+            let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+            let case = format!("{thread:?}, refusal: {refuses}: {outcome:?}");
+            let after = fx.secret_store.snapshot();
+            if thread == Thread::Request {
+                if refuses {
+                    assert_eq!(outcome, PullOutcome::Withdrawn, "{case}");
+                    assert!(!fx.holds(&fx.signing), "{case}");
+                } else {
+                    assert!(matches!(outcome, PullOutcome::Installed { .. }), "{case}");
+                    assert!(fx.holds(&fx.new_ka), "{case}");
+                }
+                continue;
+            }
+            assert!(
+                matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("threadId")),
+                "{case}"
+            );
+            assert!(!fx.identity.withdrawn(), "{case}");
+            assert_eq!(after.signing_key, before.signing_key, "{case}");
+            assert_eq!(after.key_agreement_key, before.key_agreement_key, "{case}");
+            assert!(!fx.holds(&fx.new_ka), "{case}");
+            assert!(fx.remembered().await.is_empty(), "{case}");
+            assert!(pull.state().probe_pending, "it is asked again, {case}");
+        }
+    }
+}

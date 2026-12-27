@@ -27,6 +27,12 @@ reload loads keys the document lists and the live set lacks, even when the
 document itself is unchanged, so post-quantum keys reach the messaging profile
 and the TSP decryption keys as at boot.
 
+Every answer, of either version, must name the request it answers in its
+`threadId`, as every VTA release does. One that does not is a failed attempt: it
+installs, halts and destroys nothing. An import that takes a new identity, or a
+bare key pair, now gives each retired key it carries over an expiry, the end of
+the grace period it was given.
+
 A verified `failedPrecondition` withdraws or halts the identity as for 1.0.
 `notReleasable` is a refusal. Key material outside the seal raises a security
 alert telling the operator to rotate the DID's keys. A classical-only proof

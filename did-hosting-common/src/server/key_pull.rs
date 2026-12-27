@@ -360,8 +360,11 @@ fn scrub(value: &mut Value) {
 
 /// What a fetch brought back.
 pub enum Fetched {
-    /// A 1.0 reply document, which the SDK verified. [`read_reply`] checks it
-    /// again before anything is believed.
+    /// A 1.0 reply document, which the SDK verified and bound to the request:
+    /// its `threadId` is the request's `id` (Trust Tasks SPEC 4.9), its type
+    /// answers it. A fetcher never returns one that is not, since only it
+    /// knows the request: that is an error, a failed attempt. [`read_reply`]
+    /// checks the rest again before anything is believed.
     Reply(ReplyDocument),
     /// The SDK refused a 1.0 reply as unsigned (`VtaError::UnsignedReply`):
     /// a result or a refusal, it is evidence of nothing.
@@ -516,6 +519,10 @@ async fn exchange(
                 .await,
         ))),
         Choice::Classical => {
+            // The client binds the reply, result or refusal, to this request
+            // by `threadId` for every `vta/contexts/secrets` version. One
+            // that names another request, or none, is an error here: a failed
+            // attempt, which installs, halts and destroys nothing.
             let reply = client
                 .dispatch_trust_task_document(
                     TASK,
@@ -680,6 +687,8 @@ fn is_error_type(kind: &str) -> bool {
 /// Whether `document` is the VTA's answer to this requester, now: a proof
 /// that verifies over the document as received, by the VTA's DID; the
 /// requester as `recipient`; an `issuedAt` within [`MAX_REPLY_SKEW_SECS`].
+/// That it answers this request, and not another, is checked where the
+/// request is known ([`Fetched::Reply`]).
 async fn check_provenance(
     document: &Value,
     expect: &ReplyExpectation<'_>,
