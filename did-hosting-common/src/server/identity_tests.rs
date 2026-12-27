@@ -4073,6 +4073,7 @@ async fn recovery_from_a_revoked_current_key_is_degraded_until_a_new_identity() 
         )
         .await
         .unwrap(),
+        generations: None,
     };
     assert!(ctx.revoked_seen.contains(&old_ka));
     let plan = plan_bundle_import(

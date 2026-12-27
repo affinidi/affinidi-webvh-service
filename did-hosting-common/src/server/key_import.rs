@@ -27,13 +27,18 @@
 //!   expiry, then the identity sweep drops them.
 //!   A new key may not reuse a retired key-agreement kid with other
 //!   material.
+//! - **Another identity's retired keys.** An import that does not continue
+//!   the held identity (`--new-identity`, a bare pair) carries the retired
+//!   key-agreement keys over, so a message in flight to the previous DID
+//!   still decrypts. Each has an expiry, its own or its generation's: none
+//!   outlives the grace period it was given.
 //! - **Not keys of the identity.** The JWT signing key and the VTA
 //!   credential are kept when the bundle is the held identity's — unless
 //!   `--rotate-jwt-key` — and otherwise replaced (a fresh JWT key, no
 //!   credential), as before.
 
 use super::identity::{
-    identity_keys_from_bundle, kids_from_document, operating_keys_from_bundle,
+    IdentityGeneration, identity_keys_from_bundle, kids_from_document, operating_keys_from_bundle,
     separates_keys_by_role, signing_secret_matches,
 };
 use super::identity_import_log::UpdateKeyMaterial;
@@ -83,6 +88,43 @@ pub struct ImportContext<'a> {
     /// over or kept retired, though the document has since dropped them.
     /// The caller refuses the import when they cannot be read.
     pub revoked_seen: RevokedSet,
+    /// The identity generations the store records ([`live_generations`]), or
+    /// `None` when they cannot be read.
+    pub generations: Option<Vec<IdentityGeneration>>,
+}
+
+/// The identity generations `store` records and still honours at `now`, for
+/// `expire_carried`; `None` when they cannot be read.
+pub async fn live_generations(store: &Store, now: u64) -> Option<Vec<IdentityGeneration>> {
+    let ks = store.keyspace(super::store::KS_IDENTITY).ok()?;
+    super::identity::load_generations(&ks, now).await.ok()
+}
+
+/// Give every entry of `retired` without an expiry one, for an import that
+/// does not continue the held identity. Such an entry was filed by a rotation
+/// and ends with the generation that names it, but the new identity need never
+/// rotate, and only a rotation prunes an entry whose generation is gone. It
+/// expires when its generation would, so a message in flight to the previous
+/// DID still decrypts for the grace period it was given: no key is cut short.
+/// One whose generation is over has had that time, and is loaded no more. When
+/// that cannot be told, `grace_ends`.
+fn expire_carried(
+    retired: &mut [RetiredKeys],
+    generations: Option<&[IdentityGeneration]>,
+    now: u64,
+    grace_ends: u64,
+) {
+    for entry in retired.iter_mut().filter(|r| r.expires_at.is_none()) {
+        entry.expires_at = Some(match generations {
+            None => grace_ends,
+            Some(generations) => generations
+                .iter()
+                .filter(|g| g.ka_kid == entry.ka_kid)
+                .map(|g| g.expires_at.unwrap_or(grace_ends))
+                .max()
+                .unwrap_or(now),
+        });
+    }
 }
 
 /// The secrets to store, and what to tell the operator about them.
@@ -193,6 +235,7 @@ pub async fn install_bundle_with(
         now: target.now,
         retain_secs: target.retain_secs,
         revoked_seen,
+        generations: live_generations(store, target.now).await,
     };
     let mut plan = plan_bundle_import(bundle, &ctx, existing, flags)?;
     finish(&mut plan.secrets, &mut plan.notes);
@@ -293,6 +336,14 @@ pub fn plan_bundle_import(
     // Retired material an import filed, whose expiry has passed: pruned by
     // this write (the service's sweep never writes the secret store).
     retired.retain(|r| r.expires_at.is_none_or(|at| at > ctx.now));
+    if !same_identity {
+        expire_carried(
+            &mut retired,
+            ctx.generations.as_deref(),
+            ctx.now,
+            ctx.now.saturating_add(ctx.retain_secs),
+        );
+    }
     refuse_retired_kid_reuse(&retired, &operating_keys)?;
     if same_identity && let Some(held) = existing {
         retire_replaced(
@@ -439,13 +490,20 @@ fn holds_identity(
 /// fresh unless given and the credential is the one given, as before.
 ///
 /// A key in `revoked` (everything the service knows revoked) is refused, and
-/// none is carried over from the retired set.
+/// none is carried over from the retired set. The other retired keys are, each
+/// with an expiry (`expire_carried`): `generations` is what
+/// [`live_generations`] read, `now` the current Unix second and `retain_secs`
+/// the rotation grace period.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_pair_import(
     signing: String,
     ka: String,
     existing: Option<&ServerSecrets>,
     flags: &ImportFlags,
     revoked: &RevokedSet,
+    generations: Option<&[IdentityGeneration]>,
+    now: u64,
+    retain_secs: u64,
 ) -> Result<ImportPlan, String> {
     let mut publics = Vec::new();
     for (what, key) in [("signing", &signing), ("key-agreement", &ka)] {
@@ -458,12 +516,20 @@ pub fn plan_pair_import(
     let mut notes = Vec::new();
     note_uncleared(revoked, publics.into_iter(), &mut notes);
     let (jwt_signing_key, vta_credential) = non_identity_secrets(None, flags, &mut notes)?;
+    let mut retired = existing.map(|e| e.retired.clone()).unwrap_or_default();
+    retired.retain(|r| r.expires_at.is_none_or(|at| at > now));
+    expire_carried(
+        &mut retired,
+        generations,
+        now,
+        now.saturating_add(retain_secs),
+    );
     let mut secrets = ServerSecrets {
         signing_key: signing,
         key_agreement_key: ka,
         jwt_signing_key,
         vta_credential,
-        retired: existing.map(|e| e.retired.clone()).unwrap_or_default(),
+        retired,
         operating_keys: OperatingKeys::default(),
     };
     let stripped = revocation::purge(&mut secrets, revoked).stripped;

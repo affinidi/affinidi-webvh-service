@@ -424,6 +424,11 @@ Both forms of step 2 list every key they store, by role, type and kid.
   keys are not kept, because retired keys only decrypt. A key the bundle
   gives under a retired key-agreement kid with other material is refused,
   because a kid names one key.
+- **Taking a new identity.** `--new-identity`, or a bare `--signing-key` and
+  `--ka-key` pair, carries the retired key-agreement keys over, so messages in
+  flight to the previous DID still decrypt until each key's grace period ends.
+  The previous identity's *current* key-agreement key is not carried over: it
+  stops decrypting at once. To give it an overlap, rotate it first.
 - **Re-key under new kids.** A key re-issued under the kid of the key it
   replaces cannot be kept beside it, so the old key stops decrypting at
   once. Ask the VTA for keys under new fragments.
