@@ -335,7 +335,7 @@ pub fn plan_bundle_import(
 /// Tell the operator of each key in `publics` stored suspended: the DID's own
 /// history revokes a key that cannot be read, and no entry publishes this one
 /// yet. It must be held before the log naming it is published.
-fn note_uncleared(
+pub(crate) fn note_uncleared(
     revoked: &RevokedSet,
     publics: impl Iterator<Item = String>,
     notes: &mut Vec<String>,

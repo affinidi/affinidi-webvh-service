@@ -389,11 +389,11 @@ impl RevokedSet {
     }
 
     /// The keys remembered as uncleared, canonical encoding, those since
-    /// cleared left out.
+    /// cleared, revoked or refused by a halt left out.
     pub fn uncleared(&self) -> Vec<&String> {
         self.uncleared
             .iter()
-            .filter(|key| !self.cleared.contains(key))
+            .filter(|key| self.is_uncleared_only(key))
             .collect()
     }
 

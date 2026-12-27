@@ -11,13 +11,18 @@ VTA serving no 2.0, and never again for a context once asked with 2.0.
 A 2.0 release is installed whole or not at all, under the rotation lock: it
 must match the service's own DID document, read fresh; its `bundleVersion` may
 not be lower than the highest installed; and no key in it may be one the
-service has revoked or refused when it halted. `active` keys are installed
+service has revoked, refused when it halted, or suspended until an operator
+lifts it. A key the DID's history does not clear is stored suspended, as by an
+import. `active` keys are installed
 through the same path as an import. `staged` keys the document does not list
 yet decrypt only. `retiring` key-agreement keys decrypt only until their
 `holdUntil`. On a higher `bundleVersion`, held keys the release omits are remembered
 revoked and destroyed at once: every one, for a release carrying a `staged`
 or `retiring` key (made to the holder of record); only the active ones for
-any other, so a key held to decrypt keeps its hold until `holdUntil`. After the install the
+any other, so a key held to decrypt keeps its hold until `holdUntil`. When
+only an unverified (did:web) document shows an omitted key to be active, it is
+suspended instead of destroyed. A halt now also refuses the suspended keys the
+service holds. After the install the
 reload loads keys the document lists and the live set lacks, even when the
 document itself is unchanged, so post-quantum keys reach the messaging profile
 and the TSP decryption keys as at boot.

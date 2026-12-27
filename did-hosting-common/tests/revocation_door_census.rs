@@ -438,6 +438,13 @@ const EXEMPT: &[Exemption] = &[
          the ones a release omits (remembered revoked, then purged); uses no key",
     ),
     (
+        "did-hosting-common/src/server/key_pull.rs::omitted_keys",
+        "fn omitted_keys(held:&ServerSecrets",
+        1,
+        "names the held keys a release omits, given the RevokedSet install_release loaded, \
+         for it to withdraw or suspend; uses no key",
+    ),
+    (
         "did-hosting-common/src/server/key_pull.rs::hold_retiring",
         "fn hold_retiring(secrets:&mut ServerSecrets",
         1,

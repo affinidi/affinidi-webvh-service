@@ -38,7 +38,7 @@
 //!   offline (`import-sealed`).
 //! - **Never 1.x again for a context once asked with 2.0** (2.0 producer
 //!   item 2), whatever the answer was: remembered in the store
-//!   ([`SEALED_PREFIX`]), carried by a backup, so a VTA that later stops
+//!   (`SEALED_PREFIX`), carried by a backup, so a VTA that later stops
 //!   advertising 2.0 is not asked in the clear.
 //! - A VTA serving neither is not asked; the attempt is refused.
 //!
@@ -111,13 +111,13 @@
 //! **any** post-quantum private key (ML-DSA, ML-KEM, X-Wing) installs
 //! nothing, and a security alert names the fix.
 //!
-//! A 2.0 release is installed whole or not at all ([`install_release`]),
+//! A 2.0 release is installed whole or not at all (`install_release`),
 //! under the rotation lock:
 //!
 //! - checked against the service's own DID document, read fresh
 //!   (`ContextSecretsRelease::check_against`, 2.0 producer item 6);
 //! - its `bundleVersion` no lower than the highest installed for the DID
-//!   (remembered in the store, [`BUNDLE_VERSION_PREFIX`]; an older bundle is
+//!   (remembered in the store, `BUNDLE_VERSION_PREFIX`; an older bundle is
 //!   refused with a security alert);
 //! - none of its keys, in any state, revoked or refused by a halt;
 //! - on a higher `bundleVersion`, held keys it omits remembered revoked,
@@ -1572,7 +1572,8 @@ impl KeyPull {
         let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
         let written = async {
             let _rotation = identity.rotation_guard().await;
-            // A halt neither reads nor writes the secret store.
+            // A halt never writes the secret store, and what it must write
+            // down does not wait on reading it.
             let held = if pending.destroy {
                 ctx.secret_store
                     .get()
@@ -1589,6 +1590,23 @@ impl KeyPull {
             if let Some(held) = &held {
                 withdrawn.union(&revocation::held_keys(held));
             }
+            // A suspended key is held but not live, so a halt, which refuses
+            // every key held, finds it by its row. The secret store is read
+            // only when there is one, and after the live keys are remembered.
+            let suspended = if pending.destroy {
+                Vec::new()
+            } else {
+                let known = revocation::remembered(&identity_ks)
+                    .await
+                    .map_err(|e| format!("the suspended keys cannot be read: {e}"))?;
+                known
+                    .suspended()
+                    .iter()
+                    .chain(known.uncleared())
+                    .filter(|k| known.is_suspended_only(k))
+                    .cloned()
+                    .collect::<Vec<String>>()
+            };
             // A withdrawal remembers them revoked (and the purge follows); a
             // halt remembers them refused: rows never deleted; the keys stay
             // until the operator's clear destroys them.
@@ -1617,6 +1635,23 @@ impl KeyPull {
                 .persist()
                 .await
                 .map_err(|e| format!("the tombstone and record could not be made durable: {e}"))?;
+            if !suspended.is_empty()
+                && let Some(held) = ctx
+                    .secret_store
+                    .get()
+                    .await
+                    .map_err(|e| format!("the held secrets cannot be read: {e}"))?
+            {
+                let mut refused = revocation::held_keys(&held).keys().to_vec();
+                refused.retain(|k| suspended.contains(k));
+                revocation::remember_halted(&identity_ks, &RevokedSet::from_keys(&refused))
+                    .await
+                    .map_err(|e| format!("the suspended keys could not be refused: {e}"))?;
+                ctx.store
+                    .persist()
+                    .await
+                    .map_err(|e| format!("the halt could not be made durable: {e}"))?;
+            }
             if let Some(mut held) = held {
                 let report = revocation::purge(&mut held, &withdrawn);
                 revocation::alert(&report);
@@ -2545,6 +2580,49 @@ fn held_active_keys(held: &ServerSecrets, document: &Value) -> RevokedSet {
     set
 }
 
+/// The held keys a release at a higher `bundleVersion` withdraws by omitting
+/// them (item 7 of [`install_release`]): revoked, to be destroyed, on the
+/// VTA's verified answer. A key a halt refused is refused already, and left
+/// for a verified withdrawal or the operator's clear to destroy.
+///
+/// Without holder status an operating key is withdrawn only for being active,
+/// and that is read from `document`. When the DID's history is not
+/// `validated`, whoever serves the document could have added a held staged key
+/// to it, so such a key is suspended: refused, and kept for an operator.
+fn omitted_keys(
+    held: &ServerSecrets,
+    document: &Value,
+    entries: &[ReleasedEntry],
+    revoked: &RevokedSet,
+    validated: bool,
+) -> RevokedSet {
+    let carried = RevokedSet::from_keys(entries.iter().map(|e| e.public.as_str()));
+    let omitted = |set: &RevokedSet| -> Vec<String> {
+        set.keys()
+            .iter()
+            .filter(|k| !carried.contains(k) && !revoked.is_halted_only(k))
+            .cloned()
+            .collect()
+    };
+    let mut dropped = RevokedSet::default();
+    if holder_of_record(entries) {
+        dropped.add(omitted(&revocation::held_keys(held)));
+    } else if validated {
+        dropped.add(omitted(&held_active_keys(held, document)));
+    } else {
+        // With no document, only the current pair is active.
+        dropped.add(omitted(&held_active_keys(held, &Value::Null)));
+        let by_document = omitted(&held_active_keys(held, document));
+        dropped.add_suspended(
+            by_document
+                .into_iter()
+                .filter(|k| !dropped.contains(k))
+                .collect::<Vec<_>>(),
+        );
+    }
+    dropped
+}
+
 /// The highest `bundleVersion` installed for `did`, if any.
 async fn stored_bundle_version(store: &Store, did: &str) -> Result<Option<u64>, String> {
     let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
@@ -2658,8 +2736,11 @@ fn hold_retiring(
 ///    item 6): every `active` key a verification method of it, each key the
 ///    document names with its public key;
 /// 3. its `bundleVersion` no lower than the highest installed for the DID;
-/// 4. no key of it, in any state, one the service refuses (revoked, or
-///    refused by a halt);
+/// 4. no key of it, in any state, one the service refuses (revoked, refused
+///    by a halt, or suspended until an operator decides): the rule of an
+///    import. A key the DID's history merely does not clear
+///    ([`RevokedSet::is_uncleared`]) is taken, and held suspended until an
+///    entry clears it;
 /// 5. on a `bundleVersion` higher than the one installed, held keys the
 ///    release omits withdrawn — remembered revoked (made durable first), then
 ///    purged, refused at every door from now on (2.0 holder item 7, as
@@ -2668,7 +2749,9 @@ fn hold_retiring(
 ///    `retiring` key was made to the holder of record, and every held key it
 ///    omits is withdrawn; any other (all `active`, or empty) withdraws only
 ///    the held *active* keys it omits ([`held_active_keys`]), never a held
-///    staged key or a key held to decrypt, whose hold runs to its end;
+///    staged key or a key held to decrypt, whose hold runs to its end. A key
+///    only an unverified document shows to be active is suspended, not
+///    destroyed ([`omitted_keys`]);
 /// 6. the `active` keys, and the `staged` keys the document does not list
 ///    yet, through the one install path ([`super::key_import::install_bundle_with`]);
 ///    a `staged` key loads to decrypt only and never signs, because only the
@@ -2761,11 +2844,30 @@ async fn install_release(
             };
         }
     };
+    // As an import: a key that is only uncleared (a staged or retiring key
+    // the latest entry does not publish, while the history revokes a key that
+    // cannot be read) is stored, suspended, and refused by every loader until
+    // an entry clears it. Refusing the release for it would leave the service
+    // without the active keys beside it.
     let refused_keys: Vec<&str> = entries
         .iter()
-        .filter(|e| revoked.contains(&e.public))
+        .filter(|e| revoked.contains(&e.public) && !revoked.is_uncleared_only(&e.public))
         .map(|e| e.key.kid.as_str())
         .collect();
+    let suspended: Vec<&str> = entries
+        .iter()
+        .filter(|e| revoked.is_suspended_only(&e.public) && !revoked.is_uncleared_only(&e.public))
+        .map(|e| e.key.kid.as_str())
+        .collect();
+    if !suspended.is_empty() && suspended.len() == refused_keys.len() {
+        return refused(format!(
+            "the release carries keys an operator has to decide on ({}): an unverified DID \
+             document marked them revoked, so they are suspended. If that was false, correct the \
+             document and run `identity-lift-suspension` with the service stopped; if it was \
+             true, rotate them through the VTA. Nothing is installed",
+            suspended.join(", ")
+        ));
+    }
     if !refused_keys.is_empty() {
         return refused(format!(
             "the release carries keys this service refuses for good — revoked, or refused when \
@@ -2793,19 +2895,16 @@ async fn install_release(
     if let (Some(held), Some(installed)) = (&existing, installed)
         && version > installed
     {
-        let carried = RevokedSet::from_keys(entries.iter().map(|e| e.public.as_str()));
-        let candidates = if holder_of_record(&entries) {
-            revocation::held_keys(held)
-        } else {
-            held_active_keys(held, &document)
-        };
-        dropped.add(
-            candidates
-                .keys()
-                .iter()
-                .filter(|k| !carried.contains(k) && !revoked.is_halted_only(k)),
+        dropped = omitted_keys(
+            held,
+            &document,
+            &entries,
+            &revoked,
+            revocation::history_is_validated(&identity.did),
         );
     }
+    // Refused from now on: the caller reloads, which takes them out of memory.
+    let newly_suspended = dropped.suspended().iter().any(|k| !revoked.contains(k));
     let mut notes = Vec::new();
     if !dropped.is_empty() {
         let written = async {
@@ -2823,19 +2922,29 @@ async fn install_release(
                 ),
             };
         }
-        warn!(
-            did = %identity.did,
-            security_alert = true,
-            withdrawn = dropped.len(),
-            from = installed,
-            to = version,
-            "keys the VTA's newer bundle no longer carries are withdrawn: refused at every use \
-             and destroyed (2.0 producer item 7)"
-        );
-        notes.push(format!(
-            "{} held key(s) bundleVersion {version} does not carry are withdrawn and destroyed.",
-            dropped.len()
-        ));
+        let withdrawn = dropped.keys().len();
+        if withdrawn > 0 {
+            warn!(
+                did = %identity.did,
+                security_alert = true,
+                withdrawn,
+                from = installed,
+                to = version,
+                "keys the VTA's newer bundle no longer carries are withdrawn: refused at every \
+                 use and destroyed (2.0 producer item 7)"
+            );
+            notes.push(format!(
+                "{withdrawn} held key(s) bundleVersion {version} does not carry are withdrawn \
+                 and destroyed."
+            ));
+        }
+        if !dropped.suspended().is_empty() {
+            notes.push(format!(
+                "{} held key(s) bundleVersion {version} does not carry are suspended, not \
+                 destroyed: only a DID document this service cannot verify says they are in use.",
+                dropped.suspended().len()
+            ));
+        }
     }
 
     let mut install = Vec::new();
@@ -2881,6 +2990,15 @@ async fn install_release(
             }
         }
     }
+    // The install notes its own keys; the retiring ones are filed beside it.
+    super::key_import::note_uncleared(
+        &revoked,
+        retiring
+            .iter()
+            .filter_map(|r| r.key.to_secret().ok())
+            .filter_map(|s| s.get_public_keymultibase().ok()),
+        &mut notes,
+    );
     let bundle = InstallBundle(DidSecretsBundle {
         did: identity.did.clone(),
         secrets: install
@@ -2950,7 +3068,7 @@ async fn install_release(
              next fetch"
         );
     }
-    if wrote {
+    if wrote || newly_suspended {
         PullOutcome::Installed { notes }
     } else {
         PullOutcome::NothingNew

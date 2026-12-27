@@ -3646,3 +3646,433 @@ async fn an_empty_release_destroys_only_the_omitted_active_keys() {
         assert!(!remembered.contains(&kept));
     }
 }
+
+// ---------------------------------------------------------------------------
+// The pull and suspended keys
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "store-fjall")]
+impl Rotation {
+    /// Publish a further entry of the hosted log, its document changed by
+    /// `change` (given the document and the DID).
+    async fn publish(&self, change: impl FnOnce(&mut Value, &str)) {
+        let mnemonic = identity::mnemonic_from_did(&self.did).unwrap();
+        let log = self
+            .store
+            .keyspace(crate::server::store::KS_DIDS)
+            .unwrap()
+            .get_raw(crate::did_ops::content_log_key(&mnemonic))
+            .await
+            .unwrap()
+            .unwrap();
+        let log = String::from_utf8(log).unwrap();
+        let mut doc = crate::server::own_did_entry::own_log_head(&log, &self.signing)
+            .unwrap()
+            .document;
+        change(&mut doc, &self.did);
+        let (next, _) =
+            crate::server::own_did_entry::append_own_document_entry(&log, &self.signing, &doc)
+                .await
+                .unwrap();
+        host(&self.store, &self.did, &next).await;
+    }
+
+    /// Start again from what the stores hold.
+    async fn restart(&mut self) {
+        let secrets = self.secret_store.snapshot();
+        self.identity = load_identity(Some(&self.did), None, protocols(), &secrets, &self.store)
+            .await
+            .expect("starts");
+        let _ = self.reload().await;
+    }
+
+    async fn pull(&self, release: ContextSecretsRelease) -> PullOutcome {
+        booting(Scripted::sealed(vec![Ok(release)]))
+            .tick_at(&self.ctx(), now_epoch())
+            .await
+    }
+
+    fn holds(&self, key: &Secret) -> bool {
+        revocation::held_keys(&self.secret_store.snapshot()).contains(&public_of(key))
+    }
+
+    fn signs(&self) -> bool {
+        self.identity.signing_suspension().is_none()
+            && self
+                .identity
+                .secret(&self.identity.current().signing_kid)
+                .is_some()
+    }
+}
+
+#[cfg(feature = "store-fjall")]
+fn public_of(key: &Secret) -> String {
+    key.get_public_keymultibase().unwrap()
+}
+
+/// A method marked revoked that gives no key.
+#[cfg(feature = "store-fjall")]
+fn revoke_unreadably(doc: &mut Value, did: &str) {
+    doc["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": format!("{did}#lost"), "type": "Multikey", "controller": did,
+            "revoked": "2026-12-26T00:00:00Z",
+        }));
+}
+
+/// A key suspended on an unverified document's word, arriving in a pull of
+/// either version, is refused as an import of it is: nothing is installed,
+/// destroyed or lifted, across a restart. Once an operator lifts it, the same
+/// pull installs it.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_pull_that_brings_a_suspended_key_installs_nothing_until_it_is_lifted() {
+    let mut fx = Rotation::with(true).await;
+    let public = public_of(&fx.new_ka);
+    let mut suspended = RevokedSet::default();
+    suspended.add_suspended([&public]);
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    revocation::remember(&ks, &suspended).await.unwrap();
+
+    for when in ["running", "restarted"] {
+        let outcome = fx.pull(rotation_release(&fx, 1, Vec::new()).await).await;
+        assert!(
+            matches!(&outcome, PullOutcome::Refused { reason }
+                if reason.contains("identity-lift-suspension")),
+            "{when}: {outcome:?}"
+        );
+        let bare = install_fetched(
+            &fx.ctx(),
+            &take_bundle(&mut fx.bundle().await["payload"]).unwrap(),
+        )
+        .await;
+        assert!(
+            matches!(bare, PullOutcome::Failed { .. }),
+            "{when}: {bare:?}"
+        );
+        assert!(!fx.holds(&fx.new_ka) && fx.holds(&fx.old_ka), "{when}");
+        assert!(fx.remembered().await.is_suspended_only(&public), "{when}");
+        assert_eq!(
+            stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+            None
+        );
+        fx.restart().await;
+        assert!(fx.signs(), "{when}");
+    }
+
+    revocation::lift_suspension(&fx.store, &fx.did, None, &public)
+        .await
+        .unwrap();
+    let outcome = fx.pull(rotation_release(&fx, 1, Vec::new()).await).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    let _ = fx.reload().await;
+    assert!(fx.decrypts(&format!("{}#key-2", fx.did)).await);
+    fx.restart().await;
+    assert!(fx.decrypts(&format!("{}#key-2", fx.did)).await);
+}
+
+/// While the history revokes a key that cannot be read, a release's active
+/// keys install and work, and its staged and retiring keys, which the latest
+/// entry does not publish, are held suspended, across a restart. The entry
+/// that publishes the staged one makes it usable.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_pull_that_brings_an_uncleared_key_holds_it_until_an_entry_publishes_it() {
+    let mut fx = Rotation::new().await;
+    fx.publish(revoke_unreadably).await;
+    let staged = Secret::generate_x25519(None, None).unwrap();
+    let staged_kid = format!("{}#key-3", fx.did);
+    let extra = vec![
+        sealed_entry(&staged_kid, "x25519", &private_of(&staged), "staged", None),
+        old_retiring(&fx, now_epoch() + 86_400),
+    ];
+    let outcome = fx.pull(rotation_release(&fx, 1, extra).await).await;
+    let PullOutcome::Installed { notes } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    let said = notes
+        .iter()
+        .filter(|n| n.contains("suspended until"))
+        .count();
+    assert_eq!(said, 2, "the staged and the retiring one: {notes:?}");
+
+    let _ = fx.reload().await;
+    for when in ["running", "restarted"] {
+        assert!(fx.signs(), "{when}");
+        assert!(fx.decrypts(&format!("{}#key-2", fx.did)).await, "{when}");
+        for (key, kid) in [
+            (&staged, &staged_kid),
+            (&fx.old_ka, &format!("{}#key-1", fx.did)),
+        ] {
+            assert!(!fx.decrypts(kid).await, "{kid} is suspended, {when}");
+            assert!(fx.holds(key), "{kid} is kept, {when}");
+            assert!(
+                fx.remembered().await.is_uncleared_only(&public_of(key)),
+                "{when}"
+            );
+        }
+        fx.restart().await;
+    }
+
+    fx.publish(|doc, did| {
+        let kid = format!("{did}#key-3");
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": kid, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": public_of(&staged),
+            }));
+        doc["keyAgreement"].as_array_mut().unwrap().push(json!(kid));
+    })
+    .await;
+    let _ = fx.reload().await;
+    assert!(fx.decrypts(&staged_kid).await, "cleared by the entry");
+    fx.restart().await;
+    assert!(fx.decrypts(&staged_kid).await, "and after a restart");
+    assert!(!fx.decrypts(&format!("{}#key-1", fx.did)).await);
+}
+
+/// Signing suspended because the latest entry no longer publishes the held
+/// signing key: the pull asks, brings the keys it does publish, and the
+/// reload signs again. The identity recovers with no operator.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_pull_recovers_a_service_whose_signing_key_is_uncleared() {
+    let mut fx = Rotation::new().await;
+    let next = Secret::generate_ed25519(None, None);
+    fx.publish(|doc, did| {
+        revoke_unreadably(doc, did);
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-0")) {
+                vm["publicKeyMultibase"] = json!(public_of(&next));
+            }
+        }
+    })
+    .await;
+    let entries = vec![
+        sealed_entry(
+            &format!("{}#key-0", fx.did),
+            "ed25519",
+            &private_of(&next),
+            "active",
+            None,
+        ),
+        sealed_entry(
+            &format!("{}#key-2", fx.did),
+            "x25519",
+            &private_of(&fx.new_ka),
+            "active",
+            None,
+        ),
+    ];
+    let fetcher = Scripted::sealed(vec![Ok(release(&fx.did, 1, entries).await)]);
+    let pull = fx.wanting(fetcher).await;
+    assert!(!fx.signs(), "suspended");
+    assert!(!fx.identity.suspended_for_revocation());
+    assert!(fx.holds(&fx.signing), "kept meanwhile");
+
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    let _ = fx.reload().await;
+    for when in ["running", "restarted"] {
+        assert!(fx.signs(), "{when}");
+        assert_eq!(
+            fx.identity
+                .secret(&fx.identity.current().signing_kid)
+                .unwrap()
+                .get_public_keymultibase()
+                .unwrap(),
+            public_of(&next),
+            "{when}"
+        );
+        assert!(fx.decrypts(&format!("{}#key-2", fx.did)).await, "{when}");
+        fx.restart().await;
+    }
+}
+
+/// Signing suspended on an unverified document's word: a pull neither lifts
+/// it nor destroys the key, and one that brings a new key set takes effect at
+/// the next start, as an import does.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_pull_does_not_lift_an_operators_suspension_of_the_signing_key() {
+    let mut fx = Rotation::with(true).await;
+    let old = public_of(&fx.signing);
+    let mut suspended = RevokedSet::default();
+    suspended.add_suspended([&old]);
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    revocation::remember(&ks, &suspended).await.unwrap();
+    let _ = fx.reload().await;
+    assert!(!fx.signs() && fx.identity.suspended_for_revocation());
+
+    // The same key again: refused, kept, still suspended.
+    let outcome = fx.pull(rotation_release(&fx, 1, Vec::new()).await).await;
+    assert!(
+        matches!(outcome, PullOutcome::Refused { .. }),
+        "{outcome:?}"
+    );
+    let _ = fx.reload().await;
+    assert!(!fx.signs() && fx.holds(&fx.signing));
+    assert!(fx.remembered().await.is_suspended_only(&old));
+
+    let next = Secret::generate_ed25519(None, None);
+    fx.publish(|doc, _| {
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-0")) {
+                vm["publicKeyMultibase"] = json!(public_of(&next));
+            }
+        }
+    })
+    .await;
+    let entry = |frag: &str, kind: &str, key: &Secret| {
+        sealed_entry(
+            &format!("{}#{frag}", fx.did),
+            kind,
+            &private_of(key),
+            "active",
+            None,
+        )
+    };
+    let entries = vec![
+        entry("key-0", "ed25519", &next),
+        entry("key-1", "x25519", &fx.old_ka),
+        entry("key-2", "x25519", &fx.new_ka),
+    ];
+    let outcome = fx.pull(release(&fx.did, 1, entries).await).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    let _ = fx.reload().await;
+    assert!(!fx.signs(), "not lifted in place");
+    fx.restart().await;
+    assert!(fx.signs(), "the new key set signs from the next start");
+    assert!(
+        fx.remembered().await.is_suspended_only(&old),
+        "still suspended"
+    );
+}
+
+/// Which held keys an all-active release withdraws by omission is read from
+/// the DID document for an operating key. An unverified document that lists a
+/// held staged key suspends it; a validated one withdraws it. The current
+/// pair needs no document.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unverified_document_never_has_an_omitted_key_destroyed() {
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let staged = Secret::generate_x25519(None, None).unwrap();
+    let did = "did:web:svc.example.com";
+    let kid = format!("{did}#next");
+    let held = ServerSecrets {
+        signing_key: private_of(&signing),
+        key_agreement_key: private_of(&ka),
+        jwt_signing_key: String::new(),
+        vta_credential: None,
+        retired: Vec::new(),
+        operating_keys: vec![OperatingKey {
+            kid: kid.clone(),
+            role: crate::server::secret_store::OperatingKeyRole::Messaging,
+            key_type: vta_sdk::keys::KeyType::X25519,
+            private: private_of(&staged),
+        }]
+        .into(),
+    };
+    let document = json!({ "id": did, "keyAgreement": [{ "id": kid }] });
+    let none = RevokedSet::default();
+    let dropped = omitted_keys(&held, &document, &[], &none, false);
+    assert!(dropped.is_suspended_only(&public_of(&staged)));
+    for current in [&signing, &ka] {
+        assert!(dropped.destroyable().contains(&public_of(current)));
+    }
+    let mut after = held.clone();
+    revocation::purge(&mut after, &dropped);
+    assert_eq!(after.operating_keys.len(), 1, "kept");
+
+    let dropped = omitted_keys(&held, &document, &[], &none, true);
+    assert!(dropped.destroyable().contains(&public_of(&staged)));
+}
+
+/// A halt refuses every key held for good, a suspended one included though it
+/// is not live: neither a lift nor an entry publishing it brings it back, and
+/// it does not stand in the way of the operator's clear.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_halt_refuses_the_suspended_keys_too() {
+    let fx = Rotation::new().await;
+    fx.publish(revoke_unreadably).await;
+    let _ = fx.reload().await;
+    let old = public_of(&fx.old_ka);
+    assert!(fx.remembered().await.is_uncleared_only(&old));
+
+    let withdrawn = VtaError::ContextKeysWithdrawn("withdrawn".into());
+    let pull = booting(Scripted::sealed(vec![Err(withdrawn)]));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(matches!(outcome, PullOutcome::Halted { .. }), "{outcome:?}");
+    for when in ["halted", "restarted"] {
+        let known = fx.remembered().await;
+        assert!(known.is_halted_only(&old), "{when}");
+        assert!(!known.is_uncleared_only(&old), "{when}");
+        assert!(known.uncleared().is_empty(), "{when}");
+        assert!(fx.holds(&fx.old_ka), "kept until the clear, {when}");
+        let secrets = fx.secret_store.snapshot();
+        let started = load_identity(Some(&fx.did), None, protocols(), &secrets, &fx.store).await;
+        for kid in ["key-0", "key-1"] {
+            let kid = format!("{}#{kid}", fx.did);
+            assert!(
+                started.as_ref().is_none_or(|i| i.secret(&kid).is_none()),
+                "{kid} is refused, {when}"
+            );
+        }
+    }
+
+    // The VTA rotates; the fresh set is imported, the old key still retired.
+    let signing = Secret::generate_ed25519(None, None);
+    fx.publish(|doc, _| {
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-0")) {
+                vm["publicKeyMultibase"] = json!(public_of(&signing));
+            }
+        }
+    })
+    .await;
+    let mut secrets = fx.secret_store.snapshot();
+    secrets.signing_key = private_of(&signing);
+    secrets.key_agreement_key = private_of(&fx.new_ka);
+    secrets.retired = vec![crate::server::secret_store::RetiredKeys {
+        ka_kid: format!("{}#key-1", fx.did),
+        key_agreement_key: private_of(&fx.old_ka),
+        signing_kid: String::new(),
+        signing_key: String::new(),
+        operating_keys: Default::default(),
+        expires_at: None,
+    }];
+    fx.secret_store.replace(secrets);
+    let document = own_document(&fx).await;
+    clear_withdrawal(&fx.store, &fx.secret_store, &fx.did, &document)
+        .await
+        .expect("cleared");
+    assert!(!fx.holds(&fx.old_ka), "destroyed by the clear");
+    let mut fx = fx;
+    fx.restart().await;
+    assert!(fx.signs());
+    assert!(!fx.decrypts(&format!("{}#key-1", fx.did)).await);
+}
+
+#[cfg(feature = "store-fjall")]
+async fn own_document(fx: &Rotation) -> Value {
+    identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+        .await
+        .unwrap()
+        .0
+}
