@@ -74,6 +74,7 @@ fn the_document_lists_a_transport_by_service_type() {
 fn only_a_transport_turned_off_on_purpose_disagrees() {
     let listed = ListedMessaging {
         transports: set(true, true),
+        ..Default::default()
     };
     assert!(disagreements(policy(None, None), &listed).is_empty());
     assert!(disagreements(policy(Some(true), None), &listed).is_empty());

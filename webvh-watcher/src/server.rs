@@ -6,7 +6,6 @@ use std::sync::{Arc, OnceLock};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_didcomm_service::DIDCommService;
 use axum::routing::get;
-use did_hosting_common::server::didcomm_profile::build_own_listener;
 use did_hosting_common::server::identity::{self, ServiceIdentity};
 use did_hosting_common::server::init;
 use did_hosting_common::server::replay::ReplayCache;
@@ -228,7 +227,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
 
     // Reconnect to any mediator we rotated away from but whose grace period
     // has not elapsed — a restart mid-window must not abandon that queue.
-    crate::identity_rotation::resume_mediator_drains(&state);
+    crate::identity_rotation::spawn_follow_mediator(&state);
 
     // The identity sweep. The watcher's own DID is published elsewhere, so it
     // never sees it change — this sweep is its *only* way to notice a rotation,
@@ -307,27 +306,7 @@ async fn start_messaging_service(
     state: &AppState,
     shutdown: CancellationToken,
 ) -> Result<Option<DIDCommService>, AppError> {
-    let Some(identity) = state.identity.as_ref() else {
-        info!("no identity loaded — messaging disabled");
-        return Ok(None);
-    };
-    let Some(mediator_did) = identity.mediator_did() else {
-        info!("mediator_did not configured — TSP/DIDComm listener disabled");
-        return Ok(None);
-    };
-    // Built by the same function the identity rebuild uses, so a rotation
-    // cannot come back with a different listener.
-    let (listener, transports) = build_own_listener(
-        crate::identity_rotation::LISTENER_ID,
-        identity,
-        &mediator_did,
-        &state.store,
-    )
-    .await?;
-    let tsp_enabled = transports.tsp;
-    let svc = start_own_service(state, vec![listener], shutdown).await?;
-    info!(tsp = tsp_enabled, watcher_did = %identity.did, "messaging service started");
-    Ok(Some(svc))
+    did_hosting_common::server::own_mediator::start(state, shutdown).await
 }
 
 fn run_rest_thread(

@@ -886,7 +886,7 @@ async fn after_registration(
     // document once and no-ops. It deliberately does not fail the register — the
     // log entry is committed and correct either way, and a rotation that can't
     // proceed logs loudly rather than rolling back a valid publish.
-    crate::identity_rotation::on_did_published(state, path).await;
+    crate::identity_rotation::on_did_published(state, path);
 }
 
 /// Shared front-half of a new-version publish: authorize the caller, verify

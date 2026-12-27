@@ -244,36 +244,54 @@ did not survive — that is a bug, and worth capturing the secret store's conten
 
 ---
 
-## 3. Mediator change — the drain
+## 3. Mediator change — the move and the drain
 
 The one case key overlap cannot cover: peers with a stale document keep
-delivering to the **old** mediator.
+delivering to the **old** mediator. The service moves by itself, with no
+restart, when its DID document lists another mediator, and stays connected to
+the old one for eight days: a day for cached copies of the document, and seven
+for messages the old mediator still holds.
 
-1. Point `mediator_did` at the new mediator in `config.toml`.
-2. Publish a DID document whose `DIDCommMessaging` service endpoint names the new
-   mediator.
-3. Restart (config is read at boot).
+**With `mediator_did` not set** (the document decides): register the DID with
+the new mediator, then publish a DID document whose `TSPTransport` and
+`DIDCommMessaging` services name it. The next reload (at once on the service
+that publishes its own document, within five minutes on the others) moves.
+
+**With `mediator_did` set**, the config wins: the service stays on the pinned
+mediator, logs an error, and `GET /api/health` shows
+`"warnings": ["mediatorPinned"]`. Setup writes the setting, so most nodes have
+it. Remove the line and restart once to follow the document from then on; or
+change it and restart, and the old mediator is drained all the same.
 
 Expect:
 
 ```
-INFO service identity rotated — rebuilding listener
+INFO moving to the mediator the DID document lists from=did:web:old… to=did:web:new…
 INFO DIDComm listener rebuilt on the new identity
 INFO connecting to the old mediator to drain messages from peers with a stale DID document
-     generation=0 mediator=did:web:old-mediator…
+     mediator=did:web:old… until=…
 ```
 
+The service first opens a trial session at the new mediator. If that does not
+connect within 30 seconds nothing changes: it stays on the old mediator, health
+shows `mediatorUnreachable`, and it tries again at each reload. A document that
+lists different mediators for TSP and DIDComm shows `mediatorsDiffer`; TSP's is
+used.
+
 **Verify the thing that actually matters:** have a peer that still holds the old
-document send you a message *after* the cutover. It lands at the old mediator, and
+document send you a message *after* the move. It lands at the old mediator, and
 the drain should pick it up **and reply**. A reply proves the drain is a real
 listener and not a one-way sink.
 
-At expiry (or on kill switch):
+When the time is up:
 
 ```
-INFO retired generation is no longer live — stopping its mediator drain
-INFO old-mediator drain stopped
+INFO old-mediator drain stopped mediator=did:web:old… over=true
 ```
+
+A restart before then connects to the old mediator again. Retiring an old key
+generation early (§4) does not end the drain: it decrypts with the keys still
+live, and a withdrawal of the service's keys does end it.
 
 ### Prerequisite the drain cannot fix
 
@@ -282,12 +300,11 @@ deregistered, the old mediator refuses the connection and those queued messages
 are unrecoverable:
 
 ```
-WARN could not connect to the old mediator to drain it: … Messages queued there
-     by peers holding a stale DID document will not be delivered.
+WARN could not connect to the old mediator to drain it: … If the DID has been
+     deregistered from that mediator, they cannot be recovered.
 ```
 
-So: **do not deregister from the old mediator until the grace period has
-elapsed.**
+So: **do not deregister from the old mediator until its drain has stopped.**
 
 ---
 

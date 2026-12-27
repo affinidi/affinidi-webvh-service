@@ -65,6 +65,10 @@ const KEY_CURRENT: &str = "identity:current";
 /// Prefix for the per-generation records.
 const GEN_PREFIX: &str = "identity:gen:";
 
+/// The mediators moved away from and still collected from
+/// ([`super::own_mediator::MediatorDrain`]), as a list.
+const KEY_DRAINS: &str = "identity:mediator-drains";
+
 /// Zero-padded so the raw prefix iteration comes back in id order.
 fn gen_key(id: u64) -> String {
     format!("{GEN_PREFIX}{id:020}")
@@ -493,8 +497,8 @@ pub struct ServiceIdentity {
     /// listener (the main one, a drain per retiring mediator). A reconnect or
     /// rebuild arrives under the same alias on a new ATM and replaces the
     /// entry, so a dead ATM is released, and no live listener is ever evicted
-    /// to make room. A drain's entry goes when its generation does
-    /// ([`Self::forget_drain`]); an entry whose profile is gone goes on the
+    /// to make room. A drain's entry goes when it stops
+    /// ([`Self::forget_connection`]); an entry whose profile is gone goes on the
     /// next push.
     messaging: std::sync::Mutex<std::collections::BTreeMap<String, MessagingTarget>>,
 
@@ -1370,14 +1374,13 @@ impl ServiceIdentity {
         }
     }
 
-    /// Forget the drain listener of generation `generation_id` (its alias
-    /// ends `-drain-<id>`): its service is stopping, and its ATM is released.
-    pub fn forget_drain(&self, generation_id: u64) {
-        let suffix = format!("-drain-{generation_id}");
+    /// Forget the listener connection registered under `alias`: its service
+    /// has stopped, and its ATM is released.
+    pub fn forget_connection(&self, alias: &str) {
         self.messaging
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|alias, _| !alias.ends_with(&suffix));
+            .remove(alias);
     }
 
     /// The aliases of the registered listener connections.
@@ -1610,39 +1613,6 @@ impl ServiceIdentity {
             key_pull: std::sync::OnceLock::new(),
             own_messaging: Default::default(),
         }))
-    }
-
-    /// Build a `ServiceIdentity` directly, for tests in sibling modules.
-    ///
-    /// `live` is private to this module, so `identity_drain`'s tests cannot
-    /// assemble one themselves. Carries no key material — the drain predicates
-    /// only read generations.
-    #[cfg(test)]
-    pub(crate) async fn for_test(did: &str, generations: Vec<IdentityGeneration>) -> Arc<Self> {
-        let did_resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .expect("local DID cache");
-        let (secrets_resolver, _handle) = ThreadedSecretsResolver::new(None).await;
-        Arc::new(Self {
-            did: did.to_string(),
-            did_resolver,
-            secrets_resolver: Arc::new(secrets_resolver),
-            scid_floors: None,
-            live: RwLock::new(LiveSet::plain(generations, Vec::new())),
-            rotation: tokio::sync::Mutex::new(()),
-            signing_suspended: std::sync::Mutex::new(None),
-            signing_state: std::sync::atomic::AtomicU64::new(0),
-            listener_built: std::sync::atomic::AtomicU64::new(0),
-            ka_missing: std::sync::atomic::AtomicBool::new(false),
-            ka_uncleared: std::sync::atomic::AtomicBool::new(false),
-            coverage_gaps: std::sync::Mutex::new(Vec::new()),
-            advertised: std::sync::Mutex::new(Vec::new()),
-            messaging: std::sync::Mutex::new(Default::default()),
-            kids_version: std::sync::atomic::AtomicU64::new(0),
-            withdrawn: std::sync::atomic::AtomicBool::new(false),
-            key_pull: std::sync::OnceLock::new(),
-            own_messaging: Default::default(),
-        })
     }
 }
 
@@ -2204,26 +2174,22 @@ pub(crate) fn live_public_keys(identity: &ServiceIdentity) -> RevokedSet {
 /// Drop every key the identity holds live — from the live set and from the
 /// secrets resolver the listener shares — whatever the secret store holds:
 /// a withdrawal ([`super::key_pull`]) leaves nothing that decrypts or signs.
-/// Every retired generation goes too, and with it its mediator drain.
+/// Every retired generation goes too; a mediator drain sees the withdrawal
+/// and stops (`own_mediator`).
 /// Returns how many keys were dropped.
 pub(crate) async fn drop_all_live(identity: &ServiceIdentity) -> usize {
-    let (doomed, retired): (Vec<String>, Vec<u64>) = {
+    let doomed: Vec<String> = {
         let mut live = identity.live.write().expect("identity lock");
         let doomed = live.secrets.iter().map(|s| s.id.clone()).collect();
         live.secrets.clear();
         live.held_over.clear();
         live.signing_extra.clear();
         live.current_extra.clear();
-        // Only the current generation stays (the identity is never without
-        // one): a retired generation's drain stops once it is not live
-        // (`identity_drain::wait_until_generation_retires`).
-        let retired = live.generations.iter().skip(1).map(|g| g.id).collect();
+        // Only the current generation stays: the identity is never without
+        // one.
         live.generations.truncate(1);
-        (doomed, retired)
+        doomed
     };
-    for generation in retired {
-        identity.forget_drain(generation);
-    }
     for kid in &doomed {
         identity.secrets_resolver.remove_secret(kid).await;
     }
@@ -3505,6 +3471,25 @@ pub async fn load_identity(
         messaging.as_ref().map(|m| m.transports),
         stored.first().map(|g| g.protocols).unwrap_or_default(),
     );
+    // The mediator: the config's, else the document's, else the last one used.
+    // One that changed while the service was down is used at once: there is no
+    // session to protect, so the old one goes straight to its drain.
+    let (wanted_mediator, mediator_disagreements) =
+        super::own_mediator::choose(policy, mediator_did, &messaging.clone().unwrap_or_default());
+    let stored_mediator = stored.first().and_then(|g| g.mediator_did.clone());
+    let mediator = wanted_mediator.clone().or_else(|| stored_mediator.clone());
+    let drains = match boot_drains(&identity_ks, &stored, mediator.as_deref(), now).await {
+        Ok(drains) => drains,
+        Err(e) => {
+            // The service still runs, on its current mediator.
+            error!(
+                did,
+                "the mediator drains cannot be read ({e}): old mediators are not drained"
+            );
+            Vec::new()
+        }
+    };
+    let mediator_did = mediator.as_deref();
     let current =
         resolve_current_generation(did, mediator_did, protocols, resolved, stored.first(), now)
             .await;
@@ -3776,10 +3761,12 @@ pub async fn load_identity(
     if let Some(required) = required {
         identity.check_coverage(&required);
     }
+    identity.own_messaging.set_wanted_mediator(wanted_mediator);
+    identity.own_messaging.set_drains(drains);
     if let Some(messaging) = messaging {
-        identity
-            .own_messaging
-            .note_disagreements(did, super::own_messaging::disagreements(policy, &messaging));
+        let mut found = super::own_messaging::disagreements(policy, &messaging);
+        found.extend(mediator_disagreements);
+        identity.own_messaging.note_disagreements(did, found);
     }
     Some(identity)
 }
@@ -3969,6 +3956,108 @@ pub enum ReloadOutcome {
     },
 }
 
+/// The mediators to drain, at boot: those recorded as draining and not over,
+/// and the stored current one when `mediator` differs from it. A store from
+/// before drains were recorded has them in its retired generations instead.
+/// Recorded before use, so a crash cannot forget one.
+async fn boot_drains(
+    identity_ks: &KeyspaceHandle,
+    stored: &[IdentityGeneration],
+    mediator: Option<&str>,
+    now: u64,
+) -> Result<Vec<super::own_mediator::MediatorDrain>, AppError> {
+    use super::own_mediator::{MediatorDrain, after_move, drain_hold_secs};
+    let recorded: Option<Vec<MediatorDrain>> =
+        identity_ks.get(KEY_DRAINS.as_bytes().to_vec()).await?;
+    let held = recorded.clone().unwrap_or_else(|| {
+        stored
+            .iter()
+            .filter_map(|g| {
+                Some(MediatorDrain {
+                    mediator_did: g.mediator_did.clone()?,
+                    since: g.retired_at?,
+                    until: g.expires_at?,
+                })
+            })
+            .collect()
+    });
+    let Some(mediator) = mediator else {
+        return Ok(held);
+    };
+    let old = stored.first().and_then(|g| g.mediator_did.as_deref());
+    let drains = after_move(held, old, mediator, now, drain_hold_secs());
+    if recorded.as_ref() != Some(&drains) {
+        identity_ks
+            .insert(KEY_DRAINS.as_bytes().to_vec(), &drains)
+            .await?;
+    }
+    Ok(drains)
+}
+
+/// Make `mediator` the one the service uses, and record the one it leaves as
+/// draining, in one write. The caller connects to it and starts the drain
+/// ([`super::own_mediator::follow`]).
+pub(crate) async fn adopt_mediator(
+    identity: &ServiceIdentity,
+    store: &Store,
+    mediator: &str,
+) -> Result<(), AppError> {
+    use super::own_mediator::{after_move, drain_hold_secs};
+    let _guard = identity.rotation.lock().await;
+    if identity.withdrawn() {
+        return Err(AppError::Config(
+            "this service has stopped operating as its DID: its mediator does not change".into(),
+        ));
+    }
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let mut generation = identity.current();
+    let old = generation.mediator_did.replace(mediator.to_string());
+    let drains = after_move(
+        identity.own_messaging.drains(),
+        old.as_deref(),
+        mediator,
+        now_epoch(),
+        drain_hold_secs(),
+    );
+    let mut batch = store.batch();
+    batch.insert(&identity_ks, KEY_DRAINS.as_bytes().to_vec(), &drains)?;
+    // The boot-time placeholder (kids guessed, nothing resolved yet) is never
+    // stored: the reload that establishes the identity stores the mediator.
+    let current: Option<u64> = identity_ks.get(KEY_CURRENT.as_bytes().to_vec()).await?;
+    if current.is_some() {
+        batch.insert(&identity_ks, gen_key(generation.id), &generation)?;
+    }
+    batch.commit().await?;
+    if let Some(first) = identity
+        .live
+        .write()
+        .expect("identity lock")
+        .generations
+        .first_mut()
+    {
+        *first = generation;
+    }
+    identity.own_messaging.set_drains(drains);
+    Ok(())
+}
+
+/// Forget a drain whose time is up.
+pub(crate) async fn end_drain(
+    identity: &ServiceIdentity,
+    store: &Store,
+    drain: &super::own_mediator::MediatorDrain,
+) -> Result<(), AppError> {
+    let _guard = identity.rotation.lock().await;
+    let mut drains = identity.own_messaging.drains();
+    drains.retain(|d| d != drain);
+    store
+        .keyspace(KS_IDENTITY)?
+        .insert(KEY_DRAINS.as_bytes().to_vec(), &drains)
+        .await?;
+    identity.own_messaging.set_drains(drains);
+    Ok(())
+}
+
 /// Re-read the service's own DID document and rotate the identity if it changed.
 ///
 /// Safe to call on every publish of our own DID: it is idempotent, it coalesces
@@ -4097,17 +4186,23 @@ async fn reload_service_identity_locked(
     // The document was read and is followed: what it lists is served from now
     // on unless the config says otherwise, whatever becomes of its keys.
     identity.own_messaging.set_policy(policy);
-    identity.own_messaging.note_disagreements(
-        &identity.did,
-        super::own_messaging::disagreements(policy, &doc.messaging),
-    );
+    let (wanted, mediators) = super::own_mediator::choose(policy, mediator_did, &doc.messaging);
+    let mut found = super::own_messaging::disagreements(policy, &doc.messaging);
+    found.extend(mediators);
+    identity
+        .own_messaging
+        .note_disagreements(&identity.did, found);
+    // Only recorded here: the caller moves to it (`own_mediator::follow`), so
+    // the current mediator stays the one in use until the new one works.
+    identity.own_messaging.set_wanted_mediator(wanted);
+    let in_use = identity.mediator_did();
     let protocols = policy.resolve(Some(doc.messaging.transports), identity.current().protocols);
 
     let outcome = reload_against(
         identity,
         store,
         secret_store,
-        mediator_did,
+        in_use.as_deref(),
         protocols,
         grace_secs,
         &doc,

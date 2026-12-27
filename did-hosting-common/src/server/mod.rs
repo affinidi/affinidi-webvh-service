@@ -32,7 +32,6 @@ pub mod domain_purge;
 pub mod error;
 pub mod health;
 pub mod identity;
-pub mod identity_drain;
 pub mod identity_import_log;
 pub mod identity_rotate;
 pub mod identity_scid_alias;
@@ -47,6 +46,7 @@ pub mod migrations;
 pub mod mnemonic;
 pub mod operator_messages;
 pub mod own_did_entry;
+pub mod own_mediator;
 pub mod own_messaging;
 #[cfg(feature = "passkey")]
 pub mod passkey;

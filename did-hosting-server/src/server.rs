@@ -12,7 +12,6 @@ use axum::routing::get;
 use did_hosting_common::server::store::KS_DIDS;
 use ipnetwork::IpNetwork;
 
-use did_hosting_common::server::didcomm_profile::{build_own_listener, wait_for_did_resolution};
 use did_hosting_common::server::identity::{self, ServiceIdentity};
 use did_hosting_common::server::init;
 use did_hosting_common::server::supervise::{
@@ -726,11 +725,10 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         );
     }
 
-    // 6b. Reconnect to any mediator we rotated *away* from but whose grace period
-    // has not elapsed. Peers holding a stale DID document are still delivering
-    // there, and a restart part-way through the window must not abandon that
-    // queue. No-op unless a rotation actually changed the mediator.
-    crate::identity_rotation::resume_mediator_drains(&state);
+    // 6b. Reconnect to any mediator this edge moved away from and still drains:
+    // peers holding a stale DID document are still delivering there, and a
+    // restart part-way must not abandon that queue.
+    crate::identity_rotation::spawn_follow_mediator(&state);
 
     // Run until the shutdown signal, or until a critical task stops.
     let outcome = if interrupted {
@@ -909,78 +907,7 @@ pub async fn start_didcomm_service(
     state: &AppState,
     shutdown: CancellationToken,
 ) -> Result<Option<DIDCommService>, AppError> {
-    let identity = match state.identity.as_ref() {
-        Some(identity) => identity,
-        None => {
-            info!("DIDComm not configured — server_did not set");
-            return Ok(None);
-        }
-    };
-
-    // Keys withdrawn by the VTA (`key_pull`), or the identity halted: no
-    // listener, at boot as after a rebuild.
-    if identity.withdrawn() {
-        warn!(
-            security_alert = true,
-            "this service has stopped operating as its DID (see the key pull's alert); the \
-             messaging service is not started"
-        );
-        return Ok(None);
-    }
-
-    let mediator_did = match identity.mediator_did() {
-        Some(did) => did,
-        None => {
-            info!("mediator_did not configured — DIDComm messaging disabled");
-            return Ok(None);
-        }
-    };
-
-    // Block until the mediator DID document is resolvable. On a cold start
-    // the mediator DID may be hosted by a control plane / did-hosting-server that
-    // has not yet published its log, so we retry instead of starting the
-    // listener against an unreachable mediator (which surfaces as a cryptic
-    // "No Mediator is configured for this Profile" later).
-    wait_for_did_resolution(&mediator_did, "mediator", &identity.did_resolver, &shutdown).await?;
-
-    // Transport selection — DIDComm and/or TSP ride the same mediator
-    // socket. Inbound TSP frames (sync/domain pushes from the control
-    // plane's outbox) are routed to the `ServerTspHandler` when TSP is on.
-    // "neither flag set but a mediator is configured" defaults to
-    // DIDComm-only for back-compat.
-    //
-    // The union across live generations, not just the current one's config
-    // flags — a generation retiring out of DIDComm still has peers delivering
-    // to it until it expires, and the single listener has to carry both.
-    //
-    // Then reconcile against what our own DID document actually advertises: the
-    // document is authoritative for how peers reach us, so the listener must
-    // carry every transport it advertises. Without this, a node whose config
-    // disables a transport its DID still advertises (e.g. `features.tsp = false`
-    // while the DID carries `TSPTransport`, since `did-host-didcomm` advertises
-    // both) silently drops — and acks — every inbound frame on that transport.
-    //
-    // The profile carries the key material of every live generation, and with
-    // TSP on the listener persists its relationships (Rev 3 §7.2.2) so a restart
-    // does not forget every peer. Built by the same function the identity
-    // rebuild uses, so a rotation cannot come back with a different listener.
-    let (listener, transports) = build_own_listener(
-        crate::identity_rotation::LISTENER_ID,
-        identity,
-        &mediator_did,
-        &state.store,
-    )
-    .await?;
-    let tsp_enabled = transports.tsp;
-
-    let svc = start_own_service(state, vec![listener], shutdown).await?;
-
-    info!(
-        tsp = tsp_enabled,
-        server_did = %identity.did,
-        "messaging service started"
-    );
-    Ok(Some(svc))
+    did_hosting_common::server::own_mediator::start(state, shutdown).await
 }
 
 // ---------------------------------------------------------------------------

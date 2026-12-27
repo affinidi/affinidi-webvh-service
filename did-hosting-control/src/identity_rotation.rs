@@ -1,7 +1,7 @@
 //! Rotation of the control plane's *own* DID identity.
 //!
 //! Three entry points, all of which end in the same place — the live set in
-//! [`ServiceIdentity`](did_hosting_common::server::identity::ServiceIdentity)
+//! [`ServiceIdentity`]
 //! changes. The listener shares the identity's secrets resolver, so keys
 //! reach it at once; it is rebuilt only when its mediator or transports
 //! change, or signing is suspended or resumed:
@@ -20,14 +20,18 @@
 //! one listener it holds for our DID — so the `OnceLock` in `AppState` stays
 //! sound and no other state has to be re-threaded.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use affinidi_messaging_didcomm_service::{DIDCommService, ListenerConfig};
+use async_trait::async_trait;
 use did_hosting_common::server::didcomm_profile::rebuild_own_listener;
 use did_hosting_common::server::identity::{
-    self, DEFAULT_RELOAD_INTERVAL, DEFAULT_SWEEP_INTERVAL, IdentityGeneration, ReloadOutcome,
+    self, DEFAULT_RELOAD_INTERVAL, DEFAULT_SWEEP_INTERVAL, ReloadOutcome, ServiceIdentity,
     mnemonic_from_did,
 };
-use did_hosting_common::server::identity_drain;
+use did_hosting_common::server::own_mediator::{self, MessagingHost};
+use did_hosting_common::server::store::Store;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -56,7 +60,12 @@ thread_local! {
 /// overwhelming majority of publishes without touching the network, and a
 /// publish of our own DID that did not change the identity resolves the
 /// document once and no-ops.
-pub async fn on_did_published(state: &AppState, mnemonic: &str) {
+///
+/// The reload runs in a task of its own and is not waited for. The publish may
+/// be a message this service is handling, and a new mediator or a rebuild
+/// closes the listener that is running the handler: it would wait for the
+/// handler, the handler for it, and the listener would then stop both half way.
+pub fn on_did_published(state: &AppState, mnemonic: &str) {
     let Some(server_did) = state.config.server_did.as_deref() else {
         return;
     };
@@ -74,9 +83,12 @@ pub async fn on_did_published(state: &AppState, mnemonic: &str) {
         mnemonic,
         "our own DID was published — checking for a rotation"
     );
-    if let Err(e) = reload_now(state).await {
-        error!("identity reload failed: {e}");
-    }
+    let state = state.clone();
+    state.background.clone().spawn(async move {
+        if let Err(e) = reload_now(&state).await {
+            error!("identity reload failed: {e}");
+        }
+    });
 }
 
 /// Re-resolve our DID document, rotate if it changed, and rebuild the listener.
@@ -201,40 +213,18 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                 new_generation,
                 retired_generation, expires_at, listener_changed, "service identity rotated"
             );
-            // Order matters: rebuild first, drain second.
-            //
-            // `rebuild_listener` re-points the main listener at the *new*
-            // mediator. Only once it has let go of the old one is it safe to
-            // attach the drain there — otherwise two connections would be
-            // pulling the same queue (the live listener's websocket and its
-            // periodic offline sync, racing the drain), and the same DID twice
-            // on one mediator is exactly what that mediator evicts.
-            //
             // The new keys already reached the running listener through the
-            // secrets resolver it shares, so a rotation on the same mediator
-            // and transports keeps the connection (and the TSP decryption keys
-            // named on it). Rebuilt only when the mediator or the transports
-            // moved.
+            // secrets resolver it shares, so a rotation on the same transports
+            // keeps the connection (and the TSP decryption keys named on it).
+            // A new mediator is followed below, for every outcome.
             if listener_changed {
                 rebuild_listener(state).await?;
-            }
-
-            // If the rotation moved us to a different mediator, peers holding a
-            // stale DID document are still delivering to the old one. Stay
-            // connected to it until the generation expires, or that queue is
-            // stranded. A same-mediator key rotation short-circuits inside
-            // `spawn_mediator_drain` and costs nothing.
-            if let Some(retired) = identity
-                .generations()
-                .into_iter()
-                .find(|g| g.id == retired_generation)
-            {
-                spawn_mediator_drain(state, retired);
             }
         }
     }
 
-    Ok(())
+    // The document may name another mediator: move to it, or try again to.
+    own_mediator::follow(state).await
 }
 
 /// The runtime key pull's own loop ([`pull_keys`] at once, then every
@@ -330,79 +320,42 @@ async fn rebuild_listener(state: &AppState) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Start draining an old mediator, if this generation left one behind.
-///
-/// A key rotation on the same mediator needs nothing here — the old secret is
-/// already in the main listener's profile. Only a *mediator change* strands a
-/// queue, and only then does a second connection earn its keep.
-///
-/// Spawned detached. The task ends when the generation leaves the live set, so
-/// it needs no handle: the expiry sweep and the kill switch both act on the live
-/// set, and the drain simply notices.
-pub fn spawn_mediator_drain(state: &AppState, generation: IdentityGeneration) {
-    let Some(identity) = state.identity.clone() else {
-        return;
-    };
-    if !identity_drain::needs_drain(&identity, &generation) {
-        return;
+#[async_trait]
+impl MessagingHost for AppState {
+    const LISTENER_ID: &'static str = LISTENER_ID;
+
+    fn identity(&self) -> Option<&Arc<ServiceIdentity>> {
+        self.identity.as_ref()
     }
-    let Some(listener) = identity_drain::drain_listener_config("control", &identity, &generation)
-    else {
-        return;
-    };
 
-    let drain_state = state.clone();
-    let mediator = generation.mediator_did.clone().unwrap_or_default();
-    let generation_id = generation.id;
+    fn store(&self) -> &Store {
+        &self.store
+    }
 
-    tokio::spawn(async move {
-        info!(
-            generation = generation_id,
-            mediator = %mediator,
-            "connecting to the old mediator to drain messages from peers with a stale DID document"
-        );
+    fn messaging(&self) -> Option<&DIDCommService> {
+        self.didcomm_service.get()
+    }
 
-        // The drain's own service — a *separate* `DIDCommService` instance. Safe
-        // because the duplicate-DID guard is per-instance and the mediator's own
-        // eviction is per-mediator, so the same DID on two different mediators
-        // conflicts at neither end. See `identity_drain` for why an HTTP poll
-        // cannot be used instead (it cannot send responses).
-        let shutdown = CancellationToken::new();
-        let svc =
-            crate::server::start_own_service(&drain_state, vec![listener], shutdown.clone()).await;
-        let svc = match svc {
-            Ok(svc) => svc,
-            Err(e) => {
-                identity_drain::warn_drain_failed(&generation, &e.to_string());
-                return;
-            }
-        };
-
-        // Runs until the generation expires or an operator retires it early.
-        identity_drain::wait_until_generation_retires(identity, generation_id).await;
-
-        shutdown.cancel();
-        svc.shutdown().await;
-        info!(
-            generation = generation_id,
-            mediator = %mediator,
-            "old-mediator drain stopped"
-        );
-    });
+    async fn start_service(
+        &self,
+        listeners: Vec<ListenerConfig>,
+        shutdown: CancellationToken,
+    ) -> Result<DIDCommService, AppError> {
+        crate::server::start_own_service(self, listeners, shutdown).await
+    }
 }
 
-/// Restart any drains a previous process had running.
-///
-/// Called once, after the main listener is up. A restart part-way through a
-/// drain window must reconnect to the old mediator, or the queue sitting there is
-/// abandoned for good — which is the whole reason the generation is persisted.
-pub fn resume_mediator_drains(state: &AppState) {
-    let Some(identity) = state.identity.as_ref() else {
-        return;
-    };
-    for generation in identity_drain::generations_needing_drain(identity) {
-        spawn_mediator_drain(state, generation);
-    }
+/// Follow the mediator the DID document lists, and go on draining any this
+/// service moved away from ([`own_mediator::follow`]), in the background:
+/// once at start-up, when the messaging service is up. Every reload does it
+/// after.
+pub fn spawn_follow_mediator(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = own_mediator::follow(&state).await {
+            error!("following the DID document's mediator failed: {e}");
+        }
+    });
 }
 
 /// Expire generations past their grace period — and any that were retired out of

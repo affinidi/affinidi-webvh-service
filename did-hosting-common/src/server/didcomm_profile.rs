@@ -610,6 +610,8 @@ pub async fn rebuild_own_listener(
     mediator_did: &str,
     store: &crate::server::store::Store,
 ) -> Result<crate::server::identity::ProtocolSet, AppError> {
+    use affinidi_messaging_didcomm_service::DIDCommServiceError;
+
     // Taken before the secrets are read: a suspend or resume racing this
     // build leaves the listener marked stale, and it is rebuilt again.
     let mark = identity.signing_state_mark();
@@ -619,6 +621,7 @@ pub async fn rebuild_own_listener(
         // A failure is returned, not logged past: the caller then does not
         // record the listener stopped, and tries again on its next tick.
         withdrawn_listener_removed(svc.remove_listener(listener_id).await)?;
+        identity.own_messaging().note_connected(None);
         warn!(
             security_alert = true,
             "messaging listener stopped: this service's keys are withdrawn by its VTA"
@@ -629,12 +632,18 @@ pub async fn rebuild_own_listener(
     let (listener, transports) =
         build_own_listener(listener_id, identity, mediator_did, store).await?;
 
-    if let Err(e) = svc.remove_listener(listener_id).await {
-        warn!("failed to remove the old listener: {e}");
+    // None there: the service started before a mediator was known.
+    match svc.remove_listener(listener_id).await {
+        Ok(()) | Err(DIDCommServiceError::ListenerNotFound(_)) => {}
+        Err(e) => warn!("failed to remove the old listener: {e}"),
     }
+    identity.own_messaging().note_connected(None);
     svc.add_listener(listener)
         .await
         .map_err(|e| AppError::Internal(format!("failed to restart the DIDComm listener: {e}")))?;
+    identity
+        .own_messaging()
+        .note_connected(Some(mediator_did.to_string()));
 
     info!(
         didcomm = transports.didcomm,

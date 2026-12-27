@@ -121,7 +121,7 @@ pub(super) async fn publish_did(
     // document once and no-ops. It deliberately does not fail the publish — the
     // log entry is committed and correct either way, and a rotation that can't
     // proceed logs loudly rather than rolling back a valid publish.
-    crate::identity_rotation::on_did_published(state, mnemonic).await;
+    crate::identity_rotation::on_did_published(state, mnemonic);
 
     Ok(())
 }

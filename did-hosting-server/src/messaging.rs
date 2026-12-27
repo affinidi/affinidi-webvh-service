@@ -888,7 +888,7 @@ async fn apply_sync_entry(
     if status == SyncApplied::Applied {
         // The second way this server's own DID can change: a control plane
         // pushed a new log entry for it. Same rotation check as a direct publish.
-        crate::identity_rotation::on_did_published(state, &update.mnemonic).await;
+        crate::identity_rotation::on_did_published(state, &update.mnemonic);
     }
     Ok(status)
 }

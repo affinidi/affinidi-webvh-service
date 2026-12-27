@@ -5764,7 +5764,7 @@ fn test_mediator() -> String {
 /// A connection is registered once per profile, keyed by alias: the same
 /// alias on a new ATM (a reconnect) replaces the entry and releases the old
 /// ATM; another listener's alias stays (no eviction); a profile of another
-/// DID is never taken; a drain's entry goes with its generation.
+/// DID is never taken; a drain's entry goes when it stops.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn tsp_connections_are_keyed_by_alias_and_replaced_on_reconnect() {
@@ -5832,7 +5832,7 @@ async fn tsp_connections_are_keyed_by_alias_and_replaced_on_reconnect() {
         "the dead ATM is released"
     );
 
-    fx.identity.forget_drain(0);
+    fx.identity.forget_connection("server-drain-0");
     assert_eq!(fx.identity.messaging_aliases(), vec!["server".to_string()]);
 }
 

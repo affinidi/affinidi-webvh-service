@@ -519,7 +519,7 @@ pub(super) async fn apply_agent_name_op(
 
     // Same rationale as `register_did_atomic`: a new document version was committed,
     // so if it was the service's own DID, re-resolve and rotate if needed.
-    crate::identity_rotation::on_did_published(state, mnemonic).await;
+    crate::identity_rotation::on_did_published(state, mnemonic);
 
     Ok(record)
 }

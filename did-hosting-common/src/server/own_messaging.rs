@@ -47,6 +47,7 @@ use trust_tasks_rs::{RejectReason, TrustTask};
 
 use super::config::FeaturesConfig;
 use super::identity::{ProtocolSet, ServiceIdentity};
+use super::own_mediator::{MediatorDrain, RunningDrains};
 use super::tsp_binding;
 
 /// A messaging transport carried on the service's mediator connection.
@@ -137,9 +138,35 @@ impl From<ProtocolSet> for TransportPolicy {
 pub struct ListedMessaging {
     /// The transports it lists a service for.
     pub transports: ProtocolSet,
+    didcomm_mediator: Option<String>,
+    tsp_mediator: Option<String>,
+}
+
+/// The DID a service entry's endpoint names: a plain string, `{ "uri": … }`,
+/// or the first of a list of either. A URL names no mediator to connect to.
+fn endpoint_did(service: &Value) -> Option<String> {
+    let endpoint = service.get("serviceEndpoint")?;
+    let one = |e: &Value| {
+        e.as_str()
+            .or_else(|| e.get("uri").and_then(Value::as_str))
+            .filter(|uri| uri.starts_with("did:"))
+            .map(str::to_string)
+    };
+    match endpoint {
+        Value::Array(endpoints) => endpoints.iter().find_map(one),
+        endpoint => one(endpoint),
+    }
 }
 
 impl ListedMessaging {
+    /// The mediator it names for `transport`, by DID.
+    pub fn mediator(&self, transport: Transport) -> Option<&str> {
+        match transport {
+            Transport::Didcomm => self.didcomm_mediator.as_deref(),
+            Transport::Tsp => self.tsp_mediator.as_deref(),
+        }
+    }
+
     pub fn from_document(document: &Value) -> Self {
         let services = document.get("service").and_then(Value::as_array);
         let lists = |transport: Transport| {
@@ -148,11 +175,20 @@ impl ListedMessaging {
                 .flatten()
                 .any(|s| has_type(s, transport.service_type()))
         };
+        let mediator = |transport: Transport| {
+            services
+                .into_iter()
+                .flatten()
+                .filter(|s| has_type(s, transport.service_type()))
+                .find_map(endpoint_did)
+        };
         Self {
             transports: ProtocolSet {
                 didcomm: lists(Transport::Didcomm),
                 tsp: lists(Transport::Tsp),
             },
+            didcomm_mediator: mediator(Transport::Didcomm),
+            tsp_mediator: mediator(Transport::Tsp),
         }
     }
 }
@@ -166,11 +202,19 @@ fn has_type(service: &Value, wanted: &str) -> bool {
     }
 }
 
-/// Something the DID document says and the config overrules.
+/// Something the DID document says that the service does not do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disagreement {
     /// The document lists a transport that is off on purpose.
     TransportOff(Transport),
+    /// `mediator_did` pins a mediator other than the one the document lists.
+    MediatorPinned { pinned: String, listed: String },
+    /// The document lists one mediator for TSP and another for DIDComm; a
+    /// service connects to one, and uses TSP's.
+    MediatorsDiffer { tsp: String, didcomm: String },
+    /// The mediator the document lists could not be connected to: the service
+    /// stays on the one it has, and tries again at each reload.
+    MediatorUnreachable { listed: String },
 }
 
 impl Disagreement {
@@ -180,6 +224,9 @@ impl Disagreement {
         match self {
             Self::TransportOff(Transport::Didcomm) => "didcommListedButOff",
             Self::TransportOff(Transport::Tsp) => "tspListedButOff",
+            Self::MediatorPinned { .. } => "mediatorPinned",
+            Self::MediatorsDiffer { .. } => "mediatorsDiffer",
+            Self::MediatorUnreachable { .. } => "mediatorUnreachable",
         }
     }
 }
@@ -194,6 +241,22 @@ impl std::fmt::Display for Disagreement {
                  service",
                 t.service_type(),
                 t.config_key()
+            ),
+            Self::MediatorPinned { pinned, listed } => write!(
+                f,
+                "the DID document lists the mediator {listed} but mediator_did is {pinned}, which \
+                 wins: messages sent to the listed one are not collected. Remove mediator_did to \
+                 follow the document, or publish a document that lists {pinned}"
+            ),
+            Self::MediatorsDiffer { tsp, didcomm } => write!(
+                f,
+                "the DID document lists the mediator {tsp} for TSP and {didcomm} for DIDComm; \
+                 only TSP's is used. Publish a document that lists one mediator for both"
+            ),
+            Self::MediatorUnreachable { listed } => write!(
+                f,
+                "the DID document lists the mediator {listed}, which could not be connected to: \
+                 the service stays on the one it has and tries again at the next reload"
             ),
         }
     }
@@ -210,10 +273,22 @@ pub fn disagreements(policy: TransportPolicy, listed: &ListedMessaging) -> Vec<D
 
 /// The live messaging state a [`ServiceIdentity`] keeps: the policy its
 /// config gives, and where the document disagrees.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct OwnMessaging {
     policy: Mutex<TransportPolicy>,
     disagreements: Mutex<Vec<Disagreement>>,
+    /// The mediator the last reload chose; the current generation's is the one
+    /// in use.
+    wanted_mediator: Mutex<Option<String>>,
+    /// The one that was chosen and could not be connected to.
+    unreachable: Mutex<Option<String>>,
+    /// The mediator the main listener was built for.
+    connected: Mutex<Option<String>>,
+    mediator_changed: tokio::sync::Notify,
+    /// The mediators moved away from and still collected from, as stored.
+    drains: Mutex<Vec<MediatorDrain>>,
+    /// Held while the mediator moves ([`super::own_mediator::follow`]).
+    pub(crate) moving: tokio::sync::Mutex<RunningDrains>,
     refused_didcomm: AtomicU64,
     refused_tsp: AtomicU64,
 }
@@ -245,9 +320,63 @@ impl OwnMessaging {
         self.set_policy(policy);
     }
 
-    /// What the document says and the config overrules, as last read.
+    /// What the document says and the service does not do, as last read.
     pub fn disagreements(&self) -> Vec<Disagreement> {
-        lock(&self.disagreements).clone()
+        let mut found = lock(&self.disagreements).clone();
+        if let Some(listed) = lock(&self.unreachable).clone() {
+            found.push(Disagreement::MediatorUnreachable { listed });
+        }
+        found
+    }
+
+    /// The mediator to use, as the last reload chose it.
+    pub fn wanted_mediator(&self) -> Option<String> {
+        lock(&self.wanted_mediator).clone()
+    }
+
+    pub(crate) fn set_wanted_mediator(&self, mediator: Option<String>) {
+        *lock(&self.wanted_mediator) = mediator;
+    }
+
+    /// Record that the wanted mediator could not be connected to, or (`None`)
+    /// that nothing is waiting for one; loud once per change.
+    pub(crate) fn note_unreachable(&self, did: &str, mediator: Option<String>) {
+        let mut held = lock(&self.unreachable);
+        if *held != mediator
+            && let Some(listed) = mediator.clone()
+        {
+            error!(did, "{}", Disagreement::MediatorUnreachable { listed });
+        }
+        *held = mediator;
+    }
+
+    /// The mediator the main listener was built for.
+    pub fn connected(&self) -> Option<String> {
+        lock(&self.connected).clone()
+    }
+
+    pub(crate) fn note_connected(&self, mediator: Option<String>) {
+        *lock(&self.connected) = mediator;
+    }
+
+    /// Resolves at the next [`Self::set_drains`], which a change of mediator
+    /// makes. Registered when called, not when first polled.
+    pub(crate) fn mediator_changed(
+        &self,
+    ) -> std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> {
+        let mut changed = Box::pin(self.mediator_changed.notified());
+        changed.as_mut().enable();
+        changed
+    }
+
+    /// The mediators still collected from.
+    pub fn drains(&self) -> Vec<MediatorDrain> {
+        lock(&self.drains).clone()
+    }
+
+    pub(crate) fn set_drains(&self, drains: Vec<MediatorDrain>) {
+        *lock(&self.drains) = drains;
+        self.mediator_changed.notify_waiters();
     }
 
     /// Record where `did`'s document disagrees with the config; loud once per

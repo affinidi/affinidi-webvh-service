@@ -117,15 +117,19 @@ Two things hold it together:
   listener's websocket and its periodic offline sync would race the drain for the
   same queue — and two connections for one DID on one mediator is exactly what
   that mediator evicts.
-- **A drain lives exactly as long as its generation.** It polls the live set and
-  stops when its generation leaves it, so expiry and the operator kill switch both
-  end it with no extra channel to keep in sync. On boot, any live retired
-  generation on a different mediator gets its drain restarted — a restart
-  mid-window must not abandon the queue, which is the whole reason the generation
-  is persisted.
+- **A drain is a record of its own, not a property of a generation.** A
+  mediator can change with no key rotation, and a key can rotate during a
+  drain. So the mediators moved away from are stored beside the generations
+  (`identity:mediator-drains`: the mediator, since when, until when), written
+  together with the generation that names the new one. A drain ends at its
+  time, when the service moves back to that mediator, or when its keys are
+  withdrawn. On boot each one not over is started again.
 
-A same-mediator key rotation needs none of this and pays nothing: `needs_drain`
-short-circuits, because the old key is already in the main listener's profile.
+A same-mediator key rotation needs none of this and pays nothing.
+
+The move itself, `own_mediator::follow`, runs after every reload: a trial
+session at the new mediator first, so an unreachable one changes nothing, then
+the record, the rebuild and the drain. See the module's own docs.
 
 The one failure an operator must fix by hand: if the DID has been deregistered
 from the old mediator, it refuses the connection and the queued messages are
@@ -420,12 +424,7 @@ with:
   coherent). This is what makes old-kid inbound decrypt.
 - `protocols` = the **union** over the live set.
 
-Plus, for each live retired generation whose `mediator_did` differs from the
-current one, a **drain task**: a raw `ATM` with `profile_add(&p, false)`, looping
-`fetch_messages(limit=100, FetchDeletePolicy::OnReceive)` against the *old*
-mediator until it returns empty, then backing off and repeating until the
-generation expires. Drained messages are fed into the same transport-agnostic
-`dispatch_inbound` core the listener uses.
+Plus one for each mediator recorded as draining.
 
 Your TSP-only-restart case falls straight out: current generation is `TSP_ONLY`,
 the retiring one is `DIDCOMM_ONLY`, the union sets `tsp: true` and DIDComm still
