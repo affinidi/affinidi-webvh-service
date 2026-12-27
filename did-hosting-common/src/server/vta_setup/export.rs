@@ -87,7 +87,7 @@ pub async fn export_sealed_did_secrets(
         .find(|e| revoked.contains_private(&e.private_key_multibase))
     {
         return Err(format!(
-            "{} is revoked by the DID log: a revoked key is never exported",
+            "{} is revoked by the DID log, or suspended: it is never exported",
             entry.key_id
         )
         .into());
@@ -99,7 +99,8 @@ pub async fn export_sealed_did_secrets(
         && revoked.contains_private(signing_key_multibase)
     {
         return Err(format!(
-            "{verification_method} is revoked by the DID log: it signs no producer assertion"
+            "{verification_method} is revoked by the DID log, or suspended: it signs no producer \
+             assertion"
         )
         .into());
     }

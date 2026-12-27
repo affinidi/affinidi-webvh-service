@@ -268,7 +268,6 @@ fn a_did_webs_role_key_reads_as_the_held_multikey() {
         .collect();
     let document = derive_key_role_document(&parsed, &[], &revoked, &[], &[]).unwrap();
     let set = RevokedSet::in_document(Some(&did), Some(&document));
-    set.require_readable().unwrap();
     assert_eq!(set.keys().len(), 3);
     for (_, _, secret) in &held {
         assert!(set.destroyable().contains_secret(secret));

@@ -1569,7 +1569,8 @@ pub async fn clear_withdrawal(
              (`import-secrets --vta-bundle` or `import-sealed`) first{}",
             tombstoned.join(", "),
             if tombstoned.iter().any(|k| revoked.is_suspended_only(k)) {
-                ". One is only suspended: `identity-lift-suspension` lists it"
+                ". One is only suspended: `identity-lift-suspension` lists it, and says how it \
+                 is used again"
             } else {
                 ""
             }

@@ -45,7 +45,7 @@ use tracing::{debug, error, info, warn};
 
 use super::auth::session::now_epoch;
 use super::error::AppError;
-use super::revocation::RevokedSet;
+use super::revocation::{RevokedSet, held_keys};
 use super::secret_store::{RetiredKeys, SecretStore, ServerSecrets};
 use super::store::{KS_IDENTITY, KeyspaceHandle, Store};
 
@@ -463,6 +463,12 @@ pub struct ServiceIdentity {
     /// DIDComm or TSP message addressed to the service can be decrypted.
     ka_missing: std::sync::atomic::AtomicBool,
 
+    /// Set while the current generation's key-agreement key is held but
+    /// suspended as uncleared ([`RevokedSet::is_uncleared`]): missing in the
+    /// same sense, but recomputed by every reload, so the entry that clears
+    /// the key ends it.
+    ka_uncleared: std::sync::atomic::AtomicBool,
+
     /// What the DID document advertises that the service holds no key for
     /// ([`Self::check_coverage`]): one line per missing key, naming it and
     /// why peers rely on it. Health reports degraded while any is listed.
@@ -733,6 +739,7 @@ impl ServiceIdentity {
     /// load: nothing addressed to this service can be decrypted.
     pub fn key_agreement_missing(&self) -> bool {
         self.ka_missing.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ka_uncleared.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether signing is suspended because a current key is revoked.
@@ -1368,6 +1375,7 @@ impl ServiceIdentity {
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
+            ka_uncleared: std::sync::atomic::AtomicBool::new(false),
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
@@ -1447,6 +1455,7 @@ impl ServiceIdentity {
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
+            ka_uncleared: std::sync::atomic::AtomicBool::new(false),
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
@@ -1478,6 +1487,7 @@ impl ServiceIdentity {
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
+            ka_uncleared: std::sync::atomic::AtomicBool::new(false),
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
@@ -2103,7 +2113,7 @@ pub(crate) async fn drop_revoked_live(identity: &ServiceIdentity, revoked: &Revo
             did = %identity.did,
             security_alert = true,
             dropped = doomed.len(),
-            "the DID document marks key(s) this service held revoked; they no longer decrypt"
+            "key(s) this service held are revoked or suspended; they no longer decrypt"
         );
         identity
             .signing_state
@@ -3012,7 +3022,9 @@ fn secrets_for(
 
     out.retain(|secret| {
         let refused = revoked.contains_secret(secret);
-        if refused {
+        if refused && revoked.may_keep(secret) {
+            warn!(kid = %secret.id, security_alert = true, "this key is suspended; not loaded");
+        } else if refused {
             warn!(
                 kid = %secret.id,
                 security_alert = true,
@@ -3319,13 +3331,17 @@ pub async fn load_identity(
             return None;
         }
     };
-    // Remembered what could be read; a revoked key that could not be may be
-    // one of those about to load.
-    if let Err(e) = revoked.require_readable() {
+    // While the history revokes a key that cannot be read, only the keys its
+    // latest entry clears are used: each other held key is suspended, by name.
+    revoked.alert_unreadable(Some(did));
+    if let Err(e) =
+        super::revocation::settle_uncleared(&identity_ks, &revoked, &held_keys(secrets)).await
+    {
         error!(
             did = did,
             security_alert = true,
-            "{e}; refusing to start rather than load a key that may be revoked"
+            "the keys the DID log does not clear cannot be recorded as suspended ({e}); refusing \
+             to start rather than forget them"
         );
         return None;
     }
@@ -3383,6 +3399,24 @@ pub async fn load_identity(
             )
         }
     };
+
+    // A signing key the history does not clear signs nothing, and there is no
+    // other: refused, with the way back.
+    if let Ok(signing) = Secret::from_multibase(secrets.signing_key_for(&current.signing_kid), None)
+        && signing
+            .get_public_keymultibase()
+            .is_ok_and(|public| revoked.is_uncleared_only(&public))
+    {
+        error!(
+            did = did,
+            signing_kid = %current.signing_kid,
+            security_alert = true,
+            "the held signing key is suspended: the DID's own history revokes a key that cannot \
+             be read, and its latest entry does not publish the held one; refusing to start. {}",
+            super::revocation::RECOVERY
+        );
+        return None;
+    }
 
     // The signing key must be the one the document lists under the signing
     // kid — at key assurance level 2 or 3 the `operational` key. A mismatch is
@@ -3525,7 +3559,20 @@ pub async fn load_identity(
     // never imported, or a document that gave no key to match. The service
     // stays up, degraded, until a restart onto a store that holds it.
     let ka_missing = !all_secrets.iter().any(|s| s.id == generations[0].ka_kid);
-    if ka_missing {
+    let ka_uncleared = ka_missing
+        && Secret::from_multibase(secrets.key_agreement_key_for(&generations[0].ka_kid), None)
+            .and_then(|s| s.get_public_keymultibase())
+            .is_ok_and(|public| revoked.is_uncleared_only(&public));
+    if ka_uncleared {
+        error!(
+            did = did,
+            ka_kid = %generations[0].ka_kid,
+            security_alert = true,
+            "NO KEY-AGREEMENT KEY LOADED: the held one is suspended, so nothing addressed to \
+             this service over DIDComm or TSP can be decrypted, and health reports degraded. {}",
+            super::revocation::RECOVERY
+        );
+    } else if ka_missing {
         error!(
             did = did,
             ka_kid = %generations[0].ka_kid,
@@ -3554,7 +3601,8 @@ pub async fn load_identity(
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
-        ka_missing: std::sync::atomic::AtomicBool::new(ka_missing),
+        ka_missing: std::sync::atomic::AtomicBool::new(ka_missing && !ka_uncleared),
+        ka_uncleared: std::sync::atomic::AtomicBool::new(ka_uncleared),
         coverage_gaps: std::sync::Mutex::new(Vec::new()),
         advertised: std::sync::Mutex::new(Vec::new()),
         messaging: std::sync::Mutex::new(Default::default()),
@@ -4113,6 +4161,17 @@ async fn reload_against_document(
     .await;
     // And no revoked key came in with the new generation (an extra, say).
     drop_revoked_live(identity, &revoked).await;
+    // A key-agreement key the history does not clear is missing until an entry
+    // clears it, which loads it again.
+    let now_current = identity.current();
+    let uncleared = identity.secret(&now_current.ka_kid).is_none()
+        && now_current
+            .ka_public_multibase
+            .as_deref()
+            .is_some_and(|public| revoked.is_uncleared_only(public));
+    identity
+        .ka_uncleared
+        .store(uncleared, std::sync::atomic::Ordering::SeqCst);
     outcome
 }
 
@@ -4134,9 +4193,13 @@ async fn reload_against_document(
 ///    only after step 1.
 /// 5. Purge the secret store — the current keys included, when revoked — and
 ///    the generation records. A key only suspended stays in both.
-/// 6. A revoked key a validated history gives in a form that cannot be read
-///    is an error (fail closed), after everything that could be read has been
-///    acted on.
+///
+/// When a validated history revokes a key in a form that cannot be read, every
+/// key its latest entry does not clear leaves memory and is kept
+/// ([`RevokedSet::is_uncleared`]); the reload that reads an entry clearing it
+/// loads it again. An uncleared signing key is by definition one the document
+/// does not list, so it is [`settle_signing`], after the reload has adopted
+/// what the document does list, that suspends signing or not.
 pub(crate) async fn enforce_revocations(
     identity: &ServiceIdentity,
     store: &Store,
@@ -4144,16 +4207,20 @@ pub(crate) async fn enforce_revocations(
     document_revoked: &RevokedSet,
 ) -> Result<RevokedSet, AppError> {
     let mut stated = document_revoked.clone();
-    let in_log = match read_own_log(store, &identity.did).await {
-        OwnLog::Hosted(log) => RevokedSet::in_log(&log),
+    let own_log = read_own_log(store, &identity.did).await;
+    let in_log = match &own_log {
+        OwnLog::Hosted(log) => RevokedSet::in_log(log),
         OwnLog::NotHosted => Ok(RevokedSet::default()),
         OwnLog::Unreadable(e) => Err(AppError::Internal(format!(
             "the hosted DID log cannot be read, so the keys it revokes are unknown: {e}"
         ))),
     };
-    if let Ok(in_log) = &in_log {
-        stated.union(in_log);
+    if let Ok(in_log) = &in_log
+        && !matches!(own_log, OwnLog::NotHosted)
+    {
+        stated.add_own_log(in_log);
     }
+    stated.alert_unreadable(Some(&identity.did));
     let identity_ks = store.keyspace(KS_IDENTITY);
     let remembered = match &identity_ks {
         Ok(ks) => super::revocation::remembered(ks).await,
@@ -4189,6 +4256,7 @@ pub(crate) async fn enforce_revocations(
     if !known.is_empty()
         && let Some(mut secrets) = secret_store.get().await?
     {
+        super::revocation::settle_uncleared(&identity_ks, &known, &held_keys(&secrets)).await?;
         let report = super::revocation::purge(&mut secrets, &known);
         if report.changed() {
             prune_retired(identity, store, &mut secrets, now_epoch()).await;
@@ -4203,7 +4271,6 @@ pub(crate) async fn enforce_revocations(
         super::revocation::alert(&report);
     }
     purge_revoked_generations(&identity_ks, &known, identity.current().id).await?;
-    stated.require_readable()?;
     Ok(known)
 }
 

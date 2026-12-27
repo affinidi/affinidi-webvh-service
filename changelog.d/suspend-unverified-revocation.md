@@ -32,7 +32,12 @@ key), `publicKeyBase58` or `publicKeyHex`, for every key type the service
 holds, the post-quantum ones included.
 
 A revoked method whose key cannot be read is no longer passed over. In a
-validated history the service cannot tell which key is revoked, so its identity
-does not load at start, and reloads and the key commands fail, naming the
-method. In a did:web document it stops nothing and raises an
-`UNREADABLE REVOCATION` security alert.
+validated history (did:webvh, did:scid, did:webs) the service then uses only
+keys the latest entry publishes, readable, on a method that is not revoked. It
+suspends any other held key, never deletes it, and raises an
+`UNREADABLE REVOCATION` security alert that names the method. An entry appended
+to the DID log that publishes a suspended key makes it usable again, so no new
+DID is needed; `identity-import-log` takes that entry even when no held key is
+usable. New keys can be imported ahead of the entry that publishes them, and
+are suspended until then. In a did:web document such a method raises the alert
+and stops nothing.

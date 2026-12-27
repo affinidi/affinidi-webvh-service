@@ -241,12 +241,20 @@ pub async fn run_lift_suspension(
         let suspended: Vec<&String> = known
             .suspended()
             .iter()
-            .filter(|key| known.is_suspended_only(key))
+            .filter(|key| known.is_suspended_only(key) && !known.is_uncleared_only(key))
             .collect();
         eprintln!();
-        if suspended.is_empty() {
+        let uncleared = known.uncleared();
+        if !uncleared.is_empty() {
+            eprintln!("  Suspended until an entry of the DID log publishes them: the DID's own");
+            eprintln!("  history revokes a key that cannot be read. --key does not lift these.");
+            for key in &uncleared {
+                eprintln!("    {key}");
+            }
+        }
+        if suspended.is_empty() && uncleared.is_empty() {
             eprintln!("  No key is suspended.");
-        } else {
+        } else if !suspended.is_empty() {
             eprintln!("  Suspended keys (refused at every use until lifted with --key):");
         }
         for key in suspended {

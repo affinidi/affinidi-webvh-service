@@ -251,7 +251,6 @@ fn an_unverified_document_naming_no_key_suspends_nothing() {
     let did = "did:web:example.com";
     let set = RevokedSet::in_document(Some(did), Some(&revoking(did, "not a key")));
     assert!(set.is_empty(), "{set:?}");
-    set.require_readable().unwrap();
 }
 
 /// Refused by every refusing function, by key material whatever its
@@ -494,7 +493,6 @@ fn a_key_revoked_as_a_jwk_is_the_held_multikey() {
 
     let did = "did:webs:example.com:EAid";
     let revoked = RevokedSet::in_document(Some(did), Some(&revoking_jwks(did, &jwks)));
-    revoked.require_readable().unwrap();
     let mut secrets = held();
     let report = purge(&mut secrets, &revoked);
     assert_eq!(report.stripped, 3);
@@ -530,25 +528,41 @@ impl std::io::Write for Log {
     }
 }
 
-/// An undecodable revoked method in a validated history is an error at every
-/// door that reads the set, with what could be read still in it. In an
-/// unverified document it is an alert, and stops nothing.
+/// An unreadable revoked method in a validated history suspends every key the
+/// document does not publish unrevoked; what could be read is still revoked.
+/// In an unverified document it is an alert, and changes nothing.
 #[test]
-fn a_revoked_key_that_cannot_be_read_refuses_or_alerts_by_the_evidence() {
+fn a_revoked_key_that_cannot_be_read_suspends_or_alerts_by_the_evidence() {
     let key = Secret::generate_ed25519(None, None);
     let junk = serde_json::json!({ "kty": "OKP", "crv": "Ed25519", "x": "AAAA" });
     let jwks = [jwk(&key), junk];
+    let cleared = Secret::generate_x25519(None, None).unwrap();
+    let other = Secret::generate_x25519(None, None).unwrap();
 
     let did = "did:webs:example.com:EAid";
-    let document = revoking_jwks(did, &jwks);
-    let set = RevokedSet::in_document(Some(did), Some(&document));
-    assert!(set.contains_secret(&key), "what could be read is kept");
-    let why = set.require_readable().unwrap_err().to_string();
-    assert!(why.contains("#jwk-1") && !why.contains("#jwk-0"), "{why}");
-    assert!(RevokedSet::stated(Some(did), Some(&document), None).is_err());
+    let mut document = revoking_jwks(did, &jwks);
+    // Published under the unreadable method's own id: only key material counts.
+    document["keyAgreement"] = serde_json::json!([
+        { "id": "#jwk-1", "type": "JsonWebKey", "publicKeyJwk": jwk(&cleared) },
+    ]);
+    let set = RevokedSet::stated(Some(did), Some(&document), None).unwrap();
+    assert!(
+        set.destroyable().contains_secret(&key),
+        "what could be read"
+    );
+    assert!(!set.contains_secret(&cleared), "published unrevoked");
+    assert!(set.contains_secret(&other) && set.is_uncleared_only(&public(&other)));
+    assert!(set.may_keep(&other) && !set.may_keep(&key));
+    let refused = refuse_secret_if_revoked("key", &other, &set)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("append an entry"), "{refused}");
+    refuse_incoming_if_revoked("key", &other, &set).unwrap();
+    assert!(refuse_incoming_if_revoked("key", &key, &set).is_err());
     let mut joined = RevokedSet::default();
+    assert!(!joined.contains_secret(&other));
     joined.union(&set);
-    assert!(joined.require_readable().is_err(), "a union keeps it");
+    assert!(joined.contains_secret(&other) && !joined.contains_secret(&cleared));
 
     let did = "did:web:unreadable-revocation.example";
     let document = revoking_jwks(did, &jwks);
@@ -569,8 +583,7 @@ fn a_revoked_key_that_cannot_be_read_refuses_or_alerts_by_the_evidence() {
     assert!(!said.contains("#jwk-0"), "{said}");
 }
 
-/// An unreadable revoked key a document names does not grow the message with
-/// the document.
+/// The alert does not grow with the document.
 #[test]
 fn an_unreadable_method_is_named_briefly() {
     let method = |i: usize| {
@@ -579,12 +592,46 @@ fn an_unreadable_method_is_named_briefly() {
         })
     };
     let methods: Vec<_> = (0..500).map(method).collect();
-    let did = "did:webs:example.com:EAid";
-    let document = serde_json::json!({ "id": did, "verificationMethod": methods });
-    let why = RevokedSet::in_document(Some(did), Some(&document))
-        .require_readable()
-        .unwrap_err()
-        .to_string();
+    let document = serde_json::json!({ "verificationMethod": methods });
+    let why = listed(&revoked_in(&document).1);
     assert!(why.len() < 2_000 && !why.contains('\n'), "{}", why.len());
     assert!(why.contains("and 497 more"), "{why}");
+}
+
+/// The remembered suspension of an uncleared key holds without the history
+/// that caused it, is carried by a backup and restored as it was, and ends
+/// when the latest entry publishes the key, not on an operator's word.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_uncleared_row_holds_until_the_key_is_published() {
+    let held = Secret::generate_x25519(None, None).unwrap();
+    let key = public(&held);
+    let did = "did:webs:example.com:EAid";
+    let mut known = RevokedSet::in_document(
+        Some(did),
+        Some(&revoking_jwks(did, &[serde_json::json!({})])),
+    );
+    let (_dir, _store, ks) = identity_ks().await;
+    let held_set = RevokedSet::from_keys([&key]);
+    settle_uncleared(&ks, &known, &held_set).await.unwrap();
+    let carried = rows(&ks).await.unwrap();
+    assert_eq!(carried.len(), 1);
+
+    let (_dir, _store, ks) = identity_ks().await;
+    restore_rows(&ks, &carried).await.unwrap();
+    let remembered_set = remembered(&ks).await.unwrap();
+    assert!(remembered_set.is_uncleared_only(&key));
+    assert!(remembered_set.destroyable().is_empty());
+
+    let publishing = serde_json::json!({ "id": did, "keyAgreement": [
+        { "id": "#k", "publicKeyMultibase": key },
+    ]});
+    known = RevokedSet::in_document(Some(did), Some(&publishing));
+    known.union(&remembered_set);
+    assert!(!known.contains(&key));
+    settle_uncleared(&ks, &known, &held_set).await.unwrap();
+    assert!(remembered(&ks).await.unwrap().is_empty());
+
+    let damaged = [(b"identity:uncleared:x".to_vec(), Vec::new())];
+    assert!(check_rows(&damaged).is_err());
 }
