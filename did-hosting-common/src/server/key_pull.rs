@@ -1431,10 +1431,10 @@ impl KeyPull {
 
     /// Remember that this context was asked with 2.0, durably: a restart
     /// never asks it with 1.x either.
+    ///
+    /// Written and persisted every time, whatever the store already shows: a
+    /// row an earlier attempt wrote and could not persist reads back too.
     async fn record_sealed(&self, store: &Store) -> Result<(), String> {
-        if self.sealed_seen(store).await? {
-            return Ok(());
-        }
         let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
         ks.insert_raw(
             format!("{SEALED_PREFIX}{}", self.context_id).into_bytes(),

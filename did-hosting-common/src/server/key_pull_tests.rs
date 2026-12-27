@@ -4411,8 +4411,16 @@ async fn a_replaced_pair_key_keeps_its_hold_and_no_longer() {
             })
             .map(|r| r.expires_at)
             .collect();
-        let expected = holder.then_some(hold);
-        assert_eq!(filed, [expected], "{what}: once, with the VTA's hold");
+        // Once, with the VTA's hold, else its own grace period.
+        if holder {
+            assert_eq!(filed, [Some(hold)], "{what}");
+        } else {
+            let grace_ends = now_epoch() + 3600;
+            assert!(
+                matches!(filed[..], [Some(at)] if (grace_ends - 60..=grace_ends).contains(&at)),
+                "{what}: {filed:?}"
+            );
+        }
         fx.restart().await;
         assert!(fx.decrypts(&k2).await, "{what}: after a restart too");
 
@@ -4544,4 +4552,321 @@ async fn a_2_0_request_that_cannot_be_recorded_is_not_sent() {
         reply.send(Err("disk full".into())).unwrap();
     });
     assert!(answer.unwrap_err().contains("disk full"));
+}
+
+/// As [`a_2_0_request_that_cannot_be_recorded_is_not_sent`], on a store that
+/// takes the record and cannot persist it: the next attempt finds the row and
+/// must not take it for a record a restart keeps.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_2_0_request_is_not_sent_on_a_record_that_was_never_persisted() {
+    let fx = Rotation::new().await;
+    let failing = fx.store.failing_persist_after(0);
+    for attempt in 0..2 {
+        let release = rotation_release(&fx, 1, Vec::new()).await;
+        let vta = Scripted::sealed(vec![Ok(release)]);
+        let ctx = PullContext {
+            store: &failing,
+            ..fx.ctx()
+        };
+        let outcome = booting(vta.clone()).tick_at(&ctx, now_epoch()).await;
+        assert!(
+            matches!(outcome, PullOutcome::Failed { .. }),
+            "attempt {attempt}: {outcome:?}"
+        );
+        assert_eq!(
+            vta.sealed_calls.load(Ordering::SeqCst),
+            0,
+            "attempt {attempt}"
+        );
+    }
+    // Persisted at last: asked.
+    let release = rotation_release(&fx, 1, Vec::new()).await;
+    let vta = Scripted::sealed(vec![Ok(release)]);
+    let outcome = booting(vta.clone()).tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(vta.sealed_calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "store-fjall")]
+impl Rotation {
+    /// One entry of a release: `key` under `fragment`.
+    fn entry(&self, fragment: &str, key: &Secret, state: &str) -> Value {
+        let kind = if fragment == "key-0" {
+            "ed25519"
+        } else {
+            "x25519"
+        };
+        sealed_entry(
+            &format!("{}#{fragment}", self.did),
+            kind,
+            &private_of(key),
+            state,
+            None,
+        )
+    }
+
+    /// The document replaces `#key-2`, the key-agreement key, by `next` as
+    /// `#key-3`.
+    async fn replace_key_agreement(&self, next: &Secret) {
+        let public = public_of(next);
+        self.publish(|doc, did| {
+            for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+                if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-2")) {
+                    vm["id"] = json!(format!("{did}#key-3"));
+                    vm["publicKeyMultibase"] = json!(public);
+                }
+            }
+            doc["keyAgreement"] = json!([format!("{did}#key-3")]);
+        })
+        .await;
+    }
+
+    /// Following `#key-2`, installed from release 1.
+    async fn following() -> Self {
+        let fx = Self::new().await;
+        let release = rotation_release(&fx, 1, Vec::new()).await;
+        let outcome = fx.pull(release).await;
+        assert!(
+            matches!(outcome, PullOutcome::Installed { .. }),
+            "{outcome:?}"
+        );
+        fx.reload().await;
+        assert!(fx.signs());
+        fx
+    }
+
+    /// Release 2: the signing key, `next` as the key-agreement key, and
+    /// `more`; the replaced key is left out.
+    async fn release_replacing(&self, next: &Secret, more: Vec<Value>) -> ContextSecretsRelease {
+        let mut entries = vec![
+            self.entry("key-0", &self.signing, "active"),
+            self.entry("key-3", next, "active"),
+        ];
+        entries.extend(more);
+        release(&self.did, 2, entries).await
+    }
+}
+
+/// The document replaces the key-agreement key by one not held, and the
+/// holder of record's next release brings it and leaves out the old one,
+/// which is destroyed. Signing stops for that revoked key only until the
+/// reload moves on to the new one: no restart is needed.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn signing_resumes_once_the_revoked_key_belongs_to_a_replaced_generation() {
+    for restarted in [false, true] {
+        let mut fx = Rotation::following().await;
+        let next = Secret::generate_x25519(None, None).unwrap();
+        let staged = Secret::generate_x25519(None, None).unwrap();
+        fx.replace_key_agreement(&next).await;
+        let refused = fx.reload().await;
+        assert!(
+            matches!(refused, identity::ReloadOutcome::Refused { .. }),
+            "{refused:?}"
+        );
+        if restarted {
+            // Started with no key-agreement key at all, as after a revoked
+            // one was deleted.
+            let mut secrets = fx.secret_store.snapshot();
+            secrets.key_agreement_key.clear();
+            secrets.operating_keys = Default::default();
+            fx.secret_store.set(&secrets).await.unwrap();
+            fx.restart().await;
+            assert!(fx.identity.key_agreement_missing());
+        }
+
+        let release = fx
+            .release_replacing(&next, vec![fx.entry("key-4", &staged, "staged")])
+            .await;
+        let outcome = fx.pull(release).await;
+        assert!(
+            matches!(outcome, PullOutcome::Installed { .. }),
+            "{outcome:?}"
+        );
+        let outcome = fx.reload().await;
+        if !restarted {
+            assert!(
+                matches!(outcome, identity::ReloadOutcome::Rotated { .. }),
+                "{outcome:?}"
+            );
+        }
+
+        assert!(fx.signs(), "{:?}", fx.identity.signing_suspension());
+        let signing_kid = format!("{}#key-0", fx.did);
+        assert!(
+            fx.decrypts(&signing_kid).await,
+            "the signing key is back in the resolver the listener shares"
+        );
+        assert!(!fx.identity.key_agreement_missing());
+        assert!(ServiceIdentity::healthy(Some(&fx.identity), true));
+        assert!(fx.decrypts(&format!("{}#key-3", fx.did)).await);
+        assert!(!fx.holds(&fx.new_ka), "the withdrawn key is destroyed");
+        assert!(!fx.decrypts(&format!("{}#key-2", fx.did)).await);
+        assert!(
+            matches!(fx.reload().await, identity::ReloadOutcome::Unchanged),
+            "and it stays so"
+        );
+        assert!(fx.signs());
+    }
+}
+
+/// Moving on from the revoked key lifts nothing else: not while the document
+/// advertises a key that is not held, and never a suspension made for another
+/// reason, whichever came first.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn only_the_outgoing_keys_revocation_is_lifted() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Also {
+        Halt,
+        Unverified,
+    }
+    for (also, first) in [
+        (Also::Halt, true),
+        (Also::Halt, false),
+        (Also::Unverified, true),
+        (Also::Unverified, false),
+    ] {
+        let fx = Rotation::following().await;
+        let next = Secret::generate_x25519(None, None).unwrap();
+        let staged = Secret::generate_x25519(None, None).unwrap();
+        let suspend = || async {
+            match also {
+                Also::Halt => fx.identity.suspend_for_halt(&["signing"]).await,
+                Also::Unverified => fx.identity.suspend_for_unverified(&["signing"]).await,
+            }
+        };
+        fx.replace_key_agreement(&next).await;
+        fx.reload().await;
+        if first {
+            suspend().await;
+        }
+        let release = fx
+            .release_replacing(&next, vec![fx.entry("key-4", &staged, "staged")])
+            .await;
+        fx.pull(release).await;
+        if !first {
+            suspend().await;
+        }
+        let outcome = fx.reload().await;
+        assert!(
+            matches!(outcome, identity::ReloadOutcome::Rotated { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            fx.identity.suspended_for_revocation() && !fx.signs(),
+            "{also:?}, first: {first}"
+        );
+    }
+}
+
+/// While the document advertises a further key that is not held, the revoked
+/// one's suspension stays; the reload that finds every key held lifts it.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_suspension_stays_while_an_advertised_key_is_missing() {
+    let fx = Rotation::following().await;
+    let next = Secret::generate_x25519(None, None).unwrap();
+    let tsp = Secret::generate_x25519(None, None).unwrap();
+    fx.replace_key_agreement(&next).await;
+    let tsp_public = public_of(&tsp);
+    fx.publish(|doc, did| {
+        let kid = format!("{did}#key-9");
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": kid, "type": "Multikey", "controller": did, "publicKeyMultibase": tsp_public,
+            }));
+        doc["keyAgreement"].as_array_mut().unwrap().push(json!(kid));
+        doc["service"] = json!([{
+            "id": format!("{did}#tsp"), "type": "TSPTransport", "encryptionKey": kid,
+            "serviceEndpoint": "https://example.com/tsp",
+        }]);
+    })
+    .await;
+    fx.reload().await;
+
+    let staged = Secret::generate_x25519(None, None).unwrap();
+    let staged = || fx.entry("key-4", &staged, "staged");
+    let release = fx.release_replacing(&next, vec![staged()]).await;
+    let outcome = fx.pull(release).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    fx.reload().await;
+    assert!(!fx.identity.coverage_gaps().is_empty());
+    assert!(!fx.signs(), "the document still advertises #key-9");
+
+    let release = fx
+        .release_replacing(&next, vec![staged(), fx.entry("key-9", &tsp, "active")])
+        .await;
+    let outcome = fx.pull(release).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    fx.reload().await;
+    assert!(fx.identity.coverage_gaps().is_empty());
+    assert!(fx.signs(), "{:?}", fx.identity.signing_suspension());
+}
+
+/// A crash in the reload that takes up a staged key, after the secret store
+/// was written and before the new generation was: the replaced key still
+/// decrypts after the restart, until its grace period ends.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_crash_between_the_reload_writes_keeps_the_replaced_keys_grace_period() {
+    let mut fx = Rotation::new().await;
+    let next = Secret::generate_x25519(None, None).unwrap();
+    let staged = vec![fx.entry("key-3", &next, "staged")];
+    let release = rotation_release(&fx, 1, staged).await;
+    fx.pull(release).await;
+    fx.reload().await;
+
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    let rows = || ks.prefix_iter_raw(b"identity:".to_vec());
+    let before = rows().await.unwrap();
+    fx.replace_key_agreement(&next).await;
+    let started = now_epoch();
+    let outcome = fx.reload().await;
+    assert!(
+        matches!(outcome, identity::ReloadOutcome::Rotated { .. }),
+        "{outcome:?}"
+    );
+    // The crash: the service's own store as it was before the reload.
+    for (key, _) in rows().await.unwrap() {
+        ks.remove(key).await.unwrap();
+    }
+    for (key, value) in before {
+        ks.insert_raw(key, value).await.unwrap();
+    }
+
+    let old_kid = format!("{}#key-2", fx.did);
+    fx.restart().await;
+    assert!(fx.decrypts(&old_kid).await, "within its grace period");
+    assert!(fx.decrypts(&format!("{}#key-3", fx.did)).await);
+    let entry = fx
+        .secret_store
+        .snapshot()
+        .retired
+        .iter()
+        .find(|r| r.ka_kid == old_kid)
+        .and_then(|r| r.expires_at)
+        .expect("filed with its own expiry");
+    assert!((started + 3600..=now_epoch() + 3600).contains(&entry));
+
+    // Past it: gone after a start, whatever the store still holds.
+    let mut secrets = fx.secret_store.snapshot();
+    for retired in &mut secrets.retired {
+        retired.expires_at = Some(now_epoch() - 1);
+    }
+    fx.secret_store.set(&secrets).await.unwrap();
+    fx.restart().await;
+    assert!(!fx.decrypts(&old_kid).await);
 }

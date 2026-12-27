@@ -26,9 +26,11 @@ suspended instead of destroyed. Keys are withdrawn only by a release that can be
 installed: one that brings new keys but leaves out the signing or key-agreement
 key the document lists is refused, and withdraws nothing. If the secret store
 cannot be written, the withdrawn keys leave memory at once and the next attempt
-deletes them. A held `staged` key the release says nothing of stays staged. When
+deletes them. Signing, stopped when a withdrawn key is the current one, resumes
+once the reload has moved on to its replacement and every advertised key is
+held; no restart is needed. A held `staged` key the release says nothing of stays staged. When
 a `staged` key goes live, the key it replaces is kept in the retired set only,
-until its hold or grace period ends. A halt now also refuses the suspended keys the
+until its hold or grace period ends, a crash midway included. A halt now also refuses the suspended keys the
 service holds. After the install the
 reload loads keys the document lists and the live set lacks, even when the
 document itself is unchanged, so post-quantum keys reach the messaging profile
