@@ -2549,7 +2549,7 @@ async fn every_door_refuses_a_halted_key_and_none_destroys_it() {
     // The loaders every door uses: rotation, import-log and the SCID alias
     // (`load`), the clear (`load_for`), import-secrets and import-sealed
     // (`load_for_import`, also `install_bundle`'s).
-    let loaded = RevokedSet::load(&fx.store, Some(&document), None)
+    let loaded = RevokedSet::load(&fx.store, Some(&fx.did), Some(&document), None)
         .await
         .unwrap();
     assert!(loaded.contains(&signing));

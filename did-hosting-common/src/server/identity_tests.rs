@@ -109,6 +109,7 @@ async fn identity_with(
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
         ka_missing: std::sync::atomic::AtomicBool::new(false),
+        ka_uncleared: std::sync::atomic::AtomicBool::new(false),
         coverage_gaps: std::sync::Mutex::new(Vec::new()),
         advertised: std::sync::Mutex::new(Vec::new()),
         messaging: std::sync::Mutex::new(Default::default()),
@@ -1356,7 +1357,7 @@ async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_o
         key_agreement_set: Vec::new(),
         pq_signing_set: Vec::new(),
         required: Vec::new(),
-        revoked_keys: Vec::new(),
+        revoked: RevokedSet::default(),
     };
     let reload = async |doc: &ResolvedIdentityDoc| {
         let outcome = reload_against(
@@ -3393,10 +3394,10 @@ async fn a_revoked_outgoing_key_gets_no_grace_period() {
             key_agreement_set: Vec::new(),
             pq_signing_set: Vec::new(),
             required: Vec::new(),
-            revoked_keys: if revoke {
-                vec![old_ka.get_public_keymultibase().unwrap()]
+            revoked: if revoke {
+                RevokedSet::from_keys([old_ka.get_public_keymultibase().unwrap()])
             } else {
-                Vec::new()
+                RevokedSet::default()
             },
         };
         let outcome = reload_against(
@@ -3675,7 +3676,7 @@ async fn a_revoked_retired_key_is_deleted_by_an_unchanged_reload() {
         key_agreement_set: Vec::new(),
         pq_signing_set: Vec::new(),
         required: Vec::new(),
-        revoked_keys: revoked,
+        revoked: RevokedSet::from_keys(revoked),
     };
     let reload = async |doc: &ResolvedIdentityDoc| {
         reload_against(
@@ -3762,7 +3763,7 @@ async fn a_revoked_signing_key_does_not_cost_the_key_agreement_key_its_grace() {
         key_agreement_set: Vec::new(),
         pq_signing_set: Vec::new(),
         required: Vec::new(),
-        revoked_keys: vec![signing.get_public_keymultibase().unwrap()],
+        revoked: RevokedSet::from_keys([signing.get_public_keymultibase().unwrap()]),
     };
     let outcome = reload_against(
         &identity,
@@ -3914,7 +3915,7 @@ impl RevokedFixture {
             key_agreement_set: Vec::new(),
             pq_signing_set: Vec::new(),
             required: Vec::new(),
-            revoked_keys: revoked,
+            revoked: RevokedSet::from_keys(revoked),
         }
     }
 
@@ -4020,7 +4021,7 @@ async fn recovery_from_a_revoked_current_key_is_degraded_until_a_new_identity() 
         &identity,
         &store,
         &secret_store,
-        std::slice::from_ref(&old_ka),
+        &RevokedSet::from_keys([&old_ka]),
     )
     .await
     .expect("enforced");
@@ -4266,7 +4267,7 @@ async fn an_invalid_hosted_log_fails_enforcement_closed() {
         &fx.identity,
         &fx.store,
         &fx.secret_store,
-        &[fx.old_ka.get_public_keymultibase().unwrap()],
+        &RevokedSet::from_keys([fx.old_ka.get_public_keymultibase().unwrap()]),
     )
     .await;
     assert!(result.is_err(), "{result:?}");
@@ -4277,6 +4278,413 @@ async fn an_invalid_hosted_log_fails_enforcement_closed() {
             .is_err(),
         "the CLI doors refuse too"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A validated history revoking a key that cannot be read: only keys its
+// latest entry publishes are used, and an appended entry is the way back
+// ---------------------------------------------------------------------------
+
+/// A service at level 1 whose log's second entry revokes a method that gives
+/// no readable key, under the id of the key the service signs with.
+#[cfg(feature = "store-fjall")]
+struct UnclearedFixture {
+    fx: RaiseFixture,
+    /// The first two entries.
+    bad: String,
+}
+
+#[cfg(feature = "store-fjall")]
+impl UnclearedFixture {
+    async fn new() -> Self {
+        let fx = RaiseFixture::new().await;
+        let signing_kid = kids_from_document(&fx.did, &fx.v1_doc())
+            .unwrap()
+            .signing_kid;
+        let mut doc = fx.v1_doc();
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": signing_kid, "type": "JsonWebKey", "controller": fx.did,
+                "publicKeyJwk": { "kty": "OKP", "crv": "Ed25519", "x": "AAAA" },
+                "revoked": "2026-12-26T00:00:00Z",
+            }));
+        // Under an id of its own too: the id says nothing either way.
+        doc["assertionMethod"] = serde_json::json!([{
+            "id": fx.kid("lost"), "type": "Multikey", "controller": fx.did,
+            "revoked": "2026-12-26T00:00:00Z",
+        }]);
+        let bad = fx.append(&fx.v1, &doc).await;
+        Self { fx, bad }
+    }
+
+    async fn start(
+        &self,
+        store: &Store,
+        secrets: &MockSecretStore,
+    ) -> Option<Arc<ServiceIdentity>> {
+        let identity = load_identity(
+            Some(&self.fx.did),
+            None,
+            ProtocolSet::default(),
+            &secrets.snapshot(),
+            store,
+        )
+        .await;
+        enforce_revocations_at_boot(identity.as_deref(), store, Ok(Box::new(secrets.clone())))
+            .await;
+        identity
+    }
+
+    async fn reload(
+        &self,
+        identity: &ServiceIdentity,
+        store: &Store,
+        secrets: &MockSecretStore,
+    ) -> ReloadOutcome {
+        reload_service_identity(identity, store, secrets, None, ProtocolSet::default(), 3600)
+            .await
+            .unwrap()
+    }
+
+    /// The level-1 document with one more key-agreement key.
+    fn doc_with(&self, frag: &str, key: &Secret) -> serde_json::Value {
+        let mut doc = self.fx.v1_doc();
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": self.fx.kid(frag), "type": "Multikey", "controller": self.fx.did,
+                "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+            }));
+        doc["keyAgreement"]
+            .as_array_mut()
+            .unwrap()
+            .push(self.fx.kid(frag).into());
+        doc
+    }
+}
+
+/// What is logged on this thread while the guard lives.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// An old entry's unreadable revocation, with every held key published by the
+/// latest entry: the service starts and signs, with one alert that names the
+/// methods and the way back; again after a restart; and it can still rotate.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unreadable_revocation_leaves_the_cleared_keys_working() {
+    let un = UnclearedFixture::new().await;
+    let fx = &un.fx;
+    let log = fx.append(&un.bad, &fx.v1_doc()).await;
+    let store = fx.hosted_store(&log).await;
+    let secrets = MockSecretStore::new(fx.level1_secrets());
+    let (logged, _guard) = Captured::start();
+    for when in ["first start", "restart"] {
+        let identity = un.start(&store, &secrets).await.expect(when);
+        let current = identity.current();
+        assert!(identity.secret(&current.signing_kid).is_some(), "{when}");
+        assert!(identity.secret(&current.ka_kid).is_some(), "{when}");
+        assert!(identity.signing_suspension().is_none(), "{when}");
+        assert!(ServiceIdentity::healthy(Some(&identity), true), "{when}");
+        let _ = un.reload(&identity, &store, &secrets).await;
+        assert!(identity.secret(&current.signing_kid).is_some(), "{when}");
+    }
+    let text = logged.text();
+    assert_eq!(text.matches("UNREADABLE REVOCATION").count(), 1, "{text}");
+    assert!(
+        text.contains("#lost") && text.contains("append an entry"),
+        "{text}"
+    );
+    assert!(!text.contains("KEY SUSPENDED"), "{text}");
+
+    // The operation that appends an entry from here works, and the key it
+    // replaces, published no longer, is kept and refused.
+    crate::server::identity_rotate::rotate_keys(
+        &store,
+        &secrets,
+        &fx.did,
+        crate::server::identity_rotate::RotateKeys::Both,
+        Some(&fx.msg_x.get_private_keymultibase().unwrap()),
+        None,
+        3600,
+    )
+    .await
+    .expect("rotates");
+    let identity = un.start(&store, &secrets).await.expect("after rotating");
+    let current = identity.current();
+    assert!(identity.secret(&current.signing_kid).is_some());
+    assert!(identity.secret(&current.ka_kid).is_some());
+    let set = RevokedSet::load_current(&store, &fx.did, false)
+        .await
+        .unwrap();
+    assert!(set.is_uncleared_only(&fx.old_ka.get_public_keymultibase().unwrap()));
+    assert_eq!(secrets.snapshot().retired.len(), 1, "kept");
+}
+
+/// A held key the latest entry does not publish is suspended, and the others
+/// work, across a restart; the entry that publishes it makes it usable, in the
+/// running service and after a restart.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_uncleared_key_is_suspended_until_an_entry_publishes_it() {
+    let un = UnclearedFixture::new().await;
+    let fx = &un.fx;
+    let log = fx.append(&un.bad, &fx.v1_doc()).await;
+    let store = fx.hosted_store(&log).await;
+    let extra = Secret::generate_x25519(None, None).unwrap();
+    let public = extra.get_public_keymultibase().unwrap();
+    let kid = fx.kid("extra");
+    let mut held = fx.level1_secrets();
+    held.operating_keys = vec![crate::server::secret_store::OperatingKey {
+        kid: kid.clone(),
+        role: OperatingKeyRole::Messaging,
+        key_type: vta_sdk::keys::KeyType::X25519,
+        private: extra.get_private_keymultibase().unwrap(),
+    }]
+    .into();
+    let secrets = MockSecretStore::new(held);
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+
+    let (logged, _guard) = Captured::start();
+    let mut identity = un.start(&store, &secrets).await.expect("starts");
+    for when in ["first start", "restart"] {
+        assert!(identity.secret(&kid).is_none(), "{when}");
+        let signing = identity.current().signing_kid;
+        assert!(identity.secret(&signing).is_some(), "{when}");
+        assert!(identity.signing_suspension().is_none(), "{when}");
+        assert_eq!(secrets.snapshot().operating_keys.len(), 1, "kept, {when}");
+        let remembered = revocation::remembered(&ks).await.unwrap();
+        assert!(remembered.is_uncleared_only(&public), "{when}");
+        assert!(remembered.destroyable().is_empty(), "{when}");
+        identity = un.start(&store, &secrets).await.expect("restarts");
+    }
+    assert_eq!(logged.text().matches("KEY SUSPENDED").count(), 1);
+    let lift = revocation::lift_suspension(&store, &fx.did, None, &public).await;
+    assert!(lift.unwrap_err().to_string().contains("append an entry"));
+
+    let cleared = fx.append(&log, &un.doc_with("extra", &extra)).await;
+    fx.host(&store, &cleared).await;
+    let _ = un.reload(&identity, &store, &secrets).await;
+    assert!(identity.secret(&kid).is_some(), "usable at once");
+    assert!(revocation::remembered(&ks).await.unwrap().is_empty());
+    let identity = un.start(&store, &secrets).await.expect("restarts");
+    assert!(identity.secret(&kid).is_some(), "and after a restart");
+}
+
+/// No held key published by the latest entry: refused at every start, saying
+/// how to recover, with every key kept. `identity-import-log` still takes the
+/// entry that publishes them, and the service then starts on the same keys.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn with_every_key_uncleared_an_appended_entry_recovers_the_service() {
+    use crate::server::identity_import_log::import_own_log;
+    let un = UnclearedFixture::new().await;
+    let fx = &un.fx;
+    // The latest entry gives the same ids to keys the service does not hold.
+    let mut doc = fx.v1_doc();
+    for (method, key) in doc["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip([&fx.op_ed, &fx.msg_x])
+    {
+        method["publicKeyMultibase"] = key.get_public_keymultibase().unwrap().into();
+    }
+    let log = fx.append(&un.bad, &doc).await;
+    let store = fx.hosted_store(&fx.v1).await;
+    let secrets = MockSecretStore::new(fx.level1_secrets());
+    let before = secrets.snapshot();
+    let running = un
+        .start(&store, &secrets)
+        .await
+        .expect("on the first entry");
+
+    // Found while running: signing stops, and nothing is destroyed.
+    fx.host(&store, &log).await;
+    let _ = un.reload(&running, &store, &secrets).await;
+    assert!(running.signing_suspension().is_some());
+    assert!(running.secret(&running.current().signing_kid).is_none());
+    assert!(!ServiceIdentity::healthy(Some(&running), true));
+
+    let (logged, _guard) = Captured::start();
+    for when in ["start", "restart"] {
+        assert!(un.start(&store, &secrets).await.is_none(), "{when}");
+    }
+    let text = logged.text();
+    assert!(
+        text.contains("refusing to start") && text.contains("append an entry"),
+        "{text}"
+    );
+    assert_eq!(secrets.snapshot().signing_key, before.signing_key);
+    assert_eq!(
+        secrets.snapshot().key_agreement_key,
+        before.key_agreement_key
+    );
+
+    let recovered = fx.append(&log, &fx.v1_doc()).await;
+    import_own_log(
+        &store,
+        &secrets,
+        &fx.did,
+        &recovered,
+        None,
+        Default::default(),
+    )
+    .await
+    .expect("the entry that recovers is taken");
+    let _ = un.reload(&running, &store, &secrets).await;
+    assert!(running.signing_suspension().is_none(), "resumes in place");
+    assert!(running.secret(&running.current().signing_kid).is_some());
+    assert!(ServiceIdentity::healthy(Some(&running), true));
+    for when in ["start", "restart"] {
+        let identity = un.start(&store, &secrets).await.expect(when);
+        let current = identity.current();
+        assert!(identity.secret(&current.signing_kid).is_some(), "{when}");
+        assert!(identity.secret(&current.ka_kid).is_some(), "{when}");
+        assert!(ServiceIdentity::healthy(Some(&identity), true), "{when}");
+    }
+}
+
+/// New keys are imported before the log that publishes them, so no entry can
+/// clear them yet: they are stored, suspended and said so, and the log import
+/// then makes them usable. Without this an identity with an unreadable
+/// revocation could never change its keys.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn new_keys_can_still_be_imported_and_then_published() {
+    use crate::server::identity_import_log::import_own_log;
+    use crate::server::key_import::{ImportFlags, InstallTarget, install_bundle};
+    let un = UnclearedFixture::new().await;
+    let fx = &un.fx;
+    let store = fx.hosted_store(&un.bad).await;
+    let secrets = MockSecretStore::new(fx.level1_secrets());
+    let existing = secrets.snapshot();
+    let document = fx.v1_doc();
+    let target = InstallTarget {
+        document: Some(&document),
+        server_did: Some(&fx.did),
+        now: now_epoch(),
+        retain_secs: 3600,
+    };
+    let plan = install_bundle(
+        &store,
+        &secrets,
+        &fx.bundle(),
+        target,
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .await
+    .map_err(|e| panic!("{e}"))
+    .unwrap();
+    assert!(
+        plan.notes.iter().any(|n| n.contains("suspended until")),
+        "{:?}",
+        plan.notes
+    );
+
+    let identity = un
+        .start(&store, &secrets)
+        .await
+        .expect("on the current keys");
+    let op_ed = fx.kid("op-ed");
+    assert!(identity.secret(&fx.kid("msg-x")).is_none(), "not used yet");
+
+    let raised = fx.raise(&un.bad, &fx.level2_doc()).await;
+    import_own_log(&store, &secrets, &fx.did, &raised, None, Default::default())
+        .await
+        .expect("published");
+    let identity = un.start(&store, &secrets).await.expect("on the new keys");
+    assert_eq!(identity.current().signing_kid, op_ed);
+    assert!(identity.secret(&op_ed).is_some());
+    assert!(identity.secret(&fx.kid("msg-x")).is_some());
+}
+
+/// A key once revoked in a form that can be read stays revoked, whatever a
+/// later entry publishes, beside an unreadable revocation too.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_readable_revocation_is_not_cleared_by_republishing_the_key() {
+    let un = UnclearedFixture::new().await;
+    let fx = &un.fx;
+    let mut revoking = un.doc_with("extra", &fx.msg_x);
+    let methods = revoking["verificationMethod"].as_array_mut().unwrap();
+    methods.last_mut().unwrap()["revoked"] = "2026-12-26T00:00:00Z".into();
+    let log = fx.append(&un.bad, &revoking).await;
+    let log = fx.append(&log, &un.doc_with("extra", &fx.msg_x)).await;
+    let set = RevokedSet::in_log(&log).unwrap();
+    assert!(set.destroyable().contains_secret(&fx.msg_x));
+    assert!(!set.contains_secret(&fx.old_ka));
+}
+
+/// A key the service's own hosted log revokes as a JWK is never loaded.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_hosted_log_revoking_by_jwk_is_followed() {
+    use base64::Engine;
+    let fx = RaiseFixture::new().await;
+    let old = &fx.msg_x;
+    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(old.get_public_bytes());
+    let mut doc = fx.v1_doc();
+    doc["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": fx.kid("old"), "type": "JsonWebKey", "controller": fx.did,
+            "publicKeyJwk": { "kty": "OKP", "crv": "X25519", "x": x },
+            "revoked": "2026-12-26T00:00:00Z",
+        }));
+    let store = fx.hosted_store(&fx.append(&fx.v1, &doc).await).await;
+    let mut secrets = fx.level1_secrets();
+    secrets.operating_keys = vec![crate::server::secret_store::OperatingKey {
+        kid: fx.kid("old"),
+        role: OperatingKeyRole::Messaging,
+        key_type: vta_sdk::keys::KeyType::X25519,
+        private: old.get_private_keymultibase().unwrap(),
+    }]
+    .into();
+    let identity = load_identity(
+        Some(&fx.did),
+        None,
+        ProtocolSet::default(),
+        &secrets,
+        &store,
+    )
+    .await
+    .expect("loads");
+    assert!(identity.secret(&fx.kid("old")).is_none());
+    let door = RevokedSet::load_current(&store, &fx.did, false)
+        .await
+        .unwrap();
+    assert!(door.destroyable().contains_secret(old));
 }
 
 /// MUST-1: a store failure on reload never leaves a revoked key live: the
@@ -4365,6 +4773,234 @@ async fn boot_purges_remembered_revocations_from_the_secret_store() {
     .await;
     assert!(fx.secret_store.snapshot().retired.is_empty());
     assert_eq!(fx.secret_store.snapshot().operating_keys.len(), 1);
+}
+
+/// What a did:web document marking `keys` revoked states.
+fn unverified(keys: &[&Secret]) -> RevokedSet {
+    let did = "did:web:svc.example";
+    let methods: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            serde_json::json!({
+                "id": format!("{did}#m{i}"), "type": "Multikey", "controller": did,
+                "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+                "revoked": "2026-12-26T00:00:00Z",
+            })
+        })
+        .collect();
+    RevokedSet::in_document(
+        Some(did),
+        Some(&serde_json::json!({ "id": did, "verificationMethod": methods })),
+    )
+}
+
+#[cfg(feature = "store-fjall")]
+impl RevokedFixture {
+    async fn restart(&self) -> Option<Arc<ServiceIdentity>> {
+        let restarted = load_identity(
+            Some(DID),
+            self.current.mediator_did.as_deref(),
+            self.current.protocols,
+            &self.secret_store.snapshot(),
+            &self.store,
+        )
+        .await;
+        enforce_revocations_at_boot(
+            restarted.as_deref(),
+            &self.store,
+            Ok(Box::new(self.secret_store.clone())),
+        )
+        .await;
+        restarted
+    }
+}
+
+/// A did:web document marking the current keys revoked suspends them: refused
+/// at once and after a restart, signing stopped, health degraded, and every
+/// one kept. A document that no longer says so changes nothing; an operator
+/// lifting them does, from the next start.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_did_web_revocation_suspends_the_current_keys_until_an_operator_lifts_them() {
+    let fx = RevokedFixture::new().await;
+    let before = fx.secret_store.snapshot();
+    let signing = fx.identity.secret(&fx.current.signing_kid).unwrap();
+    let ka = fx.identity.secret(&fx.current.ka_kid).unwrap();
+    let mut doc = fx.doc(Vec::new());
+    doc.revoked = unverified(&[&signing, &ka, &fx.old_ka, &fx.extra]);
+
+    let outcome = fx.reload(&doc).await.unwrap();
+    assert!(
+        matches!(&outcome, ReloadOutcome::Refused { .. }),
+        "{outcome:?}"
+    );
+    let extra_kid = format!("{DID}#extra");
+    let kids = [
+        &fx.current.signing_kid,
+        &fx.current.ka_kid,
+        &fx.old.ka_kid,
+        &extra_kid,
+    ];
+    let kept = |when: &str| {
+        let now = fx.secret_store.snapshot();
+        assert_eq!(now.signing_key, before.signing_key, "{when}");
+        assert_eq!(now.key_agreement_key, before.key_agreement_key, "{when}");
+        assert_eq!(
+            now.retired[0].key_agreement_key, before.retired[0].key_agreement_key,
+            "{when}"
+        );
+        assert_eq!(now.operating_keys.len(), 1, "{when}");
+    };
+    kept("after the report");
+    for kid in kids {
+        assert!(!fx.decrypts(kid).await, "{kid} refused at once");
+    }
+    let why = fx.identity.signing_suspension().expect("suspended");
+    assert!(why.contains("identity-lift-suspension"), "{why}");
+    assert!(!ServiceIdentity::healthy(Some(&fx.identity), true));
+
+    // A later document that no longer says so resumes nothing.
+    let _ = fx.reload(&fx.doc(Vec::new())).await.unwrap();
+    assert!(fx.identity.signing_suspension().is_some());
+    assert!(!fx.decrypts(&fx.current.signing_kid).await);
+
+    // Nor does a restart.
+    let restarted = fx.restart().await.expect("loads, without its keys");
+    for kid in kids {
+        assert!(restarted.secret(kid).is_none(), "{kid} after a restart");
+    }
+    assert!(restarted.signing_suspension().is_some());
+    assert!(!ServiceIdentity::healthy(Some(&restarted), true));
+    kept("after a restart");
+
+    for key in [&signing, &ka, &fx.old_ka, &fx.extra] {
+        revocation::lift_suspension(
+            &fx.store,
+            DID,
+            None,
+            &key.get_public_keymultibase().unwrap(),
+        )
+        .await
+        .expect("lifted");
+    }
+    let restarted = fx.restart().await.expect("loads");
+    for kid in kids {
+        assert!(restarted.secret(kid).is_some(), "{kid} once lifted");
+    }
+    assert!(restarted.signing_suspension().is_none());
+}
+
+/// Verified evidence arriving after a suspension deletes the keys and the
+/// retired generation, as if it had come first.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn verified_evidence_turns_a_suspension_into_deletion() {
+    let fx = RevokedFixture::new().await;
+    let signing = fx.identity.secret(&fx.current.signing_kid).unwrap();
+    let mut doc = fx.doc(Vec::new());
+    doc.revoked = unverified(&[&signing, &fx.old_ka, &fx.extra]);
+    let _ = fx.reload(&doc).await.unwrap();
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    assert!(!fx.secret_store.snapshot().signing_key.is_empty());
+    assert!(ks.get_raw(gen_key(fx.old.id)).await.unwrap().is_some());
+
+    let publics: Vec<String> = [&signing, &fx.old_ka, &fx.extra]
+        .map(|key| key.get_public_keymultibase().unwrap())
+        .to_vec();
+    let _ = fx.reload(&fx.doc(publics.clone())).await.unwrap();
+    let after = fx.secret_store.snapshot();
+    assert!(after.signing_key.is_empty(), "deleted");
+    assert!(after.retired.is_empty() && after.operating_keys.is_empty());
+    assert!(ks.get_raw(gen_key(fx.old.id)).await.unwrap().is_none());
+    let why = fx.identity.signing_suspension().unwrap();
+    assert!(why.contains("deleted"), "{why}");
+    for key in &publics {
+        assert!(
+            revocation::lift_suspension(&fx.store, DID, None, key)
+                .await
+                .is_err(),
+            "no longer an operator's to lift"
+        );
+    }
+}
+
+/// A rotation whose document also marks the outgoing key revoked, unverified:
+/// the only copy of that key is in memory, and it is filed for the grace
+/// period, refused, instead of being lost.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_suspended_outgoing_key_is_filed_and_never_loaded() {
+    let fx = RevokedFixture::new().await;
+    let ka = fx.identity.secret(&fx.current.ka_kid).unwrap();
+    let new_ka = Secret::generate_x25519(None, None).unwrap();
+    let mut secrets = fx.secret_store.snapshot();
+    secrets.key_agreement_key = new_ka.get_private_keymultibase().unwrap();
+    fx.secret_store.set(&secrets).await.unwrap();
+    let mut doc = fx.doc(Vec::new());
+    doc.ka_kid = format!("{DID}#z6LSnew");
+    doc.ka_public_multibase = Some(new_ka.get_public_keymultibase().unwrap());
+    doc.revoked = unverified(&[&ka]);
+
+    let outcome = fx.reload(&doc).await.unwrap();
+    assert!(
+        matches!(outcome, ReloadOutcome::Rotated { .. }),
+        "{outcome:?}"
+    );
+    let filed = fx.secret_store.snapshot();
+    assert!(
+        filed.retired.iter().any(|r| r.ka_kid == fx.current.ka_kid
+            && r.key_agreement_key == ka.get_private_keymultibase().unwrap()),
+        "kept"
+    );
+    assert!(!fx.decrypts(&fx.current.ka_kid).await, "and refused");
+    assert!(fx.decrypts(&doc.ka_kid).await);
+    let restarted = fx.restart().await.expect("loads");
+    assert!(restarted.secret(&fx.current.ka_kid).is_none());
+}
+
+/// A damaged suspended row stops a start and fails a reload, which has
+/// dropped what the document marks revoked first.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_damaged_suspension_refuses_to_start_or_reload() {
+    let fx = RevokedFixture::new().await;
+    fx.store
+        .keyspace(KS_IDENTITY)
+        .unwrap()
+        .insert_raw(b"identity:suspended:damaged".to_vec(), Vec::new())
+        .await
+        .unwrap();
+    let mut doc = fx.doc(Vec::new());
+    doc.revoked = unverified(&[&fx.old_ka]);
+    assert!(fx.reload(&doc).await.is_err());
+    assert!(!fx.decrypts(&fx.old.ka_kid).await, "dropped first");
+    assert!(fx.restart().await.is_none(), "refuses to start");
+}
+
+/// A document that revokes every key and lists none for use names no
+/// identity, but what it revokes is still read: boot falls back on the stored
+/// generation and must not load its keys.
+#[tokio::test]
+async fn a_document_revoking_every_key_still_states_them() {
+    let did = "did:web:svc.example";
+    let key = Secret::generate_ed25519(None, None);
+    let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    let document: affinidi_did_common::Document = serde_json::from_value(serde_json::json!({
+        "id": did,
+        "verificationMethod": [{
+            "id": format!("{did}#key-0"), "type": "Multikey", "controller": did,
+            "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+            "revoked": "2026-12-26T00:00:00Z",
+        }],
+    }))
+    .unwrap();
+    resolver.add_did_document(did, document).await;
+    let (identity, revoked) = resolve_identity_doc_and_revoked(did, &resolver).await;
+    assert!(identity.is_none());
+    assert!(revoked.is_suspended_only(&key.get_public_keymultibase().unwrap()));
 }
 
 /// LOW: pruning reads generations from the store too: a generation a CLI
@@ -4534,7 +5170,7 @@ impl PqFixture {
             key_agreement_set: sorted(key_agreement_set),
             pq_signing_set: self.current.pq_signing_set.clone(),
             required: Vec::new(),
-            revoked_keys: revoked,
+            revoked: RevokedSet::from_keys(revoked),
         }
     }
 
@@ -4581,6 +5217,33 @@ fn a_change_of_only_a_post_quantum_key_agreement_key_reads_as_a_difference() {
     assert!(a.key_set_differs_from(&b));
     assert!(a.differs_from(&b), "a PQ-only rotation is not `unchanged`");
     assert!(!a.differs_from(&a.clone()));
+}
+
+/// The same for an extra key-agreement key the document drops while marking
+/// it revoked, unverified: held over in the store, and never loaded.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_suspended_extra_key_is_held_over_and_never_loaded() {
+    let fx = PqFixture::new().await;
+    let mut secrets = fx.secret_store.snapshot();
+    secrets.operating_keys.retain(|k| k.kid != fx.kem.id);
+    fx.secret_store.set(&secrets).await.unwrap();
+    let mut doc = fx.doc(vec![method(&fx.ka), method(&fx.xwing)], Vec::new());
+    doc.revoked = unverified(&[&fx.kem]);
+    let outcome = fx.reload(&doc).await;
+    assert!(
+        matches!(outcome, ReloadOutcome::KeySetChanged { held_over: 1, .. }),
+        "{outcome:?}"
+    );
+    assert!(!fx.resolves(&fx.kem.id).await, "refused");
+    let stored = fx.secret_store.snapshot();
+    assert!(
+        stored
+            .retired
+            .iter()
+            .any(|r| r.operating_keys.iter().any(|k| k.kid == fx.kem.id)),
+        "kept"
+    );
 }
 
 /// W1: a rotation of only the post-quantum key-agreement keys is detected

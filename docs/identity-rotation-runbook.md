@@ -665,15 +665,119 @@ every path that uses a held key goes through it:
   instance first: a CLI write racing the service's revocation purge can
   write back a key the purge just deleted, until the next reload deletes it
   again.
-- **did:web.** A did:web document has no history and no signature: whoever
-  serves it can mark this service's own keys `revoked`, and the service then
-  deletes them for good and suspends signing. Serve a did:web identity only
-  from a host you control, or use did:webvh.
+- **What counts as proof.** A key is deleted only when the DID's own history,
+  validated by this service, revokes it (did:webvh and its did:scid form, the
+  did:webs event log), or on its owner's authenticated instruction (the VTA's
+  signed withdrawal, an operator's command). Anything else suspends the key
+  instead: see [below](#a-suspended-key). Documents are always read from this
+  service's store or resolved and verified in its own process; no setting makes
+  it take them from a remote resolver.
+- **How a revoked key is recognised.** By its key material, whichever form the
+  document gives it in: `publicKeyMultibase`, `publicKeyJwk` (the form of
+  every did:webs key), `publicKeyBase58` or `publicKeyHex`, for every key type
+  the service holds, the post-quantum ones included.
+- **A revoked key that cannot be read.** A method marked `revoked` whose public
+  key is missing, malformed or in another form revokes a key, but which one is
+  unknown. What follows depends on the document: see
+  [below](#an-unreadable-revocation).
+
+#### An unreadable revocation
+
+**In a validated history** (did:webvh, did:scid, did:webs) the service uses only
+the keys the latest entry clears: those it publishes, in a readable form, on a
+method that is not `revoked`. It loads, signs with and exports only these.
+
+- Any other held key is **suspended**, not deleted: a `KEY SUSPENDED` alert names
+  it, and it is remembered (`identity:uncleared:<key>`, carried by a backup). A
+  replaced key-agreement key is one of them, so a rotation gets no grace period
+  while the history has such a method.
+- A `security_alert` (`UNREADABLE REVOCATION`) names the method and the way
+  back. It is raised once per start, and again only if the methods change.
+- Only key material counts. A published method with the same id as the
+  unreadable one neither revokes a key nor clears one.
+- A key revoked in a readable form stays revoked, though a later entry
+  publishes it again.
+- If the held signing key is not cleared, the identity does not load at start
+  (a running service stops signing), and the log says how to recover.
+
+To recover, append an entry to the DID log. No new DID is needed, and the
+unreadable method can stay in the older entries:
+
+```sh
+# 1. Have the DID's VTA write an entry that publishes the held keys on methods
+#    that are not revoked, with publicKeyMultibase. Or, for new keys: store them
+#    first (import-secrets / import-sealed). They are stored suspended, and the
+#    import says so.
+# 2. A service that hosts its own log, STOPPED:
+$BIN --config config.toml identity-import-log --did-log did.jsonl
+# 3. Start the service. The keys the entry publishes are used again.
+```
+
+`identity-import-log` works while every held key is suspended: it signs nothing
+and judges the held keys by the new log. A running service picks such an entry
+up at its next reload when it hosts the log; one that resolves its DID over the
+network needs a restart to sign again.
+
+**In an unverified document** (did:web), anyone serving it could write such a
+method, so it stops nothing: a `security_alert` (`UNREADABLE REVOCATION`) names
+it, and the keys that could be read are suspended.
+
+#### A suspended key
+
+A did:web document has no history and no signature: whoever serves it can mark
+this service's own keys `revoked`. The service does not delete a key on such a
+report. It **suspends** it:
+
+- Every path that refuses a revoked key refuses a suspended one, from the
+  moment the document is read: signing, decryption, import, export, minting.
+  A suspended current key also suspends signing, with health `degraded`, as
+  for a revoked one.
+- The key stays in the secret store. A suspended retired or held-over key
+  still leaves it when its grace period ends, as any retired key does, or when
+  you retire it.
+- A `security_alert` (`KEY SUSPENDED`) names the key. It is remembered in the
+  identity store apart from the revoked keys (`identity:suspended:<key>`), so a
+  restart keeps it suspended, though the document may no longer say so. A
+  backup carries it, and a restore adds the backup's suspensions and lifts
+  none: restoring a backup taken before you lifted one suspends that key again.
+- If the key is later revoked by a validated history, it is deleted, and can
+  no longer be lifted.
+- A suspension that cannot be read refuses to start, like an unreadable
+  revoked set.
+
+Nothing lifts such a suspension but an operator, on the service's own host:
+
+```sh
+# 1. Find out who changed the document. If the report is true, do not lift:
+#    import a new key set (import-secrets / import-sealed), publish it, start.
+# 2. If it is false, correct the served document first.
+# 3. Service STOPPED:
+$BIN --config config.toml identity-lift-suspension                  # list
+$BIN --config config.toml identity-lift-suspension --key <multikey> # lift one
+# 4. Start the service.
+```
+
+The command exists on every service (control plane, server, daemon, witness,
+watcher). It refuses while the current document still marks the key revoked, or
+cannot be read (`--offline` accepts that, and the service suspends the key
+again if the document still revokes it), and for a key revoked on verified
+evidence or refused by a halt (§7).
+
+Keys a release before this one remembered as revoked stay revoked, those a
+did:web document reported included: which evidence it had was not recorded.
+Such a key was already deleted; import a new key set. An older release does
+not know suspensions: do not downgrade while a key is suspended.
+
+Serve a did:web identity only from a host you control, or use did:webvh.
 
 ### Failure signatures
 
 | Output | Means |
 |---|---|
+| `KEY SUSPENDED: a DID document this service cannot verify …`, or `the <key> is suspended: …` | An unverified (did:web) document marks the key revoked. It is refused and kept: see [A suspended key](#a-suspended-key). |
+| `UNREADABLE REVOCATION: a DID document this service cannot verify …` | An unverified (did:web) document marks a method revoked whose public key cannot be read. No key is refused for it and nothing stops. Check who changed the served document, and correct it; if one of this service's keys is meant, import a new key set. |
+| `UNREADABLE REVOCATION: the DID's own history marks …`, or `… refusing to start. To recover, append an entry …` | The validated history revokes a key that cannot be read. Only keys the latest entry publishes are used; the others are suspended, and kept. Append an entry that publishes them: see [An unreadable revocation](#an-unreadable-revocation). |
+| `a suspended key's row names no key …` | The identity store is damaged, so which key is suspended is unknown, and nothing loads. Restore the store from a backup. |
 | `the secret store does not hold <kid>, which the new DID document names as this service's signing (operational) key … Run, with the service stopped: $BIN import-secrets --vta-bundle <bundle> --force` | Step 2 was skipped, or the bundle came from another context or identity. Run step 2 (either form), then step 3 again. Nothing was written. |
 | `… names as this service's key-agreement (messaging) key …` or `… as this service's messaging key …` | As above, for a messaging key (the ML-KEM one included). If the reason is `the document gives no public key for it`, the document cannot be checked. Ask the VTA for a document that publishes it. |
 | `the secret store holds <kid>, which the new DID log makes an attestation key` (or `an update key`) | The secret store holds a key that must stay at the VTA (VTI-KEY-114). Re-import only the operational and messaging keys (step 2 with a bundle of those), then run step 3 again. Nothing was written. |

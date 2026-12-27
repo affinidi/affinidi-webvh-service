@@ -240,6 +240,7 @@ pub enum IdentityCommand {
     /// every process using it first, or a running one keeps operating as
     /// withdrawn and may write the record again.
     IdentityClearWithdrawal,
+    IdentityLiftSuspension(LiftSuspensionArgs),
     /// Stop honouring a superseded identity generation immediately.
     ///
     /// The offline kill switch, for a compromised key. Messages still addressed
@@ -254,6 +255,50 @@ pub enum IdentityCommand {
         #[arg(long)]
         generation: u64,
     },
+}
+
+/// List the service's suspended keys, or lift one's suspension.
+///
+/// A key is suspended when a DID document this service cannot verify (a
+/// did:web document has no history and no signature) marks it revoked: every
+/// use of it is refused, and it is kept, until you decide. Without `--key`,
+/// lists the suspended keys and changes nothing.
+///
+/// Lift one only after finding that the report was false and correcting the
+/// document. Refused while the DID's current document still marks the key
+/// revoked, or cannot be read, and for a key revoked on verified evidence.
+/// If the report was true, import a new key set instead.
+///
+/// The service must be STOPPED: a local (fjall) store is locked while it
+/// runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop
+/// every process using it first. The key is used again from the next start.
+#[derive(Debug, clap::Args)]
+pub struct LiftSuspensionArgs {
+    /// The suspended public key (`publicKeyMultibase`) to lift.
+    #[arg(long, value_name = "MULTIKEY")]
+    pub key: Option<String>,
+    /// Lift even when the DID's current document cannot be read (no hosted
+    /// log, no resolution), with a warning. If it still marks the key
+    /// revoked, the service suspends it again when it reads it.
+    #[arg(long, requires = "key")]
+    pub offline: bool,
+}
+
+impl LiftSuspensionArgs {
+    /// Run against the service's own store. Local only: it opens the store
+    /// directly, and no transport reaches it.
+    pub async fn run(&self, store: &StoreConfig, server_did: Option<&str>) -> CliResult {
+        // Its security alert must reach a log: subcommands do not set
+        // tracing up otherwise.
+        super::config::init_tracing(&super::config::LogConfig::default());
+        super::cli_identity::run_lift_suspension(
+            store,
+            server_did,
+            self.key.as_deref(),
+            self.offline,
+        )
+        .await
+    }
 }
 
 impl IdentityCommand {
@@ -315,6 +360,9 @@ impl IdentityCommand {
                     config.server_did(),
                 )
                 .await
+            }
+            Self::IdentityLiftSuspension(args) => {
+                args.run(config.store(), config.server_did()).await
             }
             Self::IdentityRetireNow { generation } => {
                 cli_identity::run_retire_generation(

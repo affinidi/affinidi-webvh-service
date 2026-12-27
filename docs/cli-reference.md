@@ -31,6 +31,7 @@ Commands:
   identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
   identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
   identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
+  identity-lift-suspension   List the service's suspended keys, or lift one's suspension
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -370,6 +371,33 @@ Usage: did-hosting-server identity-clear-withdrawal [OPTIONS]
 Options:
   -c, --config <CONFIG>
           Path to the configuration file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-server identity-lift-suspension`
+
+```text
+List the service's suspended keys, or lift one's suspension.
+
+A key is suspended when a DID document this service cannot verify (a did:web document has no history and no signature) marks it revoked: every use of it is refused, and it is kept, until you decide. Without `--key`, lists the suspended keys and changes nothing.
+
+Lift one only after finding that the report was false and correcting the document. Refused while the DID's current document still marks the key revoked, or cannot be read, and for a key revoked on verified evidence. If the report was true, import a new key set instead.
+
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first. The key is used again from the next start.
+
+Usage: did-hosting-server identity-lift-suspension [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --key <MULTIKEY>
+          The suspended public key (`publicKeyMultibase`) to lift
+
+      --offline
+          Lift even when the DID's current document cannot be read (no hosted log, no resolution), with a warning. If it still marks the key revoked, the service suspends it again when it reads it
 
   -h, --help
           Print help (see a summary with '-h')
@@ -888,6 +916,7 @@ Commands:
   identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
   identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
   identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
+  identity-lift-suspension   List the service's suspended keys, or lift one's suspension
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -1398,6 +1427,33 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+### `did-hosting-control identity-lift-suspension`
+
+```text
+List the service's suspended keys, or lift one's suspension.
+
+A key is suspended when a DID document this service cannot verify (a did:web document has no history and no signature) marks it revoked: every use of it is refused, and it is kept, until you decide. Without `--key`, lists the suspended keys and changes nothing.
+
+Lift one only after finding that the report was false and correcting the document. Refused while the DID's current document still marks the key revoked, or cannot be read, and for a key revoked on verified evidence. If the report was true, import a new key set instead.
+
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first. The key is used again from the next start.
+
+Usage: did-hosting-control identity-lift-suspension [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --key <MULTIKEY>
+          The suspended public key (`publicKeyMultibase`) to lift
+
+      --offline
+          Lift even when the DID's current document cannot be read (no hosted log, no resolution), with a warning. If it still marks the key revoked, the service suspends it again when it reads it
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ### `did-hosting-control identity-retire-now`
 
 ```text
@@ -1746,6 +1802,7 @@ Commands:
   identity-accept-older-log  Accept a local copy of the service's own DID log that is older than the newest version this service has seen
   identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
   identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
+  identity-lift-suspension   List the service's suspended keys, or lift one's suspension
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -2314,6 +2371,33 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+### `did-hosting-daemon identity-lift-suspension`
+
+```text
+List the service's suspended keys, or lift one's suspension.
+
+A key is suspended when a DID document this service cannot verify (a did:web document has no history and no signature) marks it revoked: every use of it is refused, and it is kept, until you decide. Without `--key`, lists the suspended keys and changes nothing.
+
+Lift one only after finding that the report was false and correcting the document. Refused while the DID's current document still marks the key revoked, or cannot be read, and for a key revoked on verified evidence. If the report was true, import a new key set instead.
+
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first. The key is used again from the next start.
+
+Usage: did-hosting-daemon identity-lift-suspension [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --key <MULTIKEY>
+          The suspended public key (`publicKeyMultibase`) to lift
+
+      --offline
+          Lift even when the DID's current document cannot be read (no hosted log, no resolution), with a warning. If it still marks the key revoked, the service suspends it again when it reads it
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ### `did-hosting-daemon identity-retire-now`
 
 ```text
@@ -2807,23 +2891,24 @@ WebVH Witness Node
 Usage: webvh-witness [OPTIONS] [COMMAND]
 
 Commands:
-  setup                    Run interactive setup wizard to generate config.toml
-  uninstall                Teardown a witness install: clears managed secrets and removes the config file (+ `.bak`, + `witness-did.jsonl`)
-  health                   Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
-  add-acl                  Add an access control entry
-  list-acl                 List all access control entries
-  remove-acl               Remove an access control entry
-  create-witness           Create a new witness identity
-  list-witnesses           List all witness identities
-  delete-witness           Delete a witness identity
-  reset-witness-kek-claim  Clear a key-encryption-key creation claim left by a witness process that stopped while creating it. Refused once a key is recorded
-  setup-offline-prepare    Step 1/2 of the offline (air-gapped VTA) setup wizard
-  setup-offline-complete   Step 2/2 of the offline setup wizard
-  vta-request              Write an offline VTA bootstrap request (for air-gapped VTAs)
-  export-sealed            Export this witness's DID + signing/KA keys as an HPKE-sealed migration bundle. See `did-hosting-server export-sealed` for semantics
-  import-sealed            Open a sealed `DidSecrets` migration bundle and import the contained keys as this witness's identity
-  vta-open                 Open a sealed VTA bootstrap response
-  help                     Print this message or the help of the given subcommand(s)
+  setup                     Run interactive setup wizard to generate config.toml
+  uninstall                 Teardown a witness install: clears managed secrets and removes the config file (+ `.bak`, + `witness-did.jsonl`)
+  health                    Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
+  identity-lift-suspension  List the service's suspended keys, or lift one's suspension
+  add-acl                   Add an access control entry
+  list-acl                  List all access control entries
+  remove-acl                Remove an access control entry
+  create-witness            Create a new witness identity
+  list-witnesses            List all witness identities
+  delete-witness            Delete a witness identity
+  reset-witness-kek-claim   Clear a key-encryption-key creation claim left by a witness process that stopped while creating it. Refused once a key is recorded
+  setup-offline-prepare     Step 1/2 of the offline (air-gapped VTA) setup wizard
+  setup-offline-complete    Step 2/2 of the offline setup wizard
+  vta-request               Write an offline VTA bootstrap request (for air-gapped VTAs)
+  export-sealed             Export this witness's DID + signing/KA keys as an HPKE-sealed migration bundle. See `did-hosting-server export-sealed` for semantics
+  import-sealed             Open a sealed `DidSecrets` migration bundle and import the contained keys as this witness's identity
+  vta-open                  Open a sealed VTA bootstrap response
+  help                      Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <CONFIG>
@@ -2909,6 +2994,33 @@ Options:
 
   -h, --help
           Print help
+```
+
+### `webvh-witness identity-lift-suspension`
+
+```text
+List the service's suspended keys, or lift one's suspension.
+
+A key is suspended when a DID document this service cannot verify (a did:web document has no history and no signature) marks it revoked: every use of it is refused, and it is kept, until you decide. Without `--key`, lists the suspended keys and changes nothing.
+
+Lift one only after finding that the report was false and correcting the document. Refused while the DID's current document still marks the key revoked, or cannot be read, and for a key revoked on verified evidence. If the report was true, import a new key set instead.
+
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first. The key is used again from the next start.
+
+Usage: webvh-witness identity-lift-suspension [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --key <MULTIKEY>
+          The suspended public key (`publicKeyMultibase`) to lift
+
+      --offline
+          Lift even when the DID's current document cannot be read (no hosted log, no resolution), with a warning. If it still marks the key revoked, the service suspends it again when it reads it
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ### `webvh-witness add-acl`
@@ -3253,9 +3365,10 @@ WebVH Watcher — Read-Only DID Mirror
 Usage: webvh-watcher [OPTIONS] [COMMAND]
 
 Commands:
-  setup   Provision the watcher's DID from a VTA context and write config.toml
-  health  Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
-  help    Print this message or the help of the given subcommand(s)
+  setup                     Provision the watcher's DID from a VTA context and write config.toml
+  health                    Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
+  identity-lift-suspension  List the service's suspended keys, or lift one's suspension
+  help                      Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <CONFIG>
@@ -3318,5 +3431,32 @@ Options:
 
   -h, --help
           Print help
+```
+
+### `webvh-watcher identity-lift-suspension`
+
+```text
+List the service's suspended keys, or lift one's suspension.
+
+A key is suspended when a DID document this service cannot verify (a did:web document has no history and no signature) marks it revoked: every use of it is refused, and it is kept, until you decide. Without `--key`, lists the suspended keys and changes nothing.
+
+Lift one only after finding that the report was false and correcting the document. Refused while the DID's current document still marks the key revoked, or cannot be read, and for a key revoked on verified evidence. If the report was true, import a new key set instead.
+
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first. The key is used again from the next start.
+
+Usage: webvh-watcher identity-lift-suspension [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --key <MULTIKEY>
+          The suspended public key (`publicKeyMultibase`) to lift
+
+      --offline
+          Lift even when the DID's current document cannot be read (no hosted log, no resolution), with a warning. If it still marks the key revoked, the service suspends it again when it reads it
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 <!-- END webvh-watcher -->

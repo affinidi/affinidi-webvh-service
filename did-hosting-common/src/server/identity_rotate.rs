@@ -286,7 +286,8 @@ pub async fn rotate_keys(
 
     // Everything known revoked: remembered, the document, every log entry. A
     // remembered set that cannot be read refuses the rotation.
-    let revoked = RevokedSet::load(store, Some(&current_doc), Some(&content)).await?;
+    let revoked =
+        RevokedSet::load(store, Some(server_did), Some(&current_doc), Some(&content)).await?;
     revocation::remember(&store.keyspace(KS_IDENTITY)?, &revoked).await?;
 
     // --- the generation records, read strictly, before anything is written
@@ -371,7 +372,7 @@ pub async fn rotate_keys(
             Some(multibase) => {
                 let secret = Secret::from_multibase(multibase, None)
                     .map_err(|e| AppError::Config(format!("invalid --ka-key: {e}")))?;
-                revocation::refuse_secret_if_revoked("--ka-key", &secret, &revoked)?;
+                revocation::refuse_incoming_if_revoked("--ka-key", &secret, &revoked)?;
                 secret
             }
             None => Secret::generate_x25519(None, None)
@@ -424,7 +425,7 @@ pub async fn rotate_keys(
             Some(multibase) => {
                 let secret = Secret::from_multibase(multibase, None)
                     .map_err(|e| AppError::Config(format!("invalid --signing-key: {e}")))?;
-                revocation::refuse_secret_if_revoked("--signing-key", &secret, &revoked)?;
+                revocation::refuse_incoming_if_revoked("--signing-key", &secret, &revoked)?;
                 secret
             }
             None => Secret::generate_ed25519(None, None),

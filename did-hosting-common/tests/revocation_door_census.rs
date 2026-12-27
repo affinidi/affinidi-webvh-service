@@ -889,8 +889,8 @@ fn has_token(hay: &str, token: &str) -> bool {
 /// set that includes the remembered rows or the store's hosted log, or
 /// refuse or purge by one. Everything else in the module consults no set —
 /// `default`, `canonical`, `hosts_log`, `current_document`,
-/// `require_resolved`, `remember`, `alert`, … — and a call to it routes
-/// nothing. Nor do `from_keys`, `in_document`, `revoked_keys` and
+/// `require_resolved`, `remember`, `lift_suspension`, `alert`, … — and a call to it routes
+/// nothing. Nor do `from_keys`, `in_document`, `in_log` and
 /// `revoked_keys_in_log`: they build a set, or list keys, from whatever keys
 /// or document the caller hands them, so a door could pass them nothing.
 const CONSULTING: &[&str] = &[
@@ -1015,7 +1015,7 @@ fn named_only(s: &ServerSecrets) { use revocation::RevokedSet; }
 fn empty(s: &ServerSecrets) { let r = revocation::RevokedSet::default(); }
 fn quote(s: &ServerSecrets) { let q = ('\'','{'); }
 fn helper(s: &ServerSecrets) { revocation::hosts_log(store, did); revocation::canonical(k); }
-fn chosen(s: &ServerSecrets) { let r = RevokedSet::from_keys(keys); RevokedSet::in_document(d); }
+fn chosen(s: &ServerSecrets) { let r = RevokedSet::from_keys(keys); RevokedSet::in_document(did, d); }
 fn loaded(s: &ServerSecrets) { let r = RevokedSet::load_for(store, None, None); }
 "##;
     let code = without_test_items(&strip(source));
@@ -1095,4 +1095,142 @@ fn every_exemption_is_still_an_unrouted_door() {
             matched.len()
         );
     }
+}
+
+/// Every door above routes through one of [`CONSULTING`], so each of those is
+/// held to refusing a suspended key, and to destroying none: a new one fails
+/// here until it says how.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn every_consulting_call_refuses_a_suspended_key() {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    use did_hosting_common::server::config::StoreConfig;
+    use did_hosting_common::server::revocation::{self, RevokedSet};
+    use did_hosting_common::server::secret_store::ServerSecrets;
+    use did_hosting_common::server::store::{KS_IDENTITY, Store};
+
+    let did = "did:web:svc.invalid";
+    let key = Secret::generate_ed25519(None, None);
+    let public = key.get_public_keymultibase().unwrap();
+    let private = key.get_private_keymultibase().unwrap();
+    let document = serde_json::json!({
+        "id": did,
+        "verificationMethod": [{
+            "id": format!("{did}#key-0"), "type": "Multikey", "controller": did,
+            "publicKeyMultibase": public, "revoked": "2026-12-26T00:00:00Z",
+        }],
+    });
+    let stated = RevokedSet::in_document(Some(did), Some(&document));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&StoreConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..StoreConfig::default()
+    })
+    .await
+    .unwrap();
+    let ks = store.keyspace(KS_IDENTITY).unwrap();
+    revocation::remember(&ks, &stated).await.unwrap();
+
+    for item in CONSULTING {
+        // The loaders read it from the store alone, the document having
+        // dropped it.
+        let set = match *item {
+            "load" => RevokedSet::load(&store, Some(did), None, None).await,
+            "load_for" => RevokedSet::load_for(&store, Some(did), None).await,
+            "load_current" => RevokedSet::load_current(&store, did, true).await,
+            "load_for_import" => {
+                RevokedSet::load_for_import(&store, did, None, Some(did), true).await
+            }
+            "remembered" => revocation::remembered(&ks).await,
+            "stated" => RevokedSet::stated(Some(did), Some(&document), None),
+            "purge" => {
+                let mut held: ServerSecrets = serde_json::from_value(serde_json::json!({
+                    "signing_key": private, "key_agreement_key": "", "jwt_signing_key": "",
+                }))
+                .unwrap();
+                assert!(!revocation::purge(&mut held, &stated).changed());
+                assert_eq!(held.signing_key, private, "kept");
+                continue;
+            }
+            "refuse_if_revoked" => {
+                assert!(revocation::refuse_if_revoked("key", &public, &stated).is_err());
+                continue;
+            }
+            "refuse_secret_if_revoked" => {
+                assert!(revocation::refuse_secret_if_revoked("key", &key, &stated).is_err());
+                continue;
+            }
+            "refuse_private_if_revoked" => {
+                assert!(revocation::refuse_private_if_revoked("key", &private, &stated).is_err());
+                continue;
+            }
+            other => panic!("`{other}` consults the revoked set: say how it refuses here"),
+        }
+        .unwrap();
+        assert!(set.is_suspended_only(&public), "{item}: {set:?}");
+        assert!(
+            set.contains_secret(&key) && set.contains_private(&private),
+            "{item}"
+        );
+        assert!(set.destroyable().is_empty(), "{item} destroys nothing");
+    }
+}
+
+/// `revocation::history_is_validated` counts a resolved document as evidence
+/// for deleting a key because this process verified its history. That holds
+/// while the service resolves with its own in-process resolver. The resolver
+/// SDK also has a network mode, which asks a remote cache server (its feature
+/// is on in this workspace, through vta-sdk), and vta-sdk builds such a
+/// client from `PNM_RESOLVER_URL` for its own use: no code here may select
+/// either, replace a method's resolver, or put a document into a cache that
+/// could then pass for a resolved one.
+///
+/// Before allowing one, make `history_is_validated` depend on where the
+/// document came from.
+#[test]
+fn did_documents_come_only_from_the_in_process_resolver() {
+    const REMOTE_OR_REPLACED: [&str; 7] = [
+        "with_network_mode(",
+        "vta_sdk::resolver",
+        "shared_did_resolver(",
+        "build_did_cache_config(",
+        "build_verifier_did_cache_config(",
+        "set_resolver(",
+        "add_did_document(",
+    ];
+    // A resolver of its own, holding the one document a signature is checked
+    // against; no identity's keys are read from it.
+    const ALLOWED: [(&str, &str); 1] = [(
+        "did-hosting-control/src/self_certify.rs",
+        "add_did_document(",
+    )];
+    let root = workspace_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let (mut found, mut resolvers) = (Vec::new(), 0);
+    for file in files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = std::fs::read_to_string(&file).unwrap();
+        let text = compact(&without_test_items(&strip(&source)));
+        resolvers += text.matches("DIDCacheClient::new(").count();
+        found.extend(
+            REMOTE_OR_REPLACED
+                .iter()
+                .filter(|call| text.contains(*call) && !ALLOWED.contains(&(rel.as_str(), call)))
+                .map(|call| format!("{rel}: {call}")),
+        );
+    }
+    assert!(
+        resolvers >= 5,
+        "the census sees the resolvers built: {resolvers}"
+    );
+    assert!(
+        found.is_empty(),
+        "a DID document could come from somewhere this process did not verify:\n  {}",
+        found.join("\n  ")
+    );
 }

@@ -248,12 +248,20 @@ pub fn plan_bundle_import(
     }
     // What the current document and the hosted log mark revoked: never
     // stored, held over or kept retired.
-    let mut revoked = RevokedSet::in_document(ctx.document);
+    let mut revoked = RevokedSet::in_document(Some(&bundle.did), ctx.document);
     if let Ok(hosted) = &ctx.hosted_log {
         revoked.add(&hosted.revoked_keys);
     }
     revoked.union(&ctx.revoked_seen);
     refuse_revoked_bundle_keys(&revoked, &signing, &ka, &operating_keys)?;
+    let publics = [&signing, &ka]
+        .into_iter()
+        .filter_map(|key| {
+            affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(key, None).ok()
+        })
+        .chain(operating_keys.iter().filter_map(|k| k.to_secret().ok()))
+        .filter_map(|secret| secret.get_public_keymultibase().ok());
+    note_uncleared(&revoked, publics, &mut notes);
 
     let mut retired = existing.map(|e| e.retired.clone()).unwrap_or_default();
     // Retired material an import filed, whose expiry has passed: pruned by
@@ -298,8 +306,29 @@ pub fn plan_bundle_import(
     Ok(ImportPlan { secrets, notes })
 }
 
+/// Tell the operator of each key in `publics` stored suspended: the DID's own
+/// history revokes a key that cannot be read, and no entry publishes this one
+/// yet. It must be held before the log naming it is published.
+fn note_uncleared(
+    revoked: &RevokedSet,
+    publics: impl Iterator<Item = String>,
+    notes: &mut Vec<String>,
+) {
+    let mut uncleared: Vec<String> = publics.filter(|p| revoked.is_uncleared_only(p)).collect();
+    uncleared.dedup();
+    if !uncleared.is_empty() {
+        notes.push(format!(
+            "Stored but suspended until the DID log's latest entry publishes them ({}): the \
+             DID's own history revokes a key that cannot be read, so only keys that entry \
+             publishes are used. Publish it with `identity-import-log`.",
+            uncleared.join(", ")
+        ));
+    }
+}
+
 /// Refuse a bundle carrying a key the DID document or its hosted log marks
-/// `revoked`: a revoked key is never used, so never stored to be.
+/// `revoked`: a revoked key is never used, so never stored to be. A key that
+/// is only uncleared is stored, suspended ([`note_uncleared`]).
 fn refuse_revoked_bundle_keys(
     revoked: &RevokedSet,
     signing: &str,
@@ -310,10 +339,16 @@ fn refuse_revoked_bundle_keys(
         return Ok(());
     }
     let refused = |what: &str, public: Option<String>| {
-        if public.is_some_and(|p| revoked.is_halted_only(&p)) {
+        if public.as_deref().is_some_and(|p| revoked.is_halted_only(p)) {
             format!(
                 "the bundle carries {what}, which this service refused for good when it halted \
                  (its VTA context refused its keys); a refused key is never used"
+            )
+        } else if public.is_some_and(|p| revoked.is_suspended_only(&p)) {
+            format!(
+                "the bundle carries {what}, which is suspended: a DID document this service \
+                 cannot verify marks it revoked. If that is false, correct the document and run \
+                 `identity-lift-suspension` first"
             )
         } else {
             format!(
@@ -331,12 +366,19 @@ fn refuse_revoked_bundle_keys(
                 affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(private, None)
                     .ok()
                     .and_then(|s| public_of(&s));
+            if public
+                .as_deref()
+                .is_some_and(|p| revoked.is_uncleared_only(p))
+            {
+                continue;
+            }
             return Err(refused(what, public));
         }
     }
     for key in operating_keys {
         if let Ok(secret) = key.to_secret()
             && revoked.contains_secret(&secret)
+            && !public_of(&secret).is_some_and(|p| revoked.is_uncleared_only(&p))
         {
             return Err(refused(&key.kid, public_of(&secret)));
         }
@@ -379,13 +421,16 @@ pub fn plan_pair_import(
     flags: &ImportFlags,
     revoked: &RevokedSet,
 ) -> Result<ImportPlan, String> {
+    let mut publics = Vec::new();
     for (what, key) in [("signing", &signing), ("key-agreement", &ka)] {
-        affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(key, None)
+        let secret = affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(key, None)
             .map_err(|e| format!("invalid {what} key: {e}"))?;
-        revocation::refuse_private_if_revoked(&format!("{what} key"), key, revoked)
+        revocation::refuse_incoming_if_revoked(&format!("{what} key"), &secret, revoked)
             .map_err(|e| e.to_string())?;
+        publics.extend(secret.get_public_keymultibase().ok());
     }
     let mut notes = Vec::new();
+    note_uncleared(revoked, publics.into_iter(), &mut notes);
     let (jwt_signing_key, vta_credential) = non_identity_secrets(None, flags, &mut notes)?;
     let mut secrets = ServerSecrets {
         signing_key: signing,

@@ -460,12 +460,12 @@ pub async fn import_own_log(
     // store before anything else is written, so a failure after it leaves
     // the revoked keys gone, never kept.
     use crate::server::revocation::{self, RevokedSet};
-    let stated = RevokedSet::stated(None, Some(new_log))
+    let stated = RevokedSet::stated(None, None, Some(new_log))
         .map_err(|e| ImportLogError::Unreadable(format!("the revoked keys: {e}")))?;
     revocation::remember(&identity_ks, &stated)
         .await
         .map_err(|e| ImportLogError::Store(format!("the revoked keys seen: {e}")))?;
-    let revoked = RevokedSet::load(store, Some(&document), Some(new_log))
+    let revoked = RevokedSet::load(store, Some(server_did), Some(&document), Some(new_log))
         .await
         .map_err(|e| ImportLogError::Unreadable(format!("the revoked keys seen: {e}")))?;
     // Nor is a document followed that names a revoked key as the one to

@@ -636,3 +636,54 @@ fn a_pair_import_refuses_a_revoked_key() {
     );
     assert!(matches!(refused, Err(e) if e.contains("revoked")));
 }
+
+/// A suspended key is refused by an import, as a pair and in a bundle; a held
+/// one the import replaces is kept retired (refused until lifted), unlike a
+/// revoked one.
+#[test]
+fn an_import_refuses_a_suspended_key_and_keeps_a_held_one() {
+    let l2 = Level2::new();
+    let doc = l2.doc();
+    let mut existing = l2.existing();
+    existing.operating_keys.push(OperatingKey {
+        kid: kid("msg"),
+        role: super::super::secret_store::OperatingKeyRole::Messaging,
+        key_type: KeyType::X25519,
+        private: sk(&l2.msg),
+    });
+    let suspended = |key: &Secret| {
+        let mut set = RevokedSet::default();
+        set.add_suspended([pk(key)]);
+        set
+    };
+    let plan = |set: RevokedSet| {
+        plan_bundle_import(
+            &l2.bundle(),
+            &ImportContext {
+                revoked_seen: set,
+                ..ctx(Some(&doc))
+            },
+            Some(&existing),
+            &ImportFlags::default(),
+        )
+    };
+    let refused = plan(suspended(&l2.msg)).err().expect("refused");
+    assert!(refused.contains("suspended"), "{refused}");
+    let kept = plan(suspended(&l2.old_ka)).expect("imports");
+    assert!(
+        kept.secrets
+            .retired
+            .iter()
+            .any(|r| r.key_agreement_key == sk(&l2.old_ka))
+    );
+
+    let signing = Secret::generate_ed25519(None, None);
+    let refused = plan_pair_import(
+        sk(&signing),
+        sk(&l2.msg),
+        None,
+        &ImportFlags::default(),
+        &suspended(&signing),
+    );
+    assert!(matches!(refused, Err(e) if e.contains("suspended")));
+}

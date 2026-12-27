@@ -45,7 +45,7 @@ use tracing::{debug, error, info, warn};
 
 use super::auth::session::now_epoch;
 use super::error::AppError;
-use super::revocation::RevokedSet;
+use super::revocation::{RevokedSet, held_keys};
 use super::secret_store::{RetiredKeys, SecretStore, ServerSecrets};
 use super::store::{KS_IDENTITY, KeyspaceHandle, Store};
 
@@ -463,6 +463,12 @@ pub struct ServiceIdentity {
     /// DIDComm or TSP message addressed to the service can be decrypted.
     ka_missing: std::sync::atomic::AtomicBool,
 
+    /// Set while the current generation's key-agreement key is held but
+    /// suspended as uncleared ([`RevokedSet::is_uncleared`]): missing in the
+    /// same sense, but recomputed by every reload, so the entry that clears
+    /// the key ends it.
+    ka_uncleared: std::sync::atomic::AtomicBool,
+
     /// What the DID document advertises that the service holds no key for
     /// ([`Self::check_coverage`]): one line per missing key, naming it and
     /// why peers rely on it. Health reports degraded while any is listed.
@@ -654,6 +660,21 @@ impl ServiceIdentity {
         self.suspend(reason, None, true).await;
     }
 
+    /// Stop signing because a DID document this service cannot verify marks
+    /// its current `keys` revoked: kept in the secret store, never used until
+    /// an operator lifts the suspension ([`super::revocation::lift_suspension`]).
+    /// Suspended as for a revoked key: no document resumes it.
+    pub async fn suspend_for_unverified(&self, keys: &[&str]) {
+        let reason = format!(
+            "a DID document this service cannot verify marks its current {} key revoked; it is \
+             suspended: kept, never used. If that is false, correct the document, run \
+             `identity-lift-suspension` with the service stopped, then restart. If it is true, \
+             import a new key set, then restart",
+            keys.join(" and ")
+        );
+        self.suspend(reason, None, true).await;
+    }
+
     /// Hold the rotation lock: for a write of the secret store beside the
     /// live identity (the runtime key pull's install and withdrawal), which
     /// must not interleave with a reload's own write — the secret store has
@@ -718,6 +739,7 @@ impl ServiceIdentity {
     /// load: nothing addressed to this service can be decrypted.
     pub fn key_agreement_missing(&self) -> bool {
         self.ka_missing.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ka_uncleared.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether signing is suspended because a current key is revoked.
@@ -1353,6 +1375,7 @@ impl ServiceIdentity {
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
+            ka_uncleared: std::sync::atomic::AtomicBool::new(false),
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
@@ -1432,6 +1455,7 @@ impl ServiceIdentity {
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
+            ka_uncleared: std::sync::atomic::AtomicBool::new(false),
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
@@ -1463,6 +1487,7 @@ impl ServiceIdentity {
             signing_state: std::sync::atomic::AtomicU64::new(0),
             listener_built: std::sync::atomic::AtomicU64::new(0),
             ka_missing: std::sync::atomic::AtomicBool::new(false),
+            ka_uncleared: std::sync::atomic::AtomicBool::new(false),
             coverage_gaps: std::sync::Mutex::new(Vec::new()),
             advertised: std::sync::Mutex::new(Vec::new()),
             messaging: std::sync::Mutex::new(Default::default()),
@@ -1549,13 +1574,13 @@ pub struct ResolvedIdentityDoc {
     /// when known (the locally hosted log); `None` for a document resolved
     /// over the network, whose log cannot be seen.
     pub version: Option<u64>,
-    /// The public keys (`publicKeyMultibase`, as published) of every
-    /// verification method the document marks `revoked` (CID 1.0; the VTA
-    /// marks a key revoked for compromise, CONVENTIONS §9.1) — over every
-    /// entry of the log when it was read from a local log. A revoked key is
-    /// refused at every use, decryption included: never loaded, held over or
-    /// given a grace period ([`super::revocation::revoked_keys`]).
-    pub revoked_keys: Vec<String>,
+    /// The keys of every verification method the document marks `revoked`
+    /// (CID 1.0; the VTA marks a key revoked for compromise, CONVENTIONS
+    /// §9.1) — over every entry of the log when it was read from a local
+    /// log. Refused at every use, decryption included: never loaded, held
+    /// over or given a grace period. Revoked, or only suspended when the
+    /// DID's history is not validated ([`RevokedSet::in_document`]).
+    pub revoked: RevokedSet,
     /// [`IdentityGeneration::key_agreement_set`], as this document gives it.
     pub key_agreement_set: Vec<MethodRef>,
     /// [`IdentityGeneration::pq_signing_set`], as this document gives it.
@@ -1577,14 +1602,29 @@ pub async fn resolve_identity_doc(
     did: &str,
     did_resolver: &DIDCacheClient,
 ) -> Option<ResolvedIdentityDoc> {
+    resolve_identity_doc_and_revoked(did, did_resolver).await.0
+}
+
+/// [`resolve_identity_doc`], with what the document marks revoked even when
+/// it names no usable key: a document revoking every key it lists says so,
+/// and the stored generation the caller falls back on must not load them.
+async fn resolve_identity_doc_and_revoked(
+    did: &str,
+    did_resolver: &DIDCacheClient,
+) -> (Option<ResolvedIdentityDoc>, RevokedSet) {
     let doc = match did_resolver.resolve(did).await {
         Ok(response) => response.doc,
         Err(e) => {
             warn!(did = did, "failed to resolve DID document: {e}");
-            return None;
+            return (None, RevokedSet::default());
         }
     };
+    let revoked = RevokedSet::in_document(Some(did), serde_json::to_value(&doc).ok().as_ref());
+    (identity_doc_of(did, &doc), revoked)
+}
 
+/// What a resolved `doc` gives for the service's identity `did`.
+fn identity_doc_of(did: &str, doc: &affinidi_did_common::Document) -> Option<ResolvedIdentityDoc> {
     if doc.authentication.is_empty() && doc.key_agreement.is_empty() {
         warn!(
             did = did,
@@ -1592,7 +1632,7 @@ pub async fn resolve_identity_doc(
         );
         return None;
     }
-    let current = match serde_json::to_value(&doc) {
+    let current = match serde_json::to_value(doc) {
         Ok(v) => v,
         Err(e) => {
             warn!(did = did, "could not read the resolved DID document: {e}");
@@ -1626,13 +1666,10 @@ pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<Res
     let mut resolved = kids_from_document(did, current)?;
     resolved.version = version_number(last.log_entry.get_version_id());
     // A key once revoked stays revoked, though a later entry drops its method.
-    for entry in state.log_entries() {
-        for public in super::revocation::revoked_keys(entry.log_entry.get_state()) {
-            if !resolved.revoked_keys.contains(&public) {
-                resolved.revoked_keys.push(public);
-            }
-        }
-    }
+    // The log validated, whatever DID it is read for.
+    resolved
+        .revoked
+        .union(&RevokedSet::in_validated_log(&state));
     debug!(
         did = did,
         signing = %resolved.signing_kid,
@@ -1723,7 +1760,7 @@ pub fn kids_from_document_checked(
         signing_public_multibase,
         separates_keys_by_role: separates_keys_by_role(current),
         version: None,
-        revoked_keys: super::revocation::revoked_keys(current),
+        revoked: RevokedSet::in_document(Some(did), Some(current)),
         key_agreement_set: key_agreement_set(did, current),
         pq_signing_set: pq_signing_set(did, current),
         required: required_keys(did, current),
@@ -2076,7 +2113,7 @@ pub(crate) async fn drop_revoked_live(identity: &ServiceIdentity, revoked: &Revo
             did = %identity.did,
             security_alert = true,
             dropped = doomed.len(),
-            "the DID document marks key(s) this service held revoked; they no longer decrypt"
+            "key(s) this service held are revoked or suspended; they no longer decrypt"
         );
         identity
             .signing_state
@@ -2985,7 +3022,9 @@ fn secrets_for(
 
     out.retain(|secret| {
         let refused = revoked.contains_secret(secret);
-        if refused {
+        if refused && revoked.may_keep(secret) {
+            warn!(kid = %secret.id, security_alert = true, "this key is suspended; not loaded");
+        } else if refused {
             warn!(
                 kid = %secret.id,
                 security_alert = true,
@@ -3256,9 +3295,12 @@ pub async fn load_identity(
     };
 
     // The hosted log when there is one, else the network document.
-    let resolved = match from_log {
-        Some(from_log) => Some(from_log),
-        None => resolve_identity_doc(did, &did_resolver).await,
+    let (resolved, stated) = match from_log {
+        Some(from_log) => {
+            let stated = from_log.revoked.clone();
+            (Some(from_log), stated)
+        }
+        None => resolve_identity_doc_and_revoked(did, &did_resolver).await,
     };
     // Everything known revoked, remembered: what the document (over every
     // entry of a hosted log) marks revoked, and every revocation seen before,
@@ -3267,12 +3309,6 @@ pub async fn load_identity(
     let document_read = resolved.is_some();
     // What the document makes peers rely on, checked once the keys are loaded.
     let required = resolved.as_ref().map(|d| d.required.clone());
-    let stated = RevokedSet::from_keys(
-        resolved
-            .as_ref()
-            .map(|d| d.revoked_keys.as_slice())
-            .unwrap_or_default(),
-    );
     let revoked = match super::revocation::remembered(&identity_ks).await {
         Ok(mut revoked) => {
             if let Err(e) = super::revocation::remember(&identity_ks, &stated).await {
@@ -3295,6 +3331,20 @@ pub async fn load_identity(
             return None;
         }
     };
+    // While the history revokes a key that cannot be read, only the keys its
+    // latest entry clears are used: each other held key is suspended, by name.
+    revoked.alert_unreadable(Some(did));
+    if let Err(e) =
+        super::revocation::settle_uncleared(&identity_ks, &revoked, &held_keys(secrets)).await
+    {
+        error!(
+            did = did,
+            security_alert = true,
+            "the keys the DID log does not clear cannot be recorded as suspended ({e}); refusing \
+             to start rather than forget them"
+        );
+        return None;
+    }
 
     let current =
         resolve_current_generation(did, mediator_did, protocols, resolved, stored.first(), now)
@@ -3349,6 +3399,24 @@ pub async fn load_identity(
             )
         }
     };
+
+    // A signing key the history does not clear signs nothing, and there is no
+    // other: refused, with the way back.
+    if let Ok(signing) = Secret::from_multibase(secrets.signing_key_for(&current.signing_kid), None)
+        && signing
+            .get_public_keymultibase()
+            .is_ok_and(|public| revoked.is_uncleared_only(&public))
+    {
+        error!(
+            did = did,
+            signing_kid = %current.signing_kid,
+            security_alert = true,
+            "the held signing key is suspended: the DID's own history revokes a key that cannot \
+             be read, and its latest entry does not publish the held one; refusing to start. {}",
+            super::revocation::RECOVERY
+        );
+        return None;
+    }
 
     // The signing key must be the one the document lists under the signing
     // kid — at key assurance level 2 or 3 the `operational` key. A mismatch is
@@ -3491,7 +3559,20 @@ pub async fn load_identity(
     // never imported, or a document that gave no key to match. The service
     // stays up, degraded, until a restart onto a store that holds it.
     let ka_missing = !all_secrets.iter().any(|s| s.id == generations[0].ka_kid);
-    if ka_missing {
+    let ka_uncleared = ka_missing
+        && Secret::from_multibase(secrets.key_agreement_key_for(&generations[0].ka_kid), None)
+            .and_then(|s| s.get_public_keymultibase())
+            .is_ok_and(|public| revoked.is_uncleared_only(&public));
+    if ka_uncleared {
+        error!(
+            did = did,
+            ka_kid = %generations[0].ka_kid,
+            security_alert = true,
+            "NO KEY-AGREEMENT KEY LOADED: the held one is suspended, so nothing addressed to \
+             this service over DIDComm or TSP can be decrypted, and health reports degraded. {}",
+            super::revocation::RECOVERY
+        );
+    } else if ka_missing {
         error!(
             did = did,
             ka_kid = %generations[0].ka_kid,
@@ -3520,7 +3601,8 @@ pub async fn load_identity(
         signing_suspended: std::sync::Mutex::new(None),
         signing_state: std::sync::atomic::AtomicU64::new(0),
         listener_built: std::sync::atomic::AtomicU64::new(0),
-        ka_missing: std::sync::atomic::AtomicBool::new(ka_missing),
+        ka_missing: std::sync::atomic::AtomicBool::new(ka_missing && !ka_uncleared),
+        ka_uncleared: std::sync::atomic::AtomicBool::new(ka_uncleared),
         coverage_gaps: std::sync::Mutex::new(Vec::new()),
         advertised: std::sync::Mutex::new(Vec::new()),
         messaging: std::sync::Mutex::new(Default::default()),
@@ -3813,7 +3895,7 @@ async fn reload_service_identity_locked(
     else {
         // Nothing read: still enforce what the hosted log and the remembered
         // set say is revoked.
-        enforce_revocations(identity, store, secret_store, &[]).await?;
+        enforce_revocations(identity, store, secret_store, &RevokedSet::default()).await?;
         return Ok(ReloadOutcome::Unresolvable);
     };
 
@@ -3828,7 +3910,7 @@ async fn reload_service_identity_locked(
             did = %identity.did,
             "the local DID log could not be read; a resolved document is not used in its place"
         );
-        enforce_revocations(identity, store, secret_store, &[]).await?;
+        enforce_revocations(identity, store, secret_store, &RevokedSet::default()).await?;
         return Ok(ReloadOutcome::Unresolvable);
     }
 
@@ -3840,7 +3922,7 @@ async fn reload_service_identity_locked(
                 identity,
                 store,
                 secret_store,
-                &super::revocation::revoked_keys(&document),
+                &RevokedSet::in_document(Some(&identity.did), Some(&document)),
             )
             .await?;
             return Ok(outcome);
@@ -4016,17 +4098,31 @@ async fn reload_against_document(
             .collect()
     };
 
+    // And their private halves: a rotation may already have replaced them in
+    // the secret store, and a suspended key is kept, though it leaves memory.
+    let outgoing_keys = OutgoingKeys {
+        generation: retired_keys_for(identity, &current),
+        extras: {
+            let live = identity.live.read().expect("identity lock");
+            live.current_extra.clone()
+        },
+    };
+
     // Whatever else this reload does: every revoked key leaves memory and the
     // secret store, so a restart cannot bring one back. Everything known
     // revoked: the document, every entry of the hosted log (a revocation a
     // later entry dropped, which a coalesced reload reading only that entry
     // would miss), and every revocation seen before.
-    let revoked = enforce_revocations(identity, store, secret_store, &doc.revoked_keys).await?;
+    let revoked = enforce_revocations(identity, store, secret_store, &doc.revoked).await?;
 
     // A revoked key gets no grace period: if the outgoing generation's
     // key-agreement key (or one of its extras) is revoked, the generation is
-    // retired at once.
-    let grace_secs = if outgoing.iter().any(|p| revoked.contains(p)) {
+    // retired at once. A suspended one is filed as usual, and refused: it is
+    // kept as long as it would have been.
+    let grace_secs = if outgoing
+        .iter()
+        .any(|p| revoked.contains(p) && !revoked.is_suspended_only(p))
+    {
         warn!(
             did = %identity.did,
             security_alert = true,
@@ -4060,10 +4156,22 @@ async fn reload_against_document(
         grace_secs,
         doc,
         &revoked,
+        outgoing_keys,
     )
     .await;
     // And no revoked key came in with the new generation (an extra, say).
     drop_revoked_live(identity, &revoked).await;
+    // A key-agreement key the history does not clear is missing until an entry
+    // clears it, which loads it again.
+    let now_current = identity.current();
+    let uncleared = identity.secret(&now_current.ka_kid).is_none()
+        && now_current
+            .ka_public_multibase
+            .as_deref()
+            .is_some_and(|public| revoked.is_uncleared_only(public));
+    identity
+        .ka_uncleared
+        .store(uncleared, std::sync::atomic::Ordering::SeqCst);
     outcome
 }
 
@@ -4074,8 +4182,8 @@ async fn reload_against_document(
 ///
 /// 1. Drop from memory every key known revoked without failing — the
 ///    document's (`document_revoked`), every entry of the hosted log that can
-///    be read, and the remembered set when it can be read. A revoked current
-///    key also suspends signing here.
+///    be read, and the remembered set when it can be read. A revoked, halted
+///    or suspended current key also suspends signing here.
 /// 2. A hosted log that is present but unreadable, or does not validate, is
 ///    an error: what it revokes is unknown (fail closed), returned only after
 ///    step 1.
@@ -4084,24 +4192,35 @@ async fn reload_against_document(
 /// 4. A remembered set that cannot be read is an error (fail closed), again
 ///    only after step 1.
 /// 5. Purge the secret store — the current keys included, when revoked — and
-///    the generation records.
+///    the generation records. A key only suspended stays in both.
+///
+/// When a validated history revokes a key in a form that cannot be read, every
+/// key its latest entry does not clear leaves memory and is kept
+/// ([`RevokedSet::is_uncleared`]); the reload that reads an entry clearing it
+/// loads it again. An uncleared signing key is by definition one the document
+/// does not list, so it is [`settle_signing`], after the reload has adopted
+/// what the document does list, that suspends signing or not.
 pub(crate) async fn enforce_revocations(
     identity: &ServiceIdentity,
     store: &Store,
     secret_store: &dyn SecretStore,
-    document_revoked: &[String],
+    document_revoked: &RevokedSet,
 ) -> Result<RevokedSet, AppError> {
-    let mut stated = RevokedSet::from_keys(document_revoked);
-    let in_log = match read_own_log(store, &identity.did).await {
-        OwnLog::Hosted(log) => RevokedSet::stated(None, Some(&log)),
+    let mut stated = document_revoked.clone();
+    let own_log = read_own_log(store, &identity.did).await;
+    let in_log = match &own_log {
+        OwnLog::Hosted(log) => RevokedSet::in_log(log),
         OwnLog::NotHosted => Ok(RevokedSet::default()),
         OwnLog::Unreadable(e) => Err(AppError::Internal(format!(
             "the hosted DID log cannot be read, so the keys it revokes are unknown: {e}"
         ))),
     };
-    if let Ok(in_log) = &in_log {
-        stated.union(in_log);
+    if let Ok(in_log) = &in_log
+        && !matches!(own_log, OwnLog::NotHosted)
+    {
+        stated.add_own_log(in_log);
     }
+    stated.alert_unreadable(Some(&identity.did));
     let identity_ks = store.keyspace(KS_IDENTITY);
     let remembered = match &identity_ks {
         Ok(ks) => super::revocation::remembered(ks).await,
@@ -4118,11 +4237,15 @@ pub(crate) async fn enforce_revocations(
             .into_iter()
             .filter(|k| !current_revoked.contains(k))
             .collect();
+    let current_suspended =
+        current_keys_revoked(identity, &RevokedSet::from_keys(known.suspended()));
     drop_revoked_live(identity, &known).await;
     if !current_revoked.is_empty() {
         identity.suspend_for_revocation(&current_revoked).await;
     } else if !current_halted.is_empty() {
         identity.suspend_for_halt(&current_halted).await;
+    } else if !current_suspended.is_empty() {
+        identity.suspend_for_unverified(&current_suspended).await;
     }
 
     in_log?;
@@ -4133,6 +4256,7 @@ pub(crate) async fn enforce_revocations(
     if !known.is_empty()
         && let Some(mut secrets) = secret_store.get().await?
     {
+        super::revocation::settle_uncleared(&identity_ks, &known, &held_keys(&secrets)).await?;
         let report = super::revocation::purge(&mut secrets, &known);
         if report.changed() {
             prune_retired(identity, store, &mut secrets, now_epoch()).await;
@@ -4192,7 +4316,13 @@ pub async fn enforce_revocations_at_boot(
     let result = match secret_store {
         Ok(secret_store) => {
             let _guard = identity.rotation.lock().await;
-            enforce_revocations(identity, store, secret_store.as_ref(), &[]).await
+            enforce_revocations(
+                identity,
+                store,
+                secret_store.as_ref(),
+                &RevokedSet::default(),
+            )
+            .await
         }
         Err(e) => Err(e),
     };
@@ -4214,7 +4344,8 @@ async fn purge_revoked_generations(
     revoked: &RevokedSet,
     current_id: u64,
 ) -> Result<usize, AppError> {
-    // A halted key is refused, never destroyed: its generation stays.
+    // A halted or suspended key is refused, never destroyed: its generation
+    // stays.
     let revoked = &revoked.destroyable();
     if revoked.is_empty() {
         return Ok(0);
@@ -4259,6 +4390,15 @@ async fn prune_retired(
     drop_expired_retired(&mut secrets.retired, &named, now);
 }
 
+/// The current generation's private keys, read before a reload drops the
+/// revoked and suspended ones from memory.
+struct OutgoingKeys {
+    /// What files the generation as retired ([`retired_keys_for`]).
+    generation: Option<RetiredKeys>,
+    /// Its other key-agreement keys.
+    extras: Vec<super::secret_store::OperatingKey>,
+}
+
 /// [`reload_against`] once the revoked keys are known and dropped.
 #[allow(clippy::too_many_arguments)]
 async fn reload_screened(
@@ -4270,6 +4410,7 @@ async fn reload_screened(
     grace_secs: u64,
     doc: &ResolvedIdentityDoc,
     revoked: &RevokedSet,
+    outgoing: OutgoingKeys,
 ) -> Result<ReloadOutcome, AppError> {
     let current = identity.current();
     let now = now_epoch();
@@ -4390,6 +4531,7 @@ async fn reload_screened(
                 &candidate,
                 grace_secs,
                 revoked,
+                outgoing.extras,
             )
             .await;
         }
@@ -4424,6 +4566,7 @@ async fn reload_screened(
             &candidate,
             grace_secs,
             revoked,
+            outgoing.extras,
         )
         .await;
     }
@@ -4512,9 +4655,6 @@ async fn reload_screened(
         });
     }
 
-    // No revoked key stays in the retired set.
-    super::revocation::purge(&mut secrets, revoked);
-
     // Retire the outgoing generation and stash its key material. Its `Secret`s
     // are still in memory from when it was current, which is the only place the
     // old private key still exists once the store has been overwritten.
@@ -4527,7 +4667,7 @@ async fn reload_screened(
     prune_retired(identity, store, &mut secrets, now).await;
 
     if grace_secs > 0 {
-        match retired_keys_for(identity, &retiring) {
+        match outgoing.generation {
             Some(keys) => {
                 secrets.retired.retain(|r| r.ka_kid != keys.ka_kid);
                 secrets.retired.push(keys);
@@ -4539,6 +4679,8 @@ async fn reload_screened(
             ),
         }
     }
+    // No revoked key stays in the retired set.
+    super::revocation::purge(&mut secrets, revoked);
 
     // One write: the new keys are already here, and the outgoing key rides
     // along. A crash after this leaves both recoverable.
@@ -4686,6 +4828,7 @@ async fn reload_key_set(
     candidate: &IdentityGeneration,
     grace_secs: u64,
     revoked: &RevokedSet,
+    extras: Vec<super::secret_store::OperatingKey>,
 ) -> Result<ReloadOutcome, AppError> {
     let Some(mut secrets) = secret_store.get().await? else {
         return Ok(ReloadOutcome::Refused {
@@ -4696,26 +4839,23 @@ async fn reload_key_set(
 
     // The key-agreement keys leaving memory: held as extras, but the store
     // holds them no longer (by kid and key), and no held-over entry keeps
-    // them. A revoked key is never kept.
-    let outgoing: Vec<super::secret_store::OperatingKey> = {
-        let live = identity.live.read().expect("identity lock");
-        live.current_extra
-            .iter()
-            .filter(|k| {
-                !secrets
-                    .operating_keys
-                    .iter()
-                    .any(|n| n.kid == k.kid && n.private == k.private)
-                    && !secrets.retired.iter().any(|r| {
-                        r.operating_keys
-                            .iter()
-                            .any(|o| o.kid == k.kid && o.private == k.private)
-                    })
-            })
-            .filter(|k| k.to_secret().is_ok_and(|s| !revoked.contains_secret(&s)))
-            .cloned()
-            .collect()
-    };
+    // them. A revoked key is never kept; a suspended one is, and stays
+    // refused.
+    let outgoing: Vec<super::secret_store::OperatingKey> = extras
+        .into_iter()
+        .filter(|k| {
+            !secrets
+                .operating_keys
+                .iter()
+                .any(|n| n.kid == k.kid && n.private == k.private)
+                && !secrets.retired.iter().any(|r| {
+                    r.operating_keys
+                        .iter()
+                        .any(|o| o.kid == k.kid && o.private == k.private)
+                })
+        })
+        .filter(|k| k.to_secret().is_ok_and(|s| revoked.may_keep(&s)))
+        .collect();
     // A key re-issued under its own kid cannot be held beside its successor:
     // the resolver holds one key per kid. It stops decrypting now, and is not
     // kept in the store either, where nothing could load it.

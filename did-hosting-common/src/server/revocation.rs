@@ -3,15 +3,25 @@
 //! A key the service's DID log marks `revoked` (CID 1.0; the VTA marks a key
 //! revoked for compromise) is refused at every use, decryption included, and
 //! never given a grace period. Checking that at each door separately is how
-//! doors get missed, so every door goes through this module:
+//! doors get missed, so every door goes through this module.
+//!
+//! A key is **deleted** only on verified evidence: the DID's own history,
+//! validated in this process ([`history_is_validated`]), or its owner's
+//! authenticated instruction (the VTA's signed withdrawal, an operator's
+//! command). A document with neither history nor signature (did:web) says
+//! only what whoever serves it says, so a key it marks revoked is
+//! **suspended**: refused at every door like a revoked one, remembered apart
+//! ([`SUSPENDED_PREFIX`]), never destroyed, and lifted only by an operator
+//! ([`lift_suspension`]). Verified evidence arriving later makes it revoked.
 //!
 //! - [`RevokedSet::load`] / [`RevokedSet::load_for`]: what is known revoked —
-//!   every revocation remembered in the identity store, what the current
-//!   document states, and what any entry of the hosted log states. An
+//!   every revocation and suspension remembered in the identity store, what
+//!   the current document states, and what any entry of the hosted log
+//!   states. An
 //!   unreadable remembered set, or a hosted log that does not validate, is
 //!   an error, never an empty set.
-//! - [`remember`]: one row per revoked key (`identity:revoked:<multikey>`),
-//!   so the set only grows whoever writes it, and a restore — which writes
+//! - [`remember`]: one row per revoked key (`identity:revoked:<multikey>`)
+//!   or suspended one (`identity:suspended:<multikey>`), so the set only grows whoever writes it, and a restore — which writes
 //!   rows and deletes none — unions rather than overwrites.
 //! - [`purge`]: deletes every revoked key from every place a secret lives in
 //!   the secret store: the current signing and key-agreement keys, the
@@ -24,13 +34,20 @@
 //! `tests/revocation_door_census.rs` lists every function that reads the
 //! secret store's keys and fails on one that does not come through here.
 //!
-//! Only `publicKeyMultibase` is read from a revoked method: the service holds
-//! only multikeys, so a method giving only `publicKeyJwk` names no key it
-//! holds.
+//! A revoked method's key is read from every form it is published in and
+//! compared by key material (`published_key`); a method's id neither
+//! revokes nor clears anything. A method whose key cannot be read is never
+//! taken for one that revokes nothing. In a validated history it revokes some
+//! key, and which is unknown, so only a key the latest entry **clears** is
+//! used: one it publishes, readable, on a method that is not revoked. Any
+//! other held key is suspended ([`UNCLEARED_PREFIX`]) until a later entry
+//! clears it: an entry appended to the log is the way back, never a new DID.
+//! In an unverified document, where anyone serving it could put such a
+//! method, it is reported with a security alert and changes nothing.
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use didwebvh_rs::log_entry::LogEntryMethods;
-use tracing::warn;
+use tracing::{error, warn};
 
 use super::error::AppError;
 use super::secret_store::{OperatingKeys, ServerSecrets};
@@ -48,19 +65,71 @@ pub const REVOKED_PREFIX: &str = "identity:revoked:";
 /// verified withdrawal.
 pub const HALTED_PREFIX: &str = "identity:halted:";
 
+/// Prefix of the rows of keys suspended because a document this service
+/// cannot verify ([`history_is_validated`]) marks them revoked:
+/// `identity:suspended:<canonical multikey>`. Refused at every door like a
+/// revoked key, never destroyed for it. Only [`lift_suspension`] deletes a
+/// row; a key later revoked on verified evidence keeps it, and its revoked
+/// row decides.
+pub const SUSPENDED_PREFIX: &str = "identity:suspended:";
+
+/// Prefix of the rows of held keys that a validated history does not clear,
+/// while it revokes a method whose key cannot be read:
+/// `identity:uncleared:<canonical multikey>`. Refused and kept like a
+/// suspended key. No operator lifts it: an entry of the history that clears
+/// the key does (`settle_uncleared`). The row holds the suspension when the
+/// history cannot be read in full later (a resolved document is only its
+/// latest entry).
+pub const UNCLEARED_PREFIX: &str = "identity:uncleared:";
+
+/// Whether a DID document of `did` comes with a history this process
+/// validated, so that a key it marks revoked is revoked by the DID's own
+/// controller, for good. The one classification of DID methods for this; one
+/// that is not listed is not verified, so it suspends and never destroys.
+///
+/// - `did:webvh`: the log's proofs, hashes and pre-rotation, by
+///   `didwebvh-rs`, whether the log is hosted here or resolved.
+/// - `did:scid:vh`: the same log under its other name.
+/// - `did:webs` and `did:scid:ke`: the resolver derives the document from
+///   the verified KERI event log, and refuses a published `did.json` that
+///   disagrees with it.
+/// - Not `did:web`: a file on a web server, with no history and no
+///   signature.
+///
+/// This holds because every document comes from this store or the in-process
+/// resolver: no setting selects the resolver SDK's network mode, and
+/// `tests/revocation_door_census.rs` fails if code does. (Even there the SDK
+/// takes no unverified document of these methods from the server: it verifies
+/// a did:webvh log itself, and resolves the others locally.)
+pub fn history_is_validated(did: &str) -> bool {
+    ["did:webvh:", "did:scid:vh:", "did:webs:", "did:scid:ke:"]
+        .iter()
+        .any(|method| did.starts_with(method))
+}
+
 /// The single row an earlier build kept the whole set in, migrated to
 /// per-key rows on first read ([`remembered`]).
 const LEGACY_KEY: &str = "identity:revoked";
 
 /// Every public key known revoked, canonical encoding, no duplicates; and,
-/// apart, every key a halt refused, which is refused the same
-/// ([`Self::contains`]) but not destroyed by a purge ([`purge`] reads only
-/// [`Self::destroyable`]) nor remembered as revoked ([`remember`] writes only
-/// [`Self::keys`]).
+/// apart, every key a halt refused and every key suspended on unverified
+/// evidence, which are refused the same ([`Self::contains`]) but not
+/// destroyed by a purge ([`purge`] reads only [`Self::destroyable`]) nor
+/// remembered as revoked ([`remember`] writes [`Self::suspended`] under
+/// their own prefix, and halted ones not at all).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RevokedSet {
     keys: Vec<String>,
     halted: Vec<String>,
+    suspended: Vec<String>,
+    /// The methods a validated history revokes whose key cannot be read, and
+    /// why: a key is revoked, and which is unknown.
+    unreadable: Vec<String>,
+    /// The keys the latest validated entry publishes, readable, on a method
+    /// that is not revoked.
+    cleared: Vec<String>,
+    /// The held keys remembered as not cleared ([`UNCLEARED_PREFIX`]).
+    uncleared: Vec<String>,
 }
 
 impl RevokedSet {
@@ -75,36 +144,97 @@ impl RevokedSet {
         set
     }
 
-    /// What `document` states revoked.
-    pub fn in_document(document: Option<&serde_json::Value>) -> Self {
-        Self::from_keys(document.map(revoked_keys).unwrap_or_default())
+    /// What `document`, the DID document of `did`, states revoked: revoked
+    /// when `did`'s history is validated ([`history_is_validated`]), else
+    /// (an unverified method, or no `did` to tell by) suspended.
+    ///
+    /// A revoked method whose key cannot be read suspends every key the
+    /// document does not clear when the history is validated
+    /// ([`Self::is_uncleared`]). In any other document it raises a security
+    /// alert and is left out: suspending on it would let anyone serving the
+    /// document stop the service.
+    pub fn in_document(did: Option<&str>, document: Option<&serde_json::Value>) -> Self {
+        let Some(document) = document else {
+            return Self::default();
+        };
+        let (keys, unreadable) = revoked_in(document);
+        if did.is_some_and(history_is_validated) {
+            let mut set = Self::from_keys(keys);
+            set.add_unreadable(unreadable);
+            set.cleared = published_in(document);
+            return set;
+        }
+        alert_unreadable(did, &unreadable);
+        let mut set = Self::default();
+        set.add_suspended(keys);
+        set
     }
 
-    /// What `document` and `hosted_log` state, without the remembered set:
-    /// for a caller with no store, or as the first step before reading it.
-    /// A hosted log that does not validate is an error: what it states
-    /// cannot be known, and is never read as "nothing".
+    /// What every entry of a did:webvh log states revoked: a key once revoked
+    /// stays revoked, though a later entry drops its method. An error when
+    /// the log does not validate: what it revokes is unknown, never
+    /// "nothing". The last entry says which keys are cleared
+    /// ([`Self::is_uncleared`]).
+    pub fn in_log(log: &str) -> Result<Self, AppError> {
+        let state = super::identity_rotate::load_validated_state(log).map_err(|e| {
+            AppError::Config(format!(
+                "the hosted DID log does not validate, so the keys it revokes cannot be read: {e}"
+            ))
+        })?;
+        Ok(Self::in_validated_log(&state))
+    }
+
+    /// [`Self::in_log`] of a log already validated.
+    pub(crate) fn in_validated_log(state: &didwebvh_rs::DIDWebVHState) -> Self {
+        let mut set = Self::default();
+        for entry in state.log_entries() {
+            let (keys, unreadable) = revoked_in(entry.log_entry.get_state());
+            set.add(keys);
+            set.add_unreadable(unreadable);
+        }
+        if let Some(last) = state.log_entries().last() {
+            set.cleared = published_in(last.log_entry.get_state());
+        }
+        set
+    }
+
+    /// Add what the DID's own validated log states. Its last entry alone says
+    /// which keys are cleared: a document of the same DID read elsewhere may
+    /// be older.
+    pub(crate) fn add_own_log(&mut self, in_log: &RevokedSet) {
+        self.cleared.clear();
+        self.union(in_log);
+    }
+
+    /// What `document` (of `did`) and `hosted_log` state, without the
+    /// remembered set: for a caller with no store, or as the first step
+    /// before reading it. What a hosted log states is revoked: it is
+    /// validated here. One that does not validate is an error: what it
+    /// states cannot be known, and is never read as "nothing".
     pub fn stated(
+        did: Option<&str>,
         document: Option<&serde_json::Value>,
         hosted_log: Option<&str>,
     ) -> Result<Self, AppError> {
-        let mut set = Self::in_document(document);
+        let mut set = Self::in_document(did, document);
         if let Some(log) = hosted_log {
-            set.add(revoked_keys_in_log(log)?);
+            set.add_own_log(&Self::in_log(log)?);
         }
+        set.alert_unreadable(did);
         Ok(set)
     }
 
-    /// Everything known revoked: the remembered set, and what `document` and
-    /// every entry of `hosted_log` state. An error if the remembered set
+    /// Everything known revoked or suspended: the remembered set, and what
+    /// `document` (of `did`) and every entry of `hosted_log` state. An error if the remembered set
     /// cannot be read or the hosted log does not validate.
     pub async fn load(
         store: &Store,
+        did: Option<&str>,
         document: Option<&serde_json::Value>,
         hosted_log: Option<&str>,
     ) -> Result<Self, AppError> {
         let mut set = remembered(&store.keyspace(KS_IDENTITY)?).await?;
-        set.union(&Self::stated(document, hosted_log)?);
+        set.union(&Self::stated(did, document, hosted_log)?);
         Ok(set)
     }
 
@@ -120,7 +250,7 @@ impl RevokedSet {
             Some(did) => hosted_log(store, did).await?,
             None => None,
         };
-        Self::load(store, document, log.as_deref()).await
+        Self::load(store, did, document, log.as_deref()).await
     }
 
     /// [`Self::load_for`] `did`, with what its current DID document states.
@@ -189,21 +319,120 @@ impl RevokedSet {
         }
     }
 
-    /// Add everything in `other`, halted keys as halted.
+    /// Add `keys` (any encoding) as keys suspended on unverified evidence.
+    pub fn add_suspended<I, S>(&mut self, keys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for key in keys {
+            let canonical = canonical(key.as_ref());
+            if !self.suspended.contains(&canonical) {
+                self.suspended.push(canonical);
+            }
+        }
+    }
+
+    fn add_uncleared(&mut self, key: &str) {
+        let canonical = canonical(key);
+        if !self.uncleared.contains(&canonical) {
+            self.uncleared.push(canonical);
+        }
+    }
+
+    fn add_unreadable(&mut self, methods: Vec<String>) {
+        for method in methods {
+            if !self.unreadable.contains(&method) {
+                self.unreadable.push(method);
+            }
+        }
+    }
+
+    /// Add everything in `other`, each kind as its own. A key either clears
+    /// is cleared: the two may be of different DIDs, and a key is cleared by
+    /// the history of the DID that publishes it.
     pub fn union(&mut self, other: &RevokedSet) {
         self.add(other.keys.iter());
         self.add_halted(other.halted.iter());
+        self.add_suspended(other.suspended.iter());
+        self.add_unreadable(other.unreadable.clone());
+        for (mine, theirs) in [
+            (&mut self.cleared, &other.cleared),
+            (&mut self.uncleared, &other.uncleared),
+        ] {
+            for key in theirs {
+                if !mine.contains(key) {
+                    mine.push(key.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether `public` (any encoding) may be the key a validated history
+    /// revokes in a form that cannot be read: the history has such a method,
+    /// or `public` was suspended for one before, and its latest entry does
+    /// not clear `public`.
+    pub fn is_uncleared(&self, public: &str) -> bool {
+        let canonical = canonical(public);
+        !self.cleared.contains(&canonical)
+            && (!self.unreadable.is_empty() || self.uncleared.contains(&canonical))
+    }
+
+    /// Whether `public` is refused only as uncleared ([`Self::is_uncleared`]):
+    /// a later entry of the DID log makes it usable.
+    pub fn is_uncleared_only(&self, public: &str) -> bool {
+        let canonical = canonical(public);
+        self.is_uncleared(&canonical)
+            && !self.keys.contains(&canonical)
+            && !self.halted.contains(&canonical)
+            && !self.suspended.contains(&canonical)
+    }
+
+    /// The keys remembered as uncleared, canonical encoding, those since
+    /// cleared left out.
+    pub fn uncleared(&self) -> Vec<&String> {
+        self.uncleared
+            .iter()
+            .filter(|key| !self.cleared.contains(key))
+            .collect()
+    }
+
+    /// Raise a security alert naming the methods a validated history of `did`
+    /// revokes whose key cannot be read, and what to do about it. Once, until
+    /// they change.
+    pub(crate) fn alert_unreadable(&self, did: Option<&str>) {
+        if self.unreadable.is_empty() {
+            return;
+        }
+        let did = did.unwrap_or("(this service's DID)");
+        let methods = listed(&self.unreadable);
+        if !first_said(format!("{did} {methods}")) {
+            return;
+        }
+        error!(
+            security_alert = true,
+            did = did,
+            "UNREADABLE REVOCATION: the DID's own history marks a verification method revoked \
+             whose public key cannot be read, so which key is revoked is unknown: {methods}. Only \
+             keys the latest entry publishes on a method that is not revoked are used; any other \
+             held key is suspended. {RECOVERY}"
+        );
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.halted.is_empty()
+        self.keys.is_empty()
+            && self.halted.is_empty()
+            && self.suspended.is_empty()
+            && self.unreadable.is_empty()
+            && self.uncleared.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.keys.len() + self.halted.len()
+        self.keys.len() + self.halted.len() + self.suspended.len() + self.uncleared.len()
     }
 
-    /// The revoked keys, canonical encoding — not the halted ones.
+    /// The revoked keys, canonical encoding — not the halted or suspended
+    /// ones.
     pub fn keys(&self) -> &[String] {
         &self.keys
     }
@@ -213,20 +442,45 @@ impl RevokedSet {
         &self.halted
     }
 
-    /// The revoked keys alone: what may be destroyed. A halted key is
-    /// refused but kept.
+    /// The keys suspended on unverified evidence, canonical encoding, those
+    /// since revoked included ([`Self::is_suspended_only`]).
+    pub fn suspended(&self) -> &[String] {
+        &self.suspended
+    }
+
+    /// The revoked keys alone: what may be destroyed. A halted or suspended
+    /// key is refused but kept.
     pub fn destroyable(&self) -> RevokedSet {
-        Self {
-            keys: self.keys.clone(),
-            halted: Vec::new(),
-        }
+        Self::from_keys(&self.keys)
     }
 
     /// Whether the public multikey `public` (any encoding) is refused:
-    /// revoked, or refused by a halt.
+    /// revoked, refused by a halt, suspended, or uncleared.
     pub fn contains(&self, public: &str) -> bool {
         let canonical = canonical(public);
-        self.keys.contains(&canonical) || self.halted.contains(&canonical)
+        self.keys.contains(&canonical)
+            || self.halted.contains(&canonical)
+            || self.suspended.contains(&canonical)
+            || self.is_uncleared(&canonical)
+    }
+
+    /// Whether `public` (any encoding) is suspended, and neither revoked nor
+    /// refused by a halt: refused until an operator lifts it, or, when it is
+    /// uncleared, until an entry clears it, and its private half kept
+    /// meanwhile.
+    pub fn is_suspended_only(&self, public: &str) -> bool {
+        let canonical = canonical(public);
+        (self.suspended.contains(&canonical) || self.is_uncleared(&canonical))
+            && !self.keys.contains(&canonical)
+            && !self.halted.contains(&canonical)
+    }
+
+    /// Whether `secret` may stay in the secret store: not refused at all, or
+    /// only suspended, which an operator may lift.
+    pub fn may_keep(&self, secret: &Secret) -> bool {
+        secret
+            .get_public_keymultibase()
+            .is_ok_and(|public| !self.contains(&public) || self.is_suspended_only(&public))
     }
 
     /// Whether `public` (any encoding) was refused by a halt and is not
@@ -236,7 +490,7 @@ impl RevokedSet {
         self.halted.contains(&canonical) && !self.keys.contains(&canonical)
     }
 
-    /// Whether `secret`'s public key is revoked.
+    /// Whether `secret`'s public key is refused ([`Self::contains`]).
     pub fn contains_secret(&self, secret: &Secret) -> bool {
         secret
             .get_public_keymultibase()
@@ -253,13 +507,22 @@ impl RevokedSet {
 }
 
 /// The canonical encoding of a public multikey: the one did:key requires
-/// (base64url for a post-quantum key, base58btc otherwise). A string that
-/// does not decode is its own canonical form.
+/// (base64url for a post-quantum key, base58btc otherwise), with an elliptic
+/// curve point compressed. A string that does not decode is its own canonical
+/// form.
 pub fn canonical(multikey: &str) -> String {
     match affinidi_encoding::decode_multikey_with_codec(multikey) {
-        Ok((codec, bytes)) => affinidi_encoding::encode_multikey_canonical(codec, &bytes),
+        Ok((codec, bytes)) => affinidi_encoding::encode_multikey_canonical(
+            codec,
+            &super::published_key::compressed(codec, bytes),
+        ),
         Err(_) => multikey.to_string(),
     }
+}
+
+/// Whether `key` decodes as a multikey, and so can name a key at all.
+fn is_multikey(key: &str) -> bool {
+    affinidi_encoding::decode_multikey_with_codec(key).is_ok()
 }
 
 /// Whether `store` holds a log for `did` (readable or not: an unreadable one
@@ -367,9 +630,10 @@ async fn stored_log(store: &Store, did: &str) -> Result<Option<Vec<u8>>, AppErro
 // Remembered
 // ---------------------------------------------------------------------------
 
-/// Every revocation this service has seen, from the identity store. An
-/// earlier build's single row is migrated to per-key rows first, then
-/// deleted. An unreadable store is an error.
+/// Every revocation and suspension this service has seen, from the identity
+/// store. An earlier build's single row is migrated to per-key rows first,
+/// then deleted. An unreadable store is an error, and so is a suspended row
+/// that names no key: which key it refuses cannot be known.
 pub async fn remembered(identity_ks: &KeyspaceHandle) -> Result<RevokedSet, AppError> {
     if let Some(legacy) = identity_ks
         .get::<Vec<String>>(LEGACY_KEY.as_bytes().to_vec())
@@ -401,7 +665,32 @@ pub async fn remembered(identity_ks: &KeyspaceHandle) -> Result<RevokedSet, AppE
             set.add_halted([public]);
         }
     }
+    for (key, _) in identity_ks
+        .prefix_iter_raw(SUSPENDED_PREFIX.as_bytes().to_vec())
+        .await?
+    {
+        set.add_suspended([suspended_key_of(&key, SUSPENDED_PREFIX)?]);
+    }
+    for (key, _) in identity_ks
+        .prefix_iter_raw(UNCLEARED_PREFIX.as_bytes().to_vec())
+        .await?
+    {
+        set.add_uncleared(suspended_key_of(&key, UNCLEARED_PREFIX)?);
+    }
     Ok(set)
+}
+
+/// The public key a suspended or uncleared row (one under `prefix`) names.
+fn suspended_key_of<'a>(row: &'a [u8], prefix: &str) -> Result<&'a str, AppError> {
+    std::str::from_utf8(row)
+        .ok()
+        .and_then(|row| row.strip_prefix(prefix))
+        .filter(|key| is_multikey(key))
+        .ok_or_else(|| {
+            AppError::Config(
+                "a suspended key's row names no key, so which key is suspended is unknown".into(),
+            )
+        })
 }
 
 /// Remember every key in `set` (revoked and halted alike) as refused by a
@@ -427,16 +716,146 @@ pub async fn remember_halted(
     Ok(())
 }
 
-/// Remember every key in `set` as revoked: one row each, written if absent
-/// and never deleted, so concurrent writers and restores only add.
+/// Remember every revoked key in `set` as revoked and every suspended one as
+/// suspended: one row each, written if absent and never deleted here, so
+/// concurrent writers and restores only add. A key suspended for the first
+/// time raises a security alert.
 pub async fn remember(identity_ks: &KeyspaceHandle, set: &RevokedSet) -> Result<(), AppError> {
     // Migrate any earlier single row first, so nothing it held is lost.
     remembered(identity_ks).await?;
-    write_rows(identity_ks, set).await
+    write_rows(identity_ks, set).await?;
+    for key in &set.suspended {
+        let row = format!("{SUSPENDED_PREFIX}{key}");
+        if identity_ks
+            .get_raw(row.as_bytes().to_vec())
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        identity_ks
+            .insert_raw(row.into_bytes(), b"suspended".to_vec())
+            .await?;
+        if set.is_suspended_only(key) {
+            error!(
+                security_alert = true,
+                key = %key,
+                "KEY SUSPENDED: a DID document this service cannot verify (a did:web document \
+                 has no history and no signature) marks this key revoked. Every use of it is \
+                 refused, and it is kept, until an operator decides. If the report is false, \
+                 correct the document and run `identity-lift-suspension` with the service \
+                 stopped; if it is true, import a new key set"
+            );
+        }
+    }
+    Ok(())
 }
 
-/// The remembered rows as stored, for a backup to carry: the revoked rows
-/// and the rows of keys a halt refused, so a restore refuses both.
+/// Bring the uncleared rows ([`UNCLEARED_PREFIX`]) in line with `known`: one
+/// for each key of `held` (every key the service holds) that is not cleared,
+/// with a security alert when it is new, and none for a key the latest entry
+/// clears.
+pub(crate) async fn settle_uncleared(
+    identity_ks: &KeyspaceHandle,
+    known: &RevokedSet,
+    held: &RevokedSet,
+) -> Result<(), AppError> {
+    for key in known.uncleared.iter().filter(|k| !known.is_uncleared(k)) {
+        identity_ks
+            .remove(format!("{UNCLEARED_PREFIX}{key}").into_bytes())
+            .await?;
+        warn!(
+            security_alert = true,
+            key = %key,
+            "the DID log's latest entry publishes this suspended key again: its suspension ends"
+        );
+    }
+    for key in held.keys().iter().filter(|k| known.is_uncleared_only(k)) {
+        if known.uncleared.contains(key) {
+            continue;
+        }
+        identity_ks
+            .insert_raw(
+                format!("{UNCLEARED_PREFIX}{key}").into_bytes(),
+                b"uncleared".to_vec(),
+            )
+            .await?;
+        error!(
+            security_alert = true,
+            key = %key,
+            "KEY SUSPENDED: the DID's own history revokes a key that cannot be read, and its \
+             latest entry does not publish this one, so it may be the one revoked. It is refused \
+             and kept. {RECOVERY}"
+        );
+    }
+    Ok(())
+}
+
+/// Lift the suspension of `key` (any encoding), on an operator's word. The
+/// caller makes the removal durable.
+///
+/// `document` is `did`'s current DID document when it is not hosted here
+/// ([`current_document`]). Refused when the key is not suspended; when it is
+/// revoked on verified evidence or refused by a halt, which lifting would not
+/// change; when that document still marks it revoked, as the service would
+/// suspend it again on reading it; and when any of that cannot be read.
+pub async fn lift_suspension(
+    store: &Store,
+    did: &str,
+    document: Option<&serde_json::Value>,
+    key: &str,
+) -> Result<(), AppError> {
+    let refuse = |why: &str| {
+        Err(AppError::Config(format!(
+            "{key}: {why}. Nothing was lifted"
+        )))
+    };
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let remembered = remembered(&identity_ks).await?;
+    let canonical_key = canonical(key);
+    if remembered.is_uncleared_only(&canonical_key) {
+        return refuse(&format!(
+            "the DID's own history revokes a key that cannot be read, and this may be it; an \
+             operator cannot lift that. {RECOVERY}"
+        ));
+    }
+    if !remembered.suspended.contains(&canonical_key) {
+        return refuse("this key is not suspended (run the command without --key to list them)");
+    }
+    let log = hosted_log(store, did).await?;
+    let stated = RevokedSet::stated(Some(did), document, log.as_deref())?;
+    let mut known = stated.clone();
+    known.union(&remembered);
+    if known.keys.contains(&canonical_key) {
+        return refuse("this key is revoked on verified evidence; a revoked key is never used");
+    }
+    if known.halted.contains(&canonical_key) {
+        return refuse(
+            "this key was refused for good when the service halted (its VTA context refused its \
+             keys)",
+        );
+    }
+    if stated.contains(&canonical_key) {
+        return refuse(
+            "the current DID document still marks this key revoked, so the service would \
+             suspend it again. Correct the document first",
+        );
+    }
+    identity_ks
+        .remove(format!("{SUSPENDED_PREFIX}{canonical_key}").into_bytes())
+        .await?;
+    warn!(
+        did = did,
+        security_alert = true,
+        key = %canonical_key,
+        "an operator lifted this key's suspension: it is used again from the next start"
+    );
+    Ok(())
+}
+
+/// The remembered rows as stored, for a backup to carry: the revoked rows,
+/// the rows of keys a halt refused and those of suspended and uncleared keys,
+/// so a restore refuses them all.
 pub async fn rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, AppError> {
     remembered(identity_ks).await?;
     let mut rows = identity_ks
@@ -447,18 +866,45 @@ pub async fn rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, AppErr
             .prefix_iter_raw(HALTED_PREFIX.as_bytes().to_vec())
             .await?,
     );
+    rows.extend(
+        identity_ks
+            .prefix_iter_raw(SUSPENDED_PREFIX.as_bytes().to_vec())
+            .await?,
+    );
+    rows.extend(
+        identity_ks
+            .prefix_iter_raw(UNCLEARED_PREFIX.as_bytes().to_vec())
+            .await?,
+    );
     Ok(rows)
+}
+
+/// Check the rows a restore would write before anything is written: a
+/// suspended row that names no key would leave the store unreadable.
+pub fn check_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
+    for (key, _) in pairs {
+        for prefix in [SUSPENDED_PREFIX, UNCLEARED_PREFIX] {
+            if key.starts_with(prefix.as_bytes()) {
+                suspended_key_of(key, prefix)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Restore the remembered rows a backup carries: rows under
 /// [`REVOKED_PREFIX`] are written as revoked, rows under [`HALTED_PREFIX`]
-/// as halted (never as revoked, so nothing destroys them), anything else is
-/// ignored, and no row is ever deleted, so a restore unions with what this
-/// store already remembers. Returns how many.
+/// as halted, rows under [`SUSPENDED_PREFIX`] as suspended and rows under
+/// [`UNCLEARED_PREFIX`] as uncleared (never as revoked, so nothing destroys
+/// them), anything else is ignored, and no row
+/// is ever deleted, so a restore unions with what this store already
+/// remembers. A row that names no key refuses them all ([`check_rows`]).
+/// Returns how many.
 pub async fn restore_rows(
     identity_ks: &KeyspaceHandle,
     pairs: &[RawKvPair],
 ) -> Result<usize, AppError> {
+    check_rows(pairs)?;
     let mut revoked = RevokedSet::default();
     let mut halted = RevokedSet::default();
     for (key, _) in pairs {
@@ -469,9 +915,21 @@ pub async fn restore_rows(
             revoked.add([public]);
         } else if let Some(public) = key.strip_prefix(HALTED_PREFIX) {
             halted.add([public]);
+        } else if key.starts_with(SUSPENDED_PREFIX) {
+            revoked.add_suspended([suspended_key_of(key.as_bytes(), SUSPENDED_PREFIX)?]);
+        } else if key.starts_with(UNCLEARED_PREFIX) {
+            revoked.add_uncleared(suspended_key_of(key.as_bytes(), UNCLEARED_PREFIX)?);
         }
     }
     remember(identity_ks, &revoked).await?;
+    for key in &revoked.uncleared {
+        identity_ks
+            .insert_raw(
+                format!("{UNCLEARED_PREFIX}{key}").into_bytes(),
+                b"uncleared".to_vec(),
+            )
+            .await?;
+    }
     remember_halted(identity_ks, &halted).await?;
     Ok(revoked.len() + halted.len())
 }
@@ -496,55 +954,123 @@ async fn write_rows(identity_ks: &KeyspaceHandle, set: &RevokedSet) -> Result<()
 // What a document states
 // ---------------------------------------------------------------------------
 
-/// The `publicKeyMultibase` of every verification method `document` marks
-/// `revoked` (a `revoked` property present and not null), whether listed
-/// under `verificationMethod` or embedded in a relationship.
-pub fn revoked_keys(document: &serde_json::Value) -> Vec<String> {
-    const LISTS: [&str; 6] = [
+/// The key of every verification method `document` marks `revoked` (a
+/// `revoked` property present and not null), whether listed under
+/// `verificationMethod` or embedded in a relationship, whichever form it is
+/// published in; and the methods whose key cannot be read, each with why.
+fn revoked_in(document: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let mut keys: Vec<String> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    for method in methods_of(document).filter(|method| is_revoked(method)) {
+        let (read, why) = super::published_key::published_keys(method);
+        keys.extend(read);
+        if !why.is_empty() {
+            // The id is the document's: bounded, and escaped by `{:?}`.
+            let id: String = method
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(no id)")
+                .chars()
+                .take(200)
+                .collect();
+            unreadable.push(format!("{id:?}: {}", why.join("; ")));
+        }
+    }
+    (keys, unreadable)
+}
+
+fn is_revoked(method: &serde_json::Map<String, serde_json::Value>) -> bool {
+    method.get("revoked").is_some_and(|r| !r.is_null())
+}
+
+/// Every verification method of `document`, listed under `verificationMethod`
+/// or embedded in a relationship.
+fn methods_of(
+    document: &serde_json::Value,
+) -> impl Iterator<Item = &serde_json::Map<String, serde_json::Value>> {
+    [
         "verificationMethod",
         "authentication",
         "assertionMethod",
         "keyAgreement",
         "capabilityInvocation",
         "capabilityDelegation",
-    ];
-    let mut out: Vec<String> = Vec::new();
-    for list in LISTS {
-        let Some(entries) = document.get(list).and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for method in entries.iter().filter_map(|e| e.as_object()) {
-            if method.get("revoked").is_none_or(|r| r.is_null()) {
-                continue;
-            }
-            if let Some(public) = method.get("publicKeyMultibase").and_then(|v| v.as_str())
-                && !out.iter().any(|k| k == public)
-            {
-                out.push(public.to_string());
-            }
-        }
+    ]
+    .into_iter()
+    .filter_map(|list| document.get(list))
+    .flat_map(|entries| match entries {
+        serde_json::Value::Array(entries) => entries.as_slice(),
+        // One method, not in a list.
+        entry => std::slice::from_ref(entry),
+    })
+    .filter_map(|entry| entry.as_object())
+}
+
+/// The public keys `document` publishes on methods that are not revoked, in
+/// any form that can be read, canonical.
+fn published_in(document: &serde_json::Value) -> Vec<String> {
+    methods_of(document)
+        .filter(|method| !is_revoked(method))
+        .flat_map(|method| super::published_key::published_keys(method).0)
+        .collect()
+}
+
+/// The first few of `methods`, for a message, and how many more there are.
+fn listed(methods: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut out = methods[..methods.len().min(SHOWN)].join(", ");
+    if methods.len() > SHOWN {
+        out.push_str(&format!(" and {} more", methods.len() - SHOWN));
     }
     out
 }
 
-/// [`revoked_keys`] over every entry of a did:webvh log: a key once revoked
-/// stays revoked, though a later entry drops its method. An error when the
-/// log does not validate: what it revokes is unknown, never "nothing".
-pub fn revoked_keys_in_log(log: &str) -> Result<Vec<String>, AppError> {
-    let state = super::identity_rotate::load_validated_state(log).map_err(|e| {
-        AppError::Config(format!(
-            "the hosted DID log does not validate, so the keys it revokes cannot be read: {e}"
-        ))
-    })?;
-    let mut out: Vec<String> = Vec::new();
-    for entry in state.log_entries() {
-        for public in revoked_keys(entry.log_entry.get_state()) {
-            if !out.contains(&public) {
-                out.push(public);
-            }
-        }
+/// How an operator ends the suspension of an uncleared key.
+pub(crate) const RECOVERY: &str = "To recover, append an entry to the DID log that publishes the \
+     key on a method that is not revoked, in a form this service reads (`publicKeyMultibase`): \
+     have the DID's VTA write it, and, where this service hosts the log, run \
+     `identity-import-log` with the service stopped. The \
+     unreadable method can stay in the older entries. Or import the keys the latest entry \
+     publishes (`import-secrets`)";
+
+/// Whether an alert saying `said` is new: the history or document behind it is
+/// read several times by one reload, and again by the next.
+fn first_said(said: String) -> bool {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut held = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    // Whoever serves a document could keep changing it.
+    if held.len() >= 64 {
+        held.clear();
     }
-    Ok(out)
+    held.insert(said)
+}
+
+/// Report the methods an unverified document of `did` marks revoked whose key
+/// cannot be read. Not repeated while the document says the same.
+fn alert_unreadable(did: Option<&str>, unreadable: &[String]) {
+    if unreadable.is_empty() {
+        return;
+    }
+    let did = did.unwrap_or("(unknown DID)");
+    let methods = listed(unreadable);
+    if !first_said(format!("{did} {methods}")) {
+        return;
+    }
+    error!(
+        security_alert = true,
+        did = did,
+        "UNREADABLE REVOCATION: a DID document this service cannot verify marks a verification \
+         method revoked whose public key cannot be read, so no key is refused for it: {methods}. \
+         Check the served document; if one of this service's keys is meant, import a new key set"
+    );
+}
+
+/// The keys every entry of a did:webvh log revokes ([`RevokedSet::in_log`]).
+/// An error when the log does not validate. A revoked method whose key cannot
+/// be read is not in the list: check keys against the [`RevokedSet`].
+pub fn revoked_keys_in_log(log: &str) -> Result<Vec<String>, AppError> {
+    Ok(RevokedSet::in_log(log)?.keys)
 }
 
 /// Every string a did:webvh update key or hashed next key may hold for
@@ -610,7 +1136,7 @@ impl PurgeReport {
 /// it is revoked, and otherwise kept and counted as unverifiable.
 pub fn purge(secrets: &mut ServerSecrets, set: &RevokedSet) -> PurgeReport {
     use zeroize::Zeroize;
-    // A key a halt refused is never destroyed.
+    // A key a halt refused, or one suspended, is never destroyed.
     let set = &set.destroyable();
     let mut report = PurgeReport::default();
     if set.is_empty() {
@@ -731,7 +1257,7 @@ pub fn alert(report: &PurgeReport) {
 // Doors that use a held key
 // ---------------------------------------------------------------------------
 
-/// Refuse when the public multikey `public` is revoked.
+/// Refuse when the public multikey `public` is revoked, halted or suspended.
 pub fn refuse_if_revoked(what: &str, public: &str, set: &RevokedSet) -> Result<(), AppError> {
     if set.is_halted_only(public) {
         warn!(
@@ -742,6 +1268,20 @@ pub fn refuse_if_revoked(what: &str, public: &str, set: &RevokedSet) -> Result<(
         return Err(AppError::Config(format!(
             "the {what} was refused for good when this service halted (its VTA context refused \
              its keys); a refused key is never used"
+        )));
+    }
+    if set.is_uncleared_only(public) {
+        warn!(security_alert = true, key = what, "refused a suspended key");
+        return Err(AppError::Config(format!(
+            "the {what} is suspended: the DID's own history revokes a key that cannot be read, \
+             and its latest entry does not publish this one. {RECOVERY}"
+        )));
+    }
+    if set.is_suspended_only(public) {
+        warn!(security_alert = true, key = what, "refused a suspended key");
+        return Err(AppError::Config(format!(
+            "the {what} is suspended: a DID document this service cannot verify marks it \
+             revoked. If that is false, correct the document and run `identity-lift-suspension`"
         )));
     }
     if set.contains(public) {
@@ -762,6 +1302,21 @@ pub fn refuse_secret_if_revoked(
     match secret.get_public_keymultibase() {
         Ok(public) => refuse_if_revoked(what, &public, set),
         Err(e) => Err(AppError::Config(format!("the {what} cannot be read: {e}"))),
+    }
+}
+
+/// [`refuse_secret_if_revoked`] for a key coming in, to be published by an
+/// entry of the DID log not written yet (a rotation's new key, an import ahead
+/// of `identity-import-log`): one that is only uncleared passes. No entry could
+/// clear it before it is held, and until one does it is held suspended.
+pub fn refuse_incoming_if_revoked(
+    what: &str,
+    secret: &Secret,
+    set: &RevokedSet,
+) -> Result<(), AppError> {
+    match secret.get_public_keymultibase() {
+        Ok(public) if set.is_uncleared_only(&public) => Ok(()),
+        _ => refuse_secret_if_revoked(what, secret, set),
     }
 }
 

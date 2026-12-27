@@ -114,9 +114,13 @@ pub async fn set_identity_scid_alias(
         )
         .map_err(AppError::Config)?;
         // Never sign with a key the log, or any log seen before, revokes.
-        let revoked =
-            crate::server::revocation::RevokedSet::load(store, Some(&current), Some(&content))
-                .await?;
+        let revoked = crate::server::revocation::RevokedSet::load(
+            store,
+            Some(server_did),
+            Some(&current),
+            Some(&content),
+        )
+        .await?;
         crate::server::revocation::refuse_secret_if_revoked("signing key", &signer, &revoked)?;
     }
 
