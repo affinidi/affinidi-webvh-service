@@ -1952,8 +1952,14 @@ pub async fn clear_withdrawal(
         return Err(format!(
             "the secret store still holds revoked keys ({}) — the keys held when the service \
              stopped, withdrawn or halted, are never usable again. Import the DID's new key set \
-             (`import-secrets --vta-bundle` or `import-sealed`) first",
-            tombstoned.join(", ")
+             (`import-secrets --vta-bundle` or `import-sealed`) first{}",
+            tombstoned.join(", "),
+            if tombstoned.iter().any(|k| revoked.is_suspended_only(k)) {
+                ". One is only suspended: `identity-lift-suspension` lists it, and says how it \
+                 is used again"
+            } else {
+                ""
+            }
         ));
     }
     // What is left refused is halted keys in retired entries: destroyed by

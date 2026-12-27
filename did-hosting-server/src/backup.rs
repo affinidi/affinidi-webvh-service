@@ -32,11 +32,15 @@ use std::path::PathBuf;
 ///   binary and never worth a backup entry. Restoring an older backup still
 ///   works; its `acl`/`sessions` data, if any, is simply not restored.
 ///
-/// - **v4** (current): `revoked` also carries the keys a halt refused
+/// - **v4**: `revoked` also carries the keys a halt refused
 ///   (`identity:halted:*`), and `key_pull` carries the runtime key pull's
 ///   record that the service stopped (withdrawn or halted) and which DID each
 ///   context was seen to hold. Bumped so a binary that would drop them
 ///   refuses the backup instead.
+///
+/// - **v5** (current): `revoked` also carries the keys suspended on
+///   unverified evidence (`identity:suspended:*`). Bumped for the same
+///   reason: a binary that does not know them would drop them.
 ///
 /// Any version may carry `revoked`: the keys the service's own identity has
 /// seen revoked (`identity:revoked:*` rows), so a restore never forgets one.
@@ -44,7 +48,7 @@ use std::path::PathBuf;
 /// so a restored service that had stopped stays stopped. A backup is trusted
 /// operator input; even a stale or crafted one can stop a service or mark
 /// keys refused, but never restart one.
-const BACKUP_VERSION: u32 = 4;
+const BACKUP_VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 struct Backup {
@@ -297,6 +301,13 @@ pub async fn run_restore(config_path: Option<PathBuf>, input: String) -> Result<
         .map(decode_entry)
         .collect::<Result<Vec<_>, _>>()?;
     did_hosting_common::server::key_pull::check_state_rows(&key_pull_pairs)?;
+    let revoked_pairs = backup
+        .keyspaces
+        .revoked
+        .iter()
+        .map(decode_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    did_hosting_common::server::revocation::check_rows(&revoked_pairs)?;
 
     std::fs::write(&config_file_path, &config_toml).map_err(|e| {
         AppError::Config(format!(
@@ -758,6 +769,37 @@ mod history_tests {
             set.contains("z6LSolder") && set.contains("z6LSlater"),
             "{set:?}"
         );
+    }
+
+    /// A suspended key is carried by the backup and restored suspended, never
+    /// revoked, whatever the store remembers since; and a restore never lifts
+    /// a suspension the backup does not carry.
+    #[tokio::test]
+    async fn a_restore_keeps_every_suspension() {
+        use did_hosting_common::server::revocation::{self, RevokedSet};
+        const CARRIED: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        const LATER: &str = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+        let suspended = |key: &str| {
+            let mut set = RevokedSet::default();
+            set.add_suspended([key]);
+            set
+        };
+        let (_dir, source, _dids) = store().await;
+        let ks = source.keyspace(KS_IDENTITY).unwrap();
+        revocation::remember(&ks, &suspended(CARRIED))
+            .await
+            .unwrap();
+        let carried = encode_pairs(revocation::rows(&ks).await.unwrap());
+
+        let (_fresh_dir, fresh, _fresh_dids) = store().await;
+        let ks = fresh.keyspace(KS_IDENTITY).unwrap();
+        revocation::remember(&ks, &suspended(LATER)).await.unwrap();
+        assert_eq!(restore_revoked(&fresh, &carried).await.unwrap(), 1);
+        let set = revocation::remembered(&ks).await.unwrap();
+        for key in [CARRIED, LATER] {
+            assert!(set.is_suspended_only(key), "{key}: {set:?}");
+        }
+        assert!(set.destroyable().is_empty());
     }
 
     /// A halted service's backup, restored into a fresh store (the same

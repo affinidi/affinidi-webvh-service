@@ -115,6 +115,7 @@ enum Command {
         #[arg(long)]
         strict: bool,
     },
+    IdentityLiftSuspension(did_hosting_common::server::cli::LiftSuspensionArgs),
     /// Add an access control entry
     AddAcl {
         /// DID to grant access to
@@ -340,6 +341,13 @@ async fn main() {
                 strict,
             );
             std::process::exit(code);
+        }
+        Some(Command::IdentityLiftSuspension(args)) => {
+            let result = match AppConfig::load(config) {
+                Ok(config) => args.run(&config.store, config.server_did.as_deref()).await,
+                Err(e) => Err(e.into()),
+            };
+            or_exit("Error", result);
         }
         Some(Command::AddAcl { did, role }) => {
             or_exit("Error", run_add_acl(config, did, role).await);

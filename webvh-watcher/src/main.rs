@@ -102,6 +102,7 @@ enum Command {
         #[arg(long)]
         strict: bool,
     },
+    IdentityLiftSuspension(did_hosting_common::server::cli::LiftSuspensionArgs),
 }
 
 #[tokio::main]
@@ -136,6 +137,13 @@ async fn main() {
                 strict,
             );
             std::process::exit(code);
+        }
+        Some(Command::IdentityLiftSuspension(args)) => {
+            let result = match AppConfig::load(cli.config) {
+                Ok(config) => args.run(&config.store, config.server_did.as_deref()).await,
+                Err(e) => Err(e.into()),
+            };
+            did_hosting_common::server::cli::exit_on_error("Error", result);
         }
         None => run_watcher(cli.config).await,
     }
