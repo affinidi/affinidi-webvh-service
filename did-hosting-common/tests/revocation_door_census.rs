@@ -420,8 +420,15 @@ const EXEMPT: &[Exemption] = &[
         "did-hosting-common/src/server/key_import.rs::install_bundle",
         "fn install_bundle(store:&Store",
         1,
-        "delegates to install_bundle_with, whose plan_bundle_import loads the RevokedSet \
+        "delegates to plan_install, whose plan_bundle_import loads the RevokedSet \
          and refuses and purges revoked keys",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::staged_still_held",
+        "fn staged_still_held(identity:&ServiceIdentity",
+        1,
+        "leaves out every key in the RevokedSet install_release loads; plan_install refuses \
+         and purges revoked keys again",
     ),
     (
         "did-hosting-common/src/server/key_pull.rs::released_entries",

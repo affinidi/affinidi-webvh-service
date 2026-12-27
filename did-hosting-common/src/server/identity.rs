@@ -4668,7 +4668,16 @@ async fn reload_screened(
 
     if grace_secs > 0 {
         match outgoing.generation {
-            Some(keys) => {
+            Some(mut keys) => {
+                // A hold the VTA already gave the key (a `retiring` key
+                // pulled before this reload) outlasts the generation.
+                keys.expires_at = secrets
+                    .retired
+                    .iter()
+                    .filter(|r| r.ka_kid == keys.ka_kid)
+                    .filter_map(|r| r.expires_at)
+                    .max()
+                    .max(keys.expires_at);
                 secrets.retired.retain(|r| r.ka_kid != keys.ka_kid);
                 secrets.retired.push(keys);
             }
@@ -4679,6 +4688,22 @@ async fn reload_screened(
             ),
         }
     }
+    // The replaced pair leaves the pair slots: from here on only its retired
+    // entry holds it.
+    let signing = secrets.signing_key_for(&candidate.signing_kid).to_string();
+    let ka = secrets.key_agreement_key_for(&candidate.ka_kid).to_string();
+    super::key_import::settle_pair(
+        &mut secrets,
+        signing,
+        ka,
+        &RevokedSet::from_keys(
+            candidate
+                .key_agreement_set
+                .iter()
+                .filter_map(|m| m.public_multibase.as_deref()),
+        ),
+        grace_secs == 0,
+    );
     // No revoked key stays in the retired set.
     super::revocation::purge(&mut secrets, revoked);
 

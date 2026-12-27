@@ -278,6 +278,7 @@ impl KeyFetcher for Scripted {
                 (self.reply)()
             }
             Choice::Sealed => {
+                request.sealed.record().await?;
                 self.sealed_calls.fetch_add(1, Ordering::SeqCst);
                 let answer = self.sealed.lock().unwrap().pop_front().unwrap_or_else(|| {
                     Err(VtaError::Protocol("no scripted 2.0 answer left".into()))
@@ -4106,6 +4107,7 @@ impl KeyFetcher for OverHttp {
             request.versions,
             request.expected_did.clone(),
         );
+        let sealed = request.sealed.clone();
         tokio::task::spawn_blocking(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -4126,6 +4128,7 @@ impl KeyFetcher for OverHttp {
                         "svc-context",
                         &did,
                         versions,
+                        &sealed,
                         Duration::from_secs(10),
                     )
                     .await
@@ -4233,4 +4236,312 @@ async fn a_reply_that_does_not_name_the_request_changes_nothing() {
             assert!(pull.state().probe_pending, "it is asked again, {case}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// What a newer release withdraws, and when
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "store-fjall")]
+async fn sealed_pull_at(ctx: &PullContext<'_>, r: ContextSecretsRelease, at: u64) -> PullOutcome {
+    booting(Scripted::sealed(vec![Ok(r)]))
+        .tick_at(ctx, at)
+        .await
+}
+
+/// A newer release that brings a new key but leaves out the signing key the
+/// document lists cannot be installed, so it withdraws nothing either: the
+/// service still signs, also after a reload, and takes the next good release.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_release_that_cannot_be_installed_withdraws_nothing() {
+    let fx = Hybrid::new().await;
+    let all = fx.active();
+    let kem = fx.kid("kem");
+    let first = all
+        .iter()
+        .filter(|e| e["keyId"] != kem.as_str())
+        .cloned()
+        .collect();
+    let v1 = release(&fx.did, 1, first).await;
+    let outcome = sealed_pull_at(&fx.ctx(), v1, now_epoch()).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    let _ = fx.reload().await;
+
+    let before = fx.secret_store.snapshot();
+    for _ in 0..2 {
+        let v2 = release(&fx.did, 2, all[1..].to_vec()).await;
+        let outcome = sealed_pull_at(&fx.ctx(), v2, now_epoch()).await;
+        assert!(
+            matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("no key is withdrawn")),
+            "{outcome:?}"
+        );
+        let known = RevokedSet::load_for(&fx.store, Some(&fx.did), None)
+            .await
+            .unwrap();
+        assert!(known.is_empty(), "nothing is remembered revoked");
+        assert_eq!(
+            fx.secret_store.snapshot().signing_key,
+            before.signing_key,
+            "nor destroyed"
+        );
+        let _ = fx.reload().await;
+        assert!(fx.resolves(&fx.kid("key-0")).await);
+        assert!(fx.identity.signing_suspension().is_none(), "still signs");
+    }
+    assert_eq!(
+        stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+        Some(1)
+    );
+
+    let v3 = release(&fx.did, 3, all).await;
+    let outcome = sealed_pull_at(&fx.ctx(), v3, now_epoch()).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+}
+
+/// The withdrawn keys are remembered before the secret store is written, so
+/// when that write fails they leave memory at once, and the next attempt
+/// destroys them.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawn_key_leaves_memory_though_the_secret_store_fails() {
+    let fx = Rotation::new().await;
+    let staged = Secret::generate_x25519(None, None).unwrap();
+    let kid = format!("{}#key-3", fx.did);
+    let entry = sealed_entry(&kid, "x25519", &private_of(&staged), "staged", None);
+    let v1 = rotation_release(&fx, 1, vec![entry]).await;
+    let _ = fx.pull(v1).await;
+    let _ = fx.reload().await;
+    assert!(fx.decrypts(&kid).await);
+
+    let next = next_staged(&fx, "key-4");
+    // The install's write, and the purge that follows its failure.
+    fx.secret_store.failing_sets.store(2, Ordering::SeqCst);
+    let v2 = rotation_release(&fx, 2, vec![next.clone()]).await;
+    let outcome = fx.pull(v2).await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    assert!(!fx.decrypts(&kid).await, "at once, with no reload");
+    assert!(fx.remembered().await.contains(&public_of(&staged)));
+    assert!(fx.signs(), "the other keys stay");
+    assert!(fx.holds(&staged), "the store could not be written");
+
+    let v2 = rotation_release(&fx, 2, vec![next]).await;
+    let outcome = fx.pull(v2).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    assert!(!fx.holds(&staged), "destroyed by the next attempt");
+}
+
+/// A staged key-agreement key goes live by a new document; the key it
+/// replaces is out of the pair slot, decrypts until its time is over, and is
+/// then gone from the store. Whichever comes first, the reload or the
+/// release, and whether or not the release is made to the holder of record.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_replaced_pair_key_keeps_its_hold_and_no_longer() {
+    for (holder, reload_first) in [(false, true), (false, false), (true, true), (true, false)] {
+        let what = format!("holder {holder}, reload first {reload_first}");
+        let mut fx = Rotation::new().await;
+        let next = Secret::generate_x25519(None, None).unwrap();
+        let k2 = format!("{}#key-2", fx.did);
+        let k3 = format!("{}#key-3", fx.did);
+        let staged = sealed_entry(&k3, "x25519", &private_of(&next), "staged", None);
+        let v1 = rotation_release(&fx, 1, vec![staged]).await;
+        let _ = fx.pull(v1).await;
+        let _ = fx.reload().await;
+        assert!(fx.decrypts(&k2).await && fx.decrypts(&k3).await, "{what}");
+
+        fx.publish(|doc, did| {
+            for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+                if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-2")) {
+                    vm["id"] = json!(format!("{did}#key-3"));
+                    vm["publicKeyMultibase"] = json!(public_of(&next));
+                }
+            }
+            doc["keyAgreement"] = json!([format!("{did}#key-3")]);
+        })
+        .await;
+        if reload_first {
+            let _ = fx.reload().await;
+        }
+        let hold = now_epoch() + 86_400;
+        let mut entries = vec![
+            sealed_entry(
+                &format!("{}#key-0", fx.did),
+                "ed25519",
+                &private_of(&fx.signing),
+                "active",
+                None,
+            ),
+            sealed_entry(&k3, "x25519", &private_of(&next), "active", None),
+        ];
+        if holder {
+            let old = private_of(&fx.new_ka);
+            entries.push(sealed_entry(&k2, "x25519", &old, "retiring", Some(hold)));
+        }
+        let outcome = fx.pull(release(&fx.did, 2, entries).await).await;
+        assert!(
+            matches!(
+                outcome,
+                PullOutcome::Installed { .. } | PullOutcome::NothingNew
+            ),
+            "{what}: {outcome:?}"
+        );
+        let _ = fx.reload().await;
+
+        let old = public_of(&fx.new_ka);
+        assert!(!fx.remembered().await.contains(&old), "{what}");
+        assert!(fx.decrypts(&k2).await, "{what}: in its hold");
+        let stored = fx.secret_store.snapshot();
+        assert_eq!(stored.key_agreement_key, private_of(&next), "{what}");
+        let filed: Vec<_> = stored
+            .retired
+            .iter()
+            .filter(|r| {
+                r.key_agreement_key == private_of(&fx.new_ka)
+                    || r.operating_keys.iter().any(|k| k.kid == k2)
+            })
+            .map(|r| r.expires_at)
+            .collect();
+        let expected = holder.then_some(hold);
+        assert_eq!(filed, [expected], "{what}: once, with the VTA's hold");
+        fx.restart().await;
+        assert!(fx.decrypts(&k2).await, "{what}: after a restart too");
+
+        // The retired entry ends: nothing else holds the key.
+        let mut after = fx.secret_store.snapshot();
+        after.retired.clear();
+        fx.secret_store.replace(after);
+        assert!(!fx.holds(&fx.new_ka), "{what}");
+    }
+}
+
+/// An all-active release says nothing of staged keys, so the held ones stay
+/// staged (a signing key too) though the release brings a new key; one the
+/// document has taken up is not one of them.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_staged_key_stays_when_an_all_active_release_brings_a_new_key() {
+    let fx = Hybrid::new().await;
+    let all = fx.active();
+    let kem = fx.kid("kem");
+    let sign = Secret::generate_ml_dsa_65(Some(&fx.kid("op-next")), None);
+    let agree = Secret::generate_x25519(None, None).unwrap();
+    let mut first: Vec<Value> = all
+        .iter()
+        .filter(|e| e["keyId"] != kem.as_str())
+        .cloned()
+        .collect();
+    for (frag, kind, key) in [("op-next", "mldsa65", &sign), ("ka-next", "x25519", &agree)] {
+        first.push(sealed_entry(
+            &fx.kid(frag),
+            kind,
+            &private_of(key),
+            "staged",
+            None,
+        ));
+    }
+    let v1 = release(&fx.did, 1, first).await;
+    let _ = sealed_pull_at(&fx.ctx(), v1, now_epoch()).await;
+    let _ = fx.reload().await;
+    let v2 = release(&fx.did, 2, all.clone()).await;
+    let outcome = sealed_pull_at(&fx.ctx(), v2, now_epoch()).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    let held = fx.secret_store.snapshot();
+    for frag in ["kem", "op-next", "ka-next"] {
+        assert!(
+            held.operating_keys.iter().any(|k| k.kid == fx.kid(frag)),
+            "{frag} is held"
+        );
+    }
+    assert!(held.retired.is_empty(), "nothing was filed as retired");
+    let _ = fx.reload().await;
+    assert!(fx.resolves(&fx.kid("ka-next")).await);
+    assert!(
+        !fx.resolves(&fx.kid("op-next")).await,
+        "a staged key never signs"
+    );
+    let staged = staged_keys(&fx.store, &fx.did).await.unwrap();
+    assert_eq!(staged.len(), 2);
+
+    // Taken up by the document, it is staged no more.
+    let mut document = own_document_of(&fx).await;
+    let methods = document["verificationMethod"].as_array_mut().unwrap();
+    methods.push(json!({ "id": fx.kid("ka-next") }));
+    let kept = |document: &Value| {
+        staged_still_held(
+            &fx.identity,
+            &held,
+            document,
+            &[],
+            &staged,
+            &RevokedSet::default(),
+        )
+        .len()
+    };
+    assert_eq!(kept(&document), 1);
+}
+
+#[cfg(feature = "store-fjall")]
+async fn own_document_of(fx: &Hybrid) -> Value {
+    identity::own_document_versioned(&fx.store, &fx.did, &fx.identity.did_resolver)
+        .await
+        .unwrap()
+        .0
+}
+
+/// Asked with 2.0, and no answer in time: the context is still never asked
+/// with 1.x again, since the record is made before the request goes out.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_2_0_request_that_times_out_still_ends_1_x() {
+    struct AskedThenSilent;
+    #[async_trait::async_trait]
+    impl KeyFetcher for AskedThenSilent {
+        async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String> {
+            request.sealed.record().await?;
+            std::future::pending().await
+        }
+    }
+    let fx = Rotation::new().await;
+    let pull = booting(Arc::new(AskedThenSilent));
+    let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    assert!(pull.sealed_seen(&fx.store).await.unwrap());
+
+    let only_1_0 = Scripted::serving(&[TASK], Vec::new());
+    let outcome = booting(only_1_0.clone())
+        .tick_at(&fx.ctx(), now_epoch())
+        .await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("never asked with 1.x")),
+        "{outcome:?}"
+    );
+    assert_eq!(only_1_0.calls(), 0);
+}
+
+/// A record nobody makes, because the pull gave up, asks nothing.
+#[tokio::test]
+async fn a_2_0_request_that_cannot_be_recorded_is_not_sent() {
+    let (notice, asking) = SealedNotice::channel();
+    drop(asking);
+    assert!(notice.record().await.is_err());
+
+    let (notice, mut asking) = SealedNotice::channel();
+    let (answer, ()) = tokio::join!(notice.record(), async {
+        let reply = asking.recv().await.unwrap();
+        reply.send(Err("disk full".into())).unwrap();
+    });
+    assert!(answer.unwrap_err().contains("disk full"));
 }

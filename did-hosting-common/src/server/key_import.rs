@@ -183,30 +183,35 @@ pub async fn install_bundle(
     existing: Option<&ServerSecrets>,
     flags: &ImportFlags,
 ) -> Result<ImportPlan, String> {
-    install_bundle_with(
+    let plan = plan_install(
         store,
-        secret_store,
         bundle,
         target,
         existing,
         flags,
-        |_, _| {},
+        &RevokedSet::default(),
     )
-    .await
+    .await?;
+    secret_store
+        .set(&plan.secrets)
+        .await
+        .map_err(|e| format!("the secret store could not be written: {e}"))?;
+    Ok(plan)
 }
 
-/// [`install_bundle`], with `finish` given the planned secrets and notes
-/// before the one write: what the runtime pull's `vta/contexts/secrets/2.0`
-/// install adds beside the plan (a `retiring` key held to decrypt until its
-/// `holdUntil`), so the whole change is still one write.
-pub async fn install_bundle_with(
+/// [`install_bundle`] up to its write: every check, and the secrets to store.
+/// Writes nothing, so a caller that must record something first (the runtime
+/// pull's withdrawn keys) does so only for a bundle that can be installed.
+///
+/// `withdrawn` names keys refused besides those the service remembers: ones
+/// the caller is about to remember.
+pub async fn plan_install(
     store: &Store,
-    secret_store: &dyn SecretStore,
     bundle: &vta_sdk::did_secrets::DidSecretsBundle,
     target: InstallTarget<'_>,
     existing: Option<&ServerSecrets>,
     flags: &ImportFlags,
-    finish: impl FnOnce(&mut ServerSecrets, &mut Vec<String>),
+    withdrawn: &RevokedSet,
 ) -> Result<ImportPlan, String> {
     // Everything known revoked for the bundle's identity: every revocation
     // the service remembers, what its hosted log and `document` state, and —
@@ -214,7 +219,7 @@ pub async fn install_bundle_with(
     // remembered set that cannot be read, or a hosted log that does not
     // validate, refuses: an import could otherwise store a key revoked
     // before.
-    let revoked_seen = RevokedSet::load_for_import(
+    let mut revoked_seen = RevokedSet::load_for_import(
         store,
         &bundle.did,
         target.document,
@@ -228,6 +233,7 @@ pub async fn install_bundle_with(
              written: an import could otherwise store a key revoked before"
         )
     })?;
+    revoked_seen.union(withdrawn);
     let ctx = ImportContext {
         server_did: target.server_did,
         document: target.document,
@@ -237,13 +243,7 @@ pub async fn install_bundle_with(
         revoked_seen,
         generations: live_generations(store, target.now).await,
     };
-    let mut plan = plan_bundle_import(bundle, &ctx, existing, flags)?;
-    finish(&mut plan.secrets, &mut plan.notes);
-    secret_store
-        .set(&plan.secrets)
-        .await
-        .map_err(|e| format!("the secret store could not be written: {e}"))?;
-    Ok(plan)
+    plan_bundle_import(bundle, &ctx, existing, flags)
 }
 
 /// Whether `held` already holds every key `bundle` carries, under any kid:
@@ -788,6 +788,46 @@ fn non_identity_secrets(
         (None, _) => None,
     };
     Ok((jwt, credential))
+}
+
+/// Put the pair the identity now uses (`signing`, `ka`) in the pair slots of
+/// `secrets`, once a key held beside them has taken their place (a staged key
+/// the DID document now lists). Left there, the replaced key-agreement key
+/// would outlive the hold of its retired copy, and the replaced signing key
+/// would stay for good. The replaced key-agreement key is taken out of the
+/// operating keys too, and only when `retired` holds it, or `dropped` says it
+/// is kept no longer; never one of `published`, the public keys the DID
+/// document lists. Returns whether anything changed.
+pub(crate) fn settle_pair(
+    secrets: &mut ServerSecrets,
+    signing: String,
+    ka: String,
+    published: &RevokedSet,
+    dropped: bool,
+) -> bool {
+    use zeroize::Zeroize;
+    let mut changed = false;
+    if !signing.is_empty() && secrets.signing_key != signing {
+        secrets.signing_key.zeroize();
+        secrets.signing_key = signing;
+        changed = true;
+    }
+    let filed = |old: &str| {
+        secrets.retired.iter().any(|r| {
+            r.key_agreement_key == old || r.operating_keys.iter().any(|k| k.private == old)
+        })
+    };
+    if !ka.is_empty()
+        && secrets.key_agreement_key != ka
+        && !published.contains_private(&secrets.key_agreement_key)
+        && (dropped || filed(&secrets.key_agreement_key))
+    {
+        let mut old = std::mem::replace(&mut secrets.key_agreement_key, ka);
+        secrets.operating_keys.retain(|k| k.private != old);
+        old.zeroize();
+        changed = true;
+    }
+    changed
 }
 
 /// The signing and key-agreement keys already held, when they are the keys

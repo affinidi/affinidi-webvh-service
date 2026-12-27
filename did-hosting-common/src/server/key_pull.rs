@@ -37,8 +37,8 @@
 //!   service, on a VTA without 2.0, asks nothing, and the key set is imported
 //!   offline (`import-sealed`).
 //! - **Never 1.x again for a context once asked with 2.0** (2.0 producer
-//!   item 2), whatever the answer was: remembered in the store
-//!   (`SEALED_PREFIX`), carried by a backup, so a VTA that later stops
+//!   item 2), whatever came of it, a timeout included: remembered in the
+//!   store (`SEALED_PREFIX`) before the request is sent, carried by a backup, so a VTA that later stops
 //!   advertising 2.0 is not asked in the clear.
 //! - A VTA serving neither is not asked; the attempt is refused.
 //!
@@ -261,6 +261,40 @@ const SEALED_PREFIX: &str = "key-pull:sealed:";
 /// release does not carry (2.0 producer item 7).
 const BUNDLE_VERSION_PREFIX: &str = "key-pull:bundle-version:";
 
+/// The identity-keyspace row naming the held keys a release gave as `staged`
+/// (`key-pull:staged:<did>` → their public keys): nothing else tells a staged
+/// key from one the DID document used to list.
+const STAGED_PREFIX: &str = "key-pull:staged:";
+
+/// How a fetcher says it is about to ask with 2.0, before it does: the pull
+/// records it first, so that no answer, timeout or crash after the request
+/// leaves the context open to 1.x again. Recorded by the pull, not the
+/// fetcher, which may run on a runtime the store is not used from.
+pub struct SealedNotice(tokio::sync::mpsc::Sender<RecordReply>);
+
+/// Where the pull answers a [`SealedNotice`].
+type RecordReply = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+impl SealedNotice {
+    fn channel() -> (Self, tokio::sync::mpsc::Receiver<RecordReply>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        (Self(tx), rx)
+    }
+
+    /// Have it recorded, durably. On an error 2.0 must not be asked: the
+    /// record did not hold, or the pull has given up waiting.
+    pub async fn record(&self) -> Result<(), String> {
+        let gone = |_| "the key fetch was given up before anything was asked".to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.send(tx).await.map_err(|_| gone(()))?;
+        rx.await.map_err(|_| gone(()))?.map_err(|e| {
+            format!(
+                "that this context is asked with 2.0 could not be recorded ({e}); it was not asked"
+            )
+        })
+    }
+}
+
 /// What the fetcher is asked for.
 pub struct FetchRequest {
     /// The VTA credential the service holds.
@@ -273,6 +307,8 @@ pub struct FetchRequest {
     pub expected_did: String,
     /// Which versions may be asked ([`VersionPolicy::choose`]).
     pub versions: VersionPolicy,
+    /// Called before 2.0 is asked ([`SealedNotice::record`]).
+    pub sealed: Arc<SealedNotice>,
 }
 
 /// What decides the version a fetch asks with, from what the VTA serves.
@@ -385,6 +421,9 @@ pub trait KeyFetcher: Send + Sync {
     /// it — or nothing, when no version may be asked
     /// ([`Fetched::NotAsked`]). An error is a failed attempt (transport,
     /// timeout, a discovery that did not answer); a refusal is a reply.
+    ///
+    /// Before it sends a 2.0 request it calls `request.sealed`
+    /// ([`SealedNotice::record`]), and sends none if that fails.
     async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String>;
 }
 
@@ -432,6 +471,7 @@ impl KeyFetcher for VtaKeyFetcher {
         let context_id = request.context_id.clone();
         let expected_did = request.expected_did.clone();
         let versions = request.versions;
+        let sealed = request.sealed.clone();
         let timeout = request.timeout;
         tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -439,8 +479,14 @@ impl KeyFetcher for VtaKeyFetcher {
                 .build()
                 .map_err(|e| format!("no runtime for the key fetch: {e}"))?;
             runtime.block_on(async move {
-                let exchange =
-                    fetch_over_sdk(&credential, &context_id, &expected_did, versions, timeout);
+                let exchange = fetch_over_sdk(
+                    &credential,
+                    &context_id,
+                    &expected_did,
+                    versions,
+                    &sealed,
+                    timeout,
+                );
                 tokio::time::timeout(timeout, exchange)
                     .await
                     .unwrap_or_else(|_| {
@@ -464,6 +510,7 @@ async fn fetch_over_sdk(
     context_id: &str,
     expected_did: &str,
     versions: VersionPolicy,
+    sealed: &SealedNotice,
     timeout: Duration,
 ) -> Result<Fetched, String> {
     use vta_sdk::session::{SessionStore, TransportChoice};
@@ -490,7 +537,7 @@ async fn fetch_over_sdk(
         )
         .await
         .map_err(|e| format!("could not connect to the VTA: {e}"))?;
-    let fetched = exchange(&client, context_id, expected_did, versions, timeout).await;
+    let fetched = exchange(&client, context_id, expected_did, versions, sealed, timeout).await;
     client.shutdown().await;
     fetched
 }
@@ -501,6 +548,7 @@ async fn exchange(
     context_id: &str,
     expected_did: &str,
     versions: VersionPolicy,
+    sealed: &SealedNotice,
     timeout: Duration,
 ) -> Result<Fetched, String> {
     // The VTA's own dispatch table, signed like every reply: the version is
@@ -513,11 +561,14 @@ async fn exchange(
         .map_err(|e| format!("the VTA's discovery did not answer: {e}"))?
         .supported_types;
     match versions.choose(&served) {
-        Choice::Sealed => Ok(Fetched::Sealed(Box::new(
-            client
-                .fetch_context_secrets_sealed(context_id, Some(expected_did))
-                .await,
-        ))),
+        Choice::Sealed => {
+            sealed.record().await?;
+            Ok(Fetched::Sealed(Box::new(
+                client
+                    .fetch_context_secrets_sealed(context_id, Some(expected_did))
+                    .await,
+            )))
+        }
         Choice::Classical => {
             // The client binds the reply, result or refusal, to this request
             // by `threadId` for every `vta/contexts/secrets` version. One
@@ -1219,14 +1270,29 @@ impl KeyPull {
             Err(refused) => return refused,
         };
         let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
+        let (sealed, mut asking) = SealedNotice::channel();
         let request = FetchRequest {
             credential,
             context_id: self.context_id.clone(),
             timeout,
             expected_did: ctx.identity.did.clone(),
             versions,
+            sealed: Arc::new(sealed),
         };
-        let fetched = match tokio::time::timeout(timeout, self.fetcher.fetch(&request)).await {
+        let exchange = async {
+            let mut fetch = self.fetcher.fetch(&request);
+            loop {
+                tokio::select! {
+                    fetched = &mut fetch => break fetched,
+                    // Before 2.0 is asked: never with 1.x again, whatever
+                    // comes of the request.
+                    Some(reply) = asking.recv() => {
+                        let _ = reply.send(self.record_sealed(ctx.store).await);
+                    }
+                }
+            }
+        };
+        let fetched = match tokio::time::timeout(timeout, exchange).await {
             Ok(Ok(fetched)) => fetched,
             Ok(Err(reason)) => return PullOutcome::Failed { reason },
             Err(_) => {
@@ -1236,16 +1302,7 @@ impl KeyPull {
             }
         };
         let document = match fetched {
-            Fetched::Sealed(answer) => {
-                // Asked with 2.0: never with 1.x again, whatever the answer.
-                if let Err(e) = self.record_sealed(ctx.store).await {
-                    warn!(
-                        "could not record that this context was asked with 2.0 ({e}); it is \
-                         recorded at the next answer"
-                    );
-                }
-                return self.sealed_answer(ctx, *answer, now).await;
-            }
+            Fetched::Sealed(answer) => return self.sealed_answer(ctx, *answer, now).await,
             Fetched::NotAsked(why) => return self.not_asked(why, &listed),
             // A 1.0 answer where 1.0 may not be asked: a fetcher out of step
             // with the policy. Nothing in it is read.
@@ -1770,7 +1827,7 @@ pub async fn state_rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, 
     let mut rows = identity_ks
         .prefix_iter_raw(SEEN_PREFIX.as_bytes().to_vec())
         .await?;
-    for prefix in [SEALED_PREFIX, BUNDLE_VERSION_PREFIX] {
+    for prefix in [SEALED_PREFIX, BUNDLE_VERSION_PREFIX, STAGED_PREFIX] {
         rows.extend(
             identity_ks
                 .prefix_iter_raw(prefix.as_bytes().to_vec())
@@ -1825,6 +1882,8 @@ pub fn check_state_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
 ///   the DID it stops. An unreadable stored record stays too.
 /// - A sealed row (this context was asked with 2.0) is written where the
 ///   store has none: it only ever keeps 1.x from being asked.
+/// - A staged row (which held keys are staged) is written where the store has
+///   none and it parses.
 /// - A `bundleVersion` is written where the store has none or a lower one:
 ///   only ever raised, so a restore never lets an older bundle in.
 /// - A record that does not parse is refused ([`check_state_rows`]).
@@ -1843,6 +1902,9 @@ pub async fn restore_state_rows(
         };
         let write = if name.starts_with(SEEN_PREFIX) || name.starts_with(SEALED_PREFIX) {
             identity_ks.get_raw(key.clone()).await?.is_none()
+        } else if name.starts_with(STAGED_PREFIX) {
+            serde_json::from_slice::<Vec<String>>(value).is_ok()
+                && identity_ks.get_raw(key.clone()).await?.is_none()
         } else if name.starts_with(BUNDLE_VERSION_PREFIX) {
             // Only ever raised: a restore never lets an older bundle in.
             let held = identity_ks.get::<u64>(key.clone()).await;
@@ -2557,12 +2619,18 @@ fn holder_of_record(entries: &[ReleasedEntry]) -> bool {
         .any(|e| !matches!(e.state, ReleasedKeyState::Active))
 }
 
-/// The held keys that are `active` here: the current signing and
-/// key-agreement keys, and the operating keys the DID document lists. Not a
-/// staged key (an operating key the document does not list yet), and not a
-/// key in the retired set (held to decrypt until its hold ends).
-fn held_active_keys(held: &ServerSecrets, document: &Value) -> RevokedSet {
+/// The held keys that are `active` here: the pair in the pair slots and the
+/// operating keys, those the DID document lists. Not a staged key (an
+/// operating key the document does not list yet), not a pair key the document
+/// has moved on from (held to decrypt until its grace period ends), and not a
+/// key in the retired set.
+///
+/// `pair_by_document` is false for a document that cannot be verified: the
+/// pair then counts as active whatever it says, so leaving a key out of it
+/// does not save that key from a withdrawal.
+fn held_active_keys(held: &ServerSecrets, document: &Value, pair_by_document: bool) -> RevokedSet {
     use affinidi_tdk::secrets_resolver::secrets::Secret;
+    let published = RevokedSet::from_keys(revocation::published_in(document));
     let mut set = RevokedSet::default();
     for private in [held.signing_key.as_str(), held.key_agreement_key.as_str()] {
         if private.is_empty() {
@@ -2570,6 +2638,7 @@ fn held_active_keys(held: &ServerSecrets, document: &Value) -> RevokedSet {
         }
         if let Ok(public) =
             Secret::from_multibase(private, None).and_then(|s| s.get_public_keymultibase())
+            && (!pair_by_document || published.contains(&public))
         {
             set.add([public]);
         }
@@ -2617,11 +2686,11 @@ fn omitted_keys(
     if holder_of_record(entries) {
         dropped.add(omitted(&revocation::held_keys(held)));
     } else if validated {
-        dropped.add(omitted(&held_active_keys(held, document)));
+        dropped.add(omitted(&held_active_keys(held, document, true)));
     } else {
         // With no document, only the current pair is active.
-        dropped.add(omitted(&held_active_keys(held, &Value::Null)));
-        let by_document = omitted(&held_active_keys(held, document));
+        dropped.add(omitted(&held_active_keys(held, &Value::Null, false)));
+        let by_document = omitted(&held_active_keys(held, document, false));
         dropped.add_suspended(
             by_document
                 .into_iter()
@@ -2657,6 +2726,64 @@ async fn record_bundle_version(store: &Store, did: &str, version: u64) -> Result
     .await
     .map_err(|e| e.to_string())?;
     store.persist().await.map_err(|e| e.to_string())
+}
+
+/// The public keys a release gave as `staged` and the service still holds
+/// ([`STAGED_PREFIX`]).
+async fn staged_keys(store: &Store, did: &str) -> Result<Vec<String>, String> {
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    ks.get::<Vec<String>>(format!("{STAGED_PREFIX}{did}").into_bytes())
+        .await
+        .map(Option::unwrap_or_default)
+        .map_err(|e| format!("which held keys are staged cannot be read: {e}"))
+}
+
+async fn record_staged_keys(store: &Store, did: &str, keys: &[String]) -> Result<(), String> {
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    ks.insert(format!("{STAGED_PREFIX}{did}").into_bytes(), &keys)
+        .await
+        .map_err(|e| e.to_string())?;
+    store.persist().await.map_err(|e| e.to_string())
+}
+
+/// The held staged keys `entries` neither carries nor withdraws, with their
+/// public keys: `staged` names them, and neither `document` nor a generation
+/// the service follows has ever taken one up. An install keeps them: the
+/// release was not made to the holder of record, so it says nothing of them.
+fn staged_still_held(
+    identity: &ServiceIdentity,
+    held: &ServerSecrets,
+    document: &Value,
+    entries: &[ReleasedEntry],
+    staged: &[String],
+    refused: &RevokedSet,
+) -> Vec<(OperatingKey, String)> {
+    let staged = RevokedSet::from_keys(staged);
+    let generations = identity.generations();
+    let taken_up = |kid: &str| {
+        document_lists(document, kid)
+            || generations.iter().any(|g| {
+                g.signing_kid == kid
+                    || g.ka_kid == kid
+                    || g.key_agreement_set
+                        .iter()
+                        .chain(&g.pq_signing_set)
+                        .any(|m| m.kid == kid)
+            })
+    };
+    held.operating_keys
+        .iter()
+        .filter_map(|key| {
+            let public = key.to_secret().ok()?.get_public_keymultibase().ok()?;
+            let keep = staged.contains(&public)
+                && !taken_up(&key.kid)
+                && !entries
+                    .iter()
+                    .any(|e| e.key.kid == key.kid || revocation::same_multikey(&e.public, &public))
+                && (!refused.contains(&public) || refused.is_uncleared_only(&public));
+            keep.then(|| (key.clone(), public))
+        })
+        .collect()
 }
 
 /// Hold each `retiring` key in the retired set, to decrypt only, until its
@@ -2751,9 +2878,11 @@ fn hold_retiring(
 ///    ([`RevokedSet::is_uncleared`]) is taken, and held suspended until an
 ///    entry clears it;
 /// 5. on a `bundleVersion` higher than the one installed, held keys the
-///    release omits withdrawn — remembered revoked (made durable first), then
-///    purged, refused at every door from now on (2.0 holder item 7, as
-///    trust-tasks-tf#1686 clarifies it). Which keys turns on the release in
+///    release omits withdrawn (2.0 holder item 7, as trust-tasks-tf#1686
+///    clarifies it). Only once the whole install is planned and every check
+///    has passed: they are remembered revoked, durably, then purged by the
+///    install's one write, and leave memory even when that write fails. A
+///    release that cannot be installed withdraws nothing. Which keys turns on the release in
 ///    hand alone ([`holder_of_record`]): one carrying any `staged` or
 ///    `retiring` key was made to the holder of record, and every held key it
 ///    omits is withdrawn; any other (all `active`, or empty) withdraws only
@@ -2764,7 +2893,8 @@ fn hold_retiring(
 /// 6. the `active` keys, and the `staged` keys the document does not list
 ///    yet, through the one install path ([`super::key_import::install_bundle_with`]);
 ///    a `staged` key loads to decrypt only and never signs, because only the
-///    keys the document lists sign. The `retiring` key-agreement keys are
+///    keys the document lists sign. A held staged key the release neither
+///    carries nor withdraws stays staged ([`staged_still_held`]). The `retiring` key-agreement keys are
 ///    held, to decrypt only, until their `holdUntil` ([`hold_retiring`]);
 ///    a retiring signing key is not kept (it may never sign);
 /// 7. the `bundleVersion` recorded.
@@ -2893,13 +3023,14 @@ async fn install_release(
         }
     };
 
-    // Item 7: a key the VTA no longer releases is withdrawn. Remembered
-    // revoked, and made durable, before any write: a crash after it leaves
-    // the boot purge to finish what this install began. A key a halt refused
-    // is refused already and left for a verified withdrawal to destroy.
-    // Only the release in hand shows holder status: never an earlier
-    // release, never a `changed` notice. A higher `bundleVersion` with the
-    // same keys is normal for a non-holder (it counts the DID's whole set).
+    // Item 7: a key the VTA no longer releases is withdrawn. Decided here,
+    // and remembered only once the whole install is planned: a release that
+    // cannot be installed must not cost the service the keys it runs on. A
+    // key a halt refused is refused already and left for a verified
+    // withdrawal to destroy. Only the release in hand shows holder status:
+    // never an earlier release, never a `changed` notice. A higher
+    // `bundleVersion` with the same keys is normal for a non-holder (it
+    // counts the DID's whole set).
     let mut dropped = RevokedSet::default();
     if let (Some(held), Some(installed)) = (&existing, installed)
         && version > installed
@@ -2912,9 +3043,182 @@ async fn install_release(
             revocation::history_is_validated(&identity.did),
         );
     }
-    // Refused from now on: the caller reloads, which takes them out of memory.
     let newly_suspended = dropped.suspended().iter().any(|k| !revoked.contains(k));
     let mut notes = Vec::new();
+
+    let staged_before = match staged_keys(ctx.store, &identity.did).await {
+        Ok(keys) => keys,
+        Err(reason) => return PullOutcome::Failed { reason },
+    };
+    let mut refused_now = revoked.clone();
+    refused_now.union(&dropped);
+    let still_staged = existing
+        .as_ref()
+        .map(|held| {
+            staged_still_held(
+                identity,
+                held,
+                &document,
+                &entries,
+                &staged_before,
+                &refused_now,
+            )
+        })
+        .unwrap_or_default();
+    let mut staged: Vec<String> = still_staged.iter().map(|(_, p)| p.clone()).collect();
+
+    let mut install = Vec::new();
+    let mut retiring = Vec::new();
+    for entry in entries {
+        match entry.state {
+            ReleasedKeyState::Active => install.push(entry.key),
+            ReleasedKeyState::Staged if document_lists(&document, &entry.key.kid) => {
+                // The document lists it, so loading it would let it sign
+                // before the VTA says to switch: not loaded until then.
+                info!(
+                    kid = %entry.key.kid,
+                    "a staged key the DID document already lists is not loaded until the VTA \
+                     releases it active"
+                );
+            }
+            ReleasedKeyState::Staged => {
+                staged.push(entry.public);
+                install.push(entry.key);
+            }
+            ReleasedKeyState::Retiring { hold_until } => {
+                let hold_until = hold_until
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                if hold_until <= now {
+                    continue;
+                }
+                if entry.key.is_key_agreement() {
+                    retiring.push(Retiring {
+                        key: entry.key,
+                        hold_until,
+                    });
+                } else {
+                    debug!(
+                        kid = %entry.key.kid,
+                        "a retiring signing key is not kept: a retiring key never signs"
+                    );
+                }
+            }
+            // A state a later SDK adds: no rule to honour it by.
+            _ => {
+                return refused(format!(
+                    "{} is in a state this service does not know how to hold",
+                    entry.key.kid
+                ));
+            }
+        }
+    }
+    // The install notes its own keys; the retiring ones are filed beside it.
+    super::key_import::note_uncleared(
+        &revoked,
+        retiring
+            .iter()
+            .filter_map(|r| r.key.to_secret().ok())
+            .filter_map(|s| s.get_public_keymultibase().ok()),
+        &mut notes,
+    );
+    let entry_of = |k: &OperatingKey| SecretEntry {
+        key_id: k.kid.clone(),
+        key_type: k.key_type.clone(),
+        private_key_multibase: k.private.clone(),
+    };
+    let mut bundle = InstallBundle(DidSecretsBundle {
+        did: identity.did.clone(),
+        secrets: install.iter().map(entry_of).collect(),
+    });
+    let new_keys = !install.is_empty()
+        && !existing
+            .as_ref()
+            .is_some_and(|held| super::key_import::holds_every_key(held, &bundle.0));
+
+    // The secrets to store, planned and checked whole; nothing written yet.
+    let planned: Option<ServerSecrets> = if new_keys {
+        // The pair the document lists is not in the release: the plan would
+        // keep the held one, which this release withdraws.
+        let withdrawn_pair = existing.as_ref().is_some_and(|held| {
+            super::key_import::staged_raise_pair(&identity.did, Some(&document), Some(held))
+                .is_some_and(|(signing, ka)| {
+                    dropped.contains_private(&signing) || dropped.contains_private(&ka)
+                })
+        });
+        if withdrawn_pair {
+            return refused(format!(
+                "bundleVersion {version} brings new keys but not the signing or key-agreement key \
+                 the DID document lists, which this service runs on. Nothing is installed and no \
+                 key is withdrawn. If that key must go, publish a DID document without it, or \
+                 rotate it through the VTA"
+            ));
+        }
+        bundle
+            .0
+            .secrets
+            .extend(still_staged.iter().map(|(k, _)| entry_of(k)));
+        let target = InstallTarget {
+            document: Some(&document),
+            server_did: ctx.server_did,
+            now,
+            retain_secs: ctx.retain_secs,
+        };
+        match super::key_import::plan_install(
+            ctx.store,
+            &bundle.0,
+            target,
+            existing.as_ref(),
+            &ImportFlags::default(),
+            &dropped,
+        )
+        .await
+        {
+            Ok(mut plan) => {
+                notes.append(&mut plan.notes);
+                hold_retiring(&mut plan.secrets, &retiring, &mut notes);
+                Some(plan.secrets)
+            }
+            Err(reason) => return PullOutcome::Failed { reason },
+        }
+    } else if let Some(held) = &existing {
+        // Nothing new to install, but keys may have to go (item 7) or be held
+        // as retiring: the held secrets, changed, in one write.
+        let mut secrets = held.clone();
+        // A pair the document has moved on from leaves the pair slots, or it
+        // would stay there after its hold.
+        let pair =
+            super::key_import::staged_raise_pair(&identity.did, Some(&document), Some(&secrets));
+        let held_retiring = hold_retiring(&mut secrets, &retiring, &mut notes);
+        let settled = pair.is_some_and(|(signing, ka)| {
+            super::key_import::settle_pair(
+                &mut secrets,
+                signing,
+                ka,
+                &RevokedSet::from_keys(revocation::published_in(&document)),
+                false,
+            )
+        });
+        let purged = revocation::purge(&mut secrets, &dropped);
+        revocation::alert(&purged);
+        (purged.changed() || held_retiring || settled).then_some(secrets)
+    } else {
+        None
+    };
+
+    // Every check has passed. Which keys are staged, then the withdrawn keys,
+    // both durable before the secret store is written: a crash after this
+    // leaves the boot purge to finish what this install began.
+    let same = |a: &[String], b: &[String]| a.len() == b.len() && a.iter().all(|k| b.contains(k));
+    if !same(&staged, &staged_before)
+        && let Err(e) = record_staged_keys(ctx.store, &identity.did, &staged).await
+    {
+        return PullOutcome::Failed {
+            reason: format!(
+                "which keys are staged could not be recorded ({e}); nothing is installed"
+            ),
+        };
+    }
     if !dropped.is_empty() {
         let written = async {
             let ks = ctx.store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
@@ -2956,119 +3260,27 @@ async fn install_release(
         }
     }
 
-    let mut install = Vec::new();
-    let mut retiring = Vec::new();
-    for entry in entries {
-        match entry.state {
-            ReleasedKeyState::Active => install.push(entry.key),
-            ReleasedKeyState::Staged if document_lists(&document, &entry.key.kid) => {
-                // The document lists it, so loading it would let it sign
-                // before the VTA says to switch: not loaded until then.
-                info!(
-                    kid = %entry.key.kid,
-                    "a staged key the DID document already lists is not loaded until the VTA \
-                     releases it active"
-                );
-            }
-            ReleasedKeyState::Staged => install.push(entry.key),
-            ReleasedKeyState::Retiring { hold_until } => {
-                let hold_until = hold_until
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                if hold_until <= now {
-                    continue;
-                }
-                if entry.key.is_key_agreement() {
-                    retiring.push(Retiring {
-                        key: entry.key,
-                        hold_until,
-                    });
-                } else {
-                    debug!(
-                        kid = %entry.key.kid,
-                        "a retiring signing key is not kept: a retiring key never signs"
-                    );
-                }
-            }
-            // A state a later SDK adds: no rule to honour it by.
-            _ => {
-                return refused(format!(
-                    "{} is in a state this service does not know how to hold",
-                    entry.key.kid
-                ));
-            }
+    let wrote = planned.is_some();
+    if let Some(secrets) = planned
+        && let Err(e) = ctx.secret_store.set(&secrets).await
+    {
+        // The withdrawn keys are remembered, so they stop being used now, not
+        // at the next reload. The next attempt tries the write again.
+        if !dropped.is_empty()
+            && let Err(e) = super::identity::enforce_revocations(
+                identity,
+                ctx.store,
+                ctx.secret_store,
+                &dropped,
+            )
+            .await
+        {
+            warn!("the withdrawn keys left memory but not the secret store yet: {e}");
         }
-    }
-    // The install notes its own keys; the retiring ones are filed beside it.
-    super::key_import::note_uncleared(
-        &revoked,
-        retiring
-            .iter()
-            .filter_map(|r| r.key.to_secret().ok())
-            .filter_map(|s| s.get_public_keymultibase().ok()),
-        &mut notes,
-    );
-    let bundle = InstallBundle(DidSecretsBundle {
-        did: identity.did.clone(),
-        secrets: install
-            .iter()
-            .map(|k| SecretEntry {
-                key_id: k.kid.clone(),
-                key_type: k.key_type.clone(),
-                private_key_multibase: k.private.clone(),
-            })
-            .collect(),
-    });
-    let new_keys = !install.is_empty()
-        && !existing
-            .as_ref()
-            .is_some_and(|held| super::key_import::holds_every_key(held, &bundle.0));
-    let wrote = if new_keys {
-        let target = InstallTarget {
-            document: Some(&document),
-            server_did: ctx.server_did,
-            now,
-            retain_secs: ctx.retain_secs,
+        return PullOutcome::Failed {
+            reason: format!("the secret store could not be written: {e}"),
         };
-        super::key_import::install_bundle_with(
-            ctx.store,
-            ctx.secret_store,
-            &bundle.0,
-            target,
-            existing.as_ref(),
-            &ImportFlags::default(),
-            |secrets, plan_notes| {
-                hold_retiring(secrets, &retiring, plan_notes);
-            },
-        )
-        .await
-        .map(|plan| {
-            notes.extend(plan.notes);
-            true
-        })
-    } else if let Some(held) = &existing {
-        // Nothing new to install, but keys may have to go (item 7) or be held
-        // as retiring: the held secrets, changed, in one write.
-        let mut secrets = held.clone();
-        let purged = revocation::purge(&mut secrets, &dropped);
-        revocation::alert(&purged);
-        let held_retiring = hold_retiring(&mut secrets, &retiring, &mut notes);
-        if purged.changed() || held_retiring {
-            ctx.secret_store
-                .set(&secrets)
-                .await
-                .map(|()| true)
-                .map_err(|e| format!("the secret store could not be written: {e}"))
-        } else {
-            Ok(false)
-        }
-    } else {
-        Ok(false)
-    };
-    let wrote = match wrote {
-        Ok(wrote) => wrote,
-        Err(reason) => return PullOutcome::Failed { reason },
-    };
+    }
     if let Err(e) = record_bundle_version(ctx.store, &identity.did, version).await {
         // Not fatal: the next fetch of the same bundle installs nothing new
         // and records it then. Until it does, a lower version is not refused.

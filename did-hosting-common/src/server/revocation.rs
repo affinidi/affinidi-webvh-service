@@ -1008,7 +1008,7 @@ fn methods_of(
 
 /// The public keys `document` publishes on methods that are not revoked, in
 /// any form that can be read, canonical.
-fn published_in(document: &serde_json::Value) -> Vec<String> {
+pub(crate) fn published_in(document: &serde_json::Value) -> Vec<String> {
     methods_of(document)
         .filter(|method| !is_revoked(method))
         .flat_map(|method| super::published_key::published_keys(method).0)
