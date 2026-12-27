@@ -156,7 +156,7 @@ async fn an_unreadable_remembered_set_fails_closed() {
     ks.insert_raw(LEGACY_KEY.as_bytes().to_vec(), b"not json".to_vec())
         .await
         .unwrap();
-    assert!(RevokedSet::load(&store, None, None).await.is_err());
+    assert!(RevokedSet::load(&store, None, None, None).await.is_err());
     assert!(
         remember(&ks, &RevokedSet::from_keys(["z6LSx"]))
             .await
@@ -191,4 +191,239 @@ async fn restoring_older_rows_unions_with_newer_ones() {
             .unwrap()
             .is_none()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Suspension: a report this service cannot verify refuses, never destroys
+// ---------------------------------------------------------------------------
+
+fn suspended(keys: &[&String]) -> RevokedSet {
+    let mut set = RevokedSet::default();
+    set.add_suspended(keys);
+    set
+}
+
+fn revoking(did: &str, public: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": did,
+        "verificationMethod": [{
+            "id": format!("{did}#renamed"), "type": "Multikey", "controller": did,
+            "publicKeyMultibase": public, "revoked": "2026-12-26T00:00:00Z",
+        }],
+    })
+}
+
+/// Each DID method is classed once: only one whose history is validated here
+/// revokes for good. An unlisted method, and a document of no known DID,
+/// only suspend.
+#[test]
+fn only_a_validated_history_revokes_for_good() {
+    let key = public(&Secret::generate_ed25519(None, None));
+    for did in [
+        "did:webvh:QmScid:example.com",
+        "did:scid:vh:1:QmScid?src=example.com",
+        "did:webs:example.com:EAid",
+        "did:scid:ke:1:EAid?src=example.com",
+    ] {
+        let set = RevokedSet::in_document(Some(did), Some(&revoking(did, &key)));
+        assert_eq!(set.keys(), std::slice::from_ref(&key), "{did}");
+        assert!(set.suspended().is_empty(), "{did}");
+    }
+    for did in [
+        Some("did:web:example.com"),
+        Some("did:scid:zz:1:x"),
+        Some("did:future:x"),
+        Some("did:webvhx:x"),
+        None,
+    ] {
+        let document = revoking("did:x:y", &key);
+        let set = RevokedSet::in_document(did, Some(&document));
+        assert!(set.contains(&key), "{did:?}: refused");
+        assert!(set.is_suspended_only(&key), "{did:?}");
+        assert!(set.destroyable().is_empty(), "{did:?}: never destroyed");
+    }
+}
+
+/// Whoever serves the document cannot make the store unreadable with a
+/// `publicKeyMultibase` that is no key.
+#[test]
+fn an_unverified_document_naming_no_key_suspends_nothing() {
+    let did = "did:web:example.com";
+    let set = RevokedSet::in_document(Some(did), Some(&revoking(did, "not a key")));
+    assert!(set.is_empty(), "{set:?}");
+}
+
+/// Refused by every refusing function, by key material whatever its
+/// encoding; kept by a purge; destroyed once verified evidence arrives.
+#[test]
+fn a_suspended_key_is_refused_and_kept_until_verified_evidence() {
+    let pq = Secret::generate_ml_dsa_65(None, None);
+    let forms = multikey_forms(&public(&pq));
+    let set = suspended(&[&forms[1]]);
+    assert!(set.contains(&forms[0]) && set.contains_secret(&pq));
+    assert!(set.may_keep(&pq));
+
+    let signing = Secret::generate_ed25519(None, None);
+    let ka = Secret::generate_x25519(None, None).unwrap();
+    let old = Secret::generate_x25519(None, None).unwrap();
+    let mut secrets = ServerSecrets {
+        signing_key: private(&signing),
+        key_agreement_key: private(&ka),
+        jwt_signing_key: String::new(),
+        vta_credential: None,
+        retired: vec![RetiredKeys {
+            ka_kid: "did:x#old".into(),
+            key_agreement_key: private(&old),
+            signing_kid: String::new(),
+            signing_key: String::new(),
+            operating_keys: Default::default(),
+            expires_at: None,
+        }],
+        operating_keys: Default::default(),
+    };
+    let mut set = suspended(&[&public(&signing), &public(&ka), &public(&old)]);
+    for key in [&signing, &ka, &old] {
+        let refused = refuse_private_if_revoked("key", &private(key), &set).unwrap_err();
+        assert!(refused.to_string().contains("suspended"), "{refused}");
+        assert!(refuse_secret_if_revoked("key", key, &set).is_err());
+        assert!(refuse_if_revoked("key", &public(key), &set).is_err());
+    }
+    assert!(!purge(&mut secrets, &set).changed(), "nothing is destroyed");
+    assert_eq!(secrets.signing_key, private(&signing));
+
+    set.add([public(&signing), public(&old)]);
+    let report = purge(&mut secrets, &set);
+    assert_eq!(report.current_revoked, vec!["signing"]);
+    assert!(secrets.signing_key.is_empty() && secrets.retired.is_empty());
+    assert_eq!(secrets.key_agreement_key, private(&ka), "still suspended");
+    assert!(!set.may_keep(&signing) && set.may_keep(&ka));
+}
+
+/// A suspension is on disk apart from the revoked set, which an earlier
+/// build's rows still read into, and both come back when the store reopens.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn suspensions_and_existing_revoked_rows_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::server::config::StoreConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let key = public(&Secret::generate_ed25519(None, None));
+    let earlier = public(&Secret::generate_ed25519(None, None));
+    {
+        let store = Store::open(&config).await.unwrap();
+        let ks = store.keyspace(KS_IDENTITY).unwrap();
+        ks.insert_raw(
+            format!("{REVOKED_PREFIX}{earlier}").into_bytes(),
+            b"revoked".to_vec(),
+        )
+        .await
+        .unwrap();
+        remember(&ks, &suspended(&[&key])).await.unwrap();
+        remember(&ks, &suspended(&[&key])).await.unwrap();
+        store.persist().await.unwrap();
+    }
+    let store = Store::open(&config).await.unwrap();
+    let set = remembered(&store.keyspace(KS_IDENTITY).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(set.keys(), [earlier]);
+    assert_eq!(set.suspended(), std::slice::from_ref(&key));
+    assert!(set.is_suspended_only(&key));
+}
+
+/// A restore adds the backup's suspensions, keeps the store's, and refuses a
+/// damaged row before writing anything.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_restore_unions_suspensions_and_refuses_a_damaged_row() {
+    let (_source_dir, _source, source) = identity_ks().await;
+    let (_dir, _store, ks) = identity_ks().await;
+    let carried = public(&Secret::generate_ed25519(None, None));
+    let later = public(&Secret::generate_ed25519(None, None));
+    remember(&source, &suspended(&[&carried])).await.unwrap();
+    remember(&ks, &suspended(&[&later])).await.unwrap();
+    let mut backup = rows(&source).await.unwrap();
+    assert_eq!(restore_rows(&ks, &backup).await.unwrap(), 1);
+    let set = remembered(&ks).await.unwrap();
+    assert!(set.is_suspended_only(&carried) && set.is_suspended_only(&later));
+
+    let (_fresh_dir, _fresh_store, fresh) = identity_ks().await;
+    backup.push((format!("{SUSPENDED_PREFIX}damaged").into_bytes(), vec![]));
+    assert!(restore_rows(&fresh, &backup).await.is_err());
+    assert!(remembered(&fresh).await.unwrap().is_empty());
+}
+
+/// A damaged suspended row is an error at every reader, never "nothing
+/// suspended": which key it named is unknown.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_damaged_suspended_row_refuses() {
+    for damaged in [&b"damaged"[..], &[0xff, 0xfe]] {
+        let (_dir, store, ks) = identity_ks().await;
+        let key = public(&Secret::generate_ed25519(None, None));
+        remember(&ks, &suspended(&[&key])).await.unwrap();
+        let row = [SUSPENDED_PREFIX.as_bytes(), damaged].concat();
+        ks.insert_raw(row, b"suspended".to_vec()).await.unwrap();
+        assert!(remembered(&ks).await.is_err());
+        assert!(rows(&ks).await.is_err(), "no backup drops it silently");
+        assert!(
+            RevokedSet::load_for(&store, Some("did:web:example.com"), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            lift_suspension(&store, "did:web:example.com", None, &key)
+                .await
+                .is_err()
+        );
+    }
+}
+
+/// Only an operator lifts a suspension, only for a key that is suspended and
+/// nothing more, and only once the document no longer marks it revoked.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_operator_lifts_a_suspension_only_when_nothing_else_refuses_the_key() {
+    let did = "did:web:example.com";
+    let (_dir, store, ks) = identity_ks().await;
+    let key = public(&Secret::generate_ed25519(None, None));
+    let revoked = public(&Secret::generate_ed25519(None, None));
+    let halted = public(&Secret::generate_ed25519(None, None));
+    let never = public(&Secret::generate_ed25519(None, None));
+    remember(&ks, &suspended(&[&key, &revoked, &halted]))
+        .await
+        .unwrap();
+    remember(&ks, &RevokedSet::from_keys([&revoked]))
+        .await
+        .unwrap();
+    remember_halted(&ks, &RevokedSet::from_keys([&halted]))
+        .await
+        .unwrap();
+
+    let clean = serde_json::json!({ "id": did });
+    let still = revoking(did, &key);
+    for (document, target, why) in [
+        (&still, &key, "still marks"),
+        (&clean, &revoked, "verified evidence"),
+        (&clean, &halted, "halted"),
+        (&clean, &never, "not suspended"),
+    ] {
+        let refused = lift_suspension(&store, did, Some(document), target)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert_eq!(remembered(&ks).await.unwrap().suspended().len(), 3);
+
+    // Another key's report does not hold this one.
+    let other = revoking(did, &never);
+    lift_suspension(&store, did, Some(&other), &key)
+        .await
+        .expect("lifted");
+    let set = remembered(&ks).await.unwrap();
+    assert!(!set.contains(&key), "usable again: {set:?}");
+    assert!(set.contains(&revoked) && set.contains(&halted));
 }

@@ -200,7 +200,8 @@ impl MultiStoreBackup {
 
 /// Check what [`restore_store`] would write before anything is: the key
 /// pull's rows in the identity keyspace must parse
-/// ([`crate::server::key_pull::check_state_rows`]).
+/// ([`crate::server::key_pull::check_state_rows`]), and its suspended keys'
+/// rows must name keys ([`crate::server::revocation::check_rows`]).
 pub fn check_store_dump(dump: &StoreDump) -> Result<(), AppError> {
     let Some(entries) = dump.get(crate::server::store::KS_IDENTITY) else {
         return Ok(());
@@ -209,7 +210,8 @@ pub fn check_store_dump(dump: &StoreDump) -> Result<(), AppError> {
         .iter()
         .map(decode_entry)
         .collect::<Result<Vec<_>, _>>()?;
-    crate::server::key_pull::check_state_rows(&pairs)
+    crate::server::key_pull::check_state_rows(&pairs)?;
+    crate::server::revocation::check_rows(&pairs)
 }
 
 /// Write every keyspace of `dump` into `store`, except those in `skip` (which
@@ -218,7 +220,7 @@ pub fn check_store_dump(dump: &StoreDump) -> Result<(), AppError> {
 /// The identity keyspace's key-pull rows are not written as they are: they
 /// go through [`crate::server::key_pull::restore_state_rows`], which only
 /// ever adds, so a stale or crafted backup can stop a service but never
-/// restart one. Its revocation and halt rows are distinct keys per public key
+/// restart one. Its revocation, halt and suspension rows are distinct keys per public key
 /// and only ever written, so the plain write adds them without removing any.
 pub async fn restore_store(
     store: &Store,

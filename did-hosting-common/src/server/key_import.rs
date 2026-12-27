@@ -248,7 +248,7 @@ pub fn plan_bundle_import(
     }
     // What the current document and the hosted log mark revoked: never
     // stored, held over or kept retired.
-    let mut revoked = RevokedSet::in_document(ctx.document);
+    let mut revoked = RevokedSet::in_document(Some(&bundle.did), ctx.document);
     if let Ok(hosted) = &ctx.hosted_log {
         revoked.add(&hosted.revoked_keys);
     }
@@ -310,10 +310,16 @@ fn refuse_revoked_bundle_keys(
         return Ok(());
     }
     let refused = |what: &str, public: Option<String>| {
-        if public.is_some_and(|p| revoked.is_halted_only(&p)) {
+        if public.as_deref().is_some_and(|p| revoked.is_halted_only(p)) {
             format!(
                 "the bundle carries {what}, which this service refused for good when it halted \
                  (its VTA context refused its keys); a refused key is never used"
+            )
+        } else if public.is_some_and(|p| revoked.is_suspended_only(&p)) {
+            format!(
+                "the bundle carries {what}, which is suspended: a DID document this service \
+                 cannot verify marks it revoked. If that is false, correct the document and run \
+                 `identity-lift-suspension` first"
             )
         } else {
             format!(

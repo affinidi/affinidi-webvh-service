@@ -512,9 +512,10 @@ watcher = true
     /// The identity keyspace is carried whole, so a halted service restored
     /// into fresh stores stays halted: the keys its halt refused are refused
     /// (as halted, never revoked, so nothing destroys them) and the record
-    /// that it stopped comes back.
+    /// that it stopped comes back. A suspended key is carried the same way.
     #[tokio::test]
     async fn a_restore_of_a_halted_service_stays_halted() {
+        const SUSPENDED: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
         use did_hosting_common::server::key_pull;
         use did_hosting_common::server::revocation::{self, RevokedSet};
         let did = "did:webvh:QmScid:daemon.example.com";
@@ -529,6 +530,9 @@ watcher = true
             revocation::remember_halted(&ks, &RevokedSet::from_keys(["z6MkHalted"]))
                 .await
                 .unwrap();
+            let mut suspended = RevokedSet::default();
+            suspended.add_suspended([SUSPENDED]);
+            revocation::remember(&ks, &suspended).await.unwrap();
             ks.insert_raw(
                 b"key-pull:withdrawn".to_vec(),
                 serde_json::to_vec(&serde_json::json!({
@@ -552,6 +556,7 @@ watcher = true
             .unwrap();
         assert!(set.contains("z6MkHalted"), "{set:?}");
         assert!(!set.destroyable().contains("z6MkHalted"), "{set:?}");
+        assert!(set.is_suspended_only(SUSPENDED), "{set:?}");
         assert!(key_pull::withdrawal_recorded(&main, did).await.unwrap());
     }
 

@@ -225,6 +225,47 @@ pub async fn run_clear_withdrawal(
     Ok(())
 }
 
+/// `identity-lift-suspension` — list the suspended keys, or lift the
+/// suspension of `key` ([`crate::server::revocation::lift_suspension`]).
+/// Offline.
+pub async fn run_lift_suspension(
+    store_config: &StoreConfig,
+    server_did: Option<&str>,
+    key: Option<&str>,
+    offline: bool,
+) -> CliResult {
+    use crate::server::revocation;
+    let store = Store::open(store_config).await?;
+    let Some(key) = key else {
+        let known = revocation::remembered(&store.keyspace(KS_IDENTITY)?).await?;
+        let suspended: Vec<&String> = known
+            .suspended()
+            .iter()
+            .filter(|key| known.is_suspended_only(key))
+            .collect();
+        eprintln!();
+        if suspended.is_empty() {
+            eprintln!("  No key is suspended.");
+        } else {
+            eprintln!("  Suspended keys (refused at every use until lifted with --key):");
+        }
+        for key in suspended {
+            println!("{key}");
+        }
+        eprintln!();
+        return Ok(());
+    };
+    let did = server_did.ok_or("server_did is not set — this service has no identity")?;
+    let document = revocation::current_document(&store, did, offline).await?;
+    revocation::lift_suspension(&store, did, document.as_ref(), key).await?;
+    store.persist().await?;
+    eprintln!();
+    eprintln!("  Lifted the suspension of {key}.");
+    eprintln!("  Start the service: it uses the key again if {did}'s document lists it.");
+    eprintln!();
+    Ok(())
+}
+
 /// `identity-accept-older-log` — accept a local DID log older than the
 /// newest version recorded, resetting the mark. Offline.
 pub async fn run_accept_older_log(

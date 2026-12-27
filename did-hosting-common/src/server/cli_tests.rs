@@ -200,6 +200,9 @@ fn exportable_bundle_never_carries_a_revoked_key() {
     assert!(!kids.iter().any(|k| k.ends_with("#old")), "{kids:?}");
 
     for revoked in [public(&signing), public(&ka)] {
+        let mut suspended = RevokedSet::default();
+        suspended.add_suspended([&revoked]);
+        assert!(exportable_bundle(did, &secrets, &s_kid, &ka_kid, &suspended).is_err());
         assert!(
             exportable_bundle(
                 did,
