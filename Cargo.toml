@@ -374,7 +374,13 @@ affinidi-did-webs = "0.17.0"
 # (`session::TspPingSession`, `atm.tsp().send/unpack`) that the TSP
 # transport binding rides on. Pulls `affinidi-tdk/tsp` +
 # `affinidi-messaging-sdk/tsp`.
-vta-sdk = { version = "0.120", features = [
+#
+# No default features: the default, `specs-all`, compiles the generated Trust
+# Task types of every VTI family. `client` already brings the two used here
+# (`specs-core`, `specs-vta`); the others are never named in this repository,
+# and `vti-specs-vtc` alone is 850,000 generated lines that took 13 GiB to
+# compile in a fuzz build. Name a family here if code starts to use it.
+vta-sdk = { version = "0.120", default-features = false, features = [
   "session",
   "provision-integration",
   "provision-client",
