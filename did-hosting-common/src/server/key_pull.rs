@@ -2502,7 +2502,7 @@ async fn install(
         super::identity::own_document_versioned(ctx.store, &identity.did, &identity.did_resolver)
             .await
             .ok_or("the service's own DID document cannot be read")?;
-    let mark = identity.current().doc_version;
+    let mark = identity.seen_version();
     if let (Some(v), Some(mark)) = (version, mark)
         && v < mark
     {
@@ -2932,7 +2932,7 @@ async fn install_release(
             reason: "the service's own DID document cannot be read; nothing is installed".into(),
         };
     };
-    if let (Some(v), Some(mark)) = (doc_version, identity.current().doc_version)
+    if let (Some(v), Some(mark)) = (doc_version, identity.seen_version())
         && v < mark
     {
         return PullOutcome::Failed {

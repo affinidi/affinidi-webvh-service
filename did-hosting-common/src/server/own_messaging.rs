@@ -37,7 +37,7 @@
 //! queue: the framework fetches the oldest batch first, so enough refused
 //! messages would keep it from ever reaching the ones behind them.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use affinidi_messaging_didcomm::{Message, UnpackMetadata};
@@ -232,6 +232,9 @@ pub enum Disagreement {
     /// The mediator in use has not been connected for over
     /// [`DOWN_AFTER_SECS`].
     MediatorDown { mediator: String },
+    /// The service's own DID document, or the history that proves it, could
+    /// not be read: said beside [`Self::MediatorDown`], whose cause it may be.
+    DocumentUnread,
 }
 
 impl Disagreement {
@@ -246,6 +249,7 @@ impl Disagreement {
             Self::MediatorNotProven { .. } => "mediatorNotProven",
             Self::MediatorUnreachable { .. } => "mediatorUnreachable",
             Self::MediatorDown { .. } => "mediatorDown",
+            Self::DocumentUnread => "didDocumentUnread",
         }
     }
 }
@@ -290,6 +294,12 @@ impl std::fmt::Display for Disagreement {
                  received or answered. The service goes on trying; check that the mediator runs \
                  and still has this DID registered"
             ),
+            Self::DocumentUnread => write!(
+                f,
+                "this service's own DID document, or the history that proves it current, could not \
+                 be read. A mediator that cannot read it either, or is given an older one, refuses \
+                 the login. Check the host that serves the DID"
+            ),
         }
     }
 }
@@ -319,6 +329,8 @@ pub struct OwnMessaging {
     /// The mediator the main listener should be connected to and is not, since
     /// when, and whether that was logged.
     down: Mutex<Option<(String, u64, bool)>>,
+    /// Whether the last read of the DID document failed.
+    document_unread: AtomicBool,
     /// The mediators moved away from and still collected from, as stored.
     drains: Mutex<Vec<MediatorDrain>>,
     /// Held while the mediator moves ([`super::own_mediator::follow`]).
@@ -362,6 +374,9 @@ impl OwnMessaging {
         }
         if let Some((mediator, _, true)) = lock(&self.down).clone() {
             found.push(Disagreement::MediatorDown { mediator });
+            if self.document_unread.load(Ordering::Relaxed) {
+                found.push(Disagreement::DocumentUnread);
+            }
         }
         found
     }
@@ -394,6 +409,11 @@ impl OwnMessaging {
 
     pub(crate) fn note_connected(&self, mediator: Option<String>) {
         *lock(&self.connected) = mediator;
+    }
+
+    /// Record whether the last read of the service's own DID document failed.
+    pub(crate) fn note_document_unread(&self, unread: bool) {
+        self.document_unread.store(unread, Ordering::Relaxed);
     }
 
     /// Record that the main listener is not connected to `missing` at `now`,

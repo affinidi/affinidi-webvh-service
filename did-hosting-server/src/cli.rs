@@ -397,10 +397,15 @@ async fn minted_messaging<C: ServiceConfig>(
 ) -> Result<MintedMessaging, Box<dyn std::error::Error>> {
     use did_hosting_common::server::identity::{load_generations, own_document};
     use did_hosting_common::server::own_messaging::{ListedMessaging, Transport};
-    if let Some(given) = &given
-        && !given.starts_with("did:")
-    {
-        return Err(format!("--mediator takes the mediator's DID, not {given}").into());
+    for (from, value) in [
+        ("--mediator", given.as_deref()),
+        ("mediator_did", config.mediator_did()),
+    ] {
+        if let Some(value) = value
+            && !value.starts_with("did:")
+        {
+            return Err(format!("{from} takes the mediator's DID, not {value}").into());
+        }
     }
     let features = config.features();
     let (mut listed, mut used) = (None, None);
@@ -428,19 +433,30 @@ async fn minted_messaging<C: ServiceConfig>(
     let unnamed = listed
         .as_ref()
         .is_none_or(|l| l.transports.didcomm || l.transports.tsp);
-    let in_document = listed.as_ref().and_then(|l| {
-        l.mediator(Transport::Tsp)
-            .or(l.mediator(Transport::Didcomm))
-            .map(str::to_string)
+    let of = |transport, setting: Option<bool>| {
+        let listed = listed.as_ref().filter(|_| setting != Some(false))?;
+        listed.mediator(transport).map(str::to_string)
+    };
+    let tsp = of(Transport::Tsp, features.tsp);
+    let didcomm = of(Transport::Didcomm, features.didcomm);
+    let named = given.or_else(|| config.mediator_did().map(str::to_string));
+    if named.is_none()
+        && let (Some(tsp), Some(didcomm)) = (&tsp, &didcomm)
+        && tsp != didcomm
+    {
+        return Err(format!(
+            "the service's current DID document lists the mediator {tsp} for TSP and {didcomm} \
+             for DIDComm, and the new DID lists one for both. Name it with --mediator <DID>. \
+             Nothing was changed"
+        )
+        .into());
+    }
+    let in_document = tsp.or(didcomm);
+    let mediator = named.or(in_document).or_else(|| {
+        used.as_ref()
+            .filter(|_| unnamed)
+            .and_then(|g| g.mediator_did.clone())
     });
-    let mediator = given
-        .or_else(|| config.mediator_did().map(str::to_string))
-        .or(in_document)
-        .or_else(|| {
-            used.as_ref()
-                .filter(|_| unnamed)
-                .and_then(|g| g.mediator_did.clone())
-        });
     let Some(mediator) = mediator.filter(|_| features.may_message()) else {
         // The service last ran without a mediator.
         let ran_without = listed.is_none() && used.is_some();
@@ -1158,6 +1174,34 @@ mod tests {
                 serde_json::from_str(log.lines().last().unwrap()).unwrap();
             ListedMessaging::from_document(&entry["state"])
         }
+        // Publish the document with each messaging service replaced.
+        async fn list_endpoints(
+            config: &AppConfig,
+            signing: &Secret,
+            replace: impl Fn(serde_json::Value) -> Vec<serde_json::Value>,
+        ) {
+            let store = Store::open(config.store()).await.unwrap();
+            let dids = store.keyspace(KS_DIDS).unwrap();
+            let key = content_log_key(".well-known");
+            let log = dids.get_raw(key.clone()).await.unwrap().unwrap();
+            let log = String::from_utf8(log).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            let mut document = last["state"].clone();
+            let services = document["service"].as_array_mut().unwrap();
+            *services = std::mem::take(services)
+                .into_iter()
+                .flat_map(replace)
+                .collect();
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            let (log, _) = did_hosting_common::server::own_did_entry::append_own_document_entry(
+                &log, signing, &document,
+            )
+            .await
+            .unwrap();
+            dids.insert_raw(key, log.into_bytes()).await.unwrap();
+            store.persist().await.unwrap();
+        }
         let follow = |config: &mut AppConfig| {
             let written = std::fs::read_to_string(&config.config_path).unwrap();
             let written: toml::Table = toml::from_str(&written).unwrap();
@@ -1192,28 +1236,35 @@ mod tests {
             .expect_err("a URL is no mediator");
         assert!(refused.to_string().contains("DID"), "{refused}");
 
-        // The document lists messaging at no DID, and the service never ran.
-        {
-            let store = Store::open(config.store()).await.unwrap();
-            let dids = store.keyspace(KS_DIDS).unwrap();
-            let key = content_log_key(".well-known");
-            let log = dids.get_raw(key.clone()).await.unwrap().unwrap();
-            let log = String::from_utf8(log).unwrap();
-            let last: serde_json::Value =
-                serde_json::from_str(log.lines().last().unwrap()).unwrap();
-            let mut document = last["state"].clone();
-            for service in document["service"].as_array_mut().unwrap() {
-                service["serviceEndpoint"] = "https://m.example".into();
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-            let (log, _) = did_hosting_common::server::own_did_entry::append_own_document_entry(
-                &log, &signing, &document,
-            )
+        config.mediator_did = Some("https://m.example".into());
+        let refused = recreate_did(&config, "test", root(), None, false)
             .await
-            .unwrap();
-            dids.insert_raw(key, log.into_bytes()).await.unwrap();
-            store.persist().await.unwrap();
-        }
+            .expect_err("nor is one in the config");
+        assert!(refused.to_string().contains("mediator_did"), "{refused}");
+        config.mediator_did = None;
+
+        // The document lists another mediator for each transport: neither is
+        // dropped without a word.
+        list_endpoints(&config, &signing, |service| {
+            let mut didcomm = service.clone();
+            didcomm["id"] = "#other".into();
+            didcomm["type"] = "DIDCommMessaging".into();
+            didcomm["serviceEndpoint"] =
+                serde_json::json!([{ "uri": "did:web:other.example", "accept": ["didcomm/v2"] }]);
+            vec![service, didcomm]
+        })
+        .await;
+        let refused = recreate_did(&config, "test", root(), None, false)
+            .await
+            .expect_err("two mediators");
+        assert!(refused.to_string().contains("other.example"), "{refused}");
+
+        // The document lists messaging at no DID, and the service never ran.
+        list_endpoints(&config, &signing, |mut service| {
+            service["serviceEndpoint"] = "https://m.example".into();
+            vec![service]
+        })
+        .await;
         let refused = recreate_did(&config, "test", root(), None, false)
             .await
             .expect_err("nothing names the mediator");

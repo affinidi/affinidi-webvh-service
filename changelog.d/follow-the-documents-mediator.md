@@ -23,7 +23,8 @@ mediator, the service logs an error and health shows `mediatorPinned`.
 ### Added — health names a mediator that stopped answering
 
 `GET /api/health` shows `"warnings": ["mediatorDown"]` once the mediator in use
-has not been connected for a minute.
+has not been connected for a minute, and `didDocumentUnread` beside it when the
+service cannot read its own DID document either.
 
 ### Fixed — an unreachable mediator no longer keeps the witness or the watcher from starting or stopping
 

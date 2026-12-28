@@ -807,6 +807,17 @@ impl ServiceIdentity {
             || self.ka_uncleared.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The newest version of its DID document this service has seen: the one it
+    /// follows, or a later one that stopped it signing. An older document is
+    /// not believed.
+    pub(crate) fn seen_version(&self) -> Option<u64> {
+        version_mark(
+            &self.did,
+            Some(&self.current()),
+            self.document_suspension().as_ref(),
+        )
+    }
+
     /// The document whose suspension holds, alone or beside another cause, when
     /// its version is known.
     fn document_suspension(&self) -> Option<DocumentSuspension> {
@@ -3605,6 +3616,7 @@ pub async fn load_identity(
     // The hosted log when there is one, else the network document. `stops`: a
     // current document that names no key to sign with, and its version.
     let mut stops: Option<(String, Option<u64>)> = None;
+    let mut unread = false;
     let (resolved, stated) = match from_log {
         Some(from_log) => {
             let stated = from_log.revoked.clone();
@@ -3623,7 +3635,10 @@ pub async fn load_identity(
                     });
                     (resolved, stated)
                 }
-                None => (None, RevokedSet::default()),
+                None => {
+                    unread = mark.is_some();
+                    (None, RevokedSet::default())
+                }
             }
         }
     };
@@ -3981,6 +3996,7 @@ pub async fn load_identity(
         record_suspension(&identity_ks, did, version, &reason).await;
         identity.suspend_signing(reason, version).await;
     }
+    identity.own_messaging.note_document_unread(unread);
     identity.own_messaging.set_wanted_mediator(wanted_mediator);
     if let Some(messaging) = messaging {
         let mut found = super::own_messaging::disagreements(policy, &messaging);
@@ -4413,9 +4429,9 @@ async fn reload_service_identity_locked(
 
     // The local log first, as boot reads it: an edge or cache serving an
     // older version must not decide what this service signs with.
-    let Some((document, version)) =
-        own_document_versioned(store, &identity.did, &identity.did_resolver).await
-    else {
+    let read = own_document_versioned(store, &identity.did, &identity.did_resolver).await;
+    identity.own_messaging.note_document_unread(read.is_none());
+    let Some((document, version)) = read else {
         // Nothing read: still enforce what the hosted log and the remembered
         // set say is revoked.
         enforce_revocations(identity, store, secret_store, &RevokedSet::default()).await?;
@@ -4518,7 +4534,7 @@ async fn screen_document(
     document: &serde_json::Value,
     version: Option<u64>,
 ) -> Result<ResolvedIdentityDoc, ReloadOutcome> {
-    let high = identity.current().doc_version;
+    let high = identity.seen_version();
     if let (Some(v), Some(h)) = (version, high)
         && v < h
     {

@@ -6472,7 +6472,13 @@ async fn a_refused_start_records_the_document_it_read() {
         fx.lists_held(1);
         let identity = fx.load().await.expect("starts");
         assert!(identity.signing_suspension().is_some(), "{ran_before}");
-        fx.reload(&identity).await;
+        let before = identity.current();
+        let outcome = fx.reload(&identity).await;
+        assert!(
+            matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("version 2")),
+            "{ran_before}: {outcome:?}"
+        );
+        assert_eq!(identity.current(), before, "nothing of it is taken");
         assert!(identity.signing_suspension().is_some(), "{ran_before}");
         fx.lists_held(3);
         assert!(fx.signs().await, "listed again");

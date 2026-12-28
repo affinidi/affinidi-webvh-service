@@ -188,6 +188,8 @@ fn a_mediator_that_stays_down_is_reported_until_it_is_back() {
     assert!(codes().is_empty(), "a reconnect takes a moment");
     own.note_session("did:web:s.example", missing(), 1000 + DOWN_AFTER_SECS);
     assert_eq!(codes(), ["mediatorDown"]);
+    own.note_document_unread(true);
+    assert_eq!(codes(), ["mediatorDown", "didDocumentUnread"]);
     own.note_session("did:web:s.example", None, 2000);
     assert!(codes().is_empty());
 }

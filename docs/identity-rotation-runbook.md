@@ -290,8 +290,17 @@ connect within 30 seconds nothing changes: it stays on the old mediator, health
 shows `mediatorUnreachable`, and it goes on trying. That holds at start-up too:
 a service whose document changed while it was down starts on the mediator it
 used last. `mediatorDown` in health is another matter: the mediator in use has
-not been connected for a minute. A document that lists different mediators for TSP and DIDComm shows `mediatorsDiffer`; TSP's is
-used.
+not been connected for a minute. `didDocumentUnread` beside it says that the
+service cannot read its own DID document, or the history that proves it current:
+a mediator that is served an older document refuses the login, so look at the
+host of the DID first. A document that lists different mediators for TSP and
+DIDComm shows `mediatorsDiffer`; TSP's is used.
+
+**A first start trusts the resolver.** A service that has recorded no version of
+its DID document has nothing to compare one with. When the history cannot be read
+then, the service takes the document the resolver answers with, which may be an
+older one: its keys and its mediator. Make sure the DID's log is reachable at the
+first start, or set `mediator_did`.
 
 **Verify the thing that actually matters:** have a peer that still holds the old
 document send you a message *after* the move. It lands at the old mediator, and
