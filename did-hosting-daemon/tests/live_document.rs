@@ -696,12 +696,11 @@ async fn an_older_or_unproven_document_never_moves_the_service() {
     service.host_elsewhere().await;
 
     // The new document, but its history cannot be read: only a resolver's
-    // word that it is current.
+    // word that it is current, which is not taken.
     *service.seeded.lock().unwrap() = new.clone();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     service.reload_from_network().await;
     assert_eq!(service.mediator_in_use(), a);
-    assert_eq!(health(&service), ["mediatorNotProven"]);
+    assert!(health(&service).is_empty(), "{:?}", health(&service));
 
     // Its history proves it: followed.
     service.network_serves(&new, 2).await;

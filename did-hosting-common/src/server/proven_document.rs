@@ -103,12 +103,23 @@ mod pinned {
         let all = pinned.get_or_insert_with(HashMap::new);
         all.insert(did.to_string(), proven);
     }
+
+    pub(super) fn unset(did: &str) {
+        let mut pinned = PINNED.lock().unwrap_or_else(|p| p.into_inner());
+        pinned.get_or_insert_with(HashMap::new).remove(did);
+    }
 }
 
 /// Let a test's network answer for `did` with `document` at `version`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn pin_for_tests(did: &str, document: Value, version: u64) {
     pinned::set(did, ProvenDocument { document, version });
+}
+
+/// Let `did`'s history no longer be readable for a test.
+#[cfg(any(test, feature = "test-support"))]
+pub fn unpin_for_tests(did: &str) {
+    pinned::unset(did);
 }
 
 #[cfg(test)]

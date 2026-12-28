@@ -42,8 +42,15 @@ highest seen, and does not go back.
 The highest version seen now counts a document the service read and refused, for
 instance one that retires the signing key while the new one is not held. Signing
 stopped for that reason stays stopped over a restart until a document at least
-as new lists the key. A service that hosts its own log refuses to start on an
-older one put back meanwhile (`identity-accept-older-log` accepts it).
+as new lists the key. That holds for a document first read at a start as well,
+which is refused when it lists another signing key and stops signing when it
+lists none. A service that hosts its own log refuses to start on an older one put
+back meanwhile (`identity-accept-older-log` accepts it). For one hosted
+elsewhere, publish a version past the one seen.
+
+Once a version was seen, a document whose history cannot be read is not used in
+its place: the service stays on the keys and the mediator it recorded until the
+history can be read again.
 
 ### Fixed — a service could lose its messaging connection to its own request
 
