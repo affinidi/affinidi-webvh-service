@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+use affinidi_messaging_didcomm_service::ListenerState;
 use affinidi_messaging_test_mediator::{TestMediator, TestMediatorHandle};
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use did_hosting_common::did_ops::content_log_key;
@@ -23,6 +24,7 @@ use did_hosting_common::server::config::{FeaturesConfig, SecretsConfig, StoreCon
 use did_hosting_common::server::domain::DomainScope;
 use did_hosting_common::server::identity::{ServiceIdentity, load_identity};
 use did_hosting_common::server::own_mediator;
+use did_hosting_common::server::proven_document;
 use did_hosting_common::server::secret_store::{SecretBackend, ServerSecrets};
 use did_hosting_common::server::store::Store;
 use did_hosting_common::server::trust_tasks::TransportBoundVerifier;
@@ -351,6 +353,25 @@ impl Service {
             .expect("reload");
     }
 
+    /// Publish a document with a new key-agreement key, whose id is returned.
+    async fn rotate_key_agreement(&mut self) -> String {
+        let new = Secret::generate_x25519(None, None).unwrap();
+        let store = did_hosting_control::secret_store::create_secret_store(&self.config).unwrap();
+        let mut secrets = store.get().await.unwrap().unwrap();
+        secrets.key_agreement_key = new.get_private_keymultibase().unwrap();
+        store.set(&secrets).await.unwrap();
+        let mut document = self.own.document();
+        let id = format!("{}#key-2", self.own.did);
+        document["verificationMethod"][1]["id"] = json!(id);
+        document["verificationMethod"][1]["publicKeyMultibase"] =
+            json!(new.get_public_keymultibase().unwrap());
+        document["keyAgreement"] = json!([id]);
+        self.own.append(document).await;
+        self.reload().await;
+
+        id
+    }
+
     /// Stop the process and start it again on the same store.
     async fn restart(&mut self) {
         self.shutdown.cancel();
@@ -593,20 +614,7 @@ async fn a_superseded_key_decrypts_for_the_cache_time_and_the_mediators_expiry()
     service.connected().await;
     let stale = service.peer(0).await;
 
-    let new = Secret::generate_x25519(None, None).unwrap();
-    let store = did_hosting_control::secret_store::create_secret_store(&service.config).unwrap();
-    let mut secrets = store.get().await.unwrap().unwrap();
-    secrets.key_agreement_key = new.get_private_keymultibase().unwrap();
-    store.set(&secrets).await.unwrap();
-    let mut document = service.own.document();
-    let id = format!("{}#key-2", service.own.did);
-    document["verificationMethod"][1]["id"] = json!(id);
-    document["verificationMethod"][1]["publicKeyMultibase"] =
-        json!(new.get_public_keymultibase().unwrap());
-    document["keyAgreement"] = json!([id]);
-    service.own.append(document).await;
-    service.reload().await;
-
+    let id = service.rotate_key_agreement().await;
     let generations = service.identity().generations();
     assert_eq!(generations[0].ka_kid, id);
     let retired = &generations[1];
@@ -640,5 +648,242 @@ async fn a_superseded_key_decrypts_for_the_cache_time_and_the_mediators_expiry()
     }
     let fresh = service.peer(0).await;
     service.answers(&fresh, Via::Didcomm).await;
+    service.stop().await;
+}
+
+fn health(service: &Service) -> Vec<&'static str> {
+    ServiceIdentity::health_warnings(service.state.identity.as_deref())
+}
+
+impl Service {
+    /// Read the service's document from the network from now on, as a service
+    /// does whose DID is hosted elsewhere (a witness, a watcher, an edge).
+    async fn host_elsewhere(&self) {
+        let dids = did_hosting_common::server::store::KS_DIDS;
+        let dids = self.state.store.keyspace(dids).unwrap();
+        dids.remove(content_log_key(MNEMONIC)).await.unwrap();
+    }
+
+    /// Whoever serves the DID's log answers with `document` at `version`.
+    async fn network_serves(&self, document: &Value, version: u64) {
+        proven_document::pin_for_tests(&self.own.did, document.clone(), version);
+        *self.seeded.lock().unwrap() = document.clone();
+        // Until the resolver answers with it too.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    async fn reload_from_network(&self) {
+        did_hosting_control::identity_rotation::reload_now(&self.state)
+            .await
+            .expect("reload");
+    }
+}
+
+/// Whoever controls the web host a DID is published on can serve an older
+/// document, or one it wrote itself where nothing proves otherwise. Neither
+/// moves the service, running or at start-up.
+#[tokio::test]
+async fn an_older_or_unproven_document_never_moves_the_service() {
+    let mut service = Service::start(true, None, FeaturesConfig::default()).await;
+    service.connected().await;
+    let (a, b) = (
+        service.mediators[0].did().to_string(),
+        service.mediators[1].did().to_string(),
+    );
+    let old = service.own.document();
+    service.own.relist(services(true, &b)).await;
+    let new = service.own.document();
+    service.host_elsewhere().await;
+
+    // The new document, but its history cannot be read: only a resolver's
+    // word that it is current.
+    *service.seeded.lock().unwrap() = new.clone();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    service.reload_from_network().await;
+    assert_eq!(service.mediator_in_use(), a);
+    assert_eq!(health(&service), ["mediatorNotProven"]);
+
+    // Its history proves it: followed.
+    service.network_serves(&new, 2).await;
+    service.reload_from_network().await;
+    service.connected().await;
+    assert_eq!(service.mediator_in_use(), b);
+    assert!(health(&service).is_empty(), "{:?}", health(&service));
+
+    // The old one again, with a proof that it is the old one.
+    service.network_serves(&old, 1).await;
+    service.reload_from_network().await;
+    assert_eq!(service.mediator_in_use(), b);
+    assert_eq!(service.drained().await, std::slice::from_ref(&a));
+
+    // And at start-up, where there is no session to compare with.
+    service.restart().await;
+    assert_eq!(service.mediator_in_use(), b);
+    let recorded = service.identity().generations()[0].doc_version;
+    assert_eq!(recorded, Some(2), "the highest seen is kept");
+    service.stop().await;
+}
+
+/// The document changed while the service was down: it starts on the mediator
+/// it had, and moves only once the new one has proved that it connects.
+#[tokio::test]
+async fn a_start_proves_the_new_mediator_too() {
+    let mut service = Service::start(true, None, FeaturesConfig::default()).await;
+    service.connected().await;
+    let a = service.mediator_in_use();
+    let gone = mediator().await;
+    let gone_did = gone.did().to_string();
+    gone.shutdown();
+    service.own.relist(services(true, &gone_did)).await;
+    service.own.store(&service.state.store).await;
+    service.restart().await;
+    assert_eq!(service.mediator_in_use(), a);
+    assert_eq!(health(&service), ["mediatorUnreachable"]);
+
+    let b = service.mediators[1].did().to_string();
+    service.own.relist(services(true, &b)).await;
+    service.own.store(&service.state.store).await;
+    let m = &service.mediators[1];
+    m.seed_did_document(&service.own.did, service.own.parsed())
+        .await;
+    service.restart().await;
+    assert_eq!(service.mediator_in_use(), b);
+    assert_eq!(service.drained().await, [a]);
+    service.stop().await;
+}
+
+/// `identity/retire/0.1` over messaging: the request is answered on the
+/// listener that carried it, and the listener is still there afterwards.
+#[tokio::test]
+async fn retiring_a_generation_over_messaging_keeps_the_listener() {
+    let mut service = Service::start(false, None, FeaturesConfig::default()).await;
+    service.connected().await;
+    service.rotate_key_agreement().await;
+    service.connected().await;
+    let old = service.identity().generations()[1].clone();
+    let peer = service.peer(0).await;
+    let uri = "https://trusttasks.org/spec/did-management/identity/retire/0.1";
+    let retire = peer.call(
+        Via::Didcomm,
+        &service.own.did,
+        "",
+        uri,
+        json!({ "generationId": old.id }),
+    );
+    let reply = tokio::time::timeout(Duration::from_secs(10), retire)
+        .await
+        .expect("answered, not waited out");
+    ok(&reply, uri);
+    assert_eq!(service.identity().generations().len(), 1);
+    assert!(service.identity().secret(&old.ka_kid).is_none());
+    service.connected().await;
+    service.answers(&peer, Via::Didcomm).await;
+    service.stop().await;
+}
+
+/// A main listener that is gone, for whatever reason and whatever is recorded
+/// about it, is put back by the next reload; and a rebuild asked for by a
+/// message that listener is handling runs to its end though the message's
+/// handler is given up on.
+#[tokio::test]
+async fn a_missing_listener_is_put_back() {
+    let mut service = Service::start(false, None, FeaturesConfig::default()).await;
+    service.connected().await;
+    let messaging = service.state.didcomm_service.get().unwrap().clone();
+    messaging.remove_listener("control").await.unwrap();
+    assert!(
+        service.identity().own_messaging().connected().is_some(),
+        "still recorded as connected"
+    );
+    service.reload().await;
+    service.connected().await;
+
+    let state = service.state.clone();
+    let asked = tokio::spawn(async move { own_mediator::rebuild(&state).await });
+    tokio::task::yield_now().await;
+    asked.abort();
+    let _ = asked.await;
+    // Waits for the one started, if it was: both replace the same listener.
+    own_mediator::rebuild(&service.state).await.unwrap();
+    service.connected().await;
+    let peer = service.peer(0).await;
+    service.answers(&peer, Via::Didcomm).await;
+    service.stop().await;
+}
+
+/// The mediator in use stops: health names it, and the peers of an old one
+/// that is still drained are answered meanwhile.
+#[tokio::test]
+async fn a_mediator_that_dies_after_the_move_shows_in_health() {
+    let mut service = Service::start(true, None, FeaturesConfig::default()).await;
+    service.connected().await;
+    let stale = service.peer(0).await;
+    let b = service.mediators[1].did().to_string();
+    service.publish(services(true, &b)).await;
+    service.connected().await;
+    let now = did_hosting_common::server::auth::session::now_epoch();
+    own_mediator::check_session(&service.state, now).await;
+    assert!(health(&service).is_empty());
+
+    service.mediators.pop().unwrap().shutdown();
+    let messaging = service.state.didcomm_service.get().unwrap().clone();
+    wait_until(
+        || async {
+            let listeners = messaging.list_listeners().await;
+            listeners.iter().all(|l| l.state != ListenerState::Running)
+        },
+        CONNECT,
+        "the listener to notice",
+    )
+    .await;
+    own_mediator::check_session(&service.state, now).await;
+    assert!(health(&service).is_empty(), "not for a moment's loss");
+    own_mediator::check_session(&service.state, now + 61).await;
+    assert_eq!(health(&service), ["mediatorDown"]);
+    service.answers(&stale, Via::Tsp).await;
+    service.stop().await;
+}
+
+/// The record of the mediators being drained cannot be read: nothing is
+/// written over it, and it is used again once it can be.
+#[tokio::test]
+async fn drains_that_cannot_be_read_are_not_overwritten() {
+    const DRAINS: &[u8] = b"identity:mediator-drains";
+    let mut service = Service::start(true, None, FeaturesConfig::default()).await;
+    service.connected().await;
+    let (a, b) = (
+        service.mediators[0].did().to_string(),
+        service.mediators[1].did().to_string(),
+    );
+    service.publish(services(true, &b)).await;
+    service.connected().await;
+    let identity = service.state.store.keyspace("identity").unwrap();
+    let recorded = identity.get_raw(DRAINS.to_vec()).await.unwrap().unwrap();
+    let unreadable = b"not json".to_vec();
+    identity
+        .insert_raw(DRAINS.to_vec(), unreadable.clone())
+        .await
+        .unwrap();
+    service.restart().await;
+    // Moving back would record a drain.
+    service.own.relist(services(true, &a)).await;
+    service.own.store(&service.state.store).await;
+    assert!(
+        did_hosting_control::identity_rotation::reload_now(&service.state)
+            .await
+            .is_err()
+    );
+    let kept = identity.get_raw(DRAINS.to_vec()).await.unwrap();
+    assert_eq!(kept, Some(unreadable));
+    assert_eq!(service.mediator_in_use(), b);
+
+    identity
+        .insert_raw(DRAINS.to_vec(), recorded)
+        .await
+        .unwrap();
+    service.reload().await;
+    service.connected().await;
+    assert_eq!(service.mediator_in_use(), a);
+    assert_eq!(service.drained().await, [b]);
     service.stop().await;
 }

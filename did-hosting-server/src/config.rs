@@ -609,7 +609,7 @@ mod tests {
         .unwrap();
         let config = AppConfig::load(Some(path)).expect("valid values load");
         assert_eq!(config.server.trusted_proxy_cidrs.len(), 1);
-        assert_eq!(config.identity.rotation_grace_secs(), 15 * 60);
+        assert_eq!(config.identity.rotation_grace_secs(true), 15 * 60);
     }
 
     /// The documented `DID_HOSTING_` names reach the shared settings, the

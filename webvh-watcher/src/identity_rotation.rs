@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use affinidi_messaging_didcomm_service::{DIDCommService, ListenerConfig};
 use async_trait::async_trait;
-use did_hosting_common::server::didcomm_profile::rebuild_own_listener;
 use did_hosting_common::server::identity::{
     self, DEFAULT_RELOAD_INTERVAL, DEFAULT_SWEEP_INTERVAL, ReloadOutcome, ServiceIdentity,
 };
@@ -68,7 +67,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
     // gives the claim back, so the next reload retries.
     if let Some(claim) = identity.claim_listener_rebuild(outcome.as_ref().ok()) {
         info!("signing suspended or resumed — rebuilding listener");
-        if let Err(e) = rebuild_listener(state).await {
+        if let Err(e) = own_mediator::rebuild(state).await {
             identity.release_listener_claim(claim);
             return Err(e);
         }
@@ -83,7 +82,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                 generation,
                 "watcher identity metadata updated (no key rotation) — rebuilding listener"
             );
-            rebuild_listener(state).await?;
+            own_mediator::rebuild(state).await?;
         }
         ReloadOutcome::KeySetChanged {
             generation,
@@ -103,7 +102,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                 "watcher identity key set reloaded in place (no rotation)"
             );
             if metadata_changed {
-                rebuild_listener(state).await?;
+                own_mediator::rebuild(state).await?;
             }
         }
         ReloadOutcome::Established { generation } => {
@@ -113,7 +112,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                 generation,
                 "service identity established — rebuilding listener"
             );
-            rebuild_listener(state).await?;
+            own_mediator::rebuild(state).await?;
         }
         ReloadOutcome::RotatedWithoutOverlap { generation, ka_kid } => {
             error!(
@@ -125,7 +124,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                  DID document cannot reach this service until their cache expires. Rotate onto a \
                  NEW fragment for a seamless cutover."
             );
-            rebuild_listener(state).await?;
+            own_mediator::rebuild(state).await?;
         }
         ReloadOutcome::Unresolvable => {
             warn!("could not resolve our own DID document — identity left as-is");
@@ -152,32 +151,13 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
             // keeps the connection (and the TSP decryption keys named on it).
             // A new mediator is followed below, for every outcome.
             if listener_changed {
-                rebuild_listener(state).await?;
+                own_mediator::rebuild(state).await?;
             }
         }
     }
 
     // The document may name another mediator: move to it, or try again to.
-    own_mediator::follow(state).await
-}
-
-/// Rebuild the listener against the current live set — through the same
-/// builder boot uses, so it keeps the transports our DID document advertises
-/// and the persistent TSP relationship store.
-async fn rebuild_listener(state: &AppState) -> Result<(), AppError> {
-    let Some(svc) = state.didcomm_service.get() else {
-        debug!("no messaging service running — nothing to rebuild");
-        return Ok(());
-    };
-    let Some(identity) = state.identity.as_ref() else {
-        return Ok(());
-    };
-    let Some(mediator_did) = identity.mediator_did() else {
-        return Ok(());
-    };
-
-    rebuild_own_listener(svc, LISTENER_ID, identity, &mediator_did, &state.store).await?;
-    Ok(())
+    own_mediator::follow(state).await.map(|_| ())
 }
 
 #[async_trait]
@@ -205,33 +185,22 @@ impl MessagingHost for AppState {
     }
 }
 
-/// Follow the mediator the DID document lists, and go on draining any this
-/// service moved away from ([`own_mediator::follow`]), in the background:
-/// once at start-up, when the messaging service is up. Every reload does it
-/// after.
-pub fn spawn_follow_mediator(state: &AppState) {
-    let state = state.clone();
-    tokio::spawn(async move {
-        if let Err(e) = own_mediator::follow(&state).await {
-            error!("following the DID document's mediator failed: {e}");
-        }
-    });
+/// Keep the messaging connection where it should be until `shutdown`, in the
+/// background ([`own_mediator::keep_following`]): at the mediator the config or
+/// the DID document names, and at any this service moved away from that is
+/// still being drained.
+pub fn spawn_follow_mediator(state: &AppState, shutdown: CancellationToken) {
+    tokio::spawn(own_mediator::keep_following(state.clone(), shutdown));
 }
 
 /// Expire generations past their grace period — and any retired out of band,
 /// by the offline CLI or another process sharing the store.
 ///
-/// Local only: no DID resolution.
+/// Local only: no DID resolution. Nothing to rebuild: the running listener
+/// shares the identity's secrets resolver, which the keys leave here.
 pub async fn expire_due(state: &AppState) {
-    let Some(identity) = state.identity.as_ref() else {
-        return;
-    };
-
-    let reaped = identity::run_sweep_once(identity, &state.store).await;
-    if reaped > 0
-        && let Err(e) = rebuild_listener(state).await
-    {
-        error!("failed to rebuild the listener after expiring {reaped} generation(s): {e}");
+    if let Some(identity) = state.identity.as_ref() {
+        identity::run_sweep_once(identity, &state.store).await;
     }
 }
 
@@ -241,7 +210,7 @@ pub async fn expire_due(state: &AppState) {
 /// document over the network every 5 minutes — and, as for the witness, it is
 /// the watcher's *only* trigger, since it never sees its own DID being
 /// published. A rotation therefore reaches the watcher within 5 minutes, far
-/// inside the default 1-hour grace period.
+/// inside the time a superseded key is kept.
 pub async fn run_identity_sweep_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
     let mut expiry = tokio::time::interval(SWEEP_INTERVAL);
     let mut reload = tokio::time::interval(RELOAD_INTERVAL);

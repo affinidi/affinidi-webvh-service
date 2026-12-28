@@ -819,7 +819,8 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
                         let _ = state.didcomm_service.set(svc);
                     }
                     None => warn!(
-                        "no DIDComm service — check server_did and mediator_did config"
+                        "no messaging service: this node has no identity to message as (check \
+                         server_did, and any error above)"
                     ),
                 },
                 _ = &mut signal => interrupted = true,
@@ -831,7 +832,10 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
         // 4d. Post-listener startup shared with the standalone control plane —
         // notably resuming any old-mediator drain a previous process left
         // running.
-        did_hosting_control::server::post_listener_startup(state);
+        did_hosting_control::server::post_listener_startup(
+            state,
+            sup.signal(Stage::Workers).token(),
+        );
     } else if config.features.didcomm_on() || config.features.tsp_on() {
         warn!("DIDComm enabled but control plane not enabled — skipping");
     }

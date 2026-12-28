@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::hosting::{GracePeriod, deserialize_grace_in};
-use crate::server::hold::{KeyHold, hold_secs};
+use crate::server::hold::{KeyHold, check_hold, hold_secs};
 
 /// VTA (Verifiable Trust Architecture) connection configuration.
 ///
@@ -52,7 +52,8 @@ pub struct IdentityConfig {
     /// messages only decrypt while we still hold the old secret. Left out,
     /// the window covers both ([`crate::server::hold`]): eight days for a
     /// service with a mediator, one without, longer if the DID's own `ttl`
-    /// is. Set, it is exactly this long.
+    /// is, up to thirty days. Set, it is exactly this long, up to ninety days
+    /// ([`crate::server::hold::MAX_HOLD_SECS`]); a longer one is refused.
     ///
     /// Setting `"0"` is the right choice for a **compromised** key — you want
     /// the old key to stop being honoured at once and you accept that in-flight
@@ -162,7 +163,10 @@ fn default_true() -> bool {
 fn deserialize_rotation_grace_period<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<GracePeriod>, D::Error> {
-    deserialize_grace_in("identity", "rotation_grace_period", d).map(Some)
+    let period = deserialize_grace_in("identity", "rotation_grace_period", d)?;
+    check_hold(period.as_secs())
+        .map_err(|e| serde::de::Error::custom(format!("[identity] rotation_grace_period: {e}")))?;
+    Ok(Some(period))
 }
 
 impl Default for IdentityConfig {
@@ -186,11 +190,11 @@ impl IdentityConfig {
     }
 
     /// [`Self::rotation_hold`] in seconds, where the DID document is not at
-    /// hand: the window of a service with a mediator when none is set.
-    pub fn rotation_grace_secs(&self) -> u64 {
+    /// hand, for a service that is reached through a `mediator` or not.
+    pub fn rotation_grace_secs(&self, mediator: bool) -> u64 {
         match self.rotation_hold() {
             KeyHold::Fixed(secs) => secs,
-            KeyHold::Document => hold_secs(None, true),
+            KeyHold::Document => hold_secs(None, mediator),
         }
     }
 }

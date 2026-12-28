@@ -8,6 +8,14 @@
 //! Every reload records the choice ([`OwnMessaging::wanted_mediator`]);
 //! [`follow`], run after it, makes it so.
 //!
+//! A document moves the service only when its DID method proves which version
+//! it is ([`super::proven_document`]) and that version is not older than the
+//! newest one seen. Otherwise whoever controls the web host the DID is
+//! published on, or a cache in front of it, could move the service to a
+//! mediator of its choice by serving an old document or its own. `did:web` proves
+//! nothing, so a service with one stays on the mediator it has, says so in
+//! health, and needs `mediator_did`.
+//!
 //! # The move
 //!
 //! A mediator allows one connection per DID, so there is at most one session
@@ -15,8 +23,7 @@
 //!
 //! 1. opens a session at the new one, with the real message handlers, while
 //!    the old one goes on working. If it does not connect, nothing changed:
-//!    the service stays where it is, health warns, and the next reload tries
-//!    again;
+//!    the service stays where it is, health warns, and it is tried again;
 //! 2. records the new mediator as current and the old one as draining until
 //!    messages queued there have expired ([`super::hold`]), in one write;
 //! 3. closes the trial session and points the main listener at the new
@@ -25,11 +32,19 @@
 //!    of the old document still delivers there, and is answered: a drain runs
 //!    the same handlers.
 //!
-//! A drain is recorded, so a restart before its time is up connects again.
-//! Moving back to a mediator that is being drained ends that drain first.
+//! A start moves the same way: the service comes up on the mediator it used
+//! last, and [`follow`] moves it. Only a service that has used none yet has
+//! nothing to stay on, and takes the new one untried.
 //!
-//! With no messaging service running yet (start-up, or no mediator known until
-//! now) there is no session to protect, so step 1 is skipped.
+//! A drain is recorded, so a restart before its time is up connects again.
+//! Moving back to a mediator that is being drained ends that drain first. At
+//! most [`MAX_DRAINS`] are kept.
+//!
+//! # Keeping it so
+//!
+//! [`keep_following`] runs for the life of the service. It retries a move and
+//! a drain that failed, puts back a main listener that is missing for whatever
+//! reason, and reports a mediator that stopped answering.
 //!
 //! # Why a second session, not a poll
 //!
@@ -43,15 +58,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use affinidi_messaging_didcomm_service::{DIDCommService, ListenerConfig};
+use affinidi_messaging_didcomm_service::{DIDCommService, ListenerConfig, ListenerState};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::auth::session::now_epoch;
-use super::didcomm_profile::{build_own_listener, rebuild_own_listener, wait_for_did_resolution};
+use super::didcomm_profile::{build_own_listener, rebuild_own_listener};
 use super::error::AppError;
 use super::identity::{self, ServiceIdentity};
 use super::own_messaging::{Disagreement, ListedMessaging, Transport, TransportPolicy};
@@ -61,8 +76,23 @@ use crate::scid::same_reference;
 /// How long the trial session at a new mediator has to connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long [`start`] waits for the mediator's DID document. A mediator that
+/// takes longer is connected to by [`keep_following`].
+const START_WAIT: Duration = Duration::from_secs(10);
+
 /// How often a drain checks whether its time is up.
 const DRAIN_POLL: Duration = Duration::from_secs(15);
+
+/// How often [`keep_following`] looks again when all is as it should be, and
+/// the longest it waits when not.
+const WATCH: Duration = Duration::from_secs(30);
+
+/// How soon [`keep_following`] first tries again what failed.
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+
+/// How many old mediators are drained at once. Each is a connection of its
+/// own, and a document can name a new mediator as often as it is published.
+pub const MAX_DRAINS: usize = 4;
 
 /// A mediator this service moved away from and still collects from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +105,8 @@ pub struct MediatorDrain {
 }
 
 /// The drains left after moving from `old` to `new` at `now`: those not over
-/// yet, less `new` (its queue is the main listener's again), plus `old`.
+/// yet, less `new` (its queue is the main listener's again), plus `old`. Past
+/// [`MAX_DRAINS`], the ones that would end first are given up.
 pub(crate) fn after_move(
     mut drains: Vec<MediatorDrain>,
     old: Option<&str>,
@@ -95,15 +126,32 @@ pub(crate) fn after_move(
             until: now.saturating_add(hold),
         });
     }
+    drains.sort_by_key(|d| d.until);
+    while drains.len() > MAX_DRAINS {
+        let given_up = drains.remove(0);
+        error!(
+            mediator = %given_up.mediator_did,
+            until = given_up.until,
+            "the mediator changed more than {MAX_DRAINS} times while old ones were still being \
+             drained: this one is no longer collected from, and messages still queued there are \
+             lost"
+        );
+    }
     drains
 }
 
 /// Which mediator to use, and where the config and the document disagree
-/// about it. `None`: neither names one.
+/// about it. `None`: stay where it is, as neither names one that may be used.
+///
+/// `proven`: the document's version is known, and not older than one already
+/// seen. One that is not `proven` moves nothing (see the [module docs](self)).
+/// `in_use` is the mediator the service is on.
 pub(crate) fn choose(
     policy: TransportPolicy,
     pin: Option<&str>,
     listed: &ListedMessaging,
+    proven: bool,
+    in_use: Option<&str>,
 ) -> (Option<String>, Vec<Disagreement>) {
     // Only a transport that is served counts: the mediator listed for one that
     // is off on purpose is no reason to move.
@@ -136,7 +184,15 @@ pub(crate) fn choose(
         // The config's spelling of the same DID, so a node that pins it sees
         // no change.
         Some(pin) => (Some(pin.to_string()), found),
-        None => (Some(chosen.to_string()), found),
+        None if proven => (Some(chosen.to_string()), found),
+        None => {
+            if !in_use.is_some_and(|m| same_reference(m, chosen)) {
+                found.push(Disagreement::MediatorNotProven {
+                    listed: chosen.to_string(),
+                });
+            }
+            (None, found)
+        }
     }
 }
 
@@ -165,10 +221,11 @@ pub trait MessagingHost: Clone + Send + Sync + 'static {
     ) -> Result<DIDCommService, AppError>;
 }
 
-/// Start the service's messaging: its main listener at the current mediator,
-/// once that resolves, or no listener yet while no mediator is known ([`follow`]
-/// adds it when the document names one). `None` when it may not message as its
-/// DID at all.
+/// Start the service's messaging, with its main listener if the mediator's DID
+/// document can be read soon ([`START_WAIT`]), and without one otherwise:
+/// [`keep_following`] adds it. So neither an unreachable mediator nor none at
+/// all keeps a service from starting, or from stopping. `None` when it may not
+/// message as its DID at all.
 pub async fn start<H: MessagingHost>(
     host: &H,
     shutdown: CancellationToken,
@@ -177,63 +234,145 @@ pub async fn start<H: MessagingHost>(
         info!("no identity loaded (server_did not set?): messaging disabled");
         return Ok(None);
     };
-    let own = identity.own_messaging();
-    loop {
-        // Keys withdrawn by the VTA (`key_pull`), or the identity halted: no
-        // listener, at boot as after a rebuild.
-        if identity.withdrawn() {
-            warn!(
-                security_alert = true,
-                "this service has stopped operating as its DID (see the key pull's alert); the \
-                 messaging service is not started"
-            );
-            return Ok(None);
-        }
-        let changed = own.mediator_changed();
-        let Some(mediator) = identity.mediator_did() else {
-            info!(
-                did = %identity.did,
-                "no mediator known: messaging starts when the DID document lists one, or with \
-                 mediator_did in the config"
-            );
-            return Ok(Some(host.start_service(Vec::new(), shutdown).await?));
-        };
-        // Until the mediator's DID document resolves: on a cold start it may
-        // be hosted by a service that is not up yet, and a listener started
-        // against it fails with a cryptic error. A reload that finds another
-        // mediator meanwhile ends the wait.
-        tokio::select! {
-            resolved = wait_for_did_resolution(
-                &mediator, "mediator", &identity.did_resolver, &shutdown,
-            ) => resolved?,
-            _ = changed => continue,
-        }
-        let (listener, transports) =
-            build_own_listener(H::LISTENER_ID, identity, &mediator, host.store()).await?;
-        let service = host.start_service(vec![listener], shutdown).await?;
-        own.note_connected(Some(mediator.clone()));
+    // Keys withdrawn by the VTA (`key_pull`), or the identity halted: no
+    // listener, at boot as after a rebuild.
+    if identity.withdrawn() {
+        warn!(
+            security_alert = true,
+            "this service has stopped operating as its DID (see the key pull's alert); the \
+             messaging service is not started"
+        );
+        return Ok(None);
+    }
+    let Some(mediator) = identity.mediator_did() else {
         info!(
             did = %identity.did,
-            %mediator,
-            didcomm = transports.didcomm,
-            tsp = transports.tsp,
-            "messaging service started"
+            "no mediator known: messaging starts when the DID document lists one, or with \
+             mediator_did in the config"
         );
-        return Ok(Some(service));
+        return Ok(Some(host.start_service(Vec::new(), shutdown).await?));
+    };
+    // On a cold start the mediator's DID may be hosted by a service that is
+    // not up yet, and a listener built against it fails with a cryptic error.
+    let resolved = tokio::select! {
+        r = tokio::time::timeout(START_WAIT, identity.did_resolver.resolve(&mediator)) => {
+            matches!(r, Ok(Ok(_)))
+        }
+        _ = shutdown.cancelled() => false,
+    };
+    if !resolved {
+        warn!(
+            did = %identity.did,
+            %mediator,
+            "the mediator's DID document cannot be read yet: the service starts without a \
+             messaging connection and goes on trying"
+        );
+        return Ok(Some(host.start_service(Vec::new(), shutdown).await?));
+    }
+    let (listener, transports) =
+        build_own_listener(H::LISTENER_ID, identity, &mediator, host.store()).await?;
+    let service = host.start_service(vec![listener], shutdown).await?;
+    identity
+        .own_messaging()
+        .note_connected(Some(mediator.clone()));
+    info!(
+        did = %identity.did,
+        %mediator,
+        didcomm = transports.didcomm,
+        tsp = transports.tsp,
+        "messaging service started"
+    );
+    Ok(Some(service))
+}
+
+/// [`follow`] at once and then for as long as the service runs: often while
+/// something is not as it should be, every [`WATCH`] otherwise. Ends at
+/// `shutdown`.
+pub async fn keep_following<H: MessagingHost>(host: H, shutdown: CancellationToken) {
+    let mut wait = FIRST_RETRY;
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            followed = follow(&host) => match followed {
+                Ok(true) => wait = WATCH,
+                Ok(false) => {}
+                Err(e) => warn!("following the DID document's mediator failed, trying again: {e}"),
+            },
+        }
+        check_session(&host, now_epoch()).await;
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(WATCH);
     }
 }
 
+/// Record whether the main listener is connected at `now`, for health
+/// ([`Disagreement::MediatorDown`]).
+pub async fn check_session<H: MessagingHost>(host: &H, now: u64) {
+    let (Some(identity), Some(service)) = (host.identity(), host.messaging()) else {
+        return;
+    };
+    let own = identity.own_messaging();
+    let expected = (!identity.withdrawn())
+        .then(|| identity.mediator_did())
+        .flatten();
+    let running = listener_state::<H>(service).await == Some(ListenerState::Running);
+    own.note_session(&identity.did, expected.filter(|_| !running), now);
+}
+
+async fn listener_state<H: MessagingHost>(service: &DIDCommService) -> Option<ListenerState> {
+    let listeners = service.list_listeners().await;
+    let main = listeners.into_iter().find(|l| l.id == H::LISTENER_ID);
+    main.map(|l| l.state)
+}
+
+/// Build the main listener again on the current identity: what it carries
+/// changed, or the mediator must see a fresh login. Nothing to do before the
+/// messaging service is up or a mediator is known.
+///
+/// One at a time with [`follow`], which replaces the same listener. The work
+/// runs in a task of its own, to its end: closing the listener waits for the
+/// messages it is handling, so a caller that is itself handling one is given
+/// up on part-way, and must not leave the service with no listener.
+pub async fn rebuild<H: MessagingHost>(host: &H) -> Result<(), AppError> {
+    let host = host.clone();
+    tokio::spawn(async move {
+        let (Some(identity), Some(service)) = (host.identity(), host.messaging()) else {
+            debug!("no messaging service running: nothing to rebuild");
+            return Ok(());
+        };
+        let _moving = identity.own_messaging().moving.lock().await;
+        let Some(mediator) = identity.mediator_did() else {
+            return Ok(());
+        };
+        rebuild_own_listener(service, H::LISTENER_ID, identity, &mediator, host.store())
+            .await
+            .map(|_| ())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("the listener rebuild did not finish: {e}")))?
+}
+
 /// Use the mediator the last reload chose, moving to it if needed, and see
-/// that every drain that is not over is running. Run after each reload and
-/// once at start-up; safe to repeat, and one at a time.
-pub async fn follow<H: MessagingHost>(host: &H) -> Result<(), AppError> {
+/// that the main listener and every drain that is not over are running. Run
+/// after each reload and by [`keep_following`]; safe to repeat, and one at a
+/// time. Whether all is as it should be: `false` when something is worth
+/// trying again soon.
+pub async fn follow<H: MessagingHost>(host: &H) -> Result<bool, AppError> {
     let Some(identity) = host.identity() else {
-        return Ok(());
+        return Ok(true);
     };
     let own = identity.own_messaging();
     let mut drains = own.moving.lock().await;
     if identity.withdrawn() {
-        return Ok(());
+        return Ok(true);
+    }
+    let mut settled = true;
+    if let Err(e) = identity::load_drains(identity, host.store()).await {
+        warn!("the mediators to drain cannot be read, trying again: {e}");
+        settled = false;
     }
     let current = identity.mediator_did();
     let moving_to = own.wanted_mediator().filter(|wanted| {
@@ -259,12 +398,13 @@ pub async fn follow<H: MessagingHost>(host: &H) -> Result<(), AppError> {
                         did = %identity.did,
                         from = current.as_deref().unwrap_or("none"),
                         to = %new,
-                        "moving to the mediator the DID document lists"
+                        "moving to another mediator"
                     );
                 }
                 Err(e) => {
                     debug!("trial session at {new}: {e}");
                     own.note_unreachable(&identity.did, Some(new));
+                    settled = false;
                 }
             }
         }
@@ -274,7 +414,7 @@ pub async fn follow<H: MessagingHost>(host: &H) -> Result<(), AppError> {
     // sessions of one DID at one mediator evict each other.
     let connected = connect_main(host, identity).await;
     resume_drains(host, identity, &mut drains);
-    connected
+    connected.map(|()| settled)
 }
 
 /// Point the main listener at the current mediator, unless it is there.
@@ -285,7 +425,13 @@ async fn connect_main<H: MessagingHost>(
     let (Some(service), Some(mediator)) = (host.messaging(), identity.mediator_did()) else {
         return Ok(());
     };
-    if identity.own_messaging().connected().as_deref() == Some(mediator.as_str()) {
+    // Asked of the messaging service, not only remembered: a listener that is
+    // gone, however that came about, is put back.
+    let there = matches!(
+        listener_state::<H>(service).await,
+        Some(ListenerState::Running | ListenerState::Connecting)
+    );
+    if there && identity.own_messaging().connected().as_deref() == Some(mediator.as_str()) {
         return Ok(());
     }
     rebuild_own_listener(service, H::LISTENER_ID, identity, &mediator, host.store())

@@ -364,14 +364,19 @@ fn rotation_grace_period_is_parsed_at_load() {
 
     let identity: IdentityConfig = toml::from_str("").unwrap();
     assert_eq!(identity.rotation_hold(), KeyHold::Document);
-    assert_eq!(identity.rotation_grace_secs(), 8 * 86_400);
+    assert_eq!(identity.rotation_grace_secs(true), 8 * 86_400);
+    assert_eq!(
+        identity.rotation_grace_secs(false),
+        86_400,
+        "no mediator holds a message, so only the cache time counts"
+    );
     assert_eq!(
         toml::from_str::<IdentityConfig>(&toml::to_string(&identity).unwrap()).unwrap(),
         identity
     );
 
     let identity: IdentityConfig = toml::from_str("rotation_grace_period = \"30m\"").unwrap();
-    assert_eq!(identity.rotation_grace_secs(), 1800);
+    assert_eq!(identity.rotation_grace_secs(true), 1800);
     let written = toml::to_string(&identity).unwrap();
     assert!(
         written.contains("rotation_grace_period = \"30m\""),
@@ -383,7 +388,20 @@ fn rotation_grace_period_is_parsed_at_load() {
     );
 
     let identity: IdentityConfig = toml::from_str("rotation_grace_period = \"0\"").unwrap();
-    assert_eq!(identity.rotation_grace_secs(), 0, "0 retires immediately");
+    assert_eq!(
+        identity.rotation_grace_secs(true),
+        0,
+        "0 retires immediately"
+    );
+
+    assert!(toml::from_str::<IdentityConfig>("rotation_grace_period = \"90d\"").is_ok());
+    let err = toml::from_str::<IdentityConfig>("rotation_grace_period = \"91d\"")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("[identity] rotation_grace_period: a superseded key is kept 90 days at most"),
+        "{err}"
+    );
 
     for value in ["1 fortnight", "soon", ""] {
         let err = toml::from_str::<IdentityConfig>(&format!("rotation_grace_period = \"{value}\""))

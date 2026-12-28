@@ -918,7 +918,7 @@ fn the_grace_period_is_read_from_the_parsed_config() {
 
     let cfg = IdentityConfig::default();
     assert_eq!(
-        cfg.rotation_grace_secs(),
+        cfg.rotation_grace_secs(true),
         8 * 86_400,
         "a day and seven more"
     );
@@ -927,13 +927,13 @@ fn the_grace_period_is_read_from_the_parsed_config() {
         rotation_grace_period: GracePeriod::parse("30m").ok(),
         ..Default::default()
     };
-    assert_eq!(cfg.rotation_grace_secs(), 1800);
+    assert_eq!(cfg.rotation_grace_secs(true), 1800);
 
     let cfg = IdentityConfig {
         rotation_grace_period: GracePeriod::parse("0").ok(),
         ..Default::default()
     };
-    assert_eq!(cfg.rotation_grace_secs(), 0, "0 retires immediately");
+    assert_eq!(cfg.rotation_grace_secs(true), 0, "0 retires immediately");
 }
 
 #[cfg(feature = "store-fjall")]
@@ -5063,7 +5063,9 @@ async fn a_document_revoking_every_key_still_states_them() {
     }))
     .unwrap();
     resolver.add_did_document(did, document).await;
-    let (identity, revoked) = resolve_identity_doc_and_revoked(did, &resolver).await;
+    let (document, version) = network_document(did, &resolver).await.unwrap();
+    assert_eq!(version, None, "nothing proves a did:web's version");
+    let (identity, revoked) = screen_boot_document(did, &document, version, &[]);
     assert!(identity.is_none());
     assert!(revoked.is_suspended_only(&key.get_public_keymultibase().unwrap()));
 }

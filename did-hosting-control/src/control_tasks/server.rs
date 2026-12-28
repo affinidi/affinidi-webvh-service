@@ -623,7 +623,9 @@ pub(crate) async fn identity_list(
     typed(
         json!({
             "generations": generations,
-            "rotationGraceSeconds": state.config.identity.rotation_grace_secs(),
+            "rotationGraceSeconds": state.config.identity.rotation_grace_secs(
+                state.identity.as_ref().is_some_and(|i| i.mediator_did().is_some()),
+            ),
         }),
         "identity/list response",
     )

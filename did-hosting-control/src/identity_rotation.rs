@@ -25,7 +25,6 @@ use std::time::Duration;
 
 use affinidi_messaging_didcomm_service::{DIDCommService, ListenerConfig};
 use async_trait::async_trait;
-use did_hosting_common::server::didcomm_profile::rebuild_own_listener;
 use did_hosting_common::server::identity::{
     self, DEFAULT_RELOAD_INTERVAL, DEFAULT_SWEEP_INTERVAL, ReloadOutcome, ServiceIdentity,
     mnemonic_from_did,
@@ -126,7 +125,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
     // gives the claim back, so the next reload retries.
     if let Some(claim) = identity.claim_listener_rebuild(outcome.as_ref().ok()) {
         info!("signing suspended or resumed — rebuilding listener");
-        if let Err(e) = rebuild_listener(state).await {
+        if let Err(e) = own_mediator::rebuild(state).await {
             identity.release_listener_claim(claim);
             return Err(e);
         }
@@ -143,7 +142,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                 generation,
                 "service identity metadata updated (no key rotation) — rebuilding listener"
             );
-            rebuild_listener(state).await?;
+            own_mediator::rebuild(state).await?;
         }
         ReloadOutcome::KeySetChanged {
             generation,
@@ -163,7 +162,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                 "service identity key set reloaded in place (no rotation)"
             );
             if metadata_changed {
-                rebuild_listener(state).await?;
+                own_mediator::rebuild(state).await?;
             }
         }
         ReloadOutcome::Established { generation } => {
@@ -174,7 +173,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                 generation,
                 "service identity established — rebuilding listener"
             );
-            rebuild_listener(state).await?;
+            own_mediator::rebuild(state).await?;
         }
         ReloadOutcome::RotatedWithoutOverlap { generation, ka_kid } => {
             // Loud on purpose: the operator asked for a rotation and got one, but
@@ -188,7 +187,7 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
                  DID document cannot reach this service until their cache expires. Rotate onto a \
                  NEW fragment for a seamless cutover."
             );
-            rebuild_listener(state).await?;
+            own_mediator::rebuild(state).await?;
         }
         ReloadOutcome::Unresolvable => {
             warn!("could not resolve our own DID document — identity left as-is");
@@ -218,13 +217,13 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
             // keeps the connection (and the TSP decryption keys named on it).
             // A new mediator is followed below, for every outcome.
             if listener_changed {
-                rebuild_listener(state).await?;
+                own_mediator::rebuild(state).await?;
             }
         }
     }
 
     // The document may name another mediator: move to it, or try again to.
-    own_mediator::follow(state).await
+    own_mediator::follow(state).await.map(|_| ())
 }
 
 /// The runtime key pull's own loop ([`pull_keys`] at once, then every
@@ -276,7 +275,10 @@ pub async fn pull_keys(state: &AppState) {
         store: &state.store,
         secret_store: secret_store.as_ref(),
         server_did: state.config.server_did.as_deref(),
-        retain_secs: state.config.identity.rotation_grace_secs(),
+        retain_secs: state
+            .config
+            .identity
+            .rotation_grace_secs(identity.mediator_did().is_some()),
     };
     if let PullOutcome::Installed { .. } = pull.tick(&ctx).await
         && let Err(e) = reload_now(state).await
@@ -286,38 +288,11 @@ pub async fn pull_keys(state: &AppState) {
     // Whenever the identity has stopped operating (withdrawn, halted, or
     // restored withdrawn at boot), the listener goes, retried until it has.
     if pull.listener_needs_stopping(identity) {
-        match rebuild_listener(state).await {
+        match own_mediator::rebuild(state).await {
             Ok(()) => pull.note_listener_stopped(),
             Err(e) => error!("stopping the listener of a withdrawn identity failed: {e}"),
         }
     }
-}
-
-/// Rebuild the DIDComm listener against the current live set.
-///
-/// Needed when what the listener carries changes (its mediator, its
-/// transports, the kids of a first establish), and on a change of suspension
-/// state. Not for keys alone: the listener shares the identity's secrets
-/// resolver (`didcomm_profile::listener_tdk_config`), so a key loaded or
-/// dropped reaches the running connection without a rebuild.
-async fn rebuild_listener(state: &AppState) -> Result<(), AppError> {
-    let Some(svc) = state.didcomm_service.get() else {
-        debug!("no messaging service running — nothing to rebuild");
-        return Ok(());
-    };
-    let Some(identity) = state.identity.as_ref() else {
-        return Ok(());
-    };
-    let Some(mediator_did) = identity.mediator_did() else {
-        return Ok(());
-    };
-
-    // The same builder boot uses: union across live generations (a generation
-    // retiring out of DIDComm while the current identity is TSP-only still has
-    // peers delivering DIDComm to it until it expires), reconciled against what
-    // our DID document advertises, with the persistent TSP relationship store.
-    rebuild_own_listener(svc, LISTENER_ID, identity, &mediator_did, &state.store).await?;
-    Ok(())
 }
 
 #[async_trait]
@@ -345,44 +320,32 @@ impl MessagingHost for AppState {
     }
 }
 
-/// Follow the mediator the DID document lists, and go on draining any this
-/// service moved away from ([`own_mediator::follow`]), in the background:
-/// once at start-up, when the messaging service is up. Every reload does it
-/// after.
-pub fn spawn_follow_mediator(state: &AppState) {
-    let state = state.clone();
-    tokio::spawn(async move {
-        if let Err(e) = own_mediator::follow(&state).await {
-            error!("following the DID document's mediator failed: {e}");
-        }
-    });
+/// Keep the messaging connection where it should be until `shutdown`, in the
+/// background ([`own_mediator::keep_following`]): at the mediator the config or
+/// the DID document names, and at any this service moved away from that is
+/// still being drained.
+pub fn spawn_follow_mediator(state: &AppState, shutdown: CancellationToken) {
+    tokio::spawn(own_mediator::keep_following(state.clone(), shutdown));
 }
 
 /// Expire generations past their grace period — and any that were retired out of
 /// band, by the offline CLI or another process sharing the store.
 ///
-/// Local only. Rebuilds the listener when the live set actually shrank.
+/// Local only: no DID resolution. Nothing to rebuild: the running listener
+/// shares the identity's secrets resolver, which the keys leave here.
 pub async fn expire_due(state: &AppState) {
-    let Some(identity) = state.identity.as_ref() else {
-        return;
-    };
-
-    let reaped = identity::run_sweep_once(identity, &state.store).await;
-    if reaped > 0 {
-        // The live set shrank, so the profile must lose the expired secrets —
-        // otherwise the next reconnect would re-seed them from the stale vector
-        // and the key would come back from the dead.
-        if let Err(e) = rebuild_listener(state).await {
-            error!("failed to rebuild the listener after expiring {reaped} generation(s): {e}");
-        }
+    if let Some(identity) = state.identity.as_ref() {
+        identity::run_sweep_once(identity, &state.store).await;
     }
 }
 
 /// Expire one generation immediately, regardless of its grace period.
 ///
 /// The compromise response. Messages still addressed to the old key stop
-/// decrypting at once — that is the point, and the caller is expected to have
-/// meant it.
+/// decrypting at once: that is the point. The running listener reads its keys
+/// from the resolver they leave here, so it is not rebuilt. It must not be: the
+/// request may be a message that listener is handling, and closing it waits
+/// for its handlers.
 pub async fn retire_generation_now(state: &AppState, generation_id: u64) -> Result<(), AppError> {
     let Some(identity) = state.identity.as_ref() else {
         return Err(AppError::Config("no service identity loaded".into()));
@@ -391,8 +354,6 @@ pub async fn retire_generation_now(state: &AppState, generation_id: u64) -> Resu
 
     identity::retire_generation_now(identity, &state.store, secret_store.as_ref(), generation_id)
         .await?;
-
-    rebuild_listener(state).await?;
 
     warn!(
         generation_id,

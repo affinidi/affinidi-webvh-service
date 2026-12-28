@@ -725,10 +725,11 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         );
     }
 
-    // 6b. Reconnect to any mediator this edge moved away from and still drains:
-    // peers holding a stale DID document are still delivering there, and a
-    // restart part-way must not abandon that queue.
-    crate::identity_rotation::spawn_follow_mediator(&state);
+    // 6b. Keep the messaging connection where it should be, and at any mediator
+    // this edge moved away from and still drains: peers holding a stale DID
+    // document are still delivering there, and a restart part-way must not
+    // abandon that queue.
+    crate::identity_rotation::spawn_follow_mediator(&state, sup.signal(Stage::Workers).token());
 
     // Run until the shutdown signal, or until a critical task stops.
     let outcome = if interrupted {

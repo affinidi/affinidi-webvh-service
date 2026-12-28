@@ -17,6 +17,14 @@ pub const DOCUMENT_CACHE_SECS: u64 = 86_400;
 /// mediator's default. A mediator does not publish its own.
 pub const MEDIATOR_EXPIRY_SECS: u64 = 7 * 86_400;
 
+/// The longest `ttl` of a DID document that is followed. A document may state
+/// any number, and a superseded key is a key that can still be stolen.
+pub const MAX_DOCUMENT_CACHE_SECS: u64 = 30 * 86_400;
+
+/// The longest a superseded key is kept, whatever `[identity]
+/// rotation_grace_period` says.
+pub const MAX_HOLD_SECS: u64 = 90 * 86_400;
+
 /// How long a superseded key is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyHold {
@@ -32,12 +40,25 @@ impl From<u64> for KeyHold {
     }
 }
 
+/// Refuse a period an operator gives that is longer than [`MAX_HOLD_SECS`].
+pub fn check_hold(secs: u64) -> Result<(), String> {
+    if secs > MAX_HOLD_SECS {
+        return Err(format!(
+            "a superseded key is kept {} days at most",
+            MAX_HOLD_SECS / 86_400
+        ));
+    }
+    Ok(())
+}
+
 /// The hold for a document that states `ttl` (in seconds), of a service that
 /// is reached through a mediator or not.
 pub fn hold_secs(ttl: Option<u64>, mediator: bool) -> u64 {
-    let cached = ttl.unwrap_or(0).max(DOCUMENT_CACHE_SECS);
+    let cached = ttl
+        .unwrap_or(0)
+        .clamp(DOCUMENT_CACHE_SECS, MAX_DOCUMENT_CACHE_SECS);
     let queued = if mediator { MEDIATOR_EXPIRY_SECS } else { 0 };
-    cached.saturating_add(queued)
+    cached + queued
 }
 
 /// [`hold_secs`] for the service DID `did`. Its `ttl` is known only where the
@@ -57,6 +78,6 @@ mod tests {
         assert_eq!(hold_secs(None, false), DAY);
         assert_eq!(hold_secs(Some(300), true), 8 * DAY, "a day at least");
         assert_eq!(hold_secs(Some(3 * DAY), true), 10 * DAY);
-        assert_eq!(hold_secs(Some(u64::MAX), true), u64::MAX, "no overflow");
+        assert_eq!(hold_secs(Some(u64::MAX), true), 37 * DAY, "thirty at most");
     }
 }

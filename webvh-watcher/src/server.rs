@@ -215,23 +215,10 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         warn!("failed to establish the service identity from its DID document: {e}");
     }
 
-    // TSP and DIDComm on the mediator connection.
-    let messaging_shutdown = CancellationToken::new();
-    match start_messaging_service(&state, messaging_shutdown.clone()).await {
-        Ok(Some(svc)) => {
-            let _ = state.didcomm_service.set(svc);
-        }
-        Ok(None) => {}
-        Err(e) => warn!("failed to start the messaging service: {e}"),
-    }
-
-    // Reconnect to any mediator we rotated away from but whose grace period
-    // has not elapsed — a restart mid-window must not abandon that queue.
-    crate::identity_rotation::spawn_follow_mediator(&state);
-
     // The identity sweep. The watcher's own DID is published elsewhere, so it
     // never sees it change — this sweep is its *only* way to notice a rotation,
-    // as well as what expires a superseded generation's key material.
+    // as well as what expires a superseded generation's key material. Before
+    // messaging: nothing about a mediator holds it up.
     let (identity_shutdown_tx, identity_shutdown_rx) = watch::channel(false);
     let identity_state = state.clone();
     let identity_handle = tokio::spawn(async move {
@@ -239,7 +226,30 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
             .await;
     });
 
-    init::shutdown_signal().await;
+    // TSP and DIDComm on the mediator connection. A shutdown requested
+    // meanwhile is taken at once.
+    let mut signal = std::pin::pin!(init::shutdown_signal());
+    let mut interrupted = false;
+    let messaging_shutdown = CancellationToken::new();
+    tokio::select! {
+        started = start_messaging_service(&state, messaging_shutdown.clone()) => match started {
+            Ok(Some(svc)) => {
+                let _ = state.didcomm_service.set(svc);
+            }
+            Ok(None) => {}
+            Err(e) => warn!("failed to start the messaging service: {e}"),
+        },
+        _ = &mut signal => interrupted = true,
+    }
+
+    // Keep the connection where it should be, and at any mediator we moved
+    // away from and still drain — a restart part-way must not abandon that
+    // queue.
+    crate::identity_rotation::spawn_follow_mediator(&state, messaging_shutdown.clone());
+
+    if !interrupted {
+        signal.await;
+    }
 
     // Ordered shutdown: identity -> messaging -> REST + storage.
     let _ = identity_shutdown_tx.send(true);

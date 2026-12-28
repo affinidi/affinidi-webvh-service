@@ -1023,17 +1023,22 @@ impl ServiceIdentity {
         live.secrets.iter().find(|s| s.id == kid).cloned()
     }
 
-    /// The union of every live generation's protocols.
-    ///
-    /// A generation retiring out of DIDComm while the current one is TSP-only
-    /// still needs DIDComm carried until it expires.
+    /// The transports served: those of every live generation, as one the
+    /// document stopped listing is served until the last generation that had
+    /// it expires, less those the config turned off.
     pub fn protocols(&self) -> ProtocolSet {
-        self.live
+        let policy = self.own_messaging.policy();
+        let live = self
+            .live
             .read()
             .expect("identity lock")
             .generations
             .iter()
-            .fold(ProtocolSet::default(), |acc, g| acc.union(g.protocols))
+            .fold(ProtocolSet::default(), |acc, g| acc.union(g.protocols));
+        ProtocolSet {
+            didcomm: live.didcomm && policy.didcomm != Some(false),
+            tsp: live.tsp && policy.tsp != Some(false),
+        }
     }
 
     /// Which transports the config allows, where the DID document disagrees,
@@ -1711,64 +1716,6 @@ pub struct ResolvedIdentityDoc {
     pub required: Vec<RequiredKey>,
 }
 
-/// Resolve the service's own DID document.
-///
-/// The single authority on our own kids. Returns `None` when the document
-/// cannot be resolved, or carries neither an `authentication` nor a
-/// `keyAgreement` relationship — callers must then fall back to a stored
-/// generation rather than guess, since a guess persisted as a generation would
-/// cement the wrong kids into the store.
-pub async fn resolve_identity_doc(
-    did: &str,
-    did_resolver: &DIDCacheClient,
-) -> Option<ResolvedIdentityDoc> {
-    resolve_identity_doc_and_revoked(did, did_resolver).await.0
-}
-
-/// [`resolve_identity_doc`], with what the document marks revoked even when
-/// it names no usable key: a document revoking every key it lists says so,
-/// and the stored generation the caller falls back on must not load them.
-async fn resolve_identity_doc_and_revoked(
-    did: &str,
-    did_resolver: &DIDCacheClient,
-) -> (Option<ResolvedIdentityDoc>, RevokedSet) {
-    let doc = match did_resolver.resolve(did).await {
-        Ok(response) => response.doc,
-        Err(e) => {
-            warn!(did = did, "failed to resolve DID document: {e}");
-            return (None, RevokedSet::default());
-        }
-    };
-    let revoked = RevokedSet::in_document(Some(did), serde_json::to_value(&doc).ok().as_ref());
-    (identity_doc_of(did, &doc), revoked)
-}
-
-/// What a resolved `doc` gives for the service's identity `did`.
-fn identity_doc_of(did: &str, doc: &affinidi_did_common::Document) -> Option<ResolvedIdentityDoc> {
-    if doc.authentication.is_empty() && doc.key_agreement.is_empty() {
-        warn!(
-            did = did,
-            "DID document has no authentication or keyAgreement"
-        );
-        return None;
-    }
-    let current = match serde_json::to_value(doc) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(did = did, "could not read the resolved DID document: {e}");
-            return None;
-        }
-    };
-    let resolved = kids_from_document(did, &current)?;
-    debug!(
-        did = did,
-        signing = %resolved.signing_kid,
-        key_agreement = %resolved.ka_kid,
-        "resolved own DID document"
-    );
-    Some(resolved)
-}
-
 /// Extract the identity's kids from a locally-stored `did.jsonl`, without the
 /// network.
 ///
@@ -1776,7 +1723,7 @@ fn identity_doc_of(did: &str, doc: &affinidi_did_common::Document) -> Option<Res
 /// boot the public URL (often behind a load balancer that hasn't yet marked
 /// this instance healthy) 502s, before the HTTP listener is even up. Reading
 /// the validated current document from the local log avoids that round-trip.
-/// Mirrors [`resolve_identity_doc`]'s field extraction. Returns `None` when the
+/// Returns `None` when the
 /// log doesn't parse or has no auth/keyAgreement, so the caller falls back to
 /// the network path.
 pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<ResolvedIdentityDoc> {
@@ -1807,8 +1754,8 @@ pub fn version_number(version_id: &str) -> Option<u64> {
 /// Pure kid extraction from a DID document JSON — the shape `build_did_document`
 /// emits (`authentication`/`keyAgreement` are arrays of bare kid strings, and
 /// `publicKeyMultibase` is a flat property on the verification method). Split
-/// out so the mapping is unit-tested without a validated log, mirroring
-/// [`resolve_identity_doc`]'s extraction. Returns `None` when the document has
+/// out so the mapping is unit-tested without a validated log, as
+/// for any other document. Returns `None` when the document has
 /// neither relationship, so the caller falls back to the network path.
 pub fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<ResolvedIdentityDoc> {
     match kids_from_document_checked(did, current) {
@@ -2564,7 +2511,7 @@ pub fn separates_keys_by_role(document: &serde_json::Value) -> bool {
 
 /// The service's own current DID document: from its locally hosted log when
 /// this store holds it (authoritative, and no network; a log at its path
-/// naming another DID is not it), else resolved.
+/// naming another DID is not it), else read from the network.
 /// `None` when neither answers.
 pub async fn own_document(
     store: &Store,
@@ -2576,33 +2523,67 @@ pub async fn own_document(
         .map(|(document, _)| document)
 }
 
-/// [`own_document`], with the did:webvh version number of the log entry it
-/// came from when it came from the local log (`None` when resolved).
+/// [`own_document`], with the version its verified history gives it: the
+/// number of the log entry for a `did:webvh`, hosted here or not, and the
+/// sequence number of the key event log for a `did:webs`
+/// ([`super::proven_document`]). `None`: nothing proves how old it is. So for
+/// a document served in place of a local log that cannot be read.
 pub async fn own_document_versioned(
     store: &Store,
     did: &str,
     did_resolver: &DIDCacheClient,
 ) -> Option<(serde_json::Value, Option<u64>)> {
-    if let (Some(mnemonic), Ok(dids_ks)) = (
-        mnemonic_from_did(did),
-        store.keyspace(super::store::KS_DIDS),
-    ) && let Some(log) = dids_ks
-        .get_raw(crate::did_ops::content_log_key(&mnemonic))
-        .await
-        .ok()
-        .flatten()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        && !is_another_dids_log(&log, did)
-        && let Ok(state) = super::identity_rotate::load_validated_state(&log)
-        && let Some(last) = state.log_entries().last()
-    {
-        return Some((
-            last.log_entry.get_state().clone(),
-            version_number(last.log_entry.get_version_id()),
-        ));
+    match read_own_log(store, did).await {
+        OwnLog::NotHosted => network_document(did, did_resolver).await,
+        OwnLog::Hosted(log) => match log_document(&log) {
+            Some(current) => Some(current),
+            None => resolved_document(did, did_resolver)
+                .await
+                .map(|d| (d, None)),
+        },
+        OwnLog::Unreadable(_) => resolved_document(did, did_resolver)
+            .await
+            .map(|d| (d, None)),
     }
-    let doc = did_resolver.resolve(did).await.ok()?.doc;
-    serde_json::to_value(&doc).ok().map(|d| (d, None))
+}
+
+/// The current document of a did:webvh `log`, and its number; `None` when the
+/// log does not validate.
+fn log_document(log: &str) -> Option<(serde_json::Value, Option<u64>)> {
+    let state = super::identity_rotate::load_validated_state(log).ok()?;
+    let last = state.log_entries().last()?;
+    Some((
+        last.log_entry.get_state().clone(),
+        version_number(last.log_entry.get_version_id()),
+    ))
+}
+
+/// The document of a DID this store does not host, with its version where the
+/// DID method proves one. Where it should and the history cannot be read, what
+/// the resolver answers, with no version.
+async fn network_document(
+    did: &str,
+    did_resolver: &DIDCacheClient,
+) -> Option<(serde_json::Value, Option<u64>)> {
+    match super::proven_document::read(did).await {
+        Ok(Some(proven)) => return Some((proven.document, Some(proven.version))),
+        Ok(None) => {}
+        Err(e) => debug!(did, "the DID's history could not be read: {e}"),
+    }
+    resolved_document(did, did_resolver)
+        .await
+        .map(|d| (d, None))
+}
+
+async fn resolved_document(did: &str, did_resolver: &DIDCacheClient) -> Option<serde_json::Value> {
+    let doc = match did_resolver.resolve(did).await {
+        Ok(response) => response.doc,
+        Err(e) => {
+            warn!(did, "failed to resolve DID document: {e}");
+            return None;
+        }
+    };
+    serde_json::to_value(&doc).ok()
 }
 
 /// The cache time (`ttl`, seconds) the current entry of `did`'s own log states;
@@ -2765,6 +2746,42 @@ fn screen_boot_log(
         ));
     }
     Ok(Some(doc))
+}
+
+/// The boot rule for a document read from the network, beside
+/// [`screen_boot_log`]'s: one older than the newest version recorded for this
+/// DID is not used, and the service starts on what it recorded. A web host or
+/// a cache serving an old version is no reason to stop, nor to go back to the
+/// keys and the mediator it names. What it marks revoked is revoked all the
+/// same.
+fn screen_boot_document(
+    did: &str,
+    document: &serde_json::Value,
+    version: Option<u64>,
+    stored: &[IdentityGeneration],
+) -> (Option<ResolvedIdentityDoc>, RevokedSet) {
+    let stated = RevokedSet::in_document(Some(did), Some(document));
+    let mark = stored
+        .first()
+        .filter(|g| g.did == did)
+        .and_then(|g| g.doc_version);
+    if let (Some(v), Some(m)) = (version, mark)
+        && v < m
+    {
+        error!(
+            did = did,
+            security_alert = true,
+            "the DID document read is version {v}, older than version {m} this service has \
+             already seen: it is not used, and the service starts on the keys and the mediator \
+             it recorded"
+        );
+        return (None, stated);
+    }
+    let resolved = kids_from_document(did, document).map(|mut doc| {
+        doc.version = version;
+        doc
+    });
+    (resolved, stated)
 }
 
 /// `identity-accept-older-log`: deliberately accept a local log older than
@@ -3429,7 +3446,10 @@ pub async fn load_identity(
             let stated = from_log.revoked.clone();
             (Some(from_log), stated)
         }
-        None => resolve_identity_doc_and_revoked(did, &did_resolver).await,
+        None => match network_document(did, &did_resolver).await {
+            Some((document, version)) => screen_boot_document(did, &document, version, &stored),
+            None => (None, RevokedSet::default()),
+        },
     };
     // Everything known revoked, remembered: what the document (over every
     // entry of a hosted log) marks revoked, and every revocation seen before,
@@ -3482,25 +3502,22 @@ pub async fn load_identity(
         messaging.as_ref().map(|m| m.transports),
         stored.first().map(|g| g.protocols).unwrap_or_default(),
     );
-    // The mediator: the config's, else the document's, else the last one used.
-    // One that changed while the service was down is used at once: there is no
-    // session to protect, so the old one goes straight to its drain.
-    let (wanted_mediator, mediator_disagreements) =
-        super::own_mediator::choose(policy, mediator_did, &messaging.clone().unwrap_or_default());
-    let stored_mediator = stored.first().and_then(|g| g.mediator_did.clone());
-    let mediator = wanted_mediator.clone().or_else(|| stored_mediator.clone());
-    let hold = super::hold::document_hold_secs(store, did, true).await;
-    let drains = match boot_drains(&identity_ks, &stored, mediator.as_deref(), now, hold).await {
-        Ok(drains) => drains,
-        Err(e) => {
-            // The service still runs, on its current mediator.
-            error!(
-                did,
-                "the mediator drains cannot be read ({e}): old mediators are not drained"
-            );
-            Vec::new()
-        }
-    };
+    // The mediator: the last one used, so that a start changes it no
+    // differently than a reload does: `own_mediator::follow` moves to the one
+    // the config or the document names once it has proved that it connects.
+    // None used yet for this DID: there is nothing to move from.
+    let stored_mediator = stored
+        .first()
+        .filter(|g| g.did == did)
+        .and_then(|g| g.mediator_did.clone());
+    let (wanted_mediator, mediator_disagreements) = super::own_mediator::choose(
+        policy,
+        mediator_did,
+        &messaging.clone().unwrap_or_default(),
+        resolved.as_ref().is_some_and(|d| d.version.is_some()),
+        stored_mediator.as_deref(),
+    );
+    let mediator = stored_mediator.or_else(|| wanted_mediator.clone());
     let mediator_did = mediator.as_deref();
     let current =
         resolve_current_generation(did, mediator_did, protocols, resolved, stored.first(), now)
@@ -3774,7 +3791,6 @@ pub async fn load_identity(
         identity.check_coverage(&required);
     }
     identity.own_messaging.set_wanted_mediator(wanted_mediator);
-    identity.own_messaging.set_drains(drains);
     if let Some(messaging) = messaging {
         let mut found = super::own_messaging::disagreements(policy, &messaging);
         found.extend(mediator_disagreements);
@@ -3968,43 +3984,34 @@ pub enum ReloadOutcome {
     },
 }
 
-/// The mediators to drain, at boot: those recorded as draining and not over,
-/// and the stored current one when `mediator` differs from it. A store from
-/// before drains were recorded has them in its retired generations instead.
-/// Recorded before use, so a crash cannot forget one.
-async fn boot_drains(
+/// The mediators recorded as draining. A store from before they were recorded
+/// has them in its retired `generations` instead.
+async fn recorded_drains(
     identity_ks: &KeyspaceHandle,
-    stored: &[IdentityGeneration],
-    mediator: Option<&str>,
-    now: u64,
-    hold: u64,
+    generations: &[IdentityGeneration],
 ) -> Result<Vec<super::own_mediator::MediatorDrain>, AppError> {
-    use super::own_mediator::{MediatorDrain, after_move};
-    let recorded: Option<Vec<MediatorDrain>> =
-        identity_ks.get(KEY_DRAINS.as_bytes().to_vec()).await?;
-    let held = recorded.clone().unwrap_or_else(|| {
-        stored
-            .iter()
-            .filter_map(|g| {
-                Some(MediatorDrain {
-                    mediator_did: g.mediator_did.clone()?,
-                    since: g.retired_at?,
-                    until: g.expires_at?,
-                })
-            })
-            .collect()
-    });
-    let Some(mediator) = mediator else {
-        return Ok(held);
-    };
-    let old = stored.first().and_then(|g| g.mediator_did.as_deref());
-    let drains = after_move(held, old, mediator, now, hold);
-    if recorded.as_ref() != Some(&drains) {
-        identity_ks
-            .insert(KEY_DRAINS.as_bytes().to_vec(), &drains)
-            .await?;
+    use super::own_mediator::MediatorDrain;
+    if let Some(recorded) = identity_ks.get(KEY_DRAINS.as_bytes().to_vec()).await? {
+        return Ok(recorded);
     }
-    Ok(drains)
+    let retired = generations.iter().filter_map(|g| {
+        Some(MediatorDrain {
+            mediator_did: g.mediator_did.clone()?,
+            since: g.retired_at?,
+            until: g.expires_at?,
+        })
+    });
+    Ok(retired.collect())
+}
+
+/// Read the mediators recorded as draining. A failure leaves what is known,
+/// and is tried again at the next [`super::own_mediator::follow`]: nothing is
+/// written over a record that could not be read.
+pub(crate) async fn load_drains(identity: &ServiceIdentity, store: &Store) -> Result<(), AppError> {
+    let _guard = identity.rotation.lock().await;
+    let drains = recorded_drains(&store.keyspace(KS_IDENTITY)?, &identity.generations()).await?;
+    identity.own_messaging.set_drains(drains);
+    Ok(())
 }
 
 /// Make `mediator` the one the service uses, and record the one it leaves as
@@ -4026,7 +4033,7 @@ pub(crate) async fn adopt_mediator(
     let mut generation = identity.current();
     let old = generation.mediator_did.replace(mediator.to_string());
     let drains = after_move(
-        identity.own_messaging.drains(),
+        recorded_drains(&identity_ks, &identity.generations()).await?,
         old.as_deref(),
         mediator,
         now_epoch(),
@@ -4061,10 +4068,10 @@ pub(crate) async fn end_drain(
     drain: &super::own_mediator::MediatorDrain,
 ) -> Result<(), AppError> {
     let _guard = identity.rotation.lock().await;
-    let mut drains = identity.own_messaging.drains();
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let mut drains = recorded_drains(&identity_ks, &identity.generations()).await?;
     drains.retain(|d| d != drain);
-    store
-        .keyspace(KS_IDENTITY)?
+    identity_ks
         .insert(KEY_DRAINS.as_bytes().to_vec(), &drains)
         .await?;
     identity.own_messaging.set_drains(drains);
@@ -4199,7 +4206,14 @@ async fn reload_service_identity_locked(
     // The document was read and is followed: what it lists is served from now
     // on unless the config says otherwise, whatever becomes of its keys.
     identity.own_messaging.set_policy(policy);
-    let (wanted, mediators) = super::own_mediator::choose(policy, mediator_did, &doc.messaging);
+    let in_use = identity.mediator_did();
+    let (wanted, mediators) = super::own_mediator::choose(
+        policy,
+        mediator_did,
+        &doc.messaging,
+        doc.version.is_some(),
+        in_use.as_deref(),
+    );
     let mut found = super::own_messaging::disagreements(policy, &doc.messaging);
     found.extend(mediators);
     identity
@@ -4208,7 +4222,6 @@ async fn reload_service_identity_locked(
     // Only recorded here: the caller moves to it (`own_mediator::follow`), so
     // the current mediator stays the one in use until the new one works.
     identity.own_messaging.set_wanted_mediator(wanted);
-    let in_use = identity.mediator_did();
     let protocols = policy.resolve(Some(doc.messaging.transports), identity.current().protocols);
 
     let grace_secs = match hold {

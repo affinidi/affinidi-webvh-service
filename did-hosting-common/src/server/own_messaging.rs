@@ -28,6 +28,11 @@
 //!   sender that queues keeps it), logged, and counted. It is acknowledged
 //!   because it was answered, never as if it had been handled.
 //!
+//! Three kinds of message cannot be answered; they are logged, counted and
+//! gone: a DIDComm message with no authenticated sender, a TSP payload that is
+//! no Trust Task (nothing in it an answer could name), and any message whose
+//! answer the mediator does not take.
+//!
 //! Leaving a refused message in the mediator's queue instead would block the
 //! queue: the framework fetches the oldest batch first, so enough refused
 //! messages would keep it from ever reaching the ones behind them.
@@ -202,7 +207,12 @@ fn has_type(service: &Value, wanted: &str) -> bool {
     }
 }
 
-/// Something the DID document says that the service does not do.
+/// How long the main listener may be without a connection before health says
+/// so: longer than a reconnect or a move takes.
+pub const DOWN_AFTER_SECS: u64 = 60;
+
+/// Something the DID document says that the service does not do, or a mediator
+/// that does not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disagreement {
     /// The document lists a transport that is off on purpose.
@@ -212,9 +222,16 @@ pub enum Disagreement {
     /// The document lists one mediator for TSP and another for DIDComm; a
     /// service connects to one, and uses TSP's.
     MediatorsDiffer { tsp: String, didcomm: String },
-    /// The mediator the document lists could not be connected to: the service
-    /// stays on the one it has, and tries again at each reload.
+    /// The document lists a mediator other than the one in use, and nothing
+    /// proves which version of the document it is, so the service does not
+    /// move ([`super::own_mediator`]).
+    MediatorNotProven { listed: String },
+    /// The mediator chosen could not be connected to: the service stays on
+    /// the one it has, and goes on trying.
     MediatorUnreachable { listed: String },
+    /// The mediator in use has not been connected for over
+    /// [`DOWN_AFTER_SECS`].
+    MediatorDown { mediator: String },
 }
 
 impl Disagreement {
@@ -226,7 +243,9 @@ impl Disagreement {
             Self::TransportOff(Transport::Tsp) => "tspListedButOff",
             Self::MediatorPinned { .. } => "mediatorPinned",
             Self::MediatorsDiffer { .. } => "mediatorsDiffer",
+            Self::MediatorNotProven { .. } => "mediatorNotProven",
             Self::MediatorUnreachable { .. } => "mediatorUnreachable",
+            Self::MediatorDown { .. } => "mediatorDown",
         }
     }
 }
@@ -253,10 +272,23 @@ impl std::fmt::Display for Disagreement {
                 "the DID document lists the mediator {tsp} for TSP and {didcomm} for DIDComm; \
                  only TSP's is used. Publish a document that lists one mediator for both"
             ),
+            Self::MediatorNotProven { listed } => write!(
+                f,
+                "the DID document lists the mediator {listed}, but nothing proves that it is the \
+                 DID's current document, so the service does not move there: a did:web never \
+                 proves it, and a did:webvh or did:webs does while its log can be read. Set \
+                 mediator_did to {listed} and restart to use it"
+            ),
             Self::MediatorUnreachable { listed } => write!(
                 f,
-                "the DID document lists the mediator {listed}, which could not be connected to: \
-                 the service stays on the one it has and tries again at the next reload"
+                "the mediator {listed} could not be connected to: the service stays on the one it \
+                 has, if any, and goes on trying"
+            ),
+            Self::MediatorDown { mediator } => write!(
+                f,
+                "the mediator {mediator} has not been connected for over a minute: no message is \
+                 received or answered. The service goes on trying; check that the mediator runs \
+                 and still has this DID registered"
             ),
         }
     }
@@ -284,7 +316,9 @@ pub struct OwnMessaging {
     unreachable: Mutex<Option<String>>,
     /// The mediator the main listener was built for.
     connected: Mutex<Option<String>>,
-    mediator_changed: tokio::sync::Notify,
+    /// The mediator the main listener should be connected to and is not, since
+    /// when, and whether that was logged.
+    down: Mutex<Option<(String, u64, bool)>>,
     /// The mediators moved away from and still collected from, as stored.
     drains: Mutex<Vec<MediatorDrain>>,
     /// Held while the mediator moves ([`super::own_mediator::follow`]).
@@ -326,6 +360,9 @@ impl OwnMessaging {
         if let Some(listed) = lock(&self.unreachable).clone() {
             found.push(Disagreement::MediatorUnreachable { listed });
         }
+        if let Some((mediator, _, true)) = lock(&self.down).clone() {
+            found.push(Disagreement::MediatorDown { mediator });
+        }
         found
     }
 
@@ -359,14 +396,26 @@ impl OwnMessaging {
         *lock(&self.connected) = mediator;
     }
 
-    /// Resolves at the next [`Self::set_drains`], which a change of mediator
-    /// makes. Registered when called, not when first polled.
-    pub(crate) fn mediator_changed(
-        &self,
-    ) -> std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> {
-        let mut changed = Box::pin(self.mediator_changed.notified());
-        changed.as_mut().enable();
-        changed
+    /// Record that the main listener is not connected to `missing` at `now`,
+    /// or (`None`) that nothing is missing. Loud once it has lasted
+    /// [`DOWN_AFTER_SECS`].
+    pub(crate) fn note_session(&self, did: &str, missing: Option<String>, now: u64) {
+        let mut down = lock(&self.down);
+        let Some(mediator) = missing else {
+            if let Some((mediator, _, true)) = down.take() {
+                info!(did, %mediator, "the mediator is connected again");
+            }
+            return;
+        };
+        match down.as_mut() {
+            Some((held, since, reported)) if *held == mediator => {
+                if !*reported && now.saturating_sub(*since) >= DOWN_AFTER_SECS {
+                    *reported = true;
+                    error!(did, "{}", Disagreement::MediatorDown { mediator });
+                }
+            }
+            _ => *down = Some((mediator, now, false)),
+        }
     }
 
     /// The mediators still collected from.
@@ -376,7 +425,6 @@ impl OwnMessaging {
 
     pub(crate) fn set_drains(&self, drains: Vec<MediatorDrain>) {
         *lock(&self.drains) = drains;
-        self.mediator_changed.notify_waiters();
     }
 
     /// Record where `did`'s document disagrees with the config; loud once per
@@ -426,11 +474,9 @@ impl OwnMessaging {
 }
 
 /// Whether `identity` takes messages on `transport`: unless the config turned
-/// it off, or a generation still in its grace period served it.
+/// it off, which counts at once, whatever an earlier generation served.
 fn serves(identity: Option<&ServiceIdentity>, transport: Transport) -> bool {
-    identity.is_none_or(|i| {
-        i.own_messaging().policy().get(transport) != Some(false) || i.protocols().has(transport)
-    })
+    identity.is_none_or(|i| i.own_messaging().policy().get(transport) != Some(false))
 }
 
 /// Whether `doc` asks for something (and so is refused with an answer) rather
@@ -493,9 +539,11 @@ fn refuse_didcomm(message: &Message, from_mediator: bool) -> DidcommRefusal {
     DidcommRefusal::Answer(
         PROBLEM_REPORT_TYPE.to_string(),
         serde_json::json!({
-            "code": "e.p.msg.transport-off",
-            "comment": "this service does not take DIDComm messages; use another transport its \
-                        DID document lists",
+            // `me.res`: something on this side is unavailable, which may pass;
+            // `m`: only this message is refused. A sender may retry.
+            "code": "e.m.me.res.transport-off",
+            "comment": "this service does not take DIDComm messages at present; send it again \
+                        later, or over another transport its DID document lists",
         }),
     )
 }

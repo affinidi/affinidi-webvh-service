@@ -237,27 +237,10 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         warn!("failed to establish the service identity from its DID document: {e}");
     }
 
-    // Start the mediator messaging service when *either* transport is enabled —
-    // a TSP-only witness (didcomm off, tsp on) still needs its listener.
-    let didcomm_shutdown = CancellationToken::new();
-    if state.config.features.may_message() {
-        match start_didcomm_service(&state, didcomm_shutdown.clone()).await {
-            Ok(Some(svc)) => {
-                let _ = state.didcomm_service.set(svc);
-            }
-            Ok(None) => {}
-            Err(e) => warn!("failed to start DIDComm service: {e}"),
-        }
-    }
-    let didcomm_service = state.didcomm_service.get();
-
-    // 3b. Reconnect to any mediator we rotated away from but whose grace period
-    // has not elapsed — a restart mid-window must not abandon that queue.
-    crate::identity_rotation::spawn_follow_mediator(&state);
-
-    // 4. Spawn the identity sweep. The witness hosts no DIDs, so it has no
+    // 3a. Spawn the identity sweep. The witness hosts no DIDs, so it has no
     // publish hook — this sweep is its *only* way to notice its own DID rotated,
-    // as well as what expires a superseded generation's key material.
+    // as well as what expires a superseded generation's key material. Before
+    // messaging: nothing about a mediator holds it up.
     let (identity_shutdown_tx, identity_shutdown_rx) = watch::channel(false);
     let identity_state = state.clone();
     let identity_handle = tokio::spawn(async move {
@@ -265,8 +248,35 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
             .await;
     });
 
+    // 3b. The mediator messaging service, when *either* transport is enabled —
+    // a TSP-only witness (didcomm off, tsp on) still needs its listener. A
+    // shutdown requested meanwhile is taken at once.
+    let mut signal = std::pin::pin!(init::shutdown_signal());
+    let mut interrupted = false;
+    let didcomm_shutdown = CancellationToken::new();
+    if state.config.features.may_message() {
+        tokio::select! {
+            started = start_didcomm_service(&state, didcomm_shutdown.clone()) => match started {
+                Ok(Some(svc)) => {
+                    let _ = state.didcomm_service.set(svc);
+                }
+                Ok(None) => {}
+                Err(e) => warn!("failed to start DIDComm service: {e}"),
+            },
+            _ = &mut signal => interrupted = true,
+        }
+    }
+    let didcomm_service = state.didcomm_service.get();
+
+    // 4. Keep the connection where it should be, and at any mediator we moved
+    // away from and still drain — a restart part-way must not abandon that
+    // queue.
+    crate::identity_rotation::spawn_follow_mediator(&state, didcomm_shutdown.clone());
+
     // Wait for shutdown signal
-    init::shutdown_signal().await;
+    if !interrupted {
+        signal.await;
+    }
 
     // Ordered shutdown: identity -> DIDComm -> REST -> Storage
     let mut any_panic = false;

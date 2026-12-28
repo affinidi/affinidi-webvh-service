@@ -147,33 +147,47 @@ fn a_didcomm_request_is_refused_and_the_mediators_own_messages_are_not() {
         panic!("answered with a problem report");
     };
     assert_eq!(typ, PROBLEM_REPORT_TYPE);
-    assert_eq!(body["code"], "e.p.msg.transport-off");
+    assert_eq!(body["code"], "e.m.me.res.transport-off");
 }
 
 fn message(typ: &str, body: Value) -> Message {
     Message::build("urn:uuid:m", typ, body).finalize()
 }
 
-/// Off on purpose, but a generation still in its grace period served it: its
-/// peers are still answered.
+/// Off means off at once, though the live generation served the transport
+/// until now; and what is reported as served says the same.
 #[tokio::test]
-async fn a_live_generation_keeps_its_transport_served() {
-    let secret = affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(None, None);
-    let ka = affinidi_tdk::secrets_resolver::secrets::Secret::generate_x25519(None, None).unwrap();
-    for (generation, expected) in [(set(true, true), true), (set(true, false), false)] {
-        let identity = ServiceIdentity::for_didcomm_test(
-            "did:web:service.example",
-            secret.clone(),
-            ka.clone(),
-            "did:web:m.example",
-            generation,
-        )
-        .await
-        .unwrap();
-        assert!(serves(Some(&identity), Transport::Tsp), "not set: served");
-        identity
-            .own_messaging()
-            .set_policy(policy(None, Some(false)));
-        assert_eq!(serves(Some(&identity), Transport::Tsp), expected);
-    }
+async fn a_transport_turned_off_is_off_whatever_was_served_before() {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    let identity = ServiceIdentity::for_didcomm_test(
+        "did:web:service.example",
+        Secret::generate_ed25519(None, None),
+        Secret::generate_x25519(None, None).unwrap(),
+        "did:web:m.example",
+        set(true, true),
+    )
+    .await
+    .unwrap();
+    assert!(serves(Some(&identity), Transport::Tsp), "not set: served");
+    assert_eq!(identity.protocols(), set(true, true));
+    identity
+        .own_messaging()
+        .set_policy(policy(None, Some(false)));
+    assert!(!serves(Some(&identity), Transport::Tsp));
+    assert_eq!(identity.protocols(), set(true, false));
+}
+
+/// Health names a mediator that stays disconnected, not one that reconnects.
+#[test]
+fn a_mediator_that_stays_down_is_reported_until_it_is_back() {
+    let own = OwnMessaging::default();
+    let missing = || Some("did:web:m.example".to_string());
+    let codes = || -> Vec<_> { own.disagreements().iter().map(|d| d.code()).collect() };
+    own.note_session("did:web:s.example", missing(), 1000);
+    own.note_session("did:web:s.example", missing(), 1000 + DOWN_AFTER_SECS - 1);
+    assert!(codes().is_empty(), "a reconnect takes a moment");
+    own.note_session("did:web:s.example", missing(), 1000 + DOWN_AFTER_SECS);
+    assert_eq!(codes(), ["mediatorDown"]);
+    own.note_session("did:web:s.example", None, 2000);
+    assert!(codes().is_empty());
 }

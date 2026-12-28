@@ -73,7 +73,7 @@ reload:
 
 Setup writes `true` for the transports it chose and leaves the others out.
 
-**No message is lost to the setting.** Peers deliver over whatever the
+**No message is lost in silence to the setting.** Peers deliver over whatever the
 document lists, and the messaging framework acknowledges, and so deletes, a
 frame of a protocol its listener does not carry. So every listener carries
 both protocols, always, and the setting is applied per message
@@ -83,8 +83,11 @@ both protocols, always, and the setting is applied per message
   reload that notices the document lists it;
 - on a transport set to `false`, a request is refused with an answer: a
   retryable `unavailable` Trust Task error, or over DIDComm a problem report
-  `e.p.msg.transport-off` when the message is not a Trust Task. The refusal is
+  `e.m.me.res.transport-off` when the message is not a Trust Task. The refusal is
   logged. Answers to what the node itself sent are still taken.
+  Three kinds of message are logged but cannot be answered, and are gone: a
+  DIDComm message with no authenticated sender, a TSP payload that is no Trust
+  Task, and one whose answer the mediator does not take.
 
 While the document lists a transport that is `false`, the node logs an error
 once, `GET /api/health` answers `200` with

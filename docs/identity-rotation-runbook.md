@@ -259,6 +259,11 @@ for messages the old mediator still holds.
 the new mediator, then publish a DID document whose `TSPTransport` and
 `DIDCommMessaging` services name it. The next reload (at once on the service
 that publishes its own document, within five minutes on the others) moves.
+Only a document whose version is proven moves a service, and never one older
+than the newest it has seen: a `did:webvh` or a `did:webs` proves it by its log.
+A `did:web` cannot, so a service with one stays where it is, health shows
+`mediatorNotProven`, and `mediator_did` has to be set. The same warning on a
+`did:webvh` means that its log could not be read at the last reload.
 
 **With `mediator_did` set**, the config wins: the service stays on the pinned
 mediator, logs an error, and `GET /api/health` shows
@@ -269,7 +274,7 @@ change it and restart, and the old mediator is drained all the same.
 Expect:
 
 ```
-INFO moving to the mediator the DID document lists from=did:web:old… to=did:web:new…
+INFO moving to another mediator from=did:web:old… to=did:web:new…
 INFO DIDComm listener rebuilt on the new identity
 INFO connecting to the old mediator to drain messages from peers with a stale DID document
      mediator=did:web:old… until=…
@@ -277,8 +282,10 @@ INFO connecting to the old mediator to drain messages from peers with a stale DI
 
 The service first opens a trial session at the new mediator. If that does not
 connect within 30 seconds nothing changes: it stays on the old mediator, health
-shows `mediatorUnreachable`, and it tries again at each reload. A document that
-lists different mediators for TSP and DIDComm shows `mediatorsDiffer`; TSP's is
+shows `mediatorUnreachable`, and it goes on trying. That holds at start-up too:
+a service whose document changed while it was down starts on the mediator it
+used last. `mediatorDown` in health is another matter: the mediator in use has
+not been connected for a minute. A document that lists different mediators for TSP and DIDComm shows `mediatorsDiffer`; TSP's is
 used.
 
 **Verify the thing that actually matters:** have a peer that still holds the old
@@ -307,6 +314,9 @@ WARN could not connect to the old mediator to drain it: … If the DID has been
      deregistered from that mediator, they cannot be recovered.
 ```
 
+At most four old mediators are drained at once. A fifth move within the eight
+days gives up the one that would end first, with an error in the log.
+
 So: **do not deregister from the old mediator until its drain has stopped.**
 
 ---
@@ -328,8 +338,9 @@ A document signed by the admin's own key and sent without a browser session is
 authorised by its proof alone; the console's step-up applies only to bearer
 sessions.
 
-This runs **in-process**: the key is gone from the running secrets resolver and
-the listener profile before the reply is written. Verify it actually stopped
+This runs **in-process**: the key is gone from the running secrets resolver,
+which the listener reads its keys from, before the reply is written. The
+listener keeps its connection. Verify it actually stopped
 being honoured — a peer still encrypting to the old key should now fail, and:
 
 ```bash

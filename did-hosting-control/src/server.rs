@@ -853,7 +853,7 @@ pub fn spawn_workers(state: &AppState, sup: &mut Supervisor, skip: &'static [&'s
 
 /// Start the messaging service (DIDComm and/or TSP), retrying with backoff
 /// while it fails, until it starts or `shutdown` is cancelled. `None` when
-/// none is configured (no `server_did` or no mediator) or on shutdown.
+/// there is no identity to message as (no `server_did`), or on shutdown.
 pub async fn start_messaging(
     state: &AppState,
     shutdown: CancellationToken,
@@ -1056,7 +1056,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     }
 
     // 4b. Everything that has to follow the listener — shared with the daemon.
-    post_listener_startup(&state);
+    post_listener_startup(&state, sup.signal(Stage::Workers).token());
 
     // Run until the shutdown signal, or until a critical task stops.
     let outcome = if interrupted {
@@ -1083,11 +1083,13 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
 /// Shared by the standalone control plane's [`run`] and the daemon's
 /// `run_daemon`, so a step added here cannot be missed by one of them.
 ///
-/// - Reconnect to any mediator this service moved away from and still drains
-///   (`own_mediator`): peers holding a stale DID document are still delivering
-///   there, and a restart part-way must not abandon that queue.
-pub fn post_listener_startup(state: &AppState) {
-    crate::identity_rotation::spawn_follow_mediator(state);
+/// - Keep the messaging connection where it should be until `shutdown`: at the
+///   mediator the config or the DID document names, and at any this service
+///   moved away from and still drains (`own_mediator`). Peers holding a stale
+///   DID document are still delivering there, and a restart part-way must not
+///   abandon that queue.
+pub fn post_listener_startup(state: &AppState, shutdown: CancellationToken) {
+    crate::identity_rotation::spawn_follow_mediator(state, shutdown);
 }
 
 /// Start a messaging service for this service's own DID with `listeners`: the
