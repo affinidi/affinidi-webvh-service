@@ -20,3 +20,6 @@ the same DID, or a challenge answered, while the sweep runs is kept.
 read: one that ended or changed meanwhile is refused, and its tokens never
 outlive the session's `not_after`. Ending a session also retires the refresh
 token of a refresh that landed in the same moment.
+
+A sign-in with the same DID, stored while a session is signed out, can still be
+found and ended when that DID loses its access.
