@@ -40,9 +40,12 @@ pub const SELF_MANAGED_DAEMON_ONLY: &str = "self-managed mode is daemon-only in 
 pub fn configured_mediator(server_did: &str, mediator: Option<&str>) -> Option<String> {
     let mediator = mediator?;
     if super::proven_document::has_proof(server_did) {
-        eprintln!("  Mediator: {mediator}, as the DID document lists it.");
-        eprintln!("  To change it, publish a new document: the service follows it. A");
-        eprintln!("  mediator_did added to the config by hand wins over the document.");
+        eprintln!("  Mediator: {mediator}. It is not in the config: the service uses the one");
+        eprintln!("  its published DID document lists, and `health` says which that is. To");
+        eprintln!("  change it, publish a new document. A mediator_did added to the config");
+        eprintln!("  by hand wins over the document.");
+        eprintln!("  A witness, a watcher or an edge reads its document every 5 minutes, so");
+        eprintln!("  its messaging can start that long after the document is published.");
         return None;
     }
     Some(mediator.to_string())
