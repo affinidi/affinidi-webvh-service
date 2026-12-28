@@ -48,7 +48,7 @@ use trust_tasks_rs::{DeclaredErrorCode, ErrorPayload, RejectReason, StandardCode
 use did_hosting_common::didcomm_types::{MSG_SYNC_BATCH, MSG_SYNC_DELETE, MSG_SYNC_UPDATE};
 use did_hosting_common::server::replay::ReplayError;
 use did_hosting_common::server::trust_tasks::{
-    TransportBoundVerifier, can_sign, identity_signing_secret, sign_document, verify_sender_bound,
+    TransportBoundVerifier, can_sign, identity_document_signer, sign_document, verify_sender_bound,
 };
 
 use crate::server::AppState;
@@ -68,9 +68,9 @@ pub const SYNC_TASKS: &[&str] = &[MSG_SYNC_UPDATE, MSG_SYNC_DELETE, MSG_SYNC_BAT
 /// Build the proof verifier the watcher checks syncs with: the workspace's one
 /// construction, over this watcher's DID resolver.
 pub fn build_verifier(
-    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    identity: Option<&did_hosting_common::server::identity::ServiceIdentity>,
 ) -> Option<Arc<TransportBoundVerifier>> {
-    did_hosting_common::server::trust_tasks::build_verifier(did_resolver)
+    did_hosting_common::server::trust_tasks::build_service_verifier(identity)
 }
 
 /// The `notAuthorized` code each sync task declares.
@@ -230,7 +230,7 @@ async fn seal(
     mut reply: TrustTask<Value>,
 ) -> Option<Value> {
     let identity = state.identity.as_deref()?;
-    let secret = match identity_signing_secret(identity, my_did) {
+    let secret = match identity_document_signer(identity, my_did) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "cannot sign trust-task reply");

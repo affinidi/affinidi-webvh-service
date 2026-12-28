@@ -267,7 +267,7 @@ pub async fn list_request(
         return Err("identity, server_did or control_did is not configured".into());
     };
     let signer =
-        did_hosting_common::server::trust_tasks::identity_signing_secret(identity, server_did)
+        did_hosting_common::server::trust_tasks::identity_document_signer(identity, server_did)
             .map_err(|e| e.to_string())?;
     build_signed_request(
         MSG_DID_LIST,

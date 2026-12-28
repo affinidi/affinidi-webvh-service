@@ -311,7 +311,7 @@ async fn notify(state: &AppState, record: &AccountRecord, entry: &AclEntry, stag
     let Some(control_did) = state.config.server_did.clone() else {
         return false;
     };
-    let signer = match crate::signing::control_signing_secret(state, &control_did) {
+    let signer = match crate::signing::control_document_signer(state, &control_did) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "expiry notice: cannot sign");

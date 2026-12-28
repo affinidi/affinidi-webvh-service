@@ -559,7 +559,7 @@ pub async fn build_signed_request(
     from: &str,
     to: &str,
     payload: Value,
-    signer: &affinidi_tdk::secrets_resolver::secrets::Secret,
+    signer: &dyn super::bound::SignsDocuments,
 ) -> Result<trust_tasks_rs::TrustTask<Value>, SendError> {
     let doc = build_request(type_uri, from, to, payload)?;
     Ok(super::bound::sign_document(&doc, signer).await?)

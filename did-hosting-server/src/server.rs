@@ -168,7 +168,7 @@ impl AppState {
     pub fn with_identity(mut self, identity: Option<Arc<ServiceIdentity>>) -> Self {
         self.did_resolver = identity.as_ref().map(|i| i.did_resolver.clone());
         self.secrets_resolver = identity.as_ref().map(|i| i.secrets_resolver.clone());
-        self.trust_tasks_verifier = crate::messaging::build_verifier(self.did_resolver.as_ref());
+        self.trust_tasks_verifier = crate::messaging::build_verifier(identity.as_deref());
         self.identity = identity;
         self
     }

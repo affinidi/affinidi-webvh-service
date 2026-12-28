@@ -64,7 +64,7 @@ pub(crate) async fn dispatch_trust_task_doc(
         .as_deref()
         .ok_or_else(|| "server_did not configured".to_string())
         .and_then(|did| {
-            crate::signing::control_signing_secret(state, did).map_err(|e| e.to_string())
+            crate::signing::control_document_signer(state, did).map_err(|e| e.to_string())
         }) {
         Ok(secret) => secret,
         Err(e) => {
@@ -579,13 +579,24 @@ impl Gate<'_, '_> {
             verify_bound_key, verify_sender_bound, verify_sender_bound_approval,
         };
 
-        let (state, sender, my_vid, verifier) =
-            (self.state, self.sender, self.my_vid, self.verifier);
+        let (state, sender, my_vid) = (self.state, self.sender, self.my_vid);
+        // A session ceremony's signer is a key generated for it, not an
+        // identity that could publish a post-quantum one.
+        let ceremony;
+        let verifier = if self.rule == ProofRule::SessionKey {
+            ceremony = self.verifier.for_session_ceremony();
+            &ceremony
+        } else {
+            self.verifier
+        };
         let type_uri = self.type_uri.as_str();
 
         #[cfg(feature = "method-webs")]
         let (self_certified, self_bound) = match admitted.webs_candidate {
-            Some(candidate) => match candidate.verify(doc, sender, my_vid).await {
+            Some(candidate) => match candidate
+                .verify(doc, sender, my_vid, verifier.own_posture())
+                .await
+            {
                 Ok(webs) => {
                     let did = webs.did().to_string();
                     (Some(webs), Some(Ok(did)))
@@ -601,17 +612,22 @@ impl Gate<'_, '_> {
         ) = (None, None);
 
         let (self_registered, account_bound) = match admitted.account_candidate {
-            Some(candidate) => match Box::pin(candidate.verify(doc, sender, my_vid)).await {
-                Ok(account) => {
-                    let subject = account.subject.clone();
-                    (Some(account), Some(Ok(subject)))
+            Some(candidate) => {
+                match Box::pin(candidate.verify(doc, sender, my_vid, verifier.own_posture())).await
+                {
+                    Ok(account) => {
+                        let subject = account.subject.clone();
+                        (Some(account), Some(Ok(subject)))
+                    }
+                    Err(e) => (None, Some(Err(e))),
                 }
-                Err(e) => (None, Some(Err(e))),
-            },
+            }
             None => (None, None),
         };
         let local_bound = match admitted.local_signer {
-            Some(local) => Some(Box::pin(local.verify(doc, sender, my_vid)).await),
+            Some(local) => {
+                Some(Box::pin(local.verify(doc, sender, my_vid, verifier.own_posture())).await)
+            }
             None => None,
         };
         let self_bound = self_bound.or(account_bound).or(local_bound);

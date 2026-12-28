@@ -60,9 +60,17 @@ impl LocalSigner {
         doc: &TrustTask<Value>,
         sender: &str,
         my_vid: &str,
+        own_posture: Option<&did_hosting_common::server::own_posture::OwnPosture>,
     ) -> Result<String, did_hosting_common::server::trust_tasks::BoundError> {
-        crate::self_certify::verify_against_document(doc, &self.did, self.document, sender, my_vid)
-            .await
+        crate::self_certify::verify_against_document(
+            doc,
+            &self.did,
+            self.document,
+            sender,
+            my_vid,
+            own_posture,
+        )
+        .await
     }
 }
 
@@ -117,22 +125,22 @@ pub(crate) async fn local_signer(
     let Some(issuer) = doc.issuer.as_deref() else {
         return Ok(None);
     };
-    // Only a proof by the issuer's own key is checked against its stored log.
+    // Only a proof by the issuer's own key, or a proof set of them, is checked
+    // against its stored log.
     // A management-UI session signs as its subject with the session's bound
     // `did:key`; the stored document cannot know that key, and refusing it
     // here would lock every hosted-DID admin out of the UI.
-    let self_signed = doc
-        .proof
-        .as_ref()
-        .and_then(trust_tasks_rs::ProofOrSet::as_single)
-        .is_some_and(|p| {
-            scid::same_reference(
-                did_hosting_common::server::trust_tasks::verifier::controller_did(
-                    &p.verification_method,
-                ),
-                issuer,
-            )
-        });
+    let self_signed = doc.proof.as_ref().is_some_and(|proof| {
+        !proof.is_empty()
+            && proof.iter().all(|p| {
+                scid::same_reference(
+                    did_hosting_common::server::trust_tasks::verifier::controller_did(
+                        &p.verification_method,
+                    ),
+                    issuer,
+                )
+            })
+    });
     if !self_signed {
         return Ok(None);
     }

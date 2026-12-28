@@ -58,7 +58,7 @@ use did_hosting_common::server::acl::Role;
 use did_hosting_common::server::replay::ReplayError;
 use did_hosting_common::server::trust_tasks::{
     DispatchOutcome, TransportBoundVerifier, TrustTaskContext, TspTransportHandler, can_sign,
-    dispatch_inbound, identity_signing_secret, sign_document, verify_sender_bound,
+    dispatch_inbound, identity_document_signer, sign_document, verify_sender_bound,
 };
 
 use crate::error::AppError;
@@ -93,9 +93,9 @@ pub const ACL_TASKS: &[&str] = &[
 /// Build the proof verifier the witness checks requests with: the workspace's
 /// one construction, over this witness's DID resolver.
 pub fn build_verifier(
-    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    identity: Option<&did_hosting_common::server::identity::ServiceIdentity>,
 ) -> Option<Arc<TransportBoundVerifier>> {
-    did_hosting_common::server::trust_tasks::build_verifier(did_resolver)
+    did_hosting_common::server::trust_tasks::build_service_verifier(identity)
 }
 
 /// Whether `role` authorises `type_uri`:
@@ -337,7 +337,7 @@ async fn seal(
     mut reply: TrustTask<Value>,
 ) -> Option<Value> {
     let identity = state.identity.as_deref()?;
-    let secret = match identity_signing_secret(identity, my_did) {
+    let secret = match identity_document_signer(identity, my_did) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "cannot sign trust-task reply");

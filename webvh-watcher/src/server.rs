@@ -3,7 +3,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_didcomm_service::DIDCommService;
 use axum::routing::get;
 use did_hosting_common::server::identity::{self, ServiceIdentity};
@@ -66,8 +65,6 @@ impl AppState {
         config: AppConfig,
         identity: Option<Arc<ServiceIdentity>>,
     ) -> Result<Self, AppError> {
-        let did_resolver: Option<DIDCacheClient> =
-            identity.as_ref().map(|i| i.did_resolver.clone());
         let replay_cache = Arc::new(ReplayCache::with_config(config.replay.clone())?);
         let client_ips =
             did_hosting_common::server::rate_limit::ClientIps::from_server_config(&config.server)?;
@@ -75,7 +72,7 @@ impl AppState {
             dids_ks: store.keyspace(KS_DIDS)?,
             store,
             config: Arc::new(config),
-            trust_tasks_verifier: crate::trust_tasks::build_verifier(did_resolver.as_ref()),
+            trust_tasks_verifier: crate::trust_tasks::build_verifier(identity.as_deref()),
             identity,
             replay_cache,
             sync_locks: Default::default(),

@@ -104,7 +104,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use affinidi_messaging_didcomm_service::DIDCommService;
-use affinidi_tdk::secrets_resolver::secrets::Secret;
 use did_hosting_common::did_ops::{self, DidRecord};
 use did_hosting_common::didcomm_types::*;
 use did_hosting_common::server::didcomm_profile::{PeerTransport, TransportFallback};
@@ -112,6 +111,7 @@ use did_hosting_common::server::error::AppError;
 use did_hosting_common::server::path_locks::{PathGuard, PathLocks};
 use did_hosting_common::server::store::{KS_OUTBOUND_QUEUE, KeyspaceHandle, Store, WriteBatch};
 use did_hosting_common::server::trust_tasks::send::{Peers, build_signed_request, send_trust_task};
+use did_hosting_common::server::trust_tasks::{DocumentSigner, SignsDocuments};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1224,7 +1224,7 @@ pub async fn signed_document(
     control_did: &str,
     target_did: &str,
     prepared: &Prepared,
-    signer: &Secret,
+    signer: &dyn SignsDocuments,
 ) -> Result<trust_tasks_rs::TrustTask<Value>, Box<dyn std::error::Error + Send + Sync>> {
     build_signed_request(
         &prepared.msg_type,
@@ -1240,7 +1240,7 @@ pub async fn signed_document(
 struct SendCtx {
     svc: DIDCommService,
     control_did: String,
-    signer: Secret,
+    signer: DocumentSigner,
     fallback: TransportFallback,
 }
 
@@ -1296,7 +1296,7 @@ pub async fn run_tick(state: &AppState) -> TickReport {
 
     // Every entry goes out signed; without the key there is nothing an edge
     // would accept, so leave the queue intact for a later tick.
-    let signer = match crate::signing::control_signing_secret(state, &control_did) {
+    let signer = match crate::signing::control_document_signer(state, &control_did) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "outbox tick: cannot sign outbound documents; skipping");

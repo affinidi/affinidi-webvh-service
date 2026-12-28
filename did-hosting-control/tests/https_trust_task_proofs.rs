@@ -8,7 +8,8 @@
 //! - **passkey session delegate** — `issuer` is the JWT subject and the proof
 //!   is signed by exactly the session key the login flow bound into the JWT.
 //!
-//! In both, `issuer` is required in-band.
+//! In both, `issuer` is required in-band. The first may carry a proof set, every
+//! member by the subject's own keys; a session key signs alone.
 
 use std::sync::Arc;
 
@@ -131,26 +132,25 @@ async fn self_signed_document_is_accepted() {
     assert_eq!(body["type"], format!("{LIST}#response"));
 }
 
-/// A proof set is refused on every route in, even one whose members would each
-/// be accepted alone: only one proof per document is checked against the
-/// session, so a second would go unchecked.
+/// A proof set by the session's subject is accepted, and one that any other
+/// key had a part in is refused, whichever member comes first.
 #[tokio::test]
-async fn a_proof_set_is_refused() {
+async fn a_proof_set_is_accepted_only_from_the_subject_alone() {
     let h = harness().await;
     let (admin, _, key) = did_key_signer(1);
-    let (_, _, stranger) = did_key_signer(2);
+    let (_, session_pk, session_key) = did_key_signer(2);
     h.add_acl(&admin, Role::Admin).await;
-    let tok = token(&h, &admin, None).await;
+    let tok = token(&h, &admin, Some(session_pk)).await;
 
     let own = sign_as(list_doc(Some(&admin)), &key).await;
     let mut unsigned = own.clone();
     unsigned.as_object_mut().unwrap().remove("proof");
-    let other = sign_as(unsigned, &stranger).await;
+    // Not even the session's own key, which may sign for the subject alone.
+    let other = sign_as(unsigned, &session_key).await;
     for members in [
-        json!([own["proof"]]),
-        json!([own["proof"], own["proof"]]),
         json!([own["proof"], other["proof"]]),
         json!([other["proof"], own["proof"]]),
+        json!([other["proof"]]),
     ] {
         let mut set = own.clone();
         set["proof"] = members;
@@ -158,9 +158,94 @@ async fn a_proof_set_is_refused() {
         assert_ne!(status, StatusCode::OK, "{body}");
         assert_eq!(body["payload"]["code"], "proofInvalid", "{body}");
     }
-    // The document itself is good: with its one proof it is accepted.
-    let (status, body) = post(&h, &tok, &own).await;
+    let mut set = own.clone();
+    set["proof"] = json!([own["proof"], own["proof"]]);
+    let (status, body) = post(&h, &tok, &set).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A VTA with a hybrid cryptographic posture signs its requests with a proof
+/// set, one member by its Ed25519 key and one by its ML-DSA-65 key.
+///
+/// A hybrid control plane accepts the set, answers with one of its own, and
+/// refuses the request when its ML-DSA member was taken out on the way. One
+/// that is not hybrid accepts the set too, and asks for nothing more than one
+/// proof. A change to its own document changes that without a restart.
+#[tokio::test]
+async fn a_hybrid_vta_manages_a_control_plane_with_proof_sets() {
+    use affinidi_did_common::posture::CryptoPosture;
+    use did_hosting_common::server::identity::ServiceIdentity;
+    use did_hosting_common::server::trust_tasks::{
+        TransportBoundVerifier, identity_document_signer, sign_document, verify_sender_bound,
+    };
+    use did_hosting_control::test_support::TestServerOptions;
+
+    const HOST: &str = "did:web:control.example";
+    const VTA: &str = "did:web:vta.example";
+    let (host, host_doc) = ServiceIdentity::hybrid_for_tests(HOST, 80).await.unwrap();
+    let (vta, vta_doc) = ServiceIdentity::hybrid_for_tests(VTA, 81).await.unwrap();
+    for party in [&host, &vta] {
+        let mut cache = party.did_resolver.clone();
+        cache.add_did_document(HOST, host_doc.clone()).await;
+        cache.add_did_document(VTA, vta_doc.clone()).await;
+    }
+
+    let mut h = TestServer::start_with(TestServerOptions {
+        server_did: Some(Some(HOST.into())),
+        ..TestServerOptions::default()
+    })
+    .await;
+    // As the service builds it, but for the forced re-resolution of a signer
+    // whose proof is refused, which would leave this test for the network.
+    h.state.trust_tasks_verifier = Some(Arc::new(
+        TransportBoundVerifier::with_did_cache(host.did_resolver.clone())
+            .with_own_posture(host.own_posture().clone())
+            .without_forced_refresh(),
+    ));
+    h.state.identity = Some(host.clone());
+    h.add_acl(VTA, Role::Admin).await;
+    let tok = token(&h, VTA, None).await;
+
+    let signer = identity_document_signer(&vta, VTA).unwrap();
+    let request = || async {
+        let mut doc = list_doc(Some(VTA));
+        doc["recipient"] = json!(HOST);
+        let doc = serde_json::from_value(doc).unwrap();
+        let signed = sign_document(&doc, &signer).await.unwrap();
+        let signed = serde_json::to_value(&signed).unwrap();
+        assert_eq!(signed["proof"][0]["cryptosuite"], "eddsa-jcs-2022");
+        assert_eq!(signed["proof"][1]["cryptosuite"], "mldsa65-jcs-2024");
+        signed
+    };
+    let stripped = |mut doc: Value| {
+        doc["proof"] = doc["proof"][0].clone();
+        doc
+    };
+
+    let (status, body) = post(&h, &tok, &request().await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["proof"].as_array().map(Vec::len), Some(2), "{body}");
+    let reply: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(body).unwrap();
+    let vta_verifier =
+        did_hosting_common::server::trust_tasks::build_service_verifier(Some(&vta)).unwrap();
+    verify_sender_bound(&reply, Some(HOST), None, VTA, &vta_verifier)
+        .await
+        .expect("the VTA accepts the reply");
+
+    let (status, body) = post(&h, &tok, &stripped(request().await)).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["payload"]["code"], "proofInvalid", "{body}");
+
+    let mut altered = request().await;
+    altered["payload"] = json!({ "pageSize": 1 });
+    let (status, body) = post(&h, &tok, &altered).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+
+    host.own_posture().note(CryptoPosture::Classical, None);
+    for doc in [request().await, stripped(request().await)] {
+        let (status, body) = post(&h, &tok, &doc).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 }
 
 #[tokio::test]

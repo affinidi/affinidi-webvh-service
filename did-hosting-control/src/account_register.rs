@@ -141,6 +141,7 @@ impl Candidate {
         doc: &TrustTask<Value>,
         sender: &str,
         my_vid: &str,
+        own_posture: Option<&did_hosting_common::server::own_posture::OwnPosture>,
     ) -> Result<SelfRegisteredAccount, did_hosting_common::server::trust_tasks::BoundError> {
         crate::self_certify::verify_against_document(
             doc,
@@ -148,6 +149,7 @@ impl Candidate {
             self.document,
             sender,
             my_vid,
+            own_posture,
         )
         .await?;
         Ok(self.account)

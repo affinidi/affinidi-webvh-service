@@ -435,7 +435,9 @@ where
                     <P as trust_tasks_rs::Payload>::TYPE_URI
                         == crate::account_register::REGISTER_TYPE_URI
                 }),
-                proof_vm: doc.proof.as_ref().and_then(trust_tasks_rs::ProofOrSet::as_single).map(|p| p.verification_method.clone()),
+                // Every member of a proof set is by the issuer's own keys, so
+                // the first says whose key signed as well as any.
+                proof_vm: doc.proof.iter().flatten().next().map(|p| p.verification_method.clone()),
                 via: did_hosting_common::server::didcomm_profile::ObservedTransport::from_binding_uri(
                     transport.binding_uri(),
                 ),

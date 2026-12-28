@@ -279,7 +279,7 @@ impl AppState {
         // verificationMethod lookups hit the cache the DIDComm path already
         // populates.
         let trust_tasks_verifier =
-            did_hosting_common::server::trust_tasks::build_verifier(did_resolver.as_ref());
+            did_hosting_common::server::trust_tasks::build_service_verifier(identity.as_deref());
         let jwt_keys = secrets.and_then(init::init_jwt_keys);
         // The runtime pull of the identity's keys from its VTA, which every
         // reload feeds and the `identity-key-pull` tick runs.
@@ -1383,7 +1383,7 @@ async fn send_health_ping_trust_task(
     inst: &registry::ServiceInstance,
     fallback: &did_hosting_common::server::didcomm_profile::TransportFallback,
     peers: did_hosting_common::server::trust_tasks::send::Peers<'_>,
-    signer: &affinidi_tdk::secrets_resolver::secrets::Secret,
+    signer: &did_hosting_common::server::trust_tasks::DocumentSigner,
 ) {
     use did_hosting_common::server::trust_tasks::send::{build_signed_request, send_trust_task};
 
@@ -1477,7 +1477,7 @@ pub async fn run_health_checks(
     // document*.
     let signer = match (identity, control_did) {
         (Some(identity), Some(ctrl_did)) => {
-            match did_hosting_common::server::trust_tasks::identity_signing_secret(
+            match did_hosting_common::server::trust_tasks::identity_document_signer(
                 identity, ctrl_did,
             ) {
                 Ok(s) => Some(s),

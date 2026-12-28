@@ -348,15 +348,20 @@ pub async fn dispatch_trust_task(
         .filter(|_| crate::messaging::session_key_may_sign(&doc.type_uri.to_string()))
         .map(|pk| format!("did:key:{pk}#{pk}"));
     if let (Some(auth), Some(proof)) = (auth.as_ref(), doc.proof.as_ref()) {
-        // A proof set is never bound: this service verifies one proof per
-        // document, so a set is refused here rather than skipping the check.
-        let vm = proof.as_single().map(|p| p.verification_method.as_str());
-        let bound = vm.is_some_and(|vm| {
+        // Every member of a proof set has to be the subject's own: a session
+        // key signs alone, never beside another key.
+        let vm: Vec<&str> = proof
+            .iter()
+            .map(|p| p.verification_method.as_str())
+            .collect();
+        let own = |vm: &&str| {
             did_hosting_common::scid::same_reference(
                 did_hosting_common::server::trust_tasks::verifier::controller_did(vm),
                 &auth.did,
-            ) || session_key_vm.as_deref() == Some(vm)
-        });
+            )
+        };
+        let bound = (!vm.is_empty() && vm.iter().all(own))
+            || (!proof.is_set() && session_key_vm.as_deref() == vm.first().copied());
         if !bound {
             tracing::warn!(
                 actual_vm = ?vm,

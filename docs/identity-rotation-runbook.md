@@ -550,8 +550,15 @@ Who serves the new version:
 - A wallet that still asks for the attested versions (`claim/0.2`, `prove/0.3`)
   is answered `unsupportedVersion`. That is expected at level 2, not a failure.
 
-Trust Task proofs stay `eddsa-jcs-2022`. When the document lists both an
-ML-DSA and an Ed25519 operational key, the service signs with the Ed25519 one.
+When the document lists both an ML-DSA and an Ed25519 operational key, the
+service signs Trust Tasks with both (a proof set) for a peer whose own document
+declares a `hybrid` or `pq` posture, and with the Ed25519 one for any other.
+At `hybrid` it also requires the post-quantum proof of a peer that publishes the
+key for one. So raise the posture last: first every hosting node, then the VTAs
+and other callers, runs a release that sends and accepts proof sets. A caller
+that lists an ML-DSA key and still sends one Ed25519 proof is refused with
+`proofInvalid` (with the reason, over messaging); `dids posture classical`
+undoes it without a restart.
 It loads every messaging key for decryption: X25519, ML-KEM-1024 (DIDComm
 `env=pq-hybrid`) and `MLKEM768-X25519` (X-Wing, TSP). The ML-DSA-65
 operational key the document lists under `authentication` (and

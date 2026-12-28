@@ -98,7 +98,9 @@ impl RoutedReply {
 /// item 8 applies that to its response, and clients refuse unsigned non-error
 /// replies. So each reply is re-stamped `issuer` = this control plane,
 /// `recipient` = the requester (when the request named none), `issuedAt` = now,
-/// and signed with the operational key (`proofPurpose: authentication`).
+/// and signed with the operational key (`proofPurpose: authentication`), and
+/// with the post-quantum one beside it for a requester whose DID document asks
+/// for both.
 ///
 /// `trust-task-error` documents stay unsigned, as the framework allows. A
 /// control plane that cannot sign does not start, and
@@ -106,7 +108,7 @@ impl RoutedReply {
 /// ever be missing at request time.
 pub(super) async fn seal_reply(
     state: &AppState,
-    secret: &affinidi_tdk::secrets_resolver::secrets::Secret,
+    secret: &dyn did_hosting_common::server::trust_tasks::SignsDocuments,
     requester: &str,
     reply: RoutedReply,
 ) -> RoutedReply {
@@ -145,7 +147,7 @@ pub(super) async fn seal_reply(
 /// document rather than sent unsigned.
 pub(crate) async fn sign_reply_doc(
     state: &AppState,
-    secret: &affinidi_tdk::secrets_resolver::secrets::Secret,
+    secret: &dyn did_hosting_common::server::trust_tasks::SignsDocuments,
     requester: &str,
     mut doc: trust_tasks_rs::TrustTask<Value>,
 ) -> trust_tasks_rs::TrustTask<Value> {

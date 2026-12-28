@@ -113,9 +113,9 @@ pub struct VerifiedControlPlane {
 /// [`did_hosting_common::server::trust_tasks::build_verifier`]. Built once, at
 /// startup, and kept in [`AppState::trust_tasks_verifier`].
 pub fn build_verifier(
-    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    identity: Option<&did_hosting_common::server::identity::ServiceIdentity>,
 ) -> Option<std::sync::Arc<TransportBoundVerifier>> {
-    did_hosting_common::server::trust_tasks::build_verifier(did_resolver)
+    did_hosting_common::server::trust_tasks::build_service_verifier(identity)
 }
 
 /// The shared proof verifier (see [`build_verifier`]). `None` when no resolver
@@ -488,7 +488,7 @@ pub async fn seal_reply(
         warn!("cannot sign reply: service identity or server_did not loaded");
         return None;
     };
-    let secret = match did_hosting_common::server::trust_tasks::identity_signing_secret(
+    let secret = match did_hosting_common::server::trust_tasks::identity_document_signer(
         identity, server_did,
     ) {
         Ok(s) => s,

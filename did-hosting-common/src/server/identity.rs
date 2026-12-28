@@ -527,6 +527,10 @@ pub struct ServiceIdentity {
     /// Which transports the config allows, and where the DID document
     /// disagrees with it.
     own_messaging: super::own_messaging::OwnMessaging,
+
+    /// The cryptographic posture the DID document gives this service, which
+    /// its proof verifier reads for every proof ([`Self::own_posture`]).
+    own_posture: super::own_posture::OwnPosture,
 }
 
 /// A listener connection [`ServiceIdentity::apply_tsp_decryption_kids`]
@@ -593,6 +597,74 @@ impl SuspensionCause {
 }
 
 impl ServiceIdentity {
+    /// This service's own cryptographic posture, shared: what it requires of
+    /// a proof follows its DID document as it changes.
+    pub fn own_posture(&self) -> &super::own_posture::OwnPosture {
+        &self.own_posture
+    }
+
+    /// The post-quantum operational key this service signs with beside its
+    /// Ed25519 key, when it holds one its document lists: an ML-DSA-65 key
+    /// first, the one a hybrid posture requires.
+    pub fn post_quantum_signing_secret(&self) -> Option<Secret> {
+        use affinidi_tdk::secrets_resolver::secrets::KeyType;
+        let kids = self
+            .live
+            .read()
+            .expect("identity lock")
+            .signing_extra
+            .clone();
+        let held: Vec<Secret> = kids.iter().filter_map(|kid| self.secret(kid)).collect();
+        held.iter()
+            .find(|s| s.get_key_type() == KeyType::MlDsa65)
+            .or(held.first())
+            .cloned()
+    }
+
+    /// An identity whose DID document declares a hybrid cryptographic posture
+    /// and lists an Ed25519 and an ML-DSA-65 operational key, both held, with
+    /// that document, which the caller puts in the DID caches that are to hold
+    /// it. For tests of what hybrid parties send and accept; nothing is resolved.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn hybrid_for_tests(
+        did: &str,
+        seed: u8,
+    ) -> Result<(Arc<Self>, affinidi_did_common::Document), AppError> {
+        let mut ed25519 = Secret::generate_ed25519(None, Some(&[seed; 32]));
+        ed25519.id = format!("{did}#key-1");
+        let mut ml_dsa = Secret::generate_ml_dsa_65(None, Some(&[seed; 32]));
+        ml_dsa.id = format!("{did}#key-2");
+        let mut methods = Vec::new();
+        for key in [&ed25519, &ml_dsa] {
+            methods.push(serde_json::json!({
+                "id": key.id,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": key
+                    .get_public_keymultibase()
+                    .map_err(|e| AppError::Internal(e.to_string()))?,
+            }));
+        }
+        let document = serde_json::json!({
+            "id": did,
+            "verificationMethod": methods,
+            "authentication": [ed25519.id, ml_dsa.id],
+            "keyRoles": { "operational": [ed25519.id, ml_dsa.id] },
+            "cryptoPosture": "hybrid",
+        });
+        let identity = Self::from_signing_secret(did, ed25519).await?;
+        if let Some(posture) = super::own_posture::effective_posture(&document) {
+            identity.own_posture.note(posture, None);
+        }
+        {
+            let mut live = identity.live.write().expect("identity lock");
+            live.signing_extra.push(ml_dsa.id.clone());
+            live.secrets.push(ml_dsa);
+        }
+        let document: affinidi_did_common::Document = serde_json::from_value(document)?;
+        Ok((identity, document))
+    }
+
     /// A mark of the suspension state: a counter bumped on every suspend
     /// and resume.
     pub fn signing_state_mark(&self) -> u64 {
@@ -1610,6 +1682,7 @@ impl ServiceIdentity {
             withdrawn: std::sync::atomic::AtomicBool::new(false),
             key_pull: std::sync::OnceLock::new(),
             own_messaging: Default::default(),
+            own_posture: super::own_posture::OwnPosture::classical(),
         }))
     }
 
@@ -1691,6 +1764,7 @@ impl ServiceIdentity {
             withdrawn: std::sync::atomic::AtomicBool::new(false),
             key_pull: std::sync::OnceLock::new(),
             own_messaging: Default::default(),
+            own_posture: super::own_posture::OwnPosture::classical(),
         }))
     }
 }
@@ -1788,6 +1862,9 @@ pub struct ResolvedIdentityDoc {
     /// (which `ka_kid` names): what [`ServiceIdentity::check_coverage`]
     /// requires the service to hold ([`required_keys`]).
     pub required: Vec<RequiredKey>,
+    /// The document's effective cryptographic posture; `None` when it does
+    /// not parse as a DID document.
+    pub posture: Option<affinidi_did_common::posture::CryptoPosture>,
 }
 
 /// Extract the identity's kids from a locally-stored `did.jsonl`, without the
@@ -1905,6 +1982,7 @@ pub fn kids_from_document_checked(
         key_agreement_set: key_agreement_set(did, current),
         pq_signing_set: pq_signing_set(did, current),
         required: required_keys(did, current),
+        posture: super::own_posture::effective_posture(current),
         messaging: super::own_messaging::ListedMessaging::from_document(current),
         signing_kid,
         ka_kid,
@@ -3695,6 +3773,7 @@ pub async fn load_identity(
     let document_version = resolved.as_ref().and_then(|d| d.version);
     // What the document makes peers rely on, checked once the keys are loaded.
     let required = resolved.as_ref().map(|d| d.required.clone());
+    let posture = resolved.as_ref().and_then(|d| d.posture);
     let revoked = match super::revocation::remembered(&identity_ks).await {
         Ok(mut revoked) => {
             if let Err(e) = super::revocation::remember(&identity_ks, &stated).await {
@@ -4025,12 +4104,16 @@ pub async fn load_identity(
         withdrawn: std::sync::atomic::AtomicBool::new(false),
         key_pull: std::sync::OnceLock::new(),
         own_messaging: super::own_messaging::OwnMessaging::new(policy),
+        own_posture: Default::default(),
     });
     // A key the document advertises but this service does not hold: degraded,
     // loudly, rather than advertising what cannot be served. Only against a
     // document read; a stored generation says nothing about the services.
     if let Some(required) = required {
         identity.check_coverage(&required);
+    }
+    if let Some(posture) = posture {
+        identity.own_posture.note(posture, document_version);
     }
     if let Some(held) = suspended_by.filter(|s| document_version.is_none_or(|v| v < s.version)) {
         identity
@@ -4686,6 +4769,9 @@ async fn reload_against(
     // Whatever changed, was refused or failed: does the service hold every
     // key this document advertises?
     identity.check_coverage(&doc.required);
+    if let Some(posture) = doc.posture {
+        identity.own_posture.note(posture, doc.version);
+    }
     outcome
 }
 

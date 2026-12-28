@@ -175,11 +175,19 @@ their proofs are checked under strict resolution and rate bounds.
   `did:key`, whose key is read from the identifier. The key fixes the
   algorithm: the header's `alg` must name exactly the key's algorithm and
   parameter set, and an unknown one is refused. Session keys and the
-  wallet sign-in (`auth/oob`) bound key stay Ed25519. Data Integrity proofs
-  on Trust Tasks stay Ed25519 for now: the key resolution they go through
-  (trust-tasks-proof's) decodes no ML-DSA key yet, and it admits no
-  base64url `proofValue`, which `mldsa65-jcs-2024` uses, so an ML-DSA proof
-  there is refused until a trust-tasks-proof release lifts both.
+  wallet sign-in (`auth/oob`) bound key stay Ed25519.
+- **Trust Task proofs may be ML-DSA, and may be a set.** A `proof` that is an
+  array (Trust Tasks SPEC §4.7.4) is accepted when every member verifies and
+  all are by the document's issuer, for one purpose, none chained to another;
+  at most four. A session key signs alone. Someone who handles a document on
+  the way could remove the ML-DSA member of a set, so what a node requires
+  follows the `cryptoPosture` of its **own** DID document, read again at every
+  reload: at `hybrid`, an issuer that lists a post-quantum key for the purpose
+  must include a proof by it; at `pq`, every issuer must. A `classical` node
+  verifies what it is given. A node that is `hybrid` or `pq` signs with both
+  of its keys to a peer whose document says the same, and with its Ed25519 key
+  to any other. The documents of `auth/oob` and the step-up approval request
+  still carry one proof.
 
 ## How nodes reach each other: the DID document is authoritative
 

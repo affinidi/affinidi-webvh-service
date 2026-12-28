@@ -50,6 +50,7 @@ pub mod operator_messages;
 pub mod own_did_entry;
 pub mod own_mediator;
 pub mod own_messaging;
+pub mod own_posture;
 #[cfg(feature = "passkey")]
 pub mod passkey;
 pub mod path_locks;
