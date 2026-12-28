@@ -1045,6 +1045,116 @@ async fn a_failed_precondition_about_no_did_of_ours_changes_nothing() {
     }
 }
 
+/// The DID is recorded on the context between the refusal and the question
+/// which DID it has: the keys are asked for again, and their answer stands.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_did_recorded_after_the_refusal_halts_nothing() {
+    let fx = Rotation::new().await;
+    // The second request gets no refusal (the script has no more answers).
+    let fetcher = Scripted::sealed(vec![Err(VtaError::ContextKeysWithdrawn("none".into()))]);
+    let outcome = booting(fetcher.clone())
+        .tick_at(&fx.ctx(), now_epoch())
+        .await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    assert_eq!(fetcher.sealed_calls(), 2, "asked again before halting");
+    assert!(!fx.identity.withdrawn());
+    assert!(fx.identity.signing_suspension().is_none());
+    assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert!(fx.remembered().await.keys().is_empty());
+}
+
+/// Halting takes two refusals, and either spelling of the service's DID.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn two_refusals_halt_whichever_way_the_context_spells_the_did() {
+    for scid in [false, true] {
+        let fx = Rotation::new().await;
+        let refused = || Err(VtaError::ContextKeysWithdrawn("none".into()));
+        let fetcher = Scripted::sealed(vec![refused(), refused()]);
+        let did = match scid {
+            false => fx.did.clone(),
+            true => crate::scid::scid_alias(&fx.did),
+        };
+        assert_eq!(scid, did != fx.did);
+        *fetcher.context_did.lock().unwrap() = Some(Ok(Some(did)));
+        let outcome = booting(fetcher.clone())
+            .tick_at(&fx.ctx(), now_epoch())
+            .await;
+        assert!(matches!(outcome, PullOutcome::Halted { .. }), "{outcome:?}");
+        assert_eq!(fetcher.sealed_calls(), 2);
+        assert!(fx.identity.withdrawn());
+    }
+}
+
+/// A record of what the context released that cannot be read is no reason to
+/// halt by itself: the VTA is asked which DID the context has, as without one.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unreadable_record_still_asks_which_did_the_context_has() {
+    for (context_did, halts) in [
+        (Ok(None), false),
+        (Ok(Some("did:webvh:other:other.example".into())), false),
+        (Err("no answer".to_string()), false),
+        (Ok(Some(String::new())), true),
+    ] {
+        let fx = Rotation::new().await;
+        let refused = || Err(VtaError::ContextKeysWithdrawn("none".into()));
+        let fetcher = Scripted::sealed(vec![refused(), refused()]);
+        *fetcher.context_did.lock().unwrap() = Some(match halts {
+            true => Ok(Some(fx.did.clone())),
+            false => context_did,
+        });
+        let pull = booting(fetcher);
+        fx.store
+            .keyspace(KS_IDENTITY)
+            .unwrap()
+            .insert(
+                format!("{SEEN_PREFIX}{}", pull.context_id).into_bytes(),
+                &json!({"not": "a DID"}),
+            )
+            .await
+            .unwrap();
+        let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+        assert_eq!(
+            matches!(outcome, PullOutcome::Halted { .. }),
+            halts,
+            "{outcome:?}"
+        );
+        assert_eq!(fx.identity.withdrawn(), halts);
+        assert_eq!(
+            withdrawal_recorded(&fx.store, &fx.did).await.unwrap(),
+            halts
+        );
+    }
+}
+
+/// While the VTA does not say which DID the context has, the service goes on,
+/// and what it gives up on says why, not that the VTA was out of reach.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn giving_up_on_the_second_answer_keeps_its_reason() {
+    let fx = Rotation::new().await;
+    let refused = || Err(VtaError::ContextKeysWithdrawn("none".into()));
+    let fetcher = Scripted::sealed((0..9).map(|_| refused()).collect());
+    *fetcher.context_did.lock().unwrap() = Some(Err("no answer".into()));
+    let pull = booting(fetcher.clone());
+    let mut now = now_epoch();
+    for _ in 0..6 {
+        pull.tick_at(&fx.ctx(), now).await;
+        now += 1_000;
+    }
+    assert_eq!(fetcher.sealed_calls(), 3, "bounded by max_attempts");
+    assert!(!fx.identity.withdrawn());
+    let state = pull.state();
+    assert!(state.exhausted_said);
+    assert!(
+        state.last_failure.contains(WITHDRAWN_CODE) && state.last_failure.contains("no answer"),
+        "{}",
+        state.last_failure
+    );
+}
+
 /// The same refusal from a context never seen to release this DID's keys, and
 /// whose DID the VTA says it is, stops operating as a withdrawal does —
 /// every key out of memory, recorded so a restart stays stopped — but
@@ -3492,9 +3602,8 @@ async fn each_2_0_refusal_maps_to_its_outcome() {
     assert!(fx.secret_store.snapshot().signing_key.is_empty());
 
     let fx = Rotation::new().await;
-    let pull = booting(Scripted::sealed(vec![Err(VtaError::ContextKeysWithdrawn(
-        "withdrawn".into(),
-    ))]));
+    let refused = || Err(VtaError::ContextKeysWithdrawn("withdrawn".into()));
+    let pull = booting(Scripted::sealed(vec![refused(), refused()]));
     let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
     assert!(matches!(outcome, PullOutcome::Halted { .. }), "{outcome:?}");
     assert!(fx.identity.withdrawn());
@@ -4082,8 +4191,8 @@ async fn a_halt_refuses_the_suspended_keys_too() {
     let old = public_of(&fx.old_ka);
     assert!(fx.remembered().await.is_uncleared_only(&old));
 
-    let withdrawn = VtaError::ContextKeysWithdrawn("withdrawn".into());
-    let pull = booting(Scripted::sealed(vec![Err(withdrawn)]));
+    let refused = || Err(VtaError::ContextKeysWithdrawn("withdrawn".into()));
+    let pull = booting(Scripted::sealed(vec![refused(), refused()]));
     let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
     assert!(matches!(outcome, PullOutcome::Halted { .. }), "{outcome:?}");
     for when in ["halted", "restarted"] {

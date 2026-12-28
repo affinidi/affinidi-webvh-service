@@ -961,6 +961,8 @@ struct PullState {
     not_before: u64,
     /// When the last attempt finished (for `interval_secs`).
     last_attempt: u64,
+    /// Why the last attempt failed, for the "gave up" logs.
+    last_failure: String,
     /// Whether "attempts exhausted" was already said for `want`.
     exhausted_said: bool,
     /// A withdrawal or halt acted on in memory and not yet written down.
@@ -1136,6 +1138,7 @@ impl KeyPull {
                         attempts = state.attempts,
                         missing = ?state.want,
                         reason = %state.want_why,
+                        last_failure = %state.last_failure,
                         "the runtime key pull gave up asking the VTA for the keys the DID \
                          document lists; import them offline (`import-secrets --vta-bundle` or \
                          `import-sealed`)"
@@ -1144,9 +1147,10 @@ impl KeyPull {
                     error!(
                         security_alert = true,
                         attempts = state.attempts,
-                        "the boot check could not reach the VTA; this service will not learn \
-                         of a withdrawal of its keys until a reload finds keys missing or it \
-                         restarts"
+                        last_failure = %state.last_failure,
+                        "the boot check gave up without a usable answer from the VTA; unless \
+                         `interval_secs` is set, this service will not learn of a withdrawal of \
+                         its keys until a reload finds keys missing or it restarts"
                     );
                 }
             }
@@ -1164,6 +1168,9 @@ impl KeyPull {
     fn record(&self, outcome: &PullOutcome, now: u64) {
         let mut state = self.state();
         state.last_attempt = now;
+        if let PullOutcome::Failed { reason } = outcome {
+            state.last_failure = reason.clone();
+        }
         if matches!(
             outcome,
             PullOutcome::Idle | PullOutcome::Withdrawn | PullOutcome::Halted { .. }
@@ -1216,7 +1223,7 @@ impl KeyPull {
         if ctx.identity.withdrawn() || !self.due(now) {
             return PullOutcome::Idle;
         }
-        let outcome = self.attempt(ctx, now).await;
+        let outcome = self.ask(ctx, now, false).await;
         match &outcome {
             PullOutcome::Idle | PullOutcome::Withdrawn | PullOutcome::Halted { .. } => {}
             PullOutcome::Installed { notes } => {
@@ -1320,7 +1327,9 @@ impl KeyPull {
         PullOutcome::Refused { reason }
     }
 
-    async fn attempt(&self, ctx: &PullContext<'_>, now: u64) -> PullOutcome {
+    /// Fetch and act on the answer. `again`: the second request of an attempt
+    /// whose first was refused ([`Self::precondition_failed`]).
+    async fn ask(&self, ctx: &PullContext<'_>, now: u64, again: bool) -> PullOutcome {
         let credential = match read_credential(ctx.secret_store).await {
             Ok(Some(credential)) => credential,
             Ok(None) => {
@@ -1373,7 +1382,7 @@ impl KeyPull {
         };
         let document = match fetched {
             Fetched::Sealed(answer) => {
-                return self.sealed_answer(ctx, &request, *answer, now).await;
+                return self.sealed_answer(ctx, &request, *answer, now, again).await;
             }
             Fetched::NotAsked(why) => return self.not_asked(why, &listed),
             // A 1.0 answer where 1.0 may not be asked: a fetcher out of step
@@ -1425,7 +1434,9 @@ impl KeyPull {
             Ok(Reply::Refused {
                 code,
                 unbelieved: None,
-            }) if code == WITHDRAWN_CODE => self.precondition_failed(ctx, &request, now).await,
+            }) if code == WITHDRAWN_CODE => {
+                self.precondition_failed(ctx, &request, now, again).await
+            }
             Ok(Reply::Refused {
                 code,
                 unbelieved: Some(why),
@@ -1523,13 +1534,14 @@ impl KeyPull {
         request: &FetchRequest,
         answer: Result<ContextSecretsRelease, VtaError>,
         now: u64,
+        again: bool,
     ) -> PullOutcome {
         let release = match answer {
             Ok(release) => release,
             // Believed: the SDK makes this variant only from a refusal whose
             // proof verified as the VTA's (2.0 producer item 9).
             Err(VtaError::ContextKeysWithdrawn(_)) => {
-                return self.precondition_failed(ctx, request, now).await;
+                return self.precondition_failed(ctx, request, now, again).await;
             }
             Err(VtaError::KeysExposed(why)) => {
                 error!(
@@ -1617,29 +1629,59 @@ impl KeyPull {
 
     /// A believed `failedPrecondition`: the context has no DID whose keys may
     /// be used. From a context seen to hold this DID it is a withdrawal. From
-    /// one never seen to, it is about this service only if the VTA also says
-    /// that the context's DID is this service's. A context with no DID or
-    /// another one is a wrong `[vta] context_id`, no word on this DID's keys:
-    /// a failed attempt.
+    /// one never seen to (or whose record cannot be read), it is about this
+    /// service only if the VTA also says that the context's DID is this
+    /// service's. A context with no DID or another one is a wrong `[vta]
+    /// context_id`, no word on this DID's keys: a failed attempt.
+    ///
+    /// The DID may have been recorded on the context after the refusal and
+    /// before that answer, and the refusal is then out of date. So the keys
+    /// are asked for once more, and only a refusal of that request (`again`)
+    /// halts the service; any other answer to it is taken as it is.
     async fn precondition_failed(
         &self,
         ctx: &PullContext<'_>,
         request: &FetchRequest,
         now: u64,
+        again: bool,
     ) -> PullOutcome {
-        match self.seen_holding(ctx).await {
+        let unreadable = match self.seen_holding(ctx).await {
             Ok(true) => return self.begin_withdrawal(ctx, now).await,
-            Ok(false) => {}
-            Err(e) => return self.halt(ctx, Some(e), now).await,
+            Ok(false) => None,
+            Err(e) => Some(e),
+        };
+        if again {
+            return self.halt(ctx, unreadable, now).await;
+        }
+        if let Some(e) = &unreadable {
+            error!(
+                did = %ctx.identity.did,
+                security_alert = true,
+                "the VTA answered {WITHDRAWN_CODE} for context `{}`, and the record of whether \
+                 this context ever released this service's keys cannot be read ({e}); asking the \
+                 VTA which DID the context has",
+                self.context_id
+            );
         }
         let has = match tokio::time::timeout(request.timeout, self.fetcher.context_did(request))
             .await
             .unwrap_or_else(|_| Err("the VTA did not answer in time".into()))
         {
-            Ok(Some(did)) if did == ctx.identity.did => return self.halt(ctx, None, now).await,
+            Ok(Some(did)) if crate::scid::same_log(&did, &ctx.identity.did) => {
+                return Box::pin(self.ask(ctx, now, true)).await;
+            }
             Ok(Some(did)) => format!("has another DID, {did}"),
             Ok(None) => "has no DID recorded".into(),
             Err(why) => {
+                error!(
+                    did = %ctx.identity.did,
+                    security_alert = true,
+                    reason = %why,
+                    "the VTA answered {WITHDRAWN_CODE} for context `{}`, and which DID the \
+                     context has could not be read: this service's keys may be withdrawn, and it \
+                     goes on with them until the VTA answers. Check with `pnm contexts get {}`",
+                    self.context_id, self.context_id
+                );
                 return PullOutcome::Failed {
                     reason: format!(
                         "the VTA answered {WITHDRAWN_CODE} for context `{}`, and which DID the \

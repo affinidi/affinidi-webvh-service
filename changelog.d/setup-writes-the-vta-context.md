@@ -27,7 +27,15 @@ A VTA gives one refusal for a context with no DID, a deactivated DID and
 withdrawn keys. A service that had never received its keys from the context took
 all three as a withdrawal, stopped, and refused its keys for good. It now asks
 the VTA which DID the context has. If it has none, or another service's, the
-service logs what to correct, goes on with its keys and asks again later.
+service logs what to correct, goes on with its keys and asks again after a
+backoff, at most `[identity.key_pull] max_attempts` times (6 by default). After
+that it asks again only when it restarts, when its DID document lists a key it
+does not hold, or every `interval_secs` when that is set. So restart the service
+once `[vta] context_id` or the context's DID is corrected. If the DID is its
+own, it asks for the keys once more, and stops only when that is refused too.
+
+A service that an earlier version stopped over a wrong context stays stopped,
+and its keys stay refused. The rotation runbook says how it recovers.
 
 The example recipes name a context for each service; all five named the same one.
 
