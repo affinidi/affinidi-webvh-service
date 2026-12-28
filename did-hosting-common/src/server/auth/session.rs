@@ -2528,7 +2528,8 @@ mod update_tests {
     /// does not refuse it.
     #[tokio::test]
     async fn a_step_up_leaves_a_session_that_changed_as_it_is() {
-        let changes: [(&str, fn(&mut Session)); 4] = [
+        type Change = fn(&mut Session);
+        let changes: [(&str, Change); 4] = [
             ("refresh", |s| {
                 s.refresh_token = Some(refresh_token_digest("refresh-2"));
                 s.token_id = Some("jti-2".into());
