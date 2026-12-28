@@ -396,8 +396,14 @@ const EXEMPT: &[Exemption] = &[
          refusal after clear_withdrawal's revocation check; uses no key",
     ),
     (
-        "did-hosting-common/src/server/key_pull.rs::fetch_over_sdk",
-        "fn fetch_over_sdk(credential:&CredentialBundle",
+        "did-hosting-common/src/server/key_pull.rs::connect",
+        "fn connect(credential:&CredentialBundle",
+        1,
+        "authenticates to the VTA with the VTA credential, which is no key of the identity",
+    ),
+    (
+        "did-hosting-common/src/server/vta_setup/online.rs::confirm_context",
+        "fn confirm_context(mut outcome:OnlineProvisionOutcome",
         1,
         "authenticates to the VTA with the VTA credential, which is no key of the identity",
     ),

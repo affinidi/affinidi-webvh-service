@@ -1035,3 +1035,25 @@ fn build_ask_didcomm_only_uses_server_template_no_url() {
         Some(&serde_json::Value::String("did:key:z6MkMed".into())),
     );
 }
+
+/// Setup records a context only when the VTA says that the DID just minted is
+/// the context's own; otherwise it says how to get there.
+#[test]
+fn a_context_is_recorded_only_with_the_minted_did() {
+    let minted = "did:webvh:abc:service.example";
+    let check = |answer| super::online::check_context("shared", minted, answer);
+    assert_eq!(check(Ok(Some(minted.into()))), Ok(()));
+    let other = "did:webvh:def:other.example";
+    let why = check(Ok(Some(other.into()))).unwrap_err();
+    assert!(
+        why.contains(other) && why.contains("a context of its own"),
+        "{why}"
+    );
+    for answer in [Ok(None), Err("no answer".to_string())] {
+        let why = check(answer).unwrap_err();
+        assert!(
+            why.contains(minted) && why.contains("context_id = \"shared\""),
+            "{why}"
+        );
+    }
+}

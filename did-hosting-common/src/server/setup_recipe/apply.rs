@@ -118,6 +118,18 @@ pub enum VtaSetupOutcome {
     OfflinePreparedOnly(OfflinePreparedInfo),
 }
 
+impl VtaSetupOutcome {
+    /// What to write as `[vta] context_id`
+    /// ([`OnlineProvisionOutcome::context_id`]); `None` for a mode that leaves
+    /// the service no credential to fetch keys with.
+    pub fn context_id(&self) -> Option<String> {
+        match self {
+            Self::Online(outcome) => outcome.context_id.clone(),
+            _ => None,
+        }
+    }
+}
+
 pub struct SelfManagedKeys {
     pub signing_priv_mb: String,
     pub signing_pub_mb: String,

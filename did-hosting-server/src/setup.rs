@@ -231,7 +231,7 @@ pub async fn run_wizard(
         vta: VtaConfig {
             url: outcome.vta_url.clone(),
             did: Some(outcome.vta_did.clone()),
-            context_id: None,
+            context_id: outcome.context_id.clone(),
         },
         stats: crate::config::StatsConfig::default(),
         identity: Default::default(),

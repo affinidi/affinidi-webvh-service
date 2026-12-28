@@ -258,6 +258,7 @@ pub async fn apply_recipe(
     });
     let messages: Arc<dyn OperatorMessages> = Arc::new(WebvhWatcherMessages);
     let outcome = run_vta_for_recipe(&recipe, ask, messages, setup_key, offline_seed).await?;
+    let own_context_id = outcome.context_id();
 
     let (did, signing, ka, vta_did, vta_url, credential, log_entry) = match outcome {
         VtaSetupOutcome::Online(o) => (
@@ -352,7 +353,7 @@ pub async fn apply_recipe(
         vta: VtaConfig {
             url: vta_url,
             did: vta_did,
-            context_id: None,
+            context_id: own_context_id,
         },
         identity: Default::default(),
         replay: Default::default(),

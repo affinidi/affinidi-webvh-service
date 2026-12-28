@@ -514,6 +514,29 @@ async fn fetch_over_sdk(
     sealed: &SealedNotice,
     timeout: Duration,
 ) -> Result<Fetched, String> {
+    let client = connect(credential).await?;
+    let fetched = exchange(&client, context_id, expected_did, versions, sealed, timeout).await;
+    client.shutdown().await;
+    fetched
+}
+
+/// The DID that the VTA holding `credential` has recorded as `context_id`'s,
+/// `None` when it has none: the DID whose keys a pull with that context asks
+/// for.
+pub(super) async fn context_did(
+    credential: &CredentialBundle,
+    context_id: &str,
+) -> Result<Option<String>, String> {
+    let client = connect(credential).await?;
+    let context = client.get_context(context_id).await;
+    client.shutdown().await;
+    context
+        .map(|context| context.did)
+        .map_err(|e| format!("the VTA did not say which DID the context has: {e}"))
+}
+
+/// A session with the VTA as `credential`, held in memory only.
+async fn connect(credential: &CredentialBundle) -> Result<vta_sdk::client::VtaClient, String> {
     use vta_sdk::session::{SessionStore, TransportChoice};
     let sessions = SessionStore::with_backend(Box::new(MemorySessions::default()));
     sessions
@@ -529,7 +552,7 @@ async fn fetch_over_sdk(
     // client this returns requires signed replies (never
     // `trusting_unsigned_replies` here) and binds their signer to
     // `credential.vta_did`.
-    let client = sessions
+    sessions
         .connect_with_transport(
             SESSION_KEY,
             credential.vta_url.as_deref(),
@@ -537,10 +560,7 @@ async fn fetch_over_sdk(
             TransportChoice::Auto,
         )
         .await
-        .map_err(|e| format!("could not connect to the VTA: {e}"))?;
-    let fetched = exchange(&client, context_id, expected_did, versions, sealed, timeout).await;
-    client.shutdown().await;
-    fetched
+        .map_err(|e| format!("could not connect to the VTA: {e}"))
 }
 
 /// What [`fetch_over_sdk`] does on the connected client.
@@ -986,7 +1006,18 @@ impl KeyPull {
             info!("the runtime key pull is turned off ([identity.key_pull] enabled = false)");
             return None;
         }
-        let context_id = vta.context_id.clone().filter(|c| !c.is_empty())?;
+        let Some(context_id) = vta.context_id.clone().filter(|c| !c.is_empty()) else {
+            if vta.did.is_some() {
+                warn!(
+                    "the runtime key pull is off: [vta] context_id is not set, so after a key \
+                     rotation this service waits for its keys to be imported by hand. Set it to \
+                     the VTA context whose DID is this service's own, not to one shared with \
+                     another service. It also needs the VTA credential that online setup \
+                     stores. To keep it off, set [identity.key_pull] enabled = false"
+                );
+            }
+            return None;
+        };
         Some(Arc::new(Self {
             config: config.clone(),
             context_id,

@@ -600,6 +600,7 @@ pub fn open_offline_bootstrap_response(
         _ => None,
     });
 
+    say_keys_are_imported();
     Ok(OfflineBootstrapResult {
         did: integration_key_material.did,
         signing_key_multibase: integration_key_material.signing_key.private_key_multibase,
@@ -655,6 +656,7 @@ fn key_roles_result(
         TemplateOutput::WebvhLog { did, log } if did == &integration.did => Some(log.clone()),
         _ => None,
     });
+    say_keys_are_imported();
     Ok(OfflineBootstrapResult {
         did: integration.did.clone(),
         signing_key_multibase: pair.signing_key.private_key_multibase.clone(),
@@ -668,4 +670,14 @@ fn key_roles_result(
         admin_did,
         admin_signing_key_multibase,
     })
+}
+
+/// Say that a service set up offline gets its keys by import: it is given no
+/// VTA credential to fetch them with.
+fn say_keys_are_imported() {
+    eprintln!();
+    eprintln!("  NOTE: this service will not fetch its keys from the VTA by itself: offline setup");
+    eprintln!("  gives it no VTA credential. After a key rotation, bring it the new keys with");
+    eprintln!("  `import-sealed`.");
+    eprintln!();
 }

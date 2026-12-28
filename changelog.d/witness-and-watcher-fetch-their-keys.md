@@ -4,8 +4,7 @@ A witness or watcher that holds a VTA credential now asks its VTA for the keys
 its DID document lists and it does not hold, as a control plane, daemon and
 server do: on a reload that finds one missing, and once at start. `[identity.key_pull]`
 configures it, on by default, and it does nothing without a credential and
-`[vta] context_id`, which setup does not write: add the context whose DID is
-this service's. Before, a rotation of either needed an operator to bring
+`[vta] context_id`. Before, a rotation of either needed an operator to bring
 the keys, and the watcher had no command to do so.
 
 With it, a VTA's refusal that the context no longer holds the DID withdraws the

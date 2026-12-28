@@ -881,8 +881,6 @@ signed discovery answer, then asks:
 
 ```toml
 [vta]
-# Setup does not write this; without it nothing is fetched. The context must
-# have this service's DID as its own: one context per service.
 context_id = "my-service"        # the context whose DID is this service's
 
 [identity.key_pull]
@@ -893,6 +891,16 @@ max_attempts = 6                 # per set of missing keys
 backoff_secs = 30                # doubled after each failure…
 backoff_max_secs = 3600          # …up to this
 ```
+
+**One context per service.** `context_id` must name the context whose DID is this
+service's. A context has one DID, the first one minted in it. Two services in one
+context would both ask for the keys of that DID, and a VTA that withdraws it would
+stop both. Online setup asks the VTA and writes `context_id` only when the DID is
+the one it just minted; otherwise it says what to do. A service set up by an
+earlier version has no `context_id`, and logs `the runtime key pull is off` at
+start. To turn the pull on, compare `pnm contexts get <id>` with `server_did`, set
+`context_id`, and restart. A service set up offline has no VTA credential and
+fetches nothing; bring its keys with `import-sealed`.
 
 A 1.0 reply is believed only if its proof verifies and is the VTA's own, it is
 addressed to the credential's DID, it was issued within 5 minutes of now, and

@@ -222,7 +222,7 @@ pub async fn run_wizard(
         vta: VtaConfig {
             url: outcome.vta_url.clone(),
             did: Some(outcome.vta_did.clone()),
-            context_id: None,
+            context_id: outcome.context_id.clone(),
         },
         registry: did_hosting_control::config::RegistryConfig::default(),
         replay: Default::default(),

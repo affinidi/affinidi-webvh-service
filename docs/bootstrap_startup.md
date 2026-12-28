@@ -282,7 +282,7 @@ keys and DID.
 | Daemon's signing + key-agreement keys | Provisioned by the VTA at setup | Generated locally at setup |
 | Daemon's own DID | Minted by the VTA | A locally built `did:webvh`, hosted by the daemon itself |
 | `vta_credential` in secrets | Set | Never set |
-| `[vta]` config table | `url`, `did`; add `context_id` for the [key pull](identity-rotation-runbook.md#7-fetching-the-keys-from-the-vta-at-runtime) | Empty / omitted |
+| `[vta]` config table | `url`, `did`, and `context_id` when the VTA confirms that the context has this DID, for the [key pull](identity-rotation-runbook.md#7-fetching-the-keys-from-the-vta-at-runtime) | Empty / omitted |
 | Tenant DID publication | Tenants' VTAs publish over TSP / DIDComm / HTTPS | **Identical** — self-managed changes only how the daemon gets *its own* identity |
 
 **Daemon only.** The standalone binaries refuse the self-managed choice.

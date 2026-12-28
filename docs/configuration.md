@@ -277,8 +277,9 @@ explains how to size them.
 | `did` | `…_VTA_DID` |
 | `context_id` | `…_VTA_CONTEXT_ID` |
 
-Setup writes `url` and `did`. `context_id` is yours to set: without it the
-service does not fetch its keys. The running service uses them, with the VTA credential in its
+Setup writes `url` and `did`, and `context_id` when the VTA confirms that the
+context's DID is this service's. Without `context_id` the service does not fetch
+its keys, and says so once at start. The running service uses them, with the VTA credential in its
 secret store, to fetch its keys ([key pull](identity-rotation-runbook.md#7-fetching-the-keys-from-the-vta-at-runtime)). A self-managed daemon has no `[vta]`.
 
 ## Edge server only (`did-hosting-server`)
