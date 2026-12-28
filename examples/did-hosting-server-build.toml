@@ -48,7 +48,8 @@ control_did = "did:webvh:QmControlPlaneScidPlaceholder:control.example.com"
 
 [vta]
 did = "did:webvh:vta.example.com"
-context_id = "did-hosting"
+# A context of its own: two services in one context share one DID's keys.
+context_id = "hosting-server"
 
 # ── Air-gapped (offline) setup ──────────────────────────────────────────────
 # Both phases of the sealed-bundle flow run non-interactively from this

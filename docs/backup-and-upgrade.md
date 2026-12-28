@@ -13,10 +13,10 @@ releases. For stepping *back* to an earlier release, see the
 | `did-hosting-control` | **Authoritative**: DID records and logs, the agent-name registry, domains and assignments, the ACL, login and step-up passkeys, identity generations, did:scid floors, the registry, the outbound queue, statistics | Its own keys (current and retired generations), VTA credential | **No.** This is the source of record. |
 | `did-hosting-daemon` | All of the above in `[store]`, plus the witness's ACL and witness identities in `[witness_store]` | As above | **No.** |
 | `did-hosting-server` (edge) | A cache of what its control plane sent it, plus its own DID's slot | Its own keys | **Yes**, the cache is: a fresh edge with the same identity registers and is resynced. Its keys are not. |
-| `webvh-witness` | Its ACL and the witness identities it signs with | Its own keys | No — the witness identities' keys are its state. |
+| `webvh-witness` | Its ACL and the witness identities it signs with | Its own keys, and the key-encryption key those identities are sealed to | No — the witness identities' keys are its state. |
 | `webvh-watcher` | Mirrored DIDs | Its own keys | Mostly: it is re-fed by its sources. |
 
-Two things are never in a store backup:
+Three things are never in a store backup:
 
 - **Service keys.** Every node's signing and key-agreement keys (and the keys of
   retired identity generations still inside their grace period) live in the
@@ -26,6 +26,14 @@ Two things are never in a store backup:
   live only in a host keyring is lost with the host. To move a node's identity
   to another host, use `export-sealed` on the old host and `import-sealed` on
   the new one (every service), or `import-secrets` from a VTA bundle.
+- **The witness's key-encryption key.** The witness identities' signing keys are
+  sealed in the store to a key that the secrets backend holds in an entry of its
+  own: the configured secret name or Vault path with `-witness-kek` added, the
+  keyring account `witness_key_encryption_key`, or, on the plaintext backend, the
+  file with `witness-kek` in its name beside the config. `export-sealed` does not
+  carry it. Without it a restored store cannot sign: back it up, and copy it when
+  you move a witness, or a daemon with an embedded one, to another host or
+  backend.
 - **Live sign-in sessions and refresh tokens.** Users sign in again after a
   restore. (Passkey credentials *are* kept.)
 

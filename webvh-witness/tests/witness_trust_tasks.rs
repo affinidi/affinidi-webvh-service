@@ -213,7 +213,10 @@ async fn deliver(state: &AppState, via: Via, sender: &str, doc: Value) -> Option
             let status = response.status();
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&bytes).expect("HTTPS reply is JSON");
-            if status == axum::http::StatusCode::FORBIDDEN {
+            if status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+                assert_eq!(body["payload"]["code"], "unavailable", "{body}");
+                None
+            } else if status == axum::http::StatusCode::FORBIDDEN {
                 assert!(body.get("proof").is_none(), "{body}");
                 None
             } else {
@@ -563,6 +566,41 @@ async fn snapshot(state: &AppState) -> Vec<(String, u64)> {
         .collect();
     v.sort();
     v
+}
+
+/// A witness that cannot sign its answers carries out no task, on any
+/// transport, and remembers none: the same document is served once it can.
+#[tokio::test]
+async fn a_witness_that_cannot_sign_carries_out_no_task() {
+    for via in VIAS {
+        let (mut state, _dir) = witness_state().await;
+        let a = admin();
+        let working = state.identity.clone();
+        let (did, key) = witness_service();
+        let withdrawn = ServiceIdentity::from_signing_secret(&did, key)
+            .await
+            .unwrap();
+        withdrawn.withdraw("withdrawn".into()).await;
+        let mut docs = Vec::new();
+        for (type_uri, payload) in payloads(&state).await {
+            docs.push((type_uri, signed(type_uri, &a, payload).await));
+        }
+        let before = snapshot(&state).await;
+        state.identity = Some(withdrawn);
+        for (type_uri, doc) in &docs {
+            assert_eq!(
+                deliver(&state, via, &a.0, doc.clone()).await,
+                None,
+                "{via:?} {type_uri}"
+            );
+        }
+        assert_eq!(snapshot(&state).await, before, "{via:?}: nothing changed");
+
+        state.identity = working;
+        let (type_uri, doc) = docs.remove(0);
+        let reply = deliver(&state, via, &a.0, doc).await.expect("served again");
+        answered(&reply, type_uri);
+    }
 }
 
 /// An unsigned document, and one whose proof has the wrong purpose, get no

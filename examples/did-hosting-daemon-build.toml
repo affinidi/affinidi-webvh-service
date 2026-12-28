@@ -60,7 +60,8 @@ public_url = "https://daemon.example.com"
 [vta]
 # Required for vta_mode = "online" (omit for self-managed):
 did = "did:webvh:vta.example.com"
-context_id = "did-hosting"
+# A context of its own: two services in one context share one DID's keys.
+context_id = "hosting-daemon"
 
 # vta_mode = "offline-prepare" requires this:
 # request_path  = "bootstrap-request.json"

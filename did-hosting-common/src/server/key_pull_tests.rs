@@ -216,6 +216,8 @@ struct Scripted {
     calls: AtomicUsize,
     sealed_calls: AtomicUsize,
     policies: StdMutex<Vec<VersionPolicy>>,
+    /// The DID the context has; unset, the service's own.
+    context_did: StdMutex<Option<Result<Option<String>, String>>>,
 }
 
 impl Scripted {
@@ -227,6 +229,7 @@ impl Scripted {
             calls: AtomicUsize::new(0),
             sealed_calls: AtomicUsize::new(0),
             policies: StdMutex::default(),
+            context_did: StdMutex::default(),
         })
     }
     /// Always the document `doc`.
@@ -253,6 +256,7 @@ impl Scripted {
             calls: AtomicUsize::new(0),
             sealed_calls: AtomicUsize::new(0),
             policies: StdMutex::default(),
+            context_did: StdMutex::default(),
         })
     }
     /// 1.0 requests sent.
@@ -288,6 +292,11 @@ impl KeyFetcher for Scripted {
             Choice::None(why) => Ok(Fetched::NotAsked(why)),
         }
     }
+
+    async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
+        let scripted = self.context_did.lock().unwrap().clone();
+        scripted.unwrap_or_else(|| Ok(Some(request.expected_did.clone())))
+    }
 }
 
 /// Never answers within the pull's timeout.
@@ -298,6 +307,10 @@ impl KeyFetcher for Silent {
     async fn fetch(&self, _request: &FetchRequest) -> Result<Fetched, String> {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         Err("unreachable".into())
+    }
+
+    async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
+        Ok(Some(request.expected_did.clone()))
     }
 }
 
@@ -993,8 +1006,47 @@ async fn a_believed_failed_precondition_from_a_context_seen_to_hold_the_did_dest
     assert_eq!(fetcher.calls(), 1);
 }
 
-/// The same refusal from a context never seen to hold this DID (most likely
-/// a misconfigured `context_id`) stops operating as a withdrawal does —
+/// The same refusal from a context that has no DID, another DID, or whose DID
+/// cannot be read, never seen to hold this one: a wrong `context_id`, not a
+/// withdrawal. Nothing stops, nothing is refused, and it is asked again.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_failed_precondition_about_no_did_of_ours_changes_nothing() {
+    for context_did in [
+        Ok(None),
+        Ok(Some("did:webvh:other:elsewhere.example".to_string())),
+        Err("no answer".to_string()),
+    ] {
+        for sealed in [false, true] {
+            let fx = Rotation::new().await;
+            let before = fx.secret_store.snapshot();
+            let fetcher = if sealed {
+                Scripted::sealed(vec![Err(VtaError::ContextKeysWithdrawn("none".into()))])
+            } else {
+                Scripted::document(refusal(WITHDRAWN_CODE).await)
+            };
+            *fetcher.context_did.lock().unwrap() = Some(context_did.clone());
+            let pull = booting(fetcher.clone());
+            let now = now_epoch();
+            let outcome = pull.tick_at(&fx.ctx(), now).await;
+            assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+            assert!(!fx.identity.withdrawn());
+            assert!(fx.identity.signing_suspension().is_none());
+            assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+            assert!(fx.remembered().await.keys().is_empty());
+            assert_eq!(fx.secret_store.snapshot().signing_key, before.signing_key);
+            let asked = fetcher.calls() + fetcher.sealed_calls();
+            pull.tick_at(&fx.ctx(), now + 1_000).await;
+            assert!(
+                fetcher.calls() + fetcher.sealed_calls() > asked,
+                "asked again after the backoff"
+            );
+        }
+    }
+}
+
+/// The same refusal from a context never seen to release this DID's keys, and
+/// whose DID the VTA says it is, stops operating as a withdrawal does —
 /// every key out of memory, recorded so a restart stays stopped — but
 /// destroys nothing until the operator recovers: `identity-clear-withdrawal`,
 /// onto a fresh key set, destroys every halted key held (retired ones too),
@@ -4151,6 +4203,10 @@ impl KeyFetcher for OverHttp {
         .await
         .unwrap()
     }
+
+    async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
+        Ok(Some(request.expected_did.clone()))
+    }
 }
 
 /// A VTA over HTTP serving `vta/contexts/secrets/1.0`, answering it with
@@ -4534,6 +4590,10 @@ async fn a_2_0_request_that_times_out_still_ends_1_x() {
         async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String> {
             request.sealed.record().await?;
             std::future::pending().await
+        }
+
+        async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
+            Ok(Some(request.expected_did.clone()))
         }
     }
     let fx = Rotation::new().await;

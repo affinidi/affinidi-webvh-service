@@ -217,6 +217,15 @@ pub async fn dispatch_inbound_document(
         return seal(state, my_did, &principal, error_value(refusal)).await;
     }
 
+    // Every task changes something or answers something, and an answer this
+    // witness cannot sign is not sent: its keys are withdrawn, or signing is
+    // suspended. Refused before the task runs and before it is remembered, so
+    // the same document can be sent again.
+    if !can_answer(state) {
+        warn!(issuer = %principal, %type_uri, "trust task refused: this witness cannot sign an answer");
+        return None;
+    }
+
     let (doc_id, issued_at) = (
         doc.id.clone(),
         doc.issued_at.as_ref().map(|t| t.system_time()),
@@ -303,6 +312,17 @@ pub async fn dispatch_inbound_document(
         state.replay_cache.release(&principal, &doc_id, issued_at);
     }
     seal(state, my_did, &principal, reply).await
+}
+
+/// Whether this witness can sign an answer now.
+pub fn can_answer(state: &AppState) -> bool {
+    match (
+        state.identity.as_deref(),
+        state.config.server_did.as_deref(),
+    ) {
+        (Some(identity), Some(did)) => identity_signing_secret(identity, did).is_ok(),
+        _ => false,
+    }
 }
 
 /// An error document as the untyped reply shape the transports carry.

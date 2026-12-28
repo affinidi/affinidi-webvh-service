@@ -34,7 +34,8 @@ did_path = "services/witness"
 
 [vta]
 did = "did:webvh:vta.example.com"
-context_id = "did-hosting"
+# A context of its own: two services in one context share one DID's keys.
+context_id = "hosting-witness"
 
 # Air-gapped flow — see did-hosting-server-build.toml for the full pattern.
 
