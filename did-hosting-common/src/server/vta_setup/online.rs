@@ -340,7 +340,7 @@ pub(super) fn check_context(
     answer: Result<Option<String>, String>,
 ) -> Result<(), String> {
     match answer {
-        Ok(Some(did)) if did == minted => Ok(()),
+        Ok(Some(did)) if crate::scid::same_log(&did, minted) => Ok(()),
         Ok(Some(did)) => Err(format!(
             "The VTA context `{context_id}` has another DID as its own: {did}. A service needs a \
              context of its own for this. If another service uses that DID, run setup again with \

@@ -1043,6 +1043,8 @@ fn a_context_is_recorded_only_with_the_minted_did() {
     let minted = "did:webvh:abc:service.example";
     let check = |answer| super::online::check_context("shared", minted, answer);
     assert_eq!(check(Ok(Some(minted.into()))), Ok(()));
+    let spelled = "did:scid:vh:1:abc?src=service.example";
+    assert_eq!(check(Ok(Some(spelled.into()))), Ok(()));
     let other = "did:webvh:def:other.example";
     let why = check(Ok(Some(other.into()))).unwrap_err();
     assert!(
