@@ -196,9 +196,10 @@ their proofs are checked under strict resolution and rate bounds.
   hybrid peer that refuses one proof says so in a refusal signed with a set,
   which teaches the sender: the outbox entry it refused is sent again as a set,
   never settled by it. A node whose document lists an ML-DSA key it does not
-  hold signs nothing that needs a set. A sign-in step (`auth/oob`) is addressed
-  to a wallet's one-off key, which has no posture: only a `pq` service signs it
-  with a set.
+  hold signs nothing that needs a set. A node that holds an ML-DSA-65 key and
+  has not read its own document yet signs nothing that would go with one proof.
+  A sign-in step (`auth/oob`) is addressed to a wallet's one-off key, which has
+  no posture: only a `pq` service signs it with a set.
 
 ## How nodes reach each other: the DID document is authoritative
 
