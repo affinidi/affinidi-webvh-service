@@ -528,6 +528,25 @@ pub async fn delete_session(sessions: &KeyspaceHandle, session_id: &str) -> Resu
     take_session(sessions, session_id).await.map(|_| ())
 }
 
+/// Write the indexes of the session stored under `session_id` again, if there
+/// is one.
+///
+/// A sign-in keyed by the DID reuses the id, and with it the index keys, and
+/// storing one takes no row lock. One stored after the row was taken and before
+/// its indexes were removed lost them; without its subject index, ending the
+/// subject's sessions would not find it. One stored after that writes its own.
+async fn restore_session_indexes(
+    sessions: &KeyspaceHandle,
+    session_id: &str,
+) -> Result<(), AppError> {
+    if let Some(session) = get_session(sessions, session_id).await? {
+        let mut batch = sessions.batch();
+        stage_session_indexes(sessions, &mut batch, &session);
+        batch.commit().await?;
+    }
+    Ok(())
+}
+
 /// Remove the session row `raw`, which the sweep read as expired, with its
 /// indexes, only while it is still what is stored. `Ok(false)`, and nothing
 /// removed, when the session was renewed, replaced by a sign-in with the same
@@ -565,6 +584,11 @@ async fn remove_expired_session(
     }
     batch.remove(sessions, session_did_key(&session.did, session_id));
     batch.commit().await?;
+    if sessions.get_raw(session_key(session_id)).await?.as_ref() != Some(&ended) {
+        // Replaced by a sign-in, or signed out, already: nothing to take.
+        restore_session_indexes(sessions, session_id).await?;
+        return Ok(false);
+    }
     let taken = sessions.take_raw(session_key(session_id)).await?;
     if let Some(row) = taken.filter(|row| *row != ended) {
         // A sign-in replaced the row since the swap: it goes back with its
@@ -603,6 +627,7 @@ pub async fn take_session(
         }
         batch.remove(sessions, session_did_key(&session.did, session_id));
         batch.commit().await?;
+        restore_session_indexes(sessions, session_id).await?;
         debug!(session_id, "session claimed");
     }
     Ok(session)
@@ -1380,8 +1405,12 @@ pub async fn elevate_session(
         Ok(()) => read.refresh_token.as_deref().map(row_refresh_key),
         Err(_) => Some(refresh_key(&refresh_token)),
     };
-    if let Some(index) = retired {
-        sessions.remove(index).await?;
+    // Neither token redeems any more, whether or not its index can be removed,
+    // so a failure does not decide the answer. The sweep removes what is left.
+    if let Some(index) = retired
+        && let Err(e) = sessions.remove(index).await
+    {
+        warn!(session_id, error = %e, "could not remove a retired refresh token index");
     }
     stored?;
     debug!(session_id, "session elevated");
@@ -2683,6 +2712,39 @@ mod update_tests {
             }
         }
         assert!(survived > 0);
+    }
+
+    /// A sign-in with the same id, stored after a sign-out took the row and
+    /// before it removed the indexes, can still be found, and ended, by its
+    /// subject.
+    #[tokio::test]
+    async fn a_sign_in_during_a_sign_out_can_still_be_ended() {
+        use std::{future::Future, task::Poll, time::Duration};
+        for _ in 0..5 {
+            let (ks, _dir) = seeded().await;
+            let mut login = get_session(&ks, ID).await.unwrap().unwrap();
+            login.token_id = Some("jti-login".into());
+            login.refresh_token = Some("refresh-login".into());
+
+            // Step the sign-out until the row is gone, and hold it there.
+            let mut signing_out = Box::pin(delete_session(&ks, ID));
+            while get_session(&ks, ID).await.unwrap().is_some() {
+                let step = std::future::poll_fn(|cx| Poll::Ready(signing_out.as_mut().poll(cx)));
+                let step = step.await;
+                assert!(step.is_pending(), "the sign-out was not caught in between");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            store_session_with_refresh(&ks, &login, "refresh-login", None)
+                .await
+                .unwrap();
+            signing_out.await.unwrap();
+
+            let settled = settle_subject_sessions(&ks, &login.did, |_| SessionFate::End)
+                .await
+                .unwrap();
+            assert_eq!(settled.ended, [ID]);
+            assert!(get_session(&ks, ID).await.unwrap().is_none());
+        }
     }
 
     /// Sign-out while another process refreshes the session: whichever comes
