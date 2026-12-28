@@ -112,6 +112,46 @@ pub async fn bare_state(
     state
 }
 
+/// Run `request`, letting `other` in once `request` has paused `pause` times:
+/// `other` runs until it finishes, or until it can go no further because it
+/// waits for something `request` holds. Called for 0, 1, 2, … this lets another
+/// request in at every point where `request` waits.
+///
+/// Returns what `request` answered, and what `other` did: `None` once `pause`
+/// is past the last point where `request` waits, when `other` was not run.
+pub async fn interleaved<R, O>(request: R, pause: usize, other: O) -> (R::Output, Option<O::Output>)
+where
+    R: std::future::Future,
+    O: std::future::Future + Send + 'static,
+    O::Output: Send,
+{
+    use std::task::Poll;
+
+    let mut request = Box::pin(request);
+    let mut left = pause;
+    let finished = std::future::poll_fn(|cx| match request.as_mut().poll(cx) {
+        Poll::Ready(answer) => Poll::Ready(Some(answer)),
+        Poll::Pending if left == 0 => Poll::Ready(None),
+        Poll::Pending => {
+            left -= 1;
+            Poll::Pending
+        }
+    })
+    .await;
+    if let Some(answer) = finished {
+        return (answer, None);
+    }
+    let other = tokio::spawn(other);
+    for _ in 0..50 {
+        if other.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let answer = request.await;
+    (answer, Some(other.await.expect("the other request ran")))
+}
+
 /// A running in-process control plane over a temporary fjall store.
 ///
 /// Keep the value alive for the duration of the test: dropping it removes the

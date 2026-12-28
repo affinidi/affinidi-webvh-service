@@ -102,7 +102,7 @@ use trust_tasks_rs::{
 
 use did_hosting_common::epoch_to_rfc3339;
 use did_hosting_common::server::auth::session::{
-    SessionFate, get_session, get_session_by_refresh, now_epoch,
+    SessionFate, SessionUpdate, get_session, get_session_by_refresh, now_epoch, update_session_with,
 };
 use did_hosting_common::server::trust_tasks::{DispatchOutcome, run_pipeline};
 use vti_common::auth::backend::{AuthenticateInput, RefreshInput};
@@ -910,36 +910,45 @@ async fn bound_session_to_mandate(
     value: &mut Value,
 ) -> Result<(), did_hosting_common::server::error::AppError> {
     use did_hosting_common::server::error::AppError;
-    let now = now_epoch();
-    let left = mandate_end.saturating_sub(now).max(1);
-    let mut session = get_session(&state.sessions_ks, session_id)
-        .await?
-        .ok_or_else(|| AppError::Internal("the session just created is missing".into()))?;
-    session.not_after = Some(mandate_end);
-    if session
-        .refresh_expires_at
-        .is_some_and(|expires| expires > mandate_end)
-    {
-        session.refresh_expires_at = Some(mandate_end);
-        if value["tokens"].get("refreshExpiresIn").is_some() {
-            value["tokens"]["refreshExpiresIn"] = serde_json::json!(left);
-        }
-    }
-    did_hosting_common::server::auth::session::store_session(&state.sessions_ks, &session).await?;
-
+    let left = mandate_end.saturating_sub(now_epoch()).max(1);
     let jwt_keys = state
         .jwt_keys
         .as_deref()
         .ok_or_else(|| AppError::Config("auth not configured".into()))?;
-    if let Some(token) = value["tokens"]["accessToken"].as_str() {
-        let mut claims = jwt_keys.decode(token)?;
-        if claims.exp > mandate_end {
-            // Same `jti`, so the session's token pin still matches.
-            claims.exp = mandate_end;
-            value["tokens"]["accessToken"] = Value::String(jwt_keys.encode(&claims)?);
-            value["tokens"]["expiresIn"] = serde_json::json!(left);
-            value["session"]["expiresAt"] = Value::String(epoch_to_rfc3339(mandate_end));
+    let mut claims = value["tokens"]["accessToken"]
+        .as_str()
+        .ok_or_else(|| AppError::Internal("the login answered no access token".into()))
+        .and_then(|token| jwt_keys.decode(token))?;
+
+    // The session this login made, and no other: it may have been signed out,
+    // or replaced by another login of the same subject, since.
+    let mut refresh_bounded = false;
+    let update = update_session_with(&state.sessions_ks, session_id, |s| {
+        if s.token_id.as_deref() != Some(claims.jti.as_str()) {
+            return false;
         }
+        s.not_after = Some(mandate_end);
+        refresh_bounded = s.refresh_expires_at.is_some_and(|at| at > mandate_end);
+        if refresh_bounded {
+            s.refresh_expires_at = Some(mandate_end);
+        }
+        true
+    })
+    .await?;
+    if !matches!(update, SessionUpdate::Updated(_)) {
+        return Err(AppError::Authentication(
+            "the session ended before the login was answered".into(),
+        ));
+    }
+    if refresh_bounded && value["tokens"].get("refreshExpiresIn").is_some() {
+        value["tokens"]["refreshExpiresIn"] = serde_json::json!(left);
+    }
+    if claims.exp > mandate_end {
+        // Same `jti`, so the session's token pin still matches.
+        claims.exp = mandate_end;
+        value["tokens"]["accessToken"] = Value::String(jwt_keys.encode(&claims)?);
+        value["tokens"]["expiresIn"] = serde_json::json!(left);
+        value["session"]["expiresAt"] = Value::String(epoch_to_rfc3339(mandate_end));
     }
     Ok(())
 }
@@ -1156,19 +1165,32 @@ async fn refresh_v2_arm(
         // already refused outright once the clock reached the ceiling, so
         // what remains here is only ever a downward clamp, never a silent
         // zero-or-negative window.
-        if let Some(mut session) = get_session(&state.sessions_ks, &new_session_id)
-            .await
-            .map_err(|e| denied(&doc, "refresh/meta", e))?
-            && let Some(refresh_expires_at) = session.refresh_expires_at
-            && refresh_expires_at > meta.absolute_expires_at
-        {
-            session.refresh_expires_at = Some(meta.absolute_expires_at);
-            did_hosting_common::server::auth::session::store_session(&state.sessions_ks, &session)
-                .await
-                .map_err(|e| denied(&doc, "refresh/meta", e))?;
-            let now = now_epoch();
+        let mut capped = false;
+        let update = update_session_with(&state.sessions_ks, &new_session_id, |s| {
+            // The row this refresh wrote: a later refresh or login caps its own.
+            if s.token_id.as_deref() != Some(rotated_token_id.as_str()) {
+                return false;
+            }
+            capped = s
+                .refresh_expires_at
+                .is_some_and(|at| at > meta.absolute_expires_at);
+            if capped {
+                s.refresh_expires_at = Some(meta.absolute_expires_at);
+            }
+            capped
+        })
+        .await
+        .map_err(|e| denied(&doc, "refresh/meta", e))?;
+        if matches!(update, SessionUpdate::Gone) {
+            return Err(denied(
+                &doc,
+                "refresh",
+                "the session was ended while the refresh was in flight",
+            ));
+        }
+        if capped {
             value["tokens"]["refreshExpiresIn"] =
-                serde_json::json!(meta.absolute_expires_at.saturating_sub(now));
+                serde_json::json!(meta.absolute_expires_at.saturating_sub(now_epoch()));
         }
         // The access token is capped too: a refresh near the ceiling must not
         // mint one that outlives it. Same `jti`, so the session's token pin

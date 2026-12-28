@@ -1284,3 +1284,131 @@ async fn legacy_siop_proxied_login_is_unchanged() {
         auth.access_token_expiry
     );
 }
+
+/// Sign the session out as another request would, once it issues a token
+/// other than `before`. Whether it did.
+async fn sign_out_once_issued(
+    state: did_hosting_control::server::AppState,
+    session_id: String,
+    before: Option<String>,
+) -> bool {
+    use did_hosting_common::server::auth::session::{SessionState, delete_session, get_session};
+    let issued = get_session(&state.sessions_ks, &session_id)
+        .await
+        .unwrap()
+        .is_some_and(|s| s.state == SessionState::Authenticated && s.token_id != before);
+    if issued {
+        delete_session(&state.sessions_ks, &session_id)
+            .await
+            .unwrap();
+    }
+    issued
+}
+
+async fn session_of(
+    h: &TestServer,
+    session_id: &str,
+) -> Option<did_hosting_common::server::auth::session::Session> {
+    did_hosting_common::server::auth::session::get_session(&h.state.sessions_ks, session_id)
+        .await
+        .unwrap()
+}
+
+/// A mandate-backed login sets the session's end after making the session. One
+/// signed out in between stays signed out.
+#[tokio::test]
+async fn bounding_a_login_to_its_mandate_does_not_bring_back_a_session_signed_out_meanwhile() {
+    let h = harness().await;
+    let (principal, delegate) = (key(40), key(41));
+    h.add_acl(&principal.did, Role::Owner).await;
+    let mut signed_out_once = false;
+    for pause in 0.. {
+        let (challenge, challenge_id) = challenge(&h, &principal).await;
+        let mandate =
+            mandate_credential_valid_for(&principal.did, &delegate.did, &principal, Some(3600))
+                .await;
+        let d = proxied_authenticate(
+            &delegate,
+            &principal.did,
+            &challenge,
+            &challenge_id,
+            delegation_evidence("mandateCredential", mandate),
+            None,
+        )
+        .await;
+        // The session's id is its subject.
+        let before = session_of(&h, &principal.did)
+            .await
+            .and_then(|s| s.token_id);
+        let ((status, body), signed_out) = did_hosting_control::test_support::interleaved(
+            post(&h, &d),
+            pause,
+            sign_out_once_issued(h.state.clone(), principal.did.clone(), before),
+        )
+        .await;
+        match signed_out {
+            Some(true) => {
+                signed_out_once = true;
+                assert!(
+                    session_of(&h, &principal.did).await.is_none(),
+                    "signed out at pause {pause}, and the session is back"
+                );
+            }
+            Some(false) => assert_eq!(status, StatusCode::OK, "{body}"),
+            None => break,
+        }
+    }
+    assert!(signed_out_once, "no sign-out landed after the login");
+}
+
+/// A refresh caps the rotated session at its absolute end. One signed out
+/// after the rotation stays signed out.
+#[tokio::test]
+async fn capping_a_refresh_does_not_bring_back_a_session_signed_out_meanwhile() {
+    let h = harness().await;
+    let (principal, delegate, session_key) = (key(42), key(43), key(44));
+    let mut signed_out_once = false;
+    for pause in 0.. {
+        let (refresh_token, _, session_id) =
+            proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+        // A ceiling nearer than the refresh token's own lifetime.
+        let ceiling = now_secs() + 600;
+        h.state
+            .sessions_ks
+            .insert(
+                format!("auth-proxy-meta:{session_id}"),
+                &json!({ "absolute_expires_at": ceiling }),
+            )
+            .await
+            .unwrap();
+        let before = session_of(&h, &session_id).await.and_then(|s| s.token_id);
+        let d = sign(
+            refresh_doc(&refresh_token, &session_key.did),
+            &session_key,
+            "authentication",
+        )
+        .await;
+        let ((status, body), signed_out) = did_hosting_control::test_support::interleaved(
+            post(&h, &d),
+            pause,
+            sign_out_once_issued(h.state.clone(), session_id.clone(), before),
+        )
+        .await;
+        match signed_out {
+            Some(true) => {
+                signed_out_once = true;
+                assert!(
+                    session_of(&h, &session_id).await.is_none(),
+                    "signed out at pause {pause}, and the session is back"
+                );
+            }
+            Some(false) => assert_eq!(status, StatusCode::OK, "{body}"),
+            None => {
+                let capped = session_of(&h, &session_id).await.unwrap();
+                assert_eq!(capped.refresh_expires_at, Some(ceiling));
+                break;
+            }
+        }
+    }
+    assert!(signed_out_once, "no sign-out landed after the rotation");
+}
