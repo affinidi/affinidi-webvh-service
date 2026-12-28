@@ -4073,6 +4073,7 @@ async fn recovery_from_a_revoked_current_key_is_degraded_until_a_new_identity() 
         )
         .await
         .unwrap(),
+        generations: None,
     };
     assert!(ctx.revoked_seen.contains(&old_ka));
     let plan = plan_bundle_import(
@@ -4976,6 +4977,60 @@ async fn a_damaged_suspension_refuses_to_start_or_reload() {
     assert!(fx.reload(&doc).await.is_err());
     assert!(!fx.decrypts(&fx.old.ka_kid).await, "dropped first");
     assert!(fx.restart().await.is_none(), "refuses to start");
+}
+
+/// A document that suspends signing beside a revocation is remembered, before
+/// or after it and of a known version or not: lifting the revocation leaves
+/// it, for a document at least as new to end.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_document_that_suspended_signing_outlasts_a_lifted_revocation() {
+    let unlisted = "the document does not list the signing key";
+    for revoked_first in [true, false] {
+        for version in [None, Some(3)] {
+            let fx = RevokedFixture::new().await;
+            let identity = &fx.identity;
+            if !revoked_first {
+                identity.suspend_signing(unlisted.into(), version).await;
+            }
+            identity.suspend_for_revocation(&["key agreement"]).await;
+            if revoked_first {
+                identity.suspend_signing(unlisted.into(), version).await;
+            }
+            assert!(identity.suspended_for_revocation());
+            assert!(identity.signing_suspension().unwrap().contains("revokes"));
+
+            // The service moves on to a generation whose keys it all holds.
+            identity.live.write().unwrap().generations[0].id += 1;
+            identity.lift_outgoing_revocation().await;
+            assert!(!identity.suspended_for_revocation());
+            assert_eq!(identity.signing_suspension().as_deref(), Some(unlisted));
+            assert!(!identity.resume_signing(None).await);
+            if let Some(v) = version {
+                assert!(!identity.resume_signing(Some(v - 1)).await, "older");
+            }
+            assert!(identity.resume_signing(Some(3)).await);
+        }
+    }
+}
+
+/// With a halt beside a revocation, the one reason shown names every step.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_revocation_beside_a_halt_names_the_halts_step_too() {
+    let fx = RevokedFixture::new().await;
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    let signing = fx.current.signing_public_multibase.clone().unwrap();
+    super::super::revocation::remember_halted(&ks, &RevokedSet::from_keys([signing]))
+        .await
+        .unwrap();
+    let ka = fx.identity.secret(&fx.current.ka_kid).unwrap();
+    let _ = fx
+        .reload(&fx.doc(vec![ka.get_public_keymultibase().unwrap()]))
+        .await;
+    let reason = fx.identity.signing_suspension().unwrap();
+    assert!(reason.contains("revokes"), "{reason}");
+    assert!(reason.contains("identity-clear-withdrawal"), "{reason}");
 }
 
 /// A document that revokes every key and lists none for use names no

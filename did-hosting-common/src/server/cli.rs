@@ -877,7 +877,7 @@ async fn import_secrets<C: ServiceConfig>(
     flags: super::key_import::ImportFlags,
     force: bool,
 ) -> CliResult {
-    use super::key_import::plan_pair_import;
+    use super::key_import::{live_generations, plan_pair_import};
     use super::secret_store::{create_secret_store, is_plaintext_backend};
     use vta_sdk::did_secrets::DidSecretsBundle;
 
@@ -930,7 +930,23 @@ async fn import_secrets<C: ServiceConfig>(
                      was written: an import could otherwise store a key revoked before"
             )
         })?;
-        let plan = plan_pair_import(signing, ka, existing.as_ref(), &flags, &revoked)?;
+        let now = super::auth::session::now_epoch();
+        // Read as the revocations above were; unread, the entries carried
+        // over get the whole grace period.
+        let generations = match super::store::Store::open(config.store()).await {
+            Ok(store) => live_generations(&store, now).await,
+            Err(_) => None,
+        };
+        let plan = plan_pair_import(
+            signing,
+            ka,
+            existing.as_ref(),
+            &flags,
+            &revoked,
+            generations.as_deref(),
+            now,
+            config.identity().rotation_grace_secs(),
+        )?;
         secret_store.set(&plan.secrets).await?;
         report_import_plan(&plan);
         if let Some(did) = config.server_did()

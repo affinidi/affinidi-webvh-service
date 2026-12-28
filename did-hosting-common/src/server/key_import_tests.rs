@@ -125,6 +125,7 @@ fn ctx(document: Option<&serde_json::Value>) -> ImportContext<'_> {
         now: NOW,
         retain_secs: RETAIN,
         revoked_seen: Default::default(),
+        generations: Some(Vec::new()),
     }
 }
 
@@ -265,6 +266,9 @@ fn a_reimport_of_the_held_identity_keeps_or_rotates_the_jwt_key() {
         Some(&existing),
         &ImportFlags::default(),
         &Default::default(),
+        Some(&[]),
+        NOW,
+        RETAIN,
     )
     .unwrap();
     assert_ne!(plan.secrets.jwt_signing_key, existing.jwt_signing_key);
@@ -633,6 +637,9 @@ fn a_pair_import_refuses_a_revoked_key() {
         None,
         &ImportFlags::default(),
         &revoked,
+        Some(&[]),
+        NOW,
+        RETAIN,
     );
     assert!(matches!(refused, Err(e) if e.contains("revoked")));
 }
@@ -684,6 +691,114 @@ fn an_import_refuses_a_suspended_key_and_keeps_a_held_one() {
         None,
         &ImportFlags::default(),
         &suspended(&signing),
+        Some(&[]),
+        NOW,
+        RETAIN,
     );
     assert!(matches!(refused, Err(e) if e.contains("suspended")));
+}
+
+/// A generation of the identity being left, naming `ka_kid`.
+fn generation(ka_kid: &str, expires_at: Option<u64>) -> IdentityGeneration {
+    IdentityGeneration {
+        id: 1,
+        did: DID.into(),
+        signing_kid: kid("key-0"),
+        ka_kid: ka_kid.into(),
+        ka_public_multibase: None,
+        signing_public_multibase: None,
+        key_roles: false,
+        doc_version: None,
+        older_log_accepted: None,
+        key_agreement_set: Vec::new(),
+        pq_signing_set: Vec::new(),
+        mediator_did: None,
+        protocols: Default::default(),
+        created_at: 0,
+        retired_at: expires_at.map(|_| NOW - 1),
+        expires_at,
+    }
+}
+
+/// A retired entry a rotation filed has no expiry: it ends with its
+/// generation. Carried into an import that leaves the identity (a new
+/// identity's bundle, or a bare pair) it gets one, its generation's, so a
+/// message in flight decrypts as long as it was promised and the key does not
+/// stay after. Entries with an expiry keep it.
+#[test]
+fn retired_keys_carried_into_another_identity_expire() {
+    let fx = Level2::new();
+    let entry = |frag: &str, expires_at: Option<u64>| RetiredKeys {
+        ka_kid: kid(frag),
+        key_agreement_key: sk(&Secret::generate_x25519(None, None).unwrap()),
+        signing_kid: String::new(),
+        signing_key: String::new(),
+        operating_keys: Default::default(),
+        expires_at,
+    };
+    let mut existing = fx.existing();
+    existing.retired = vec![
+        entry("in-grace", None),
+        entry("current", None),
+        entry("over", None),
+        entry("dated", Some(NOW + 7)),
+    ];
+    let generations = vec![
+        generation(&kid("in-grace"), Some(NOW + 60)),
+        generation(&kid("current"), None),
+    ];
+    let expiries = |secrets: &ServerSecrets| -> Vec<Option<u64>> {
+        secrets.retired.iter().map(|r| r.expires_at).collect()
+    };
+    let known = vec![Some(NOW + 60), Some(NOW + RETAIN), Some(NOW), Some(NOW + 7)];
+    let unread = vec![
+        Some(NOW + RETAIN),
+        Some(NOW + RETAIN),
+        Some(NOW + RETAIN),
+        Some(NOW + 7),
+    ];
+    let other = "did:webvh:QmOther:example.net";
+    let theirs = bundle(
+        other,
+        &[
+            ("op", KeyType::Ed25519, &fx.op),
+            ("msg", KeyType::X25519, &fx.msg),
+        ],
+    );
+    let new_identity = ImportFlags {
+        new_identity: true,
+        ..Default::default()
+    };
+    for (read, expected) in [(Some(generations), known), (None, unread)] {
+        let moved = ImportContext {
+            server_did: Some(other),
+            generations: read.clone(),
+            ..ctx(None)
+        };
+        let plan = plan_bundle_import(&theirs, &moved, Some(&existing), &new_identity).unwrap();
+        assert_eq!(expiries(&plan.secrets), expected);
+        let plan = plan_pair_import(
+            sk(&fx.op),
+            sk(&fx.msg),
+            Some(&existing),
+            &ImportFlags::default(),
+            &Default::default(),
+            read.as_deref(),
+            NOW,
+            RETAIN,
+        )
+        .unwrap();
+        assert_eq!(expiries(&plan.secrets), expected);
+    }
+
+    // The held identity's own import leaves its generations to end them.
+    let doc = level1_doc(&fx.old_signing, &fx.old_ka);
+    let plan = plan_bundle_import(
+        &fx.bundle(),
+        &ctx(Some(&doc)),
+        Some(&existing),
+        &ImportFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(expiries(&plan.secrets)[..3], [None, None, None]);
 }

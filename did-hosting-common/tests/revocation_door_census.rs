@@ -417,6 +417,48 @@ const EXEMPT: &[Exemption] = &[
          RevokedSet; plan_bundle_import refuses and purges revoked keys",
     ),
     (
+        "did-hosting-common/src/server/key_import.rs::install_bundle",
+        "fn install_bundle(store:&Store",
+        1,
+        "delegates to plan_install, whose plan_bundle_import loads the RevokedSet \
+         and refuses and purges revoked keys",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::staged_still_held",
+        "fn staged_still_held(identity:&ServiceIdentity",
+        1,
+        "leaves out every key in the RevokedSet install_release loads; plan_install refuses \
+         and purges revoked keys again",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::released_entries",
+        "fn released_entries(release:&ContextSecretsRelease)",
+        1,
+        "reads a 2.0 release's keys out and derives their public halves; install_release \
+         refuses the release whole if any is in the loaded RevokedSet before any is used",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::held_active_keys",
+        "fn held_active_keys(held:&ServerSecrets",
+        1,
+        "derives the public halves of held active keys, for install_release to withdraw \
+         the ones a release omits (remembered revoked, then purged); uses no key",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::omitted_keys",
+        "fn omitted_keys(held:&ServerSecrets",
+        1,
+        "names the held keys a release omits, given the RevokedSet install_release loaded, \
+         for it to withdraw or suspend; uses no key",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull.rs::hold_retiring",
+        "fn hold_retiring(secrets:&mut ServerSecrets",
+        1,
+        "files retiring keys install_release has already checked against the loaded \
+         RevokedSet; every loader filters the retired set by it again",
+    ),
+    (
         "did-hosting-common/src/server/identity.rs::store_holds_unloaded_keys",
         "fn store_holds_unloaded_keys(identity:&ServiceIdentity",
         1,

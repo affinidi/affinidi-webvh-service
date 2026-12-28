@@ -424,6 +424,11 @@ Both forms of step 2 list every key they store, by role, type and kid.
   keys are not kept, because retired keys only decrypt. A key the bundle
   gives under a retired key-agreement kid with other material is refused,
   because a kid names one key.
+- **Taking a new identity.** `--new-identity`, or a bare `--signing-key` and
+  `--ka-key` pair, carries the retired key-agreement keys over, so messages in
+  flight to the previous DID still decrypt until each key's grace period ends.
+  The previous identity's *current* key-agreement key is not carried over: it
+  stops decrypting at once. To give it an overlap, rotate it first.
 - **Re-key under new kids.** A key re-issued under the kid of the key it
   replaces cannot be kept beside it, so the old key stops decrypting at
   once. Ask the VTA for keys under new fragments.
@@ -600,7 +605,10 @@ every path that uses a held key goes through it:
   deleted, never kept. The service suspends signing at once: every Trust
   Task is refused `unavailable`, `/api/health` (`/health` on the daemon)
   reports `degraded`, and a `security_alert` names the fix. No later document
-  resumes signing. Fix it by importing a new identity: get a bundle from the
+  alone resumes signing. It resumes without a restart only when a reload moves
+  on to the keys that replace the revoked one and every key the document
+  advertises is held, as when a runtime key pull brings them; a suspension for
+  any other reason stays. Otherwise fix it by importing a new identity: get a bundle from the
   VTA for keys the DID log lists, run `import-secrets --vta-bundle <bundle>
   --force` with the service stopped, then start it. Until then, after a
   restart the identity does not load: the control plane refuses to start
@@ -613,7 +621,7 @@ every path that uses a held key goes through it:
 - **No key-agreement key.** An identity that loads with no secret for its
   current key-agreement key (deleted as revoked, never imported, or a
   document that gave no key to match it) stays up but degraded until a
-  restart onto a store that holds it: health reports `degraded`, a
+  runtime key pull brings the key or a restart onto a store that holds it: health reports `degraded`, a
   `security_alert` names the fix, and no DIDComm or TSP message addressed to
   the service can be decrypted, so none is answered.
 - **Exports.** `export-sealed` leaves out a revoked extra key, and refuses
@@ -803,10 +811,27 @@ A control plane, daemon or server provisioned online holds a VTA credential
 When a reload finds keys its DID document lists and it does not hold — a
 rotation it refused for want of the new key, a coverage gap, a signing key the
 document lists and the secret store lacks — it asks its VTA for them with
-`vta/contexts/secrets/1.0` instead of waiting for an `import-secrets`. The
+`vta/contexts/secrets` instead of waiting for an `import-secrets`. The
 fetch runs on its own tick (`identity-key-pull` on the control plane; the
 identity sweep on a server), never inside the reload, on the transport the
 VTA's DID document advertises (TSP, then DIDComm, then REST).
+
+**Which version.** On the same session, the service first reads the VTA's
+signed discovery answer, then asks:
+
+- **`vta/contexts/secrets/2.0` whenever the VTA serves it.** The keys arrive
+  sealed (sealed transfer v3, ML-KEM-1024) to a fresh key the request names,
+  so a hybrid key set (ML-DSA-65, ML-KEM-1024, X-Wing) is pulled at runtime.
+- **`vta/contexts/secrets/1.0` only when the DID document lists classical keys
+  alone** (Ed25519, X25519, P-256) and the VTA serves no 2.0. 1.0 carries keys
+  in the clear inside the authenticated channel, so a hybrid document is never
+  asked over it: against a VTA without 2.0 the service asks nothing, and the
+  key set comes offline (`import-sealed`, §6). Look for `the VTA serves no
+  vta/contexts/secrets/2.0` in the log.
+- **Never 1.0 again for a context once asked with 2.0**, whatever the answer,
+  or if none came. This is recorded in the store before the request is sent,
+  and carried by a backup.
+- A VTA serving neither version is not asked; the attempt counts as refused.
 
 ```toml
 [vta]
@@ -821,18 +846,24 @@ backoff_secs = 30                # doubled after each failure…
 backoff_max_secs = 3600          # …up to this
 ```
 
-A reply is believed only if its proof verifies and is the VTA's own, it is
+A 1.0 reply is believed only if its proof verifies and is the VTA's own, it is
 addressed to the credential's DID, it was issued within 5 minutes of now, and
-its payload matches the pinned `vta/contexts/secrets/1.0` response schema.
-What the service does with the answer:
+its payload matches the pinned `vta/contexts/secrets/1.0` response schema. A
+2.0 reply is bound to its request, verified (with an ML-DSA proof when the
+VTA's DID lists an ML-DSA authentication key) and opened by `vta-sdk` before
+the service reads it. What the service does with the answer:
 
 | Answer | What the service does |
 |---|---|
 | A bundle of classical keys (Ed25519, X25519, P-256) | Installs it through the same path as `import-secrets --vta-bundle` (checked against the current document and the hosted log, revoked keys refused, the document no older than the version the service follows), then reloads. Look for `keys fetched from the VTA and installed`, then `service identity rotated`. It also remembers that this context holds the service's DID. |
 | A bundle with nothing the service lacks | Counted as an attempt and backed off like a failure: a VTA that will not release a key is asked at most `max_attempts` times. |
-| A bundle with **any** post-quantum key | Installs nothing, and logs a security alert. 1.0 carries keys in the clear, so post-quantum keys come offline: `import-sealed` (§6), or wait for `vta/contexts/secrets/2.0`. Health stays degraded while the document advertises keys the service does not hold. |
+| A 1.0 bundle with **any** post-quantum key | Installs nothing, and logs a security alert. 1.0 carries keys in the clear, so post-quantum keys come offline: `import-sealed` (§6), or upgrade the VTA to serve `vta/contexts/secrets/2.0`. Health stays degraded while the document advertises keys the service does not hold. |
+| A 2.0 release | Installed whole or not at all, under the rotation lock. It must match the DID document, read fresh (every `active` key listed in it, every key it lists with its public key), and its `bundleVersion` must be no lower than the highest installed (`a lower bundleVersion`: refused with a security alert). Any key in it that the service has revoked, or refused when it halted, or that is suspended until an operator decides (`identity-lift-suspension`), refuses the whole release. A `staged` or `retiring` key that is only [not cleared](#an-unreadable-revocation) is stored, suspended until an entry publishes it. `active` keys are installed through the same path as an import; `staged` keys the document does not list yet are installed to decrypt only (they never sign); `retiring` key-agreement keys are kept to decrypt only until their `holdUntil` (a later one extends it), and a retiring signing key is not kept. On a **higher** `bundleVersion`, held keys the release omits are withdrawn: remembered revoked and destroyed at once (look for `no longer carries`). Which ones depends on the release itself: one that carries any `staged` or `retiring` key was made to the holder of record and withdraws every held key it omits; any other (all `active`, or empty) withdraws only the held active keys it omits, and never a staged key, a key still held to decrypt before its `holdUntil`, or, for a DID whose history can be verified, a key the document has moved on from (a did:web document cannot be verified, so there an omitted signing or key-agreement key is withdrawn whatever the document says). A release that cannot be installed withdraws nothing: one that brings new keys but not the signing or key-agreement key the document lists is refused whole (`no key is withdrawn`). When a withdrawn key is the current key-agreement or signing key, signing stops until the reload has moved on to the keys that replace it, all held; no restart is needed. If the secret store cannot be written, the withdrawn keys leave memory at once and the next attempt deletes them. For a did:web DID, an omitted operating key that only the document shows to be active is suspended, not destroyed. A higher `bundleVersion` with the same keys is normal. The first 2.0 release after a 1.0 pull or an offline import has no version to compare with, and destroys nothing. Then the service reloads: post-quantum keys reach the messaging profile and the TSP decryption keys as at boot, and `/health` clears its coverage gap. An empty release is a valid answer: on a higher `bundleVersion` it withdraws every held active key, and leaves keys held to decrypt until their hold ends. |
+| 2.0 `notReleasable`, `notFound`, `permissionDenied` | Nothing changes. Retried after the backoff, at most `max_attempts` times. |
+| 2.0 answer with key material outside the seal (`KeysExposed`) | Installs nothing, and logs a security alert: treat the keys as exposed and **rotate the DID's keys through the VTA**. |
+| 2.0 answer signed only classically by a VTA whose DID lists an ML-DSA key, unsigned, or not bound to the request | Installs nothing, changes nothing, logs a security alert; counts as a failed attempt. |
 | A reply that does not match the schema (an unknown `keyType`, an extra member) | Installs nothing, logs a security alert, and counts as an attempt. |
-| A refusal `vta/contexts/secrets:failedPrecondition`, believed, from a context the service has seen hold its DID | The keys are withdrawn. At once, the service suspends signing for good and stops its messaging listener. Then, in this order and within `timeout_secs`, it remembers every key it holds as revoked, records that it is withdrawn, and purges the keys from the secret store. Then, whether or not those writes succeeded, it drops every key from memory. A write that failed or stalled is retried every tick. A restart stays withdrawn: the messaging service does not start. For the way back, see below. |
+| A refusal `vta/contexts/secrets:failedPrecondition` (1.0 or 2.0), believed, from a context the service has seen hold its DID | The keys are withdrawn. At once, the service suspends signing for good and stops its messaging listener. Then, in this order and within `timeout_secs`, it remembers every key it holds as revoked, records that it is withdrawn, and purges the keys from the secret store. Then, whether or not those writes succeeded, it drops every key from memory. A write that failed or stalled is retried every tick. A restart stays withdrawn: the messaging service does not start. For the way back, see below. |
 | The same refusal from a context never seen to hold the service's DID | Most likely `[vta] context_id` names the wrong context, or no DID is recorded on it. The service stops as for a withdrawal: it drops every key from memory, suspends signing and stops its listener, with a security alert. The refusal is still believed, so it refuses the keys it held for good: every key-loading and import path refuses them, as it does revoked keys. It records the halt, so a restart stays stopped, and a backup carries the halt and its refused keys, so a restored service stays stopped too. A backup is trusted operator input, and a restore only ever adds to these records: even a stale or crafted backup can stop a service or mark keys refused, never restart one. One case is not carried whole: if the store being restored into already records another DID as stopped, a backup's record for the halted DID is dropped (the store's stays), with a security alert and a count in the restore summary. That DID's halted keys are still restored as refused, but the record that it stopped is not: check the DID the service operates as before starting it. Nothing is destroyed at the halt, because the keys may have been imported offline: the halt keeps them, quarantined, until you recover. The one exception is ordinary expiry: a retired entry holding a halted key is still removed at the end of its grace period, and refused until then. Recovery is one act, and it destroys them. Fix the configuration, import a fresh key set the DID's document lists, stop the service, then run `identity-clear-withdrawal`. It applies the same checks as below and refuses a halted key as the new current set; then it destroys every halted key the secret store still holds, retired ones included (purged and zeroized, logged with the keys and the reason "halt cleared by operator"), and only then clears the record. If the destruction fails, nothing is cleared and the service stays halted. The import of the fresh set is itself an operator act and destroys the halted keys it replaces: it drops them instead of keeping them in the retired set. The halted keys stay refused for good. There is no way back onto the same keys, even after a false alarm: recover through a fresh key set. |
 | A refusal or response that is not believed (unsigned, signed by another key, addressed elsewhere, stale) | Logged as a security alert and ignored. |
 | No answer, or any other refusal | Retried after the backoff, at most `max_attempts` times for the same missing keys. |

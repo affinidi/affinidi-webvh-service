@@ -1,7 +1,8 @@
 //! The runtime key pull: the service fetches its own keys from its VTA with
-//! `vta/contexts/secrets/1.0` when its DID document lists keys it does not
-//! hold, instead of waiting for an operator's `import-secrets --vta-bundle`
-//! or `import-sealed`.
+//! `vta/contexts/secrets` — 2.0, sealed, whenever the VTA serves it; 1.0 only
+//! for a classical-only document — when its DID document lists keys it does
+//! not hold, instead of waiting for an operator's `import-secrets
+//! --vta-bundle` or `import-sealed`.
 //!
 //! # When
 //!
@@ -18,18 +19,33 @@
 //! once whatever is wanted, so a withdrawal the VTA still asserts is learnt
 //! again after a restart.
 //!
-//! **Never while the document lists a post-quantum key.** Version 1.0
-//! releases every active key of the context, in the clear, so before any
-//! request the service reads its own DID document and refuses locally if it
-//! lists any method that is not Ed25519, X25519 or P-256 — the boot check
-//! included (read fresh, never from the resolver's cache). A hybrid key set
-//! is imported offline (`import-sealed`) until `vta/contexts/secrets/2.0`.
+//! # Which version
 //!
-//! What this cannot see: a post-quantum key the context holds and the
+//! Chosen before anything is asked, from the VTA's own signed discovery
+//! answer (`trust-task-discovery`, on the same session), never by trying
+//! one and falling back ([`VersionPolicy::choose`]):
+//!
+//! - **2.0 whenever the VTA serves it.** The keys arrive sealed (sealed
+//!   transfer v3, ML-KEM-1024 with HKDF-SHA384 and AES-256-GCM) to a fresh
+//!   key the request names, so a hybrid key set — ML-DSA, ML-KEM, X-Wing —
+//!   is pulled at runtime.
+//! - **1.0 only for a classical-only document**, of a VTA serving no 2.0.
+//!   Version 1.0 releases every active key of the context in the clear, so
+//!   before any request the service reads its own DID document (fresh, never
+//!   from the resolver's cache, the boot check included) and never asks 1.0
+//!   if it lists any method that is not Ed25519, X25519 or P-256: such a
+//!   service, on a VTA without 2.0, asks nothing, and the key set is imported
+//!   offline (`import-sealed`).
+//! - **Never 1.x again for a context once asked with 2.0** (2.0 producer
+//!   item 2), whatever came of it, a timeout included: remembered in the
+//!   store (`SEALED_PREFIX`) before the request is sent, carried by a backup, so a VTA that later stops
+//!   advertising 2.0 is not asked in the clear.
+//! - A VTA serving neither is not asked; the attempt is refused.
+//!
+//! What 1.0 cannot see: a post-quantum key the context holds and the
 //! document does not publish yet (one minted ahead of a rotation). 1.0
 //! releases it too, so it crosses the wire before the install refuses the
-//! bundle, with a security alert. Only `vta/contexts/secrets/2.0`, which
-//! seals the bundle, closes that.
+//! bundle, with a security alert. 2.0, which seals the bundle, closes that.
 //!
 //! # Who asks
 //!
@@ -47,7 +63,24 @@
 //!
 //! # What is believed
 //!
-//! A reply is believed only when all of these hold ([`read_reply`]):
+//! A 2.0 answer is bound and verified by `vta-sdk`
+//! (`VtaClient::fetch_context_secrets_sealed`) before it reaches this module:
+//! its `threadId`, `recipient` and type bound to the request; its proof the
+//! VTA's — with an ML-DSA proof too when the VTA's DID lists an ML-DSA
+//! authentication key (`ClassicalReplyProof` otherwise); the bundle opened
+//! with the request's own key, its digest and DID matched. Its typed
+//! refusals map as:
+//!
+//! - `ContextKeysWithdrawn` (a verified `failedPrecondition`): the
+//!   withdrawal below, exactly as for 1.0;
+//! - `KeysNotReleasable`, `NotFound`, `Forbidden`, any other believed
+//!   refusal: refused, nothing changes;
+//! - `KeysExposed` (key material outside the seal): refused with a security
+//!   alert telling the operator to rotate the DID's keys through the VTA;
+//! - `ClassicalReplyProof`, `UnsignedReply`, an answer not bound to the
+//!   request: failed, with a security alert, nothing changes.
+//!
+//! A 1.0 reply is believed only when all of these hold ([`read_reply`]):
 //!
 //! - its Data Integrity proof verifies and its signer **is** the VTA's DID.
 //!   The SDK checks this already — its client requires a signed reply
@@ -70,16 +103,46 @@
 //! ([`super::key_import::install_bundle`]): checked against the current DID
 //! document and the hosted log, the revocation gate, the rotation lock; the
 //! document must be at least as new as the identity's version mark. Then the
-//! service reloads. Version 1.0 carries keys in the clear inside the
-//! authenticated channel, so it is for classical keys only: a bundle with
+//! service reloads; a reload that finds the document unchanged but the store
+//! holding keys of it the live set lacks loads them in place, so the keys
+//! reach the resolver the messaging profile shares and the TSP decryption
+//! kids exactly as at boot. Version 1.0 carries keys in the clear inside the
+//! authenticated channel, so it is for classical keys only: a 1.0 bundle with
 //! **any** post-quantum private key (ML-DSA, ML-KEM, X-Wing) installs
-//! nothing, and a security alert names the fix. Raising to a hybrid key set
-//! at runtime waits for `vta/contexts/secrets/2.0`, which seals the bundle.
-//! The copies of private keys this module holds — the reply document's
-//! strings, the fetched keys, the bundle handed to the install — are
-//! zeroized when dropped. Copies made before they reach it (by the SDK, the
-//! transport or the JSON parser) are not, nor what the secret store and the
-//! resolver keep once a key is installed.
+//! nothing, and a security alert names the fix.
+//!
+//! A 2.0 release is installed whole or not at all (`install_release`),
+//! under the rotation lock:
+//!
+//! - checked against the service's own DID document, read fresh
+//!   (`ContextSecretsRelease::check_against`, 2.0 producer item 6);
+//! - its `bundleVersion` no lower than the highest installed for the DID
+//!   (remembered in the store, `BUNDLE_VERSION_PREFIX`; an older bundle is
+//!   refused with a security alert);
+//! - none of its keys, in any state, revoked or refused by a halt;
+//! - on a higher `bundleVersion`, held keys it omits remembered revoked,
+//!   durably, and destroyed (holder item 7, as trust-tasks-tf#1686
+//!   clarifies it). A release carrying any `staged` or `retiring` key was
+//!   made to the holder of record, and withdraws every held key it omits;
+//!   any other (all `active`, or empty) withdraws only the held active keys
+//!   it omits, never a held staged key, and never ends a hold before
+//!   `holdUntil`. Only the release in hand shows holder status, and a higher
+//!   `bundleVersion` with the same keys is normal for a non-holder. The
+//!   first 2.0 release has nothing to compare with and destroys nothing;
+//! - `active` keys installed; `staged` keys the document does not list yet
+//!   installed to decrypt only (only keys the document lists ever sign), and
+//!   a staged key the document already lists not loaded until it is released
+//!   active; `retiring` key-agreement keys held to decrypt only until their
+//!   `holdUntil` (a later one extends the hold), a retiring signing key not
+//!   kept.
+//!
+//! The copies of private keys this module makes — the reply document's
+//! strings, the fetched and released keys read out, the bundle handed to the
+//! install — are zeroized when dropped. Copies made before they reach it (by
+//! the SDK, the transport or the JSON parser, the `ContextSecretsRelease`
+//! itself, which the SDK zeroizes), the `Secret`s built to derive public keys,
+//! and what the secret store and the resolver keep once a key is installed,
+//! are not this module's to claim.
 //!
 //! # Withdrawal
 //!
@@ -140,8 +203,10 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
 use serde_json::Value;
 use tracing::{debug, error, info, warn};
+use vta_sdk::client::{ContextSecretsRelease, ReleasedKeyState};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+use vta_sdk::error::VtaError;
 use vta_sdk::keys::KeyType;
 use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use zeroize::{Zeroize, Zeroizing};
@@ -151,7 +216,7 @@ use super::error::AppError;
 use super::identity::{ReloadOutcome, ServiceIdentity};
 use super::key_import::{ImportFlags, InstallTarget};
 use super::revocation::{self, RevokedSet};
-use super::secret_store::SecretStore;
+use super::secret_store::{OperatingKey, SecretStore, ServerSecrets};
 use super::store::{KS_IDENTITY, KeyspaceHandle, RawKvPair, Store};
 
 /// The refusal that says the context has no DID whose keys may be used:
@@ -159,8 +224,16 @@ use super::store::{KS_IDENTITY, KeyspaceHandle, RawKvPair, Store};
 /// `errorCodes` name it.
 pub const WITHDRAWN_CODE: &str = "vta/contexts/secrets:failedPrecondition";
 
-/// The task this module speaks.
+/// The classical task: keys in the clear inside the authenticated channel,
+/// asked only for a classical-only document of a VTA that serves no 2.0.
 pub const TASK: &str = vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_1_0;
+
+/// The sealed task: keys sealed (sealed transfer v3) to a fresh ML-KEM-1024
+/// key the request names, asked whenever the VTA serves it.
+pub const TASK_SEALED: &str = vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0;
+
+/// The discovery patterns the fetcher asks the VTA, before choosing a version.
+pub const DISCOVERY_PATTERNS: [&str; 1] = ["vta/contexts/secrets/*"];
 
 /// How often a service runs [`KeyPull::tick`]. Cheap when nothing is wanted:
 /// it reads two numbers.
@@ -177,6 +250,51 @@ const SEEN_PREFIX: &str = "key-pull:seen:";
 /// withdrawn ([`WithdrawnRecord`]).
 const WITHDRAWN_KEY: &str = "key-pull:withdrawn";
 
+/// The identity-keyspace row recording that a context was asked with
+/// `vta/contexts/secrets/2.0` (`key-pull:sealed:<context id>`): from then on
+/// it is never asked with 1.x (2.0 producer item 2).
+const SEALED_PREFIX: &str = "key-pull:sealed:";
+
+/// The identity-keyspace row holding the highest `bundleVersion` of a 2.0
+/// release installed for a DID (`key-pull:bundle-version:<did>` → the
+/// number): a lower one is refused, and a higher one destroys every key the
+/// release does not carry (2.0 producer item 7).
+const BUNDLE_VERSION_PREFIX: &str = "key-pull:bundle-version:";
+
+/// The identity-keyspace row naming the held keys a release gave as `staged`
+/// (`key-pull:staged:<did>` → their public keys): nothing else tells a staged
+/// key from one the DID document used to list.
+const STAGED_PREFIX: &str = "key-pull:staged:";
+
+/// How a fetcher says it is about to ask with 2.0, before it does: the pull
+/// records it first, so that no answer, timeout or crash after the request
+/// leaves the context open to 1.x again. Recorded by the pull, not the
+/// fetcher, which may run on a runtime the store is not used from.
+pub struct SealedNotice(tokio::sync::mpsc::Sender<RecordReply>);
+
+/// Where the pull answers a [`SealedNotice`].
+type RecordReply = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+impl SealedNotice {
+    fn channel() -> (Self, tokio::sync::mpsc::Receiver<RecordReply>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        (Self(tx), rx)
+    }
+
+    /// Have it recorded, durably. On an error 2.0 must not be asked: the
+    /// record did not hold, or the pull has given up waiting.
+    pub async fn record(&self) -> Result<(), String> {
+        let gone = |_| "the key fetch was given up before anything was asked".to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.send(tx).await.map_err(|_| gone(()))?;
+        rx.await.map_err(|_| gone(()))?.map_err(|e| {
+            format!(
+                "that this context is asked with 2.0 could not be recorded ({e}); it was not asked"
+            )
+        })
+    }
+}
+
 /// What the fetcher is asked for.
 pub struct FetchRequest {
     /// The VTA credential the service holds.
@@ -185,6 +303,63 @@ pub struct FetchRequest {
     pub context_id: String,
     /// How long the whole fetch may take.
     pub timeout: Duration,
+    /// The service's own DID: the only DID a 2.0 release may name.
+    pub expected_did: String,
+    /// Which versions may be asked ([`VersionPolicy::choose`]).
+    pub versions: VersionPolicy,
+    /// Called before 2.0 is asked ([`SealedNotice::record`]).
+    pub sealed: Arc<SealedNotice>,
+}
+
+/// What decides the version a fetch asks with, from what the VTA serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionPolicy {
+    /// The service's own DID document lists only classical keys, so 1.0 may
+    /// be asked if the VTA serves no 2.0.
+    pub classical_allowed: bool,
+    /// The context has been asked with 2.0 before, so 1.x never again.
+    pub sealed_seen: bool,
+}
+
+/// The version [`VersionPolicy::choose`] picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// `vta/contexts/secrets/2.0`.
+    Sealed,
+    /// `vta/contexts/secrets/1.0`.
+    Classical,
+    /// Neither may be asked; why.
+    None(String),
+}
+
+impl VersionPolicy {
+    /// The version to ask a VTA serving `served` (its discovery answer) with:
+    /// 2.0 whenever it is served; 1.0 only for a classical-only document, of
+    /// a VTA serving no 2.0, for a context never asked with 2.0; else none.
+    pub fn choose(&self, served: &[String]) -> Choice {
+        let serves = |uri: &str| served.iter().any(|s| s == uri);
+        if serves(TASK_SEALED) {
+            return Choice::Sealed;
+        }
+        if self.sealed_seen {
+            return Choice::None(
+                "the VTA no longer advertises vta/contexts/secrets/2.0, which this context was \
+                 asked with before; it is never asked with 1.x again (2.0 producer item 2)"
+                    .into(),
+            );
+        }
+        if !self.classical_allowed {
+            return Choice::None(
+                "the VTA serves no vta/contexts/secrets/2.0, and 1.0 would release the \
+                 post-quantum keys the DID document lists in the clear"
+                    .into(),
+            );
+        }
+        if serves(TASK) {
+            return Choice::Classical;
+        }
+        Choice::None("the VTA advertises neither vta/contexts/secrets/2.0 nor 1.0".into())
+    }
 }
 
 /// A reply document as received off the wire. It can carry private keys, so
@@ -221,20 +396,34 @@ fn scrub(value: &mut Value) {
 
 /// What a fetch brought back.
 pub enum Fetched {
-    /// The reply document, which the SDK verified. [`read_reply`] checks it
-    /// again before anything is believed.
+    /// A 1.0 reply document, which the SDK verified and bound to the request:
+    /// its `threadId` is the request's `id` (Trust Tasks SPEC 4.9), its type
+    /// answers it. A fetcher never returns one that is not, since only it
+    /// knows the request: that is an error, a failed attempt. [`read_reply`]
+    /// checks the rest again before anything is believed.
     Reply(ReplyDocument),
-    /// The SDK refused the reply as unsigned (`VtaError::UnsignedReply`):
+    /// The SDK refused a 1.0 reply as unsigned (`VtaError::UnsignedReply`):
     /// a result or a refusal, it is evidence of nothing.
     Unsigned(String),
+    /// The answer to a 2.0 request: the release the SDK bound to the request,
+    /// verified as the VTA's and opened, or its typed refusal.
+    Sealed(Box<Result<ContextSecretsRelease, VtaError>>),
+    /// Nothing was asked: the policy allowed no version the VTA serves.
+    NotAsked(String),
 }
 
 /// Asks the VTA for the keys. [`VtaKeyFetcher`] in service; a test injects
 /// its own.
 #[async_trait::async_trait]
 pub trait KeyFetcher: Send + Sync {
-    /// One `vta/contexts/secrets/1.0` exchange. An error is a failed
-    /// attempt (transport, timeout); a refusal is a reply.
+    /// One exchange: ask which `vta/contexts/secrets` versions the VTA serves,
+    /// pick one with `request.versions` ([`VersionPolicy::choose`]), and ask
+    /// it — or nothing, when no version may be asked
+    /// ([`Fetched::NotAsked`]). An error is a failed attempt (transport,
+    /// timeout, a discovery that did not answer); a refusal is a reply.
+    ///
+    /// Before it sends a 2.0 request it calls `request.sealed`
+    /// ([`SealedNotice::record`]), and sends none if that fails.
     async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String>;
 }
 
@@ -280,6 +469,9 @@ impl KeyFetcher for VtaKeyFetcher {
         // thread, bounded by the request's timeout there too.
         let credential = request.credential.clone();
         let context_id = request.context_id.clone();
+        let expected_did = request.expected_did.clone();
+        let versions = request.versions;
+        let sealed = request.sealed.clone();
         let timeout = request.timeout;
         tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -287,7 +479,15 @@ impl KeyFetcher for VtaKeyFetcher {
                 .build()
                 .map_err(|e| format!("no runtime for the key fetch: {e}"))?;
             runtime.block_on(async move {
-                tokio::time::timeout(timeout, fetch_over_sdk(&credential, &context_id, timeout))
+                let exchange = fetch_over_sdk(
+                    &credential,
+                    &context_id,
+                    &expected_did,
+                    versions,
+                    &sealed,
+                    timeout,
+                );
+                tokio::time::timeout(timeout, exchange)
                     .await
                     .unwrap_or_else(|_| {
                         Err(format!(
@@ -302,10 +502,15 @@ impl KeyFetcher for VtaKeyFetcher {
     }
 }
 
-/// One `vta/contexts/secrets/1.0` exchange over `vta-sdk`'s client.
+/// One exchange over `vta-sdk`'s client, on one session: the VTA's
+/// discovery (`trust-task-discovery`), then the version
+/// [`VersionPolicy::choose`] picks from it.
 async fn fetch_over_sdk(
     credential: &CredentialBundle,
     context_id: &str,
+    expected_did: &str,
+    versions: VersionPolicy,
+    sealed: &SealedNotice,
     timeout: Duration,
 ) -> Result<Fetched, String> {
     use vta_sdk::session::{SessionStore, TransportChoice};
@@ -332,18 +537,57 @@ async fn fetch_over_sdk(
         )
         .await
         .map_err(|e| format!("could not connect to the VTA: {e}"))?;
-    let reply = client
-        .dispatch_trust_task_document(
-            TASK,
-            serde_json::json!({ "id": context_id }),
-            timeout.as_secs().max(1),
-        )
-        .await;
+    let fetched = exchange(&client, context_id, expected_did, versions, sealed, timeout).await;
     client.shutdown().await;
-    match reply {
-        Ok(document) => Ok(Fetched::Reply(ReplyDocument::new(document))),
-        Err(vta_sdk::error::VtaError::UnsignedReply(why)) => Ok(Fetched::Unsigned(why)),
-        Err(e) => Err(format!("the key fetch failed: {e}")),
+    fetched
+}
+
+/// What [`fetch_over_sdk`] does on the connected client.
+async fn exchange(
+    client: &vta_sdk::client::VtaClient,
+    context_id: &str,
+    expected_did: &str,
+    versions: VersionPolicy,
+    sealed: &SealedNotice,
+    timeout: Duration,
+) -> Result<Fetched, String> {
+    // The VTA's own dispatch table, signed like every reply: the version is
+    // chosen from it before anything is asked, never by trying 2.0 and
+    // falling back (2.0 producer item 2 forbids asking 1.x after any refusal
+    // of a 2.0 request).
+    let served = client
+        .supported_trust_tasks(&DISCOVERY_PATTERNS)
+        .await
+        .map_err(|e| format!("the VTA's discovery did not answer: {e}"))?
+        .supported_types;
+    match versions.choose(&served) {
+        Choice::Sealed => {
+            sealed.record().await?;
+            Ok(Fetched::Sealed(Box::new(
+                client
+                    .fetch_context_secrets_sealed(context_id, Some(expected_did))
+                    .await,
+            )))
+        }
+        Choice::Classical => {
+            // The client binds the reply, result or refusal, to this request
+            // by `threadId` for every `vta/contexts/secrets` version. One
+            // that names another request, or none, is an error here: a failed
+            // attempt, which installs, halts and destroys nothing.
+            let reply = client
+                .dispatch_trust_task_document(
+                    TASK,
+                    serde_json::json!({ "id": context_id }),
+                    timeout.as_secs().max(1),
+                )
+                .await;
+            match reply {
+                Ok(document) => Ok(Fetched::Reply(ReplyDocument::new(document))),
+                Err(VtaError::UnsignedReply(why)) => Ok(Fetched::Unsigned(why)),
+                Err(e) => Err(format!("the key fetch failed: {e}")),
+            }
+        }
+        Choice::None(why) => Ok(Fetched::NotAsked(why)),
     }
 }
 
@@ -494,6 +738,8 @@ fn is_error_type(kind: &str) -> bool {
 /// Whether `document` is the VTA's answer to this requester, now: a proof
 /// that verifies over the document as received, by the VTA's DID; the
 /// requester as `recipient`; an `issuedAt` within [`MAX_REPLY_SKEW_SECS`].
+/// That it answers this request, and not another, is checked where the
+/// request is known ([`Fetched::Reply`]).
 async fn check_provenance(
     document: &Value,
     expect: &ReplyExpectation<'_>,
@@ -736,7 +982,8 @@ impl KeyPull {
             // still asserts is learnt again after a restart, even one this
             // service never managed to write down before it stopped. Like
             // every attempt, it is never sent while the DID document lists a
-            // post-quantum key ([`Self::classical_only`]).
+            // post-quantum key and the VTA serves no 2.0
+            // ([`Self::version_policy`]).
             state: Mutex::new(PullState {
                 probe_pending: true,
                 ..PullState::default()
@@ -924,14 +1171,19 @@ impl KeyPull {
         outcome
     }
 
-    /// `None` when the service's own DID document lists only classical keys
-    /// (Ed25519, X25519, P-256), so `vta/contexts/secrets/1.0` may be asked;
-    /// otherwise the outcome that refuses, before anything is sent. A
-    /// document that cannot be read is not shown to be classical, and fails.
-    async fn classical_only(&self, ctx: &PullContext<'_>) -> Option<PullOutcome> {
+    /// Which versions may be asked: from the service's own DID document,
+    /// read fresh (never the resolver's cache, so a document that has just
+    /// gained a post-quantum key is seen to have), whether it lists only
+    /// classical keys (Ed25519, X25519, P-256) — the condition for ever
+    /// asking 1.0 — and the post-quantum methods it lists; and from the store,
+    /// whether this context was asked with 2.0 before. A document that cannot
+    /// be read is not shown to be anything, and fails before anything is
+    /// asked: no answer could be checked against it either.
+    async fn version_policy(
+        &self,
+        ctx: &PullContext<'_>,
+    ) -> Result<(VersionPolicy, Vec<String>), PullOutcome> {
         let identity = ctx.identity;
-        // Never a cached copy: a document that has just gained a post-quantum
-        // key must be seen to have.
         identity.did_resolver.remove(&identity.did).await;
         let Some((document, _)) = super::identity::own_document_versioned(
             ctx.store,
@@ -940,39 +1192,62 @@ impl KeyPull {
         )
         .await
         else {
-            return Some(PullOutcome::Failed {
+            return Err(PullOutcome::Failed {
                 reason: "the service's own DID document cannot be read, so it is not known to \
-                         list only classical keys; nothing is asked of the VTA"
+                         list only classical keys, and no answer could be checked against it; \
+                         nothing is asked of the VTA"
                     .into(),
             });
         };
         let listed = non_classical_methods(&document);
-        if listed.is_empty() {
-            return None;
-        }
+        // A row that cannot be read is taken as "asked with 2.0 before": the
+        // reading that never sends 1.x.
+        let sealed_seen = self.sealed_seen(ctx.store).await.unwrap_or_else(|e| {
+            warn!("whether this context was asked with 2.0 cannot be read ({e}); 1.x is not asked");
+            true
+        });
+        Ok((
+            VersionPolicy {
+                classical_allowed: listed.is_empty(),
+                sealed_seen,
+            },
+            listed,
+        ))
+    }
+
+    /// What nothing being asked means ([`Fetched::NotAsked`]): a refusal,
+    /// logged by why.
+    fn not_asked(&self, why: String, listed: &[String]) -> PullOutcome {
         let probe_only = self.state().want.is_none();
-        if probe_only {
+        if listed.is_empty() {
+            warn!(reason = %why, "the VTA was not asked for the service's keys");
+        } else if probe_only {
             info!(
                 keys = ?listed,
-                "the DID document lists post-quantum keys: the boot check does not ask the VTA \
-                 (vta/contexts/secrets/1.0 is for classical keys only)"
+                reason = %why,
+                "the DID document lists post-quantum keys: the boot check does not ask the VTA"
             );
         } else {
             error!(
                 keys = ?listed,
-                "the DID document lists post-quantum keys, and vta/contexts/secrets/1.0 would \
-                 release them in the clear: the VTA is not asked. Import the key set offline \
-                 (`import-sealed`, or `import-secrets --vta-bundle`), or wait for \
-                 vta/contexts/secrets/2.0"
+                reason = %why,
+                "the DID document lists post-quantum keys and the VTA serves no \
+                 vta/contexts/secrets/2.0, which seals them; 1.0 would release them in the \
+                 clear, so the VTA is not asked. Import the key set offline (`import-sealed`), \
+                 or upgrade the VTA"
             );
         }
-        Some(PullOutcome::Refused {
-            reason: format!(
-                "the DID document lists post-quantum keys ({}); vta/contexts/secrets/1.0 is not \
-                 asked. Import the key set offline with `import-sealed`",
+        let reason = if listed.is_empty() {
+            why
+        } else {
+            format!(
+                "{why}. The DID document lists post-quantum keys ({}); import the key set \
+                 offline with `import-sealed`, or upgrade the VTA to serve \
+                 vta/contexts/secrets/2.0",
                 listed.join(", ")
-            ),
-        })
+            )
+        };
+        PullOutcome::Refused { reason }
     }
 
     async fn attempt(&self, ctx: &PullContext<'_>, now: u64) -> PullOutcome {
@@ -984,20 +1259,40 @@ impl KeyPull {
             }
             Err(reason) => return PullOutcome::Failed { reason },
         };
-        // Version 1.0 releases every active key of the context in the clear,
-        // so it is never asked while the DID document lists a post-quantum
-        // key: the reply would carry that key across the wire before it
-        // could be refused, and the VTA would audit a full export.
-        if let Some(refused) = self.classical_only(ctx).await {
-            return refused;
-        }
+        // 2.0 seals the keys, so it is asked whenever the VTA serves it. 1.0
+        // releases every active key of the context in the clear, so it is
+        // never asked while the DID document lists a post-quantum key (the
+        // reply would carry that key across the wire before it could be
+        // refused, and the VTA would audit a full export), nor once the
+        // context has been asked with 2.0.
+        let (versions, listed) = match self.version_policy(ctx).await {
+            Ok(policy) => policy,
+            Err(refused) => return refused,
+        };
         let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
+        let (sealed, mut asking) = SealedNotice::channel();
         let request = FetchRequest {
             credential,
             context_id: self.context_id.clone(),
             timeout,
+            expected_did: ctx.identity.did.clone(),
+            versions,
+            sealed: Arc::new(sealed),
         };
-        let fetched = match tokio::time::timeout(timeout, self.fetcher.fetch(&request)).await {
+        let exchange = async {
+            let mut fetch = self.fetcher.fetch(&request);
+            loop {
+                tokio::select! {
+                    fetched = &mut fetch => break fetched,
+                    // Before 2.0 is asked: never with 1.x again, whatever
+                    // comes of the request.
+                    Some(reply) = asking.recv() => {
+                        let _ = reply.send(self.record_sealed(ctx.store).await);
+                    }
+                }
+            }
+        };
+        let fetched = match tokio::time::timeout(timeout, exchange).await {
             Ok(Ok(fetched)) => fetched,
             Ok(Err(reason)) => return PullOutcome::Failed { reason },
             Err(_) => {
@@ -1007,6 +1302,22 @@ impl KeyPull {
             }
         };
         let document = match fetched {
+            Fetched::Sealed(answer) => return self.sealed_answer(ctx, *answer, now).await,
+            Fetched::NotAsked(why) => return self.not_asked(why, &listed),
+            // A 1.0 answer where 1.0 may not be asked: a fetcher out of step
+            // with the policy. Nothing in it is read.
+            Fetched::Reply(_) | Fetched::Unsigned(_)
+                if versions.choose(&[TASK.to_string()]) != Choice::Classical =>
+            {
+                error!(
+                    security_alert = true,
+                    "a vta/contexts/secrets/1.0 answer arrived where 1.0 may not be asked; \
+                     nothing in it is used"
+                );
+                return PullOutcome::Refused {
+                    reason: "a 1.0 answer where 1.0 may not be asked".into(),
+                };
+            }
             Fetched::Reply(document) => document,
             Fetched::Unsigned(why) => {
                 warn!(
@@ -1108,6 +1419,126 @@ impl KeyPull {
         store.persist().await.map_err(|e| e.to_string())
     }
 
+    /// Whether this context was asked with 2.0 before ([`SEALED_PREFIX`]).
+    async fn sealed_seen(&self, store: &Store) -> Result<bool, String> {
+        let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+        Ok(ks
+            .get_raw(format!("{SEALED_PREFIX}{}", self.context_id).into_bytes())
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some())
+    }
+
+    /// Remember that this context was asked with 2.0, durably: a restart
+    /// never asks it with 1.x either.
+    ///
+    /// Written and persisted every time, whatever the store already shows: a
+    /// row an earlier attempt wrote and could not persist reads back too.
+    async fn record_sealed(&self, store: &Store) -> Result<(), String> {
+        let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+        ks.insert_raw(
+            format!("{SEALED_PREFIX}{}", self.context_id).into_bytes(),
+            b"2.0".to_vec(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        store.persist().await.map_err(|e| e.to_string())
+    }
+
+    /// The answer to a 2.0 request, which the SDK bound to the request (its
+    /// `threadId`, `recipient` and type), verified as the VTA's — with an
+    /// ML-DSA proof when the VTA's DID lists an ML-DSA authentication key —
+    /// and opened, before it reached here.
+    async fn sealed_answer(
+        &self,
+        ctx: &PullContext<'_>,
+        answer: Result<ContextSecretsRelease, VtaError>,
+        now: u64,
+    ) -> PullOutcome {
+        let release = match answer {
+            Ok(release) => release,
+            // Believed: the SDK makes this variant only from a refusal whose
+            // proof verified as the VTA's (2.0 producer item 9).
+            Err(VtaError::ContextKeysWithdrawn(_)) => {
+                return match self.seen_holding(ctx).await {
+                    Ok(true) => self.begin_withdrawal(ctx, now).await,
+                    Ok(false) => self.halt(ctx, None, now).await,
+                    Err(e) => self.halt(ctx, Some(e), now).await,
+                };
+            }
+            Err(VtaError::KeysExposed(why)) => {
+                error!(
+                    did = %ctx.identity.did,
+                    security_alert = true,
+                    reason = %why,
+                    "the VTA answered the sealed key fetch with key material outside the seal \
+                     (2.0 producer item 2): nothing was installed, and those keys must be treated \
+                     as exposed. Rotate this DID's keys through the VTA"
+                );
+                return PullOutcome::Refused {
+                    reason: format!(
+                        "key material arrived outside the seal and is exposed ({why}); rotate \
+                         the DID's keys through the VTA"
+                    ),
+                };
+            }
+            Err(e @ (VtaError::ClassicalReplyProof(_) | VtaError::UnsignedReply(_))) => {
+                error!(
+                    security_alert = true,
+                    reason = %e,
+                    "the VTA's answer to the sealed key fetch is not believed; nothing in it is \
+                     used"
+                );
+                return PullOutcome::Failed {
+                    reason: format!("a reply that is not believed ({e})"),
+                };
+            }
+            // A believed refusal is an answer (it ends the boot pull), and
+            // counts against the bound like any other attempt.
+            Err(
+                e @ (VtaError::KeysNotReleasable(_)
+                | VtaError::NotFound(_)
+                | VtaError::Forbidden(_)
+                | VtaError::Rejected { .. }),
+            ) => {
+                return PullOutcome::Refused {
+                    reason: format!("the VTA refused the key fetch: {e}"),
+                };
+            }
+            // A reply not bound to the request, a bundle that did not open
+            // or bind: nothing in it is used.
+            Err(e @ VtaError::Protocol(_)) => {
+                warn!(
+                    security_alert = true,
+                    reason = %e,
+                    "the VTA's answer to the sealed key fetch was refused; nothing in it is used"
+                );
+                return PullOutcome::Failed {
+                    reason: format!("the sealed answer was refused ({e})"),
+                };
+            }
+            Err(e) => {
+                return PullOutcome::Failed {
+                    reason: format!("the sealed key fetch failed: {e}"),
+                };
+            }
+        };
+        if release.did() == ctx.identity.did
+            && let Err(e) = self.record_seen(ctx.store, release.did()).await
+        {
+            error!(
+                security_alert = true,
+                "could not record that the context holds this DID ({e}): a withdrawal the VTA \
+                 reports later would be taken as a halt, which refuses the keys for good but \
+                 destroys none"
+            );
+        }
+        // The cleartext lives in `release` until this returns, and is dropped
+        // (zeroized) then: installed in the secret store, never kept beside it
+        // (2.0 producer item 8).
+        install_release(ctx, &release, now).await
+    }
+
     /// Whether this context has been seen to return a bundle for the
     /// service's own DID.
     async fn seen_holding(&self, ctx: &PullContext<'_>) -> Result<bool, String> {
@@ -1207,7 +1638,8 @@ impl KeyPull {
         let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
         let written = async {
             let _rotation = identity.rotation_guard().await;
-            // A halt neither reads nor writes the secret store.
+            // A halt never writes the secret store, and what it must write
+            // down does not wait on reading it.
             let held = if pending.destroy {
                 ctx.secret_store
                     .get()
@@ -1224,6 +1656,23 @@ impl KeyPull {
             if let Some(held) = &held {
                 withdrawn.union(&revocation::held_keys(held));
             }
+            // A suspended key is held but not live, so a halt, which refuses
+            // every key held, finds it by its row. The secret store is read
+            // only when there is one, and after the live keys are remembered.
+            let suspended = if pending.destroy {
+                Vec::new()
+            } else {
+                let known = revocation::remembered(&identity_ks)
+                    .await
+                    .map_err(|e| format!("the suspended keys cannot be read: {e}"))?;
+                known
+                    .suspended()
+                    .iter()
+                    .chain(known.uncleared())
+                    .filter(|k| known.is_suspended_only(k))
+                    .cloned()
+                    .collect::<Vec<String>>()
+            };
             // A withdrawal remembers them revoked (and the purge follows); a
             // halt remembers them refused: rows never deleted; the keys stay
             // until the operator's clear destroys them.
@@ -1252,6 +1701,23 @@ impl KeyPull {
                 .persist()
                 .await
                 .map_err(|e| format!("the tombstone and record could not be made durable: {e}"))?;
+            if !suspended.is_empty()
+                && let Some(held) = ctx
+                    .secret_store
+                    .get()
+                    .await
+                    .map_err(|e| format!("the held secrets cannot be read: {e}"))?
+            {
+                let mut refused = revocation::held_keys(&held).keys().to_vec();
+                refused.retain(|k| suspended.contains(k));
+                revocation::remember_halted(&identity_ks, &RevokedSet::from_keys(&refused))
+                    .await
+                    .map_err(|e| format!("the suspended keys could not be refused: {e}"))?;
+                ctx.store
+                    .persist()
+                    .await
+                    .map_err(|e| format!("the halt could not be made durable: {e}"))?;
+            }
             if let Some(mut held) = held {
                 let report = revocation::purge(&mut held, &withdrawn);
                 revocation::alert(&report);
@@ -1351,14 +1817,23 @@ pub async fn restore_withdrawal(identity: &ServiceIdentity, store: &Store) -> bo
 }
 
 /// The key pull's own rows, for a backup to carry: the record that the
-/// service's keys were withdrawn (or that it halted) and which DID each
-/// context was seen to hold, so a restored service stays stopped and a later
-/// withdrawal is still told apart from a halt. The keys refused are carried
+/// service's keys were withdrawn (or that it halted), which DID each
+/// context was seen to hold, which contexts were asked with 2.0 and the
+/// highest `bundleVersion` installed, so a restored service stays stopped, a
+/// later withdrawal is still told apart from a halt, 1.x is never asked
+/// again and an older bundle is still refused. The keys refused are carried
 /// by [`revocation::rows`].
 pub async fn state_rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, AppError> {
     let mut rows = identity_ks
         .prefix_iter_raw(SEEN_PREFIX.as_bytes().to_vec())
         .await?;
+    for prefix in [SEALED_PREFIX, BUNDLE_VERSION_PREFIX, STAGED_PREFIX] {
+        rows.extend(
+            identity_ks
+                .prefix_iter_raw(prefix.as_bytes().to_vec())
+                .await?,
+        );
+    }
     if let Some(record) = identity_ks
         .get_raw(WITHDRAWN_KEY.as_bytes().to_vec())
         .await?
@@ -1405,6 +1880,12 @@ pub fn check_state_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
 ///   another DID: which DID the service will operate as is not known here
 ///   (an environment override may set it), and replacing it could restart
 ///   the DID it stops. An unreadable stored record stays too.
+/// - A sealed row (this context was asked with 2.0) is written where the
+///   store has none: it only ever keeps 1.x from being asked.
+/// - A staged row (which held keys are staged) is written where the store has
+///   none and it parses.
+/// - A `bundleVersion` is written where the store has none or a lower one:
+///   only ever raised, so a restore never lets an older bundle in.
 /// - A record that does not parse is refused ([`check_state_rows`]).
 ///
 /// Anything else is ignored. A backup's record dropped because the store's
@@ -1419,8 +1900,19 @@ pub async fn restore_state_rows(
         let Ok(name) = std::str::from_utf8(key) else {
             continue;
         };
-        let write = if name.starts_with(SEEN_PREFIX) {
+        let write = if name.starts_with(SEEN_PREFIX) || name.starts_with(SEALED_PREFIX) {
             identity_ks.get_raw(key.clone()).await?.is_none()
+        } else if name.starts_with(STAGED_PREFIX) {
+            serde_json::from_slice::<Vec<String>>(value).is_ok()
+                && identity_ks.get_raw(key.clone()).await?.is_none()
+        } else if name.starts_with(BUNDLE_VERSION_PREFIX) {
+            // Only ever raised: a restore never lets an older bundle in.
+            let held = identity_ks.get::<u64>(key.clone()).await;
+            match (held, serde_json::from_slice::<u64>(value)) {
+                (Ok(None), Ok(_)) => true,
+                (Ok(Some(held)), Ok(carried)) => carried > held,
+                _ => false,
+            }
         } else if name == WITHDRAWN_KEY {
             let carried: WithdrawnRecord = serde_json::from_slice(value)?;
             match identity_ks.get_raw(key.clone()).await? {
@@ -1970,12 +2462,12 @@ async fn install_fetched(ctx: &PullContext<'_>, fetched: &FetchedBundle) -> Pull
             "the VTA's bundle holds post-quantum (or unrecognised) private keys, which \
              vta/contexts/secrets/1.0 carries in the clear: nothing from it is installed, and \
              the service keeps running on the keys it holds. Import it offline with \
-             `import-sealed`, or wait for vta/contexts/secrets/2.0"
+             `import-sealed`, or upgrade the VTA to serve vta/contexts/secrets/2.0"
         );
         return PullOutcome::Refused {
             reason: format!(
                 "post-quantum keys in a 1.0 bundle ({}); import it offline with `import-sealed`, \
-                 or wait for vta/contexts/secrets/2.0",
+                 or upgrade the VTA to serve vta/contexts/secrets/2.0",
                 non_classical.join(", ")
             ),
         };
@@ -2046,6 +2538,762 @@ async fn install(
     )
     .await
     .map(|plan| Some(plan.notes))
+}
+
+/// A key of a 2.0 release, read out of it for the install: its kid, type
+/// and private key (zeroized when dropped, as every [`OperatingKey`] is), the
+/// public key derived from it, and its state.
+struct ReleasedEntry {
+    key: OperatingKey,
+    public: String,
+    state: ReleasedKeyState,
+}
+
+/// A retiring key held to decrypt until `hold_until` (a Unix second).
+struct Retiring {
+    key: OperatingKey,
+    hold_until: u64,
+}
+
+/// Every key of `release`, read through the one decoder every VTA-bundle
+/// consumer shares (`vta_sdk::did_key::secret_from_entry`, the
+/// `MLKEM768-X25519` seed chosen by `keyType`), with its public key.
+fn released_entries(release: &ContextSecretsRelease) -> Result<Vec<ReleasedEntry>, String> {
+    use super::secret_store::OperatingKeyRole;
+    release
+        .keys()
+        .map(|key| {
+            let key_type: KeyType = serde_json::to_value(key.key_type())
+                .ok()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .ok_or_else(|| format!("{}: a keyType this service does not know", key.key_id()))?;
+            let operating = OperatingKey {
+                kid: key.key_id().to_string(),
+                role: OperatingKeyRole::of_key_type(&key_type),
+                key_type,
+                private: key.private_key_multibase().to_string(),
+            };
+            let public = operating
+                .to_secret()
+                .and_then(|s| s.get_public_keymultibase().map_err(|e| e.to_string()))
+                .map_err(|e| format!("{}: the key cannot be read ({e})", key.key_id()))?;
+            Ok(ReleasedEntry {
+                key: operating,
+                public,
+                state: key.state(),
+            })
+        })
+        .collect()
+}
+
+/// Whether `document` names `kid` as one of its verification methods, under
+/// `verificationMethod` or embedded in a relationship, or references it from
+/// one.
+fn document_lists(document: &Value, kid: &str) -> bool {
+    let did = document.get("id").and_then(Value::as_str).unwrap_or("");
+    let names = |id: &str| id == kid || (id.starts_with('#') && kid.strip_prefix(did) == Some(id));
+    [
+        "verificationMethod",
+        "authentication",
+        "assertionMethod",
+        "keyAgreement",
+        "capabilityInvocation",
+        "capabilityDelegation",
+    ]
+    .iter()
+    .filter_map(|h| document.get(*h).and_then(Value::as_array))
+    .flatten()
+    .any(|entry| match entry {
+        Value::String(id) => names(id),
+        Value::Object(_) => entry.get("id").and_then(Value::as_str).is_some_and(names),
+        _ => false,
+    })
+}
+
+/// Whether the release in hand was made to the holder of record: it carries
+/// a `staged` or `retiring` key, which the VTA releases to no one else
+/// (trust-tasks-tf#1686). Nothing else shows it.
+fn holder_of_record(entries: &[ReleasedEntry]) -> bool {
+    entries
+        .iter()
+        .any(|e| !matches!(e.state, ReleasedKeyState::Active))
+}
+
+/// The held keys that are `active` here: the pair in the pair slots and the
+/// operating keys, those the DID document lists. Not a staged key (an
+/// operating key the document does not list yet), not a pair key the document
+/// has moved on from (held to decrypt until its grace period ends), and not a
+/// key in the retired set.
+///
+/// `pair_by_document` is false for a document that cannot be verified: the
+/// pair then counts as active whatever it says, so leaving a key out of it
+/// does not save that key from a withdrawal.
+fn held_active_keys(held: &ServerSecrets, document: &Value, pair_by_document: bool) -> RevokedSet {
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    let published = RevokedSet::from_keys(revocation::published_in(document));
+    let mut set = RevokedSet::default();
+    for private in [held.signing_key.as_str(), held.key_agreement_key.as_str()] {
+        if private.is_empty() {
+            continue;
+        }
+        if let Ok(public) =
+            Secret::from_multibase(private, None).and_then(|s| s.get_public_keymultibase())
+            && (!pair_by_document || published.contains(&public))
+        {
+            set.add([public]);
+        }
+    }
+    for key in held
+        .operating_keys
+        .iter()
+        .filter(|k| document_lists(document, &k.kid))
+    {
+        if let Ok(public) = key
+            .to_secret()
+            .and_then(|s| s.get_public_keymultibase().map_err(|e| e.to_string()))
+        {
+            set.add([public]);
+        }
+    }
+    set
+}
+
+/// The held keys a release at a higher `bundleVersion` withdraws by omitting
+/// them (item 7 of [`install_release`]): revoked, to be destroyed, on the
+/// VTA's verified answer. A key a halt refused is refused already, and left
+/// for a verified withdrawal or the operator's clear to destroy.
+///
+/// Without holder status an operating key is withdrawn only for being active,
+/// and that is read from `document`. When the DID's history is not
+/// `validated`, whoever serves the document could have added a held staged key
+/// to it, so such a key is suspended: refused, and kept for an operator.
+fn omitted_keys(
+    held: &ServerSecrets,
+    document: &Value,
+    entries: &[ReleasedEntry],
+    revoked: &RevokedSet,
+    validated: bool,
+) -> RevokedSet {
+    let carried = RevokedSet::from_keys(entries.iter().map(|e| e.public.as_str()));
+    let omitted = |set: &RevokedSet| -> Vec<String> {
+        set.keys()
+            .iter()
+            .filter(|k| !carried.contains(k) && !revoked.is_halted_only(k))
+            .cloned()
+            .collect()
+    };
+    let mut dropped = RevokedSet::default();
+    if holder_of_record(entries) {
+        dropped.add(omitted(&revocation::held_keys(held)));
+    } else if validated {
+        dropped.add(omitted(&held_active_keys(held, document, true)));
+    } else {
+        // With no document, only the current pair is active.
+        dropped.add(omitted(&held_active_keys(held, &Value::Null, false)));
+        let by_document = omitted(&held_active_keys(held, document, false));
+        dropped.add_suspended(
+            by_document
+                .into_iter()
+                .filter(|k| !dropped.contains(k))
+                .collect::<Vec<_>>(),
+        );
+    }
+    dropped
+}
+
+/// The highest `bundleVersion` installed for `did`, if any.
+async fn stored_bundle_version(store: &Store, did: &str) -> Result<Option<u64>, String> {
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    ks.get::<u64>(format!("{BUNDLE_VERSION_PREFIX}{did}").into_bytes())
+        .await
+        .map_err(|e| format!("the installed bundleVersion cannot be read: {e}"))
+}
+
+/// Record `version` as the highest installed for `did`, durably; never
+/// lowers it.
+async fn record_bundle_version(store: &Store, did: &str, version: u64) -> Result<(), String> {
+    if stored_bundle_version(store, did)
+        .await?
+        .is_some_and(|held| held >= version)
+    {
+        return Ok(());
+    }
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    ks.insert(
+        format!("{BUNDLE_VERSION_PREFIX}{did}").into_bytes(),
+        &version,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    store.persist().await.map_err(|e| e.to_string())
+}
+
+/// The public keys a release gave as `staged` and the service still holds
+/// ([`STAGED_PREFIX`]).
+async fn staged_keys(store: &Store, did: &str) -> Result<Vec<String>, String> {
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    ks.get::<Vec<String>>(format!("{STAGED_PREFIX}{did}").into_bytes())
+        .await
+        .map(Option::unwrap_or_default)
+        .map_err(|e| format!("which held keys are staged cannot be read: {e}"))
+}
+
+async fn record_staged_keys(store: &Store, did: &str, keys: &[String]) -> Result<(), String> {
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    ks.insert(format!("{STAGED_PREFIX}{did}").into_bytes(), &keys)
+        .await
+        .map_err(|e| e.to_string())?;
+    store.persist().await.map_err(|e| e.to_string())
+}
+
+/// The held staged keys `entries` neither carries nor withdraws, with their
+/// public keys: `staged` names them, and neither `document` nor a generation
+/// the service follows has ever taken one up. An install keeps them: the
+/// release was not made to the holder of record, so it says nothing of them.
+fn staged_still_held(
+    identity: &ServiceIdentity,
+    held: &ServerSecrets,
+    document: &Value,
+    entries: &[ReleasedEntry],
+    staged: &[String],
+    refused: &RevokedSet,
+) -> Vec<(OperatingKey, String)> {
+    let staged = RevokedSet::from_keys(staged);
+    let generations = identity.generations();
+    let taken_up = |kid: &str| {
+        document_lists(document, kid)
+            || generations.iter().any(|g| {
+                g.signing_kid == kid
+                    || g.ka_kid == kid
+                    || g.key_agreement_set
+                        .iter()
+                        .chain(&g.pq_signing_set)
+                        .any(|m| m.kid == kid)
+            })
+    };
+    held.operating_keys
+        .iter()
+        .filter_map(|key| {
+            let public = key.to_secret().ok()?.get_public_keymultibase().ok()?;
+            let keep = staged.contains(&public)
+                && !taken_up(&key.kid)
+                && !entries
+                    .iter()
+                    .any(|e| e.key.kid == key.kid || revocation::same_multikey(&e.public, &public))
+                && (!refused.contains(&public) || refused.is_uncleared_only(&public));
+            keep.then(|| (key.clone(), public))
+        })
+        .collect()
+}
+
+/// Hold each `retiring` key in the retired set, to decrypt only, until its
+/// `holdUntil`: in an entry of its own (filed under its kid), out of the
+/// operating keys and out of any other retired entry, so only its own hold
+/// ends it and nothing ever signs or encrypts with it. A later `holdUntil`
+/// for a key already held extends the hold, never shortens it. Returns
+/// whether anything changed.
+fn hold_retiring(
+    secrets: &mut ServerSecrets,
+    retiring: &[Retiring],
+    notes: &mut Vec<String>,
+) -> bool {
+    use super::secret_store::RetiredKeys;
+    let mut any = false;
+    for r in retiring {
+        let mut changed = false;
+        let same = |k: &OperatingKey| k.kid == r.key.kid && k.private == r.key.private;
+        let before = secrets.operating_keys.len();
+        secrets.operating_keys.retain(|k| !same(k));
+        changed |= secrets.operating_keys.len() != before;
+        let mut held_until = None;
+        for entry in secrets.retired.iter_mut() {
+            if entry.ka_kid == r.key.kid
+                && entry.signing_kid.is_empty()
+                && entry.operating_keys.iter().any(same)
+            {
+                held_until = entry.expires_at;
+                continue;
+            }
+            let before = entry.operating_keys.len();
+            entry.operating_keys.retain(|k| !same(k));
+            changed |= entry.operating_keys.len() != before;
+            if entry.key_agreement_key == r.key.private {
+                use zeroize::Zeroize;
+                entry.key_agreement_key.zeroize();
+                entry.key_agreement_key.clear();
+                changed = true;
+            }
+        }
+        secrets.retired.retain(|e| {
+            !e.key_agreement_key.is_empty()
+                || !e.operating_keys.is_empty()
+                || !e.signing_key.is_empty()
+        });
+        let until = held_until.unwrap_or(0).max(r.hold_until);
+        match secrets.retired.iter_mut().find(|e| {
+            e.ka_kid == r.key.kid && e.signing_kid.is_empty() && e.operating_keys.iter().any(same)
+        }) {
+            Some(entry) => {
+                if entry.expires_at != Some(until) {
+                    entry.expires_at = Some(until);
+                    changed = true;
+                }
+            }
+            None => {
+                secrets.retired.push(RetiredKeys {
+                    ka_kid: r.key.kid.clone(),
+                    key_agreement_key: String::new(),
+                    signing_kid: String::new(),
+                    signing_key: String::new(),
+                    operating_keys: vec![r.key.clone()].into(),
+                    expires_at: Some(until),
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            notes.push(format!(
+                "{} is retiring: held to decrypt only, until {}",
+                r.key.kid,
+                super::time::rfc3339_at(until)
+            ));
+        }
+        any |= changed;
+    }
+    any
+}
+
+/// Install a 2.0 release, under the rotation lock, or refuse it whole:
+///
+/// 1. the service's own DID document, read fresh (the local log first, the
+///    resolver's cache dropped), no older than the version the identity
+///    follows;
+/// 2. [`ContextSecretsRelease::check_against`] that document (2.0 producer
+///    item 6): every `active` key a verification method of it, each key the
+///    document names with its public key;
+/// 3. its `bundleVersion` no lower than the highest installed for the DID;
+/// 4. no key of it, in any state, one the service refuses (revoked, refused
+///    by a halt, or suspended until an operator decides): the rule of an
+///    import. A key the DID's history merely does not clear
+///    ([`RevokedSet::is_uncleared`]) is taken, and held suspended until an
+///    entry clears it;
+/// 5. on a `bundleVersion` higher than the one installed, held keys the
+///    release omits withdrawn (2.0 holder item 7, as trust-tasks-tf#1686
+///    clarifies it). Only once the whole install is planned and every check
+///    has passed: they are remembered revoked, durably, then purged by the
+///    install's one write, and leave memory even when that write fails. A
+///    release that cannot be installed withdraws nothing. Which keys turns on the release in
+///    hand alone ([`holder_of_record`]): one carrying any `staged` or
+///    `retiring` key was made to the holder of record, and every held key it
+///    omits is withdrawn; any other (all `active`, or empty) withdraws only
+///    the held *active* keys it omits ([`held_active_keys`]), never a held
+///    staged key or a key held to decrypt, whose hold runs to its end. A key
+///    only an unverified document shows to be active is suspended, not
+///    destroyed ([`omitted_keys`]);
+/// 6. the `active` keys, and the `staged` keys the document does not list
+///    yet, through the one install path ([`super::key_import::install_bundle_with`]);
+///    a `staged` key loads to decrypt only and never signs, because only the
+///    keys the document lists sign. A held staged key the release neither
+///    carries nor withdraws stays staged ([`staged_still_held`]). The `retiring` key-agreement keys are
+///    held, to decrypt only, until their `holdUntil` ([`hold_retiring`]);
+///    a retiring signing key is not kept (it may never sign);
+/// 7. the `bundleVersion` recorded.
+async fn install_release(
+    ctx: &PullContext<'_>,
+    release: &ContextSecretsRelease,
+    now: u64,
+) -> PullOutcome {
+    let refused = |reason: String| {
+        error!(
+            did = %ctx.identity.did,
+            security_alert = true,
+            reason = %reason,
+            "the VTA's sealed release was refused whole; nothing from it is installed"
+        );
+        PullOutcome::Refused { reason }
+    };
+    if release.did() != ctx.identity.did {
+        return refused(format!(
+            "the release is for {}, and this service is {}",
+            release.did(),
+            ctx.identity.did
+        ));
+    }
+    let identity = ctx.identity;
+    let _rotation = identity.rotation_guard().await;
+    // Never a cached copy: the document the keys are checked against is the
+    // one the service would load them against now.
+    identity.did_resolver.remove(&identity.did).await;
+    let Some((document, doc_version)) =
+        super::identity::own_document_versioned(ctx.store, &identity.did, &identity.did_resolver)
+            .await
+    else {
+        return PullOutcome::Failed {
+            reason: "the service's own DID document cannot be read; nothing is installed".into(),
+        };
+    };
+    if let (Some(v), Some(mark)) = (doc_version, identity.current().doc_version)
+        && v < mark
+    {
+        return PullOutcome::Failed {
+            reason: format!(
+                "the DID document read is version {v}, older than the version {mark} this \
+                 service has followed; nothing is installed against it"
+            ),
+        };
+    }
+    if let Err(e) = release.check_against(&document) {
+        return refused(format!(
+            "the release does not match the DID document (2.0 producer item 6): {e}"
+        ));
+    }
+    let version = release.bundle_version();
+    let installed = match stored_bundle_version(ctx.store, &identity.did).await {
+        Ok(v) => v,
+        Err(reason) => return PullOutcome::Failed { reason },
+    };
+    if let Some(held) = installed
+        && version < held
+    {
+        return refused(format!(
+            "the release is bundleVersion {version}, lower than the {held} already installed; \
+             an older bundle is never installed over a newer one"
+        ));
+    }
+    let entries = match released_entries(release) {
+        Ok(entries) => entries,
+        Err(e) => return refused(e),
+    };
+    let revoked = match RevokedSet::load_for_import(
+        ctx.store,
+        &identity.did,
+        Some(&document),
+        ctx.server_did,
+        false,
+    )
+    .await
+    {
+        Ok(set) => set,
+        Err(e) => {
+            return PullOutcome::Failed {
+                reason: format!(
+                    "the revoked keys this service has seen cannot be read ({e}); nothing is \
+                     installed"
+                ),
+            };
+        }
+    };
+    // As an import: a key that is only uncleared (a staged or retiring key
+    // the latest entry does not publish, while the history revokes a key that
+    // cannot be read) is stored, suspended, and refused by every loader until
+    // an entry clears it. Refusing the release for it would leave the service
+    // without the active keys beside it.
+    let refused_keys: Vec<&str> = entries
+        .iter()
+        .filter(|e| revoked.contains(&e.public) && !revoked.is_uncleared_only(&e.public))
+        .map(|e| e.key.kid.as_str())
+        .collect();
+    let suspended: Vec<&str> = entries
+        .iter()
+        .filter(|e| revoked.is_suspended_only(&e.public) && !revoked.is_uncleared_only(&e.public))
+        .map(|e| e.key.kid.as_str())
+        .collect();
+    if !suspended.is_empty() && suspended.len() == refused_keys.len() {
+        return refused(format!(
+            "the release carries keys an operator has to decide on ({}): an unverified DID \
+             document marked them revoked, so they are suspended. If that was false, correct the \
+             document and run `identity-lift-suspension` with the service stopped; if it was \
+             true, rotate them through the VTA. Nothing is installed",
+            suspended.join(", ")
+        ));
+    }
+    if !refused_keys.is_empty() {
+        return refused(format!(
+            "the release carries keys this service refuses for good — revoked, or refused when \
+             it halted ({}); a refused key is never used, so nothing is installed",
+            refused_keys.join(", ")
+        ));
+    }
+    let existing = match ctx.secret_store.get().await {
+        Ok(existing) => existing,
+        Err(e) => {
+            return PullOutcome::Failed {
+                reason: format!("the held secrets cannot be read: {e}"),
+            };
+        }
+    };
+
+    // Item 7: a key the VTA no longer releases is withdrawn. Decided here,
+    // and remembered only once the whole install is planned: a release that
+    // cannot be installed must not cost the service the keys it runs on. A
+    // key a halt refused is refused already and left for a verified
+    // withdrawal to destroy. Only the release in hand shows holder status:
+    // never an earlier release, never a `changed` notice. A higher
+    // `bundleVersion` with the same keys is normal for a non-holder (it
+    // counts the DID's whole set).
+    let mut dropped = RevokedSet::default();
+    if let (Some(held), Some(installed)) = (&existing, installed)
+        && version > installed
+    {
+        dropped = omitted_keys(
+            held,
+            &document,
+            &entries,
+            &revoked,
+            revocation::history_is_validated(&identity.did),
+        );
+    }
+    let newly_suspended = dropped.suspended().iter().any(|k| !revoked.contains(k));
+    let mut notes = Vec::new();
+
+    let staged_before = match staged_keys(ctx.store, &identity.did).await {
+        Ok(keys) => keys,
+        Err(reason) => return PullOutcome::Failed { reason },
+    };
+    let mut refused_now = revoked.clone();
+    refused_now.union(&dropped);
+    let still_staged = existing
+        .as_ref()
+        .map(|held| {
+            staged_still_held(
+                identity,
+                held,
+                &document,
+                &entries,
+                &staged_before,
+                &refused_now,
+            )
+        })
+        .unwrap_or_default();
+    let mut staged: Vec<String> = still_staged.iter().map(|(_, p)| p.clone()).collect();
+
+    let mut install = Vec::new();
+    let mut retiring = Vec::new();
+    for entry in entries {
+        match entry.state {
+            ReleasedKeyState::Active => install.push(entry.key),
+            ReleasedKeyState::Staged if document_lists(&document, &entry.key.kid) => {
+                // The document lists it, so loading it would let it sign
+                // before the VTA says to switch: not loaded until then.
+                info!(
+                    kid = %entry.key.kid,
+                    "a staged key the DID document already lists is not loaded until the VTA \
+                     releases it active"
+                );
+            }
+            ReleasedKeyState::Staged => {
+                staged.push(entry.public);
+                install.push(entry.key);
+            }
+            ReleasedKeyState::Retiring { hold_until } => {
+                let hold_until = hold_until
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                if hold_until <= now {
+                    continue;
+                }
+                if entry.key.is_key_agreement() {
+                    retiring.push(Retiring {
+                        key: entry.key,
+                        hold_until,
+                    });
+                } else {
+                    debug!(
+                        kid = %entry.key.kid,
+                        "a retiring signing key is not kept: a retiring key never signs"
+                    );
+                }
+            }
+            // A state a later SDK adds: no rule to honour it by.
+            _ => {
+                return refused(format!(
+                    "{} is in a state this service does not know how to hold",
+                    entry.key.kid
+                ));
+            }
+        }
+    }
+    // The install notes its own keys; the retiring ones are filed beside it.
+    super::key_import::note_uncleared(
+        &revoked,
+        retiring
+            .iter()
+            .filter_map(|r| r.key.to_secret().ok())
+            .filter_map(|s| s.get_public_keymultibase().ok()),
+        &mut notes,
+    );
+    let entry_of = |k: &OperatingKey| SecretEntry {
+        key_id: k.kid.clone(),
+        key_type: k.key_type.clone(),
+        private_key_multibase: k.private.clone(),
+    };
+    let mut bundle = InstallBundle(DidSecretsBundle {
+        did: identity.did.clone(),
+        secrets: install.iter().map(entry_of).collect(),
+    });
+    let new_keys = !install.is_empty()
+        && !existing
+            .as_ref()
+            .is_some_and(|held| super::key_import::holds_every_key(held, &bundle.0));
+
+    // The secrets to store, planned and checked whole; nothing written yet.
+    let planned: Option<ServerSecrets> = if new_keys {
+        // The pair the document lists is not in the release: the plan would
+        // keep the held one, which this release withdraws.
+        let withdrawn_pair = existing.as_ref().is_some_and(|held| {
+            super::key_import::staged_raise_pair(&identity.did, Some(&document), Some(held))
+                .is_some_and(|(signing, ka)| {
+                    dropped.contains_private(&signing) || dropped.contains_private(&ka)
+                })
+        });
+        if withdrawn_pair {
+            return refused(format!(
+                "bundleVersion {version} brings new keys but not the signing or key-agreement key \
+                 the DID document lists, which this service runs on. Nothing is installed and no \
+                 key is withdrawn. If that key must go, publish a DID document without it, or \
+                 rotate it through the VTA"
+            ));
+        }
+        bundle
+            .0
+            .secrets
+            .extend(still_staged.iter().map(|(k, _)| entry_of(k)));
+        let target = InstallTarget {
+            document: Some(&document),
+            server_did: ctx.server_did,
+            now,
+            retain_secs: ctx.retain_secs,
+        };
+        match super::key_import::plan_install(
+            ctx.store,
+            &bundle.0,
+            target,
+            existing.as_ref(),
+            &ImportFlags::default(),
+            &dropped,
+        )
+        .await
+        {
+            Ok(mut plan) => {
+                notes.append(&mut plan.notes);
+                hold_retiring(&mut plan.secrets, &retiring, &mut notes);
+                Some(plan.secrets)
+            }
+            Err(reason) => return PullOutcome::Failed { reason },
+        }
+    } else if let Some(held) = &existing {
+        // Nothing new to install, but keys may have to go (item 7) or be held
+        // as retiring: the held secrets, changed, in one write.
+        let mut secrets = held.clone();
+        // A pair the document has moved on from leaves the pair slots, or it
+        // would stay there after its hold.
+        let pair =
+            super::key_import::staged_raise_pair(&identity.did, Some(&document), Some(&secrets));
+        let held_retiring = hold_retiring(&mut secrets, &retiring, &mut notes);
+        let settled = pair.is_some_and(|(signing, ka)| {
+            super::key_import::settle_pair(
+                &mut secrets,
+                signing,
+                ka,
+                &RevokedSet::from_keys(revocation::published_in(&document)),
+                false,
+            )
+        });
+        let purged = revocation::purge(&mut secrets, &dropped);
+        revocation::alert(&purged);
+        (purged.changed() || held_retiring || settled).then_some(secrets)
+    } else {
+        None
+    };
+
+    // Every check has passed. Which keys are staged, then the withdrawn keys,
+    // both durable before the secret store is written: a crash after this
+    // leaves the boot purge to finish what this install began.
+    let same = |a: &[String], b: &[String]| a.len() == b.len() && a.iter().all(|k| b.contains(k));
+    if !same(&staged, &staged_before)
+        && let Err(e) = record_staged_keys(ctx.store, &identity.did, &staged).await
+    {
+        return PullOutcome::Failed {
+            reason: format!(
+                "which keys are staged could not be recorded ({e}); nothing is installed"
+            ),
+        };
+    }
+    if !dropped.is_empty() {
+        let written = async {
+            let ks = ctx.store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+            revocation::remember(&ks, &dropped)
+                .await
+                .map_err(|e| e.to_string())?;
+            ctx.store.persist().await.map_err(|e| e.to_string())
+        };
+        if let Err(e) = written.await {
+            return PullOutcome::Failed {
+                reason: format!(
+                    "the keys bundleVersion {version} no longer carries could not be remembered \
+                     as withdrawn ({e}); nothing is installed"
+                ),
+            };
+        }
+        let withdrawn = dropped.keys().len();
+        if withdrawn > 0 {
+            warn!(
+                did = %identity.did,
+                security_alert = true,
+                withdrawn,
+                from = installed,
+                to = version,
+                "keys the VTA's newer bundle no longer carries are withdrawn: refused at every \
+                 use and destroyed (2.0 producer item 7)"
+            );
+            notes.push(format!(
+                "{withdrawn} held key(s) bundleVersion {version} does not carry are withdrawn \
+                 and destroyed."
+            ));
+        }
+        if !dropped.suspended().is_empty() {
+            notes.push(format!(
+                "{} held key(s) bundleVersion {version} does not carry are suspended, not \
+                 destroyed: only a DID document this service cannot verify says they are in use.",
+                dropped.suspended().len()
+            ));
+        }
+    }
+
+    let wrote = planned.is_some();
+    if let Some(secrets) = planned
+        && let Err(e) = ctx.secret_store.set(&secrets).await
+    {
+        // The withdrawn keys are remembered, so they stop being used now, not
+        // at the next reload. The next attempt tries the write again.
+        if !dropped.is_empty()
+            && let Err(e) = super::identity::enforce_revocations(
+                identity,
+                ctx.store,
+                ctx.secret_store,
+                &dropped,
+            )
+            .await
+        {
+            warn!("the withdrawn keys left memory but not the secret store yet: {e}");
+        }
+        return PullOutcome::Failed {
+            reason: format!("the secret store could not be written: {e}"),
+        };
+    }
+    if let Err(e) = record_bundle_version(ctx.store, &identity.did, version).await {
+        // Not fatal: the next fetch of the same bundle installs nothing new
+        // and records it then. Until it does, a lower version is not refused.
+        warn!(
+            "could not record bundleVersion {version} as installed ({e}); it is recorded at the \
+             next fetch"
+        );
+    }
+    if wrote || newly_suspended {
+        PullOutcome::Installed { notes }
+    } else {
+        PullOutcome::NothingNew
+    }
 }
 
 #[cfg(test)]

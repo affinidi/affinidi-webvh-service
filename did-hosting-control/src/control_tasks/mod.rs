@@ -322,7 +322,10 @@ control_tasks! {
     // assurance level 1, VTI-KEY-087) and the operational one (`claim/0.4`,
     // `prove/0.6`, `respond/0.4`, and `respond/0.5`, whose `grant/0.5` a
     // member at key assurance level 2 signs for `authentication`,
-    // VTI-KEY-089). Any other version is refused
+    // VTI-KEY-089). `redeem/0.7` is left out: only this service's own console
+    // sends `redeem`, as 0.2, and 0.7 answers "not yet" with a 202 and a
+    // decline with a 200, while `oob::http` limits polls for 0.2 only and
+    // signs, and hands session tokens to, a 200. Any other version is refused
     // `unsupportedType` (`messaging::proof_rule`), which is what a wallet falls
     // back on.
     @bound_key(crate::oob::http) {

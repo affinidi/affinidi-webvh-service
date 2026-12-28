@@ -6,7 +6,7 @@
 //! `crate::control_tasks`, reached through `POST /api/trust-tasks` and the
 //! same router and gate as every other task (`messaging::
 //! route_trust_task_doc`). Their rule is `ProofRule::BoundKey(KEY_PURPOSES)`.
-//! Each version [`vti_oob_server::URIS`] serves is a row; any other
+//! Each version [`vti_oob_server::URIS`] serves, `redeem/0.7` excepted, is a row; any other
 //! `auth/oob/*` version is refused `unsupportedType` (`messaging::proof_rule`),
 //! which is what a wallet falls back on. In order:
 //!

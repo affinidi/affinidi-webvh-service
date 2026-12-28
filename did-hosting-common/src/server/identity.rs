@@ -458,9 +458,10 @@ pub struct ServiceIdentity {
 
     /// Set at load when no secret is loaded for the current generation's
     /// key-agreement kid (deleted as revoked, never imported, or a document
-    /// that gave no key to match). Sticky: only a restart onto a store that
-    /// holds the key clears it. Health reports degraded while set; no
-    /// DIDComm or TSP message addressed to the service can be decrypted.
+    /// that gave no key to match). Counts until a reload loads the key (a
+    /// runtime key pull brought it) or a restart onto a store that holds it.
+    /// Health reports degraded meanwhile; no DIDComm or TSP message addressed
+    /// to the service can be decrypted.
     ka_missing: std::sync::atomic::AtomicBool,
 
     /// Set while the current generation's key-agreement key is held but
@@ -544,9 +545,34 @@ struct Suspension {
     reason: String,
     /// The did:webvh version number of the document that suspended, when known.
     version: Option<u64>,
-    /// Suspended because a current key is revoked, and deleted: no document
-    /// resumes it, only a restart onto a newly imported identity.
-    revoked: bool,
+    cause: SuspensionCause,
+    /// Why a DID document suspended signing, when one did, whatever `cause`
+    /// is held: it outlasts a revocation that is lifted. Not told from
+    /// `version`, which a document resolved over the network has not.
+    document: Option<String>,
+}
+
+/// What suspended signing, and so what may lift it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuspensionCause {
+    /// The DID document does not list the signing key: a document that does,
+    /// at least as new, resumes it.
+    Document,
+    /// Only that a key of `generation`, current then, is revoked and deleted.
+    /// No document resumes it while that generation is current; moving on to
+    /// one whose keys are all held ends it
+    /// ([`ServiceIdentity::lift_outgoing_revocation`]).
+    Revoked { generation: u64 },
+    /// A halt, a revocation read from a document that cannot be verified, or
+    /// a withdrawal: only a restart ends it.
+    UntilRestart,
+}
+
+impl SuspensionCause {
+    /// Whether no document resumes it.
+    fn sticky(self) -> bool {
+        self != Self::Document
+    }
 }
 
 impl ServiceIdentity {
@@ -630,21 +656,38 @@ impl ServiceIdentity {
     /// messaging profile built from [`Self::secrets`], so no TSP or DIDComm
     /// envelope is signed with it either.
     pub async fn suspend_signing(&self, reason: String, version: Option<u64>) {
-        self.suspend(reason, version, false).await;
+        self.suspend(reason, version, SuspensionCause::Document)
+            .await;
     }
 
     /// Stop signing because the DID log revokes this service's current
     /// `keys` (`"signing"`, `"key agreement"`), which are deleted from the
     /// secret store. Peers are refused `unavailable` and health reports
-    /// degraded until a new identity is imported and the service restarted:
-    /// no document resumes it.
+    /// degraded until the service moves on to a generation whose keys it all
+    /// holds (`lift_outgoing_revocation`), or a new identity is
+    /// imported and the service restarted: no document alone resumes it.
     pub async fn suspend_for_revocation(&self, keys: &[&str]) {
+        self.suspend_revoked(keys, false).await;
+    }
+
+    /// [`Self::suspend_for_revocation`]; `halted`, another current key is
+    /// refused by a halt, which takes a step of its own to end.
+    async fn suspend_revoked(&self, keys: &[&str], halted: bool) {
+        let clear = if halted {
+            ", run `identity-clear-withdrawal` (the service has also halted)"
+        } else {
+            ""
+        };
         let reason = format!(
             "the DID log revokes this service's current {} key; it is deleted. Import a new \
-             identity (`import-secrets` with a bundle for keys the DID log lists), then restart",
+             identity (`import-secrets` with a bundle for keys the DID log lists){clear}, then \
+             restart",
             keys.join(" and ")
         );
-        self.suspend(reason, None, true).await;
+        let cause = SuspensionCause::Revoked {
+            generation: self.current().id,
+        };
+        self.suspend(reason, None, cause).await;
     }
 
     /// Stop signing because a halt ([`super::key_pull`]) refused this
@@ -657,7 +700,8 @@ impl ServiceIdentity {
              the DID's document lists, run `identity-clear-withdrawal`, then restart",
             keys.join(" and ")
         );
-        self.suspend(reason, None, true).await;
+        self.suspend(reason, None, SuspensionCause::UntilRestart)
+            .await;
     }
 
     /// Stop signing because a DID document this service cannot verify marks
@@ -672,7 +716,8 @@ impl ServiceIdentity {
              import a new key set, then restart",
             keys.join(" and ")
         );
-        self.suspend(reason, None, true).await;
+        self.suspend(reason, None, SuspensionCause::UntilRestart)
+            .await;
     }
 
     /// Hold the rotation lock: for a write of the secret store beside the
@@ -694,7 +739,8 @@ impl ServiceIdentity {
     pub async fn withdraw(&self, reason: String) {
         self.withdrawn
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.suspend(reason, None, true).await;
+        self.suspend(reason, None, SuspensionCause::UntilRestart)
+            .await;
     }
 
     /// Run `pull` for this identity: every reload from now on tells it which
@@ -736,31 +782,44 @@ impl ServiceIdentity {
     }
 
     /// Whether no secret was loaded for the current key-agreement kid at
-    /// load: nothing addressed to this service can be decrypted.
+    /// load, and none has been since: nothing addressed to this service can
+    /// be decrypted.
     pub fn key_agreement_missing(&self) -> bool {
-        self.ka_missing.load(std::sync::atomic::Ordering::SeqCst)
+        (self.ka_missing.load(std::sync::atomic::Ordering::SeqCst)
+            && self.secret(&self.current().ka_kid).is_none())
             || self.ka_uncleared.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Whether signing is suspended because a current key is revoked.
+    /// Whether signing is suspended in a way no document resumes: a current
+    /// key is revoked, refused for good by a halt, or suspended.
     pub fn suspended_for_revocation(&self) -> bool {
         self.signing_suspended
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .is_some_and(|s| s.revoked)
+            .is_some_and(|s| s.cause.sticky())
     }
 
-    async fn suspend(&self, reason: String, version: Option<u64>, revoked: bool) {
+    async fn suspend(&self, reason: String, version: Option<u64>, cause: SuspensionCause) {
         {
             let mut held = self
                 .signing_suspended
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            // A revocation suspension is never replaced by a lesser one.
-            if held.as_ref().is_some_and(|s| s.revoked) && !revoked {
+            // A suspension no document resumes is never replaced by a lesser
+            // one, which is kept beside it: it holds once that one is lifted.
+            if let Some(prev) = held.as_mut().filter(|s| s.cause.sticky())
+                && !cause.sticky()
+            {
+                prev.version = prev.version.max(version);
+                prev.document = Some(reason);
                 return;
             }
+            // One only a restart ends stays that.
+            let cause = match held.as_ref().map(|s| s.cause) {
+                Some(SuspensionCause::UntilRestart) => SuspensionCause::UntilRestart,
+                _ => cause,
+            };
             if held.as_ref().map(|s| s.reason.as_str()) != Some(reason.as_str()) {
                 error!(
                     did = %self.did,
@@ -770,24 +829,86 @@ impl ServiceIdentity {
                      refused `unavailable`, until the reason is fixed"
                 );
             }
+            let first = held.is_none();
             // Never forget a newer document's suspension for an older one's.
             let version = match held.as_ref() {
                 Some(prev) => prev.version.max(version),
                 None => version,
             };
-            if held.is_none() {
+            let document = match cause {
+                SuspensionCause::Document => Some(reason.clone()),
+                _ => held.take().and_then(|prev| prev.document),
+            };
+            if first {
                 self.signing_state
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             *held = Some(Suspension {
                 reason,
                 version,
-                revoked,
+                cause,
+                document,
             });
         }
         for kid in self.signing_kids() {
             self.secrets_resolver.remove_secret(&kid).await;
         }
+    }
+
+    /// Sign again once the service has moved on from the generation whose
+    /// revoked key suspended signing: the current one holds its signing and
+    /// key-agreement keys and every other key the document advertises. A held
+    /// key is never a revoked one (a reload drops those first). Lifts only
+    /// that suspension: one a halt, an unverified document or a withdrawal
+    /// made stays, as does one a document made before or since, which this puts
+    /// back for [`Self::resume_signing`] to judge.
+    async fn lift_outgoing_revocation(&self) {
+        let current = self.current();
+        let held = [&current.signing_kid, &current.ka_kid]
+            .into_iter()
+            .all(|kid| self.secret(kid).is_some());
+        if !held || self.withdrawn() || !self.coverage_gaps().is_empty() {
+            return;
+        }
+        {
+            let mut suspended = self
+                .signing_suspended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(suspension) = suspended.as_mut() else {
+                return;
+            };
+            match suspension.cause {
+                SuspensionCause::Revoked { generation } if generation != current.id => {}
+                _ => return,
+            }
+            if let Some(reason) = suspension.document.clone() {
+                suspension.reason = reason;
+                suspension.cause = SuspensionCause::Document;
+                return;
+            }
+            *suspended = None;
+            self.signing_state
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.resolve_signing_keys().await;
+        info!(
+            did = %self.did,
+            generation = current.id,
+            "signing resumed: the revoked key belonged to the generation just replaced, and \
+             every key of the current one is held"
+        );
+    }
+
+    /// Put the current generation's signing keys back in the resolver the
+    /// messaging listener shares.
+    async fn resolve_signing_keys(&self) {
+        let signing: Vec<Secret> = self
+            .signing_kids()
+            .iter()
+            .filter_map(|kid| self.secret(kid))
+            .collect();
+        resolve_unless_withdrawn(self, &signing).await;
     }
 
     /// The kids of every key the current generation signs with: its signing
@@ -813,7 +934,7 @@ impl ServiceIdentity {
             let Some(suspension) = held.as_ref() else {
                 return true;
             };
-            if suspension.revoked {
+            if suspension.cause.sticky() {
                 warn!(
                     did = %self.did,
                     security_alert = true,
@@ -841,12 +962,7 @@ impl ServiceIdentity {
             self.signing_state
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let signing: Vec<Secret> = self
-            .signing_kids()
-            .iter()
-            .filter_map(|kid| self.secret(kid))
-            .collect();
-        resolve_unless_withdrawn(self, &signing).await;
+        self.resolve_signing_keys().await;
         info!(did = %self.did, "signing resumed: the DID document lists the signing key");
         true
     }
@@ -3998,6 +4114,7 @@ async fn settle_signing(
 ) -> ReloadOutcome {
     let suspended_because = match live_signer_listed(identity, &identity.current(), doc) {
         Ok(()) => {
+            identity.lift_outgoing_revocation().await;
             if identity.resume_signing(doc.version).await {
                 return outcome;
             }
@@ -4240,12 +4357,17 @@ pub(crate) async fn enforce_revocations(
     let current_suspended =
         current_keys_revoked(identity, &RevokedSet::from_keys(known.suspended()));
     drop_revoked_live(identity, &known).await;
-    if !current_revoked.is_empty() {
-        identity.suspend_for_revocation(&current_revoked).await;
-    } else if !current_halted.is_empty() {
+    // Each cause is recorded, the revocation last for its reason to show: with
+    // another beside it, moving on from the revoked key does not lift it.
+    if !current_halted.is_empty() {
         identity.suspend_for_halt(&current_halted).await;
     } else if !current_suspended.is_empty() {
         identity.suspend_for_unverified(&current_suspended).await;
+    }
+    if !current_revoked.is_empty() {
+        identity
+            .suspend_revoked(&current_revoked, !current_halted.is_empty())
+            .await;
     }
 
     in_log?;
@@ -4668,7 +4790,19 @@ async fn reload_screened(
 
     if grace_secs > 0 {
         match outgoing.generation {
-            Some(keys) => {
+            Some(mut keys) => {
+                // Its own expiry: a crash before the generation records below
+                // are written restarts with no retired generation naming it,
+                // and the entry alone keeps it decrypting. A hold the VTA
+                // already gave the key (a `retiring` key pulled before this
+                // reload) outlasts the generation.
+                keys.expires_at = secrets
+                    .retired
+                    .iter()
+                    .filter(|r| r.ka_kid == keys.ka_kid)
+                    .filter_map(|r| r.expires_at)
+                    .max()
+                    .max(Some(expires_at));
                 secrets.retired.retain(|r| r.ka_kid != keys.ka_kid);
                 secrets.retired.push(keys);
             }
@@ -4679,6 +4813,22 @@ async fn reload_screened(
             ),
         }
     }
+    // The replaced pair leaves the pair slots: from here on only its retired
+    // entry holds it.
+    let signing = secrets.signing_key_for(&candidate.signing_kid).to_string();
+    let ka = secrets.key_agreement_key_for(&candidate.ka_kid).to_string();
+    super::key_import::settle_pair(
+        &mut secrets,
+        signing,
+        ka,
+        &RevokedSet::from_keys(
+            candidate
+                .key_agreement_set
+                .iter()
+                .filter_map(|m| m.public_multibase.as_deref()),
+        ),
+        grace_secs == 0,
+    );
     // No revoked key stays in the retired set.
     super::revocation::purge(&mut secrets, revoked);
 
