@@ -12,3 +12,11 @@ record and demotions change the stored session too.
 changes a session under its row lock and says whether it was updated, refused
 or gone, and `rotate_session` and `DidHostingSessionStore::for_refresh` for a
 refresh.
+
+The sweep of expired sessions removes only the session it read. A sign-in with
+the same DID, or a challenge answered, while the sweep runs is kept.
+
+`elevate_session`, which no service here calls, raises only the session it
+read: one that ended or changed meanwhile is refused, and its tokens never
+outlive the session's `not_after`. Ending a session also retires the refresh
+token of a refresh that landed in the same moment.
