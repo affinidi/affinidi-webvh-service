@@ -468,7 +468,7 @@ impl DaemonConfig {
 
 /// What the shared subcommands read: the daemon's own configuration, with the
 /// embedded witness's store for `--witness`.
-impl did_hosting_common::server::cli::ServiceConfig for DaemonConfig {
+impl did_hosting_common::server::cli::KeysConfig for DaemonConfig {
     fn config_path(&self) -> &std::path::Path {
         &self.config_path
     }
@@ -484,6 +484,12 @@ impl did_hosting_common::server::cli::ServiceConfig for DaemonConfig {
     fn mediator_did(&self) -> Option<&str> {
         self.mediator_did.as_deref()
     }
+    fn identity(&self) -> &IdentityConfig {
+        &self.identity
+    }
+}
+
+impl did_hosting_common::server::cli::ServiceConfig for DaemonConfig {
     fn public_url(&self) -> Option<&str> {
         self.public_url.as_deref()
     }
@@ -492,9 +498,6 @@ impl did_hosting_common::server::cli::ServiceConfig for DaemonConfig {
     }
     fn hosting(&self) -> &HostingConfig {
         &self.hosting
-    }
-    fn identity(&self) -> &IdentityConfig {
-        &self.identity
     }
     fn server(&self) -> &ServerConfig {
         &self.server

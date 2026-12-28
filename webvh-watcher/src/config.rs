@@ -149,6 +149,27 @@ impl Default for AppConfig {
     }
 }
 
+impl did_hosting_common::server::cli::KeysConfig for AppConfig {
+    fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+    fn store(&self) -> &StoreConfig {
+        &self.store
+    }
+    fn secrets(&self) -> &SecretsConfig {
+        &self.secrets
+    }
+    fn server_did(&self) -> Option<&str> {
+        self.server_did.as_deref()
+    }
+    fn mediator_did(&self) -> Option<&str> {
+        self.mediator_did.as_deref()
+    }
+    fn identity(&self) -> &did_hosting_common::server::config::IdentityConfig {
+        &self.identity
+    }
+}
+
 impl AppConfig {
     pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
         let path = config_path
@@ -201,6 +222,15 @@ impl AppConfig {
         }
         if let Ok(v) = std::env::var("WATCHER_MEDIATOR_DID") {
             config.mediator_did = Some(v);
+        }
+        if let Ok(v) = std::env::var("WATCHER_VTA_URL") {
+            config.vta.url = Some(v);
+        }
+        if let Ok(v) = std::env::var("WATCHER_VTA_DID") {
+            config.vta.did = Some(v);
+        }
+        if let Ok(v) = std::env::var("WATCHER_VTA_CONTEXT_ID") {
+            config.vta.context_id = Some(v);
         }
         if let Ok(v) = std::env::var("WATCHER_SOURCE_DIDS") {
             config.sync.source_dids = v

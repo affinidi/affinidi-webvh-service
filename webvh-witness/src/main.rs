@@ -56,6 +56,10 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub static MALLOC_CONF: &[u8; 63] =
     b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000\0";
 
+/// The binary the shared commands run in.
+const SERVICE: did_hosting_common::server::cli::Service =
+    did_hosting_common::server::cli::Service::Witness;
+
 #[derive(Parser)]
 #[command(name = "webvh-witness", about = "WebVH Witness Node", version)]
 struct Cli {
@@ -116,6 +120,7 @@ enum Command {
         strict: bool,
     },
     IdentityLiftSuspension(did_hosting_common::server::cli::LiftSuspensionArgs),
+    IdentityClearWithdrawal(did_hosting_common::server::cli::ClearWithdrawalArgs),
     /// Add an access control entry
     AddAcl {
         /// DID to grant access to
@@ -218,57 +223,8 @@ enum Command {
         #[arg(long, default_value = "did-hosting")]
         context: String,
     },
-    /// Export this witness's DID + signing/KA keys as an HPKE-sealed
-    /// migration bundle. See `did-hosting-server export-sealed` for semantics.
-    ExportSealed {
-        /// Path to the receiver's bootstrap-request.json.
-        #[arg(long)]
-        request: PathBuf,
-        /// Path for the ASCII-armored sealed output.
-        #[arg(long, default_value = "sealed-export.txt")]
-        out: PathBuf,
-        /// Optional file to write the SHA-256 digest to. Always
-        /// printed to stderr regardless.
-        #[arg(long)]
-        digest_out: Option<PathBuf>,
-        /// Export even when the witness's current DID document cannot be
-        /// read (no hosted log, no resolution): only the revocations it
-        /// remembers are checked, with a warning.
-        #[arg(long)]
-        offline: bool,
-    },
-    /// Open a sealed `DidSecrets` migration bundle and import the
-    /// contained keys as this witness's identity.
-    ImportSealed {
-        /// Path to the ASCII-armored sealed bundle.
-        #[arg(long)]
-        bundle: PathBuf,
-        /// Expected SHA-256 digest of the armored ciphertext.
-        #[arg(long)]
-        expect_digest: String,
-        /// Path to the ephemeral seed the receiver saved when
-        /// generating the bootstrap-request.json.
-        #[arg(long, default_value = "bootstrap-seed.bin")]
-        seed: PathBuf,
-        /// Optional Ed25519 public key of the producer (multibase-
-        /// encoded, matches `#key-0` in the producer's DID document).
-        /// When supplied, the bundle's `DidSigned` assertion is
-        /// verified against it; omit to fall back to digest-only trust.
-        #[arg(long)]
-        producer_pubkey: Option<String>,
-        /// Optional Ed25519 JWT signing key (multibase-encoded,
-        /// auto-generated if omitted).
-        #[arg(long)]
-        jwt_key: Option<String>,
-        /// Overwrite existing secrets without prompting.
-        #[arg(long)]
-        force: bool,
-        /// Import even when the witness's current DID document cannot be
-        /// read (no hosted log, no resolution): only the revocations it
-        /// remembers are checked, with a warning.
-        #[arg(long)]
-        offline: bool,
-    },
+    #[command(flatten)]
+    Keys(did_hosting_common::server::cli::KeysCommand),
     /// Open a sealed VTA bootstrap response.
     ///
     /// Reads the armored bundle the operator ferried back, verifies the
@@ -349,6 +305,13 @@ async fn main() {
             };
             or_exit("Error", result);
         }
+        Some(Command::IdentityClearWithdrawal(args)) => {
+            let result = match AppConfig::load(config) {
+                Ok(config) => args.run(&config).await,
+                Err(e) => Err(e.into()),
+            };
+            or_exit("Error", result);
+        }
         Some(Command::AddAcl { did, role }) => {
             or_exit("Error", run_add_acl(config, did, role).await);
         }
@@ -378,36 +341,10 @@ async fn main() {
             "Setup error",
             setup::run_setup_offline_complete(bundle, expect_digest, state).await,
         ),
-        Some(Command::ExportSealed {
-            request,
-            out,
-            digest_out,
-            offline,
-        }) => or_exit(
-            "Error",
-            run_export_sealed(config, request, out, digest_out, offline).await,
-        ),
-        Some(Command::ImportSealed {
-            bundle,
-            expect_digest,
-            seed,
-            producer_pubkey,
-            jwt_key,
-            force,
-            offline,
-        }) => or_exit(
-            "Error",
-            run_import_sealed(
-                config,
-                bundle,
-                expect_digest,
-                seed,
-                producer_pubkey,
-                jwt_key,
-                ImportSealedFlags { force, offline },
-            )
-            .await,
-        ),
+        Some(Command::Keys(cmd)) => {
+            let load = || AppConfig::load(config).map_err(Into::into);
+            or_exit("Error", cmd.run(SERVICE, Box::new(load)).await);
+        }
         Some(Command::VtaRequest {
             out,
             seed,
@@ -689,262 +626,6 @@ async fn run_server(config_path: Option<PathBuf>) {
         tracing::error!("server error: {e}");
         std::process::exit(1);
     }
-}
-
-async fn run_export_sealed(
-    config_path: Option<PathBuf>,
-    request: PathBuf,
-    out: PathBuf,
-    digest_out: Option<PathBuf>,
-    offline: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let config = AppConfig::load(config_path)?;
-
-    let producer_did = config
-        .server_did
-        .clone()
-        .ok_or("server_did not set in config — run setup first")?;
-
-    let secret_store = secret_store::create_secret_store(&config)?;
-    let secrets = secret_store
-        .get()
-        .await?
-        .ok_or("no secrets found — run setup first")?;
-    // A key the DID log revoked was deleted (the field left empty): there
-    // is nothing to export, and nothing to sign the producer assertion.
-    for (what, key) in [
-        ("signing", &secrets.signing_key),
-        ("key-agreement", &secrets.key_agreement_key),
-    ] {
-        if key.is_empty() {
-            return Err(format!(
-                "the witness's {what} key is deleted (its DID log revoked it); nothing to \
-                 export. Import a new identity first"
-            )
-            .into());
-        }
-    }
-
-    // A revoked key is never exported, nor signs the producer assertion; a
-    // remembered set that cannot be read refuses.
-    use did_hosting_common::server::revocation;
-    let revoked = {
-        let store = store::Store::open_with(&config.store, &config.fjall).await?;
-        revocation::RevokedSet::load_current(&store, &producer_did, offline).await?
-    };
-    revocation::refuse_private_if_revoked("signing key", &secrets.signing_key, &revoked)?;
-    revocation::refuse_private_if_revoked(
-        "key-agreement key",
-        &secrets.key_agreement_key,
-        &revoked,
-    )?;
-
-    let info = did_hosting_common::server::vta_setup::export_sealed_did_secrets(
-        &request,
-        &out,
-        &producer_did,
-        // A witness identity is level 1, its keys under the conventional
-        // `#key-0` / `#key-1` its setup mints.
-        vta_sdk::did_secrets::DidSecretsBundle {
-            did: producer_did.clone(),
-            secrets: vec![
-                vta_sdk::did_secrets::SecretEntry {
-                    key_id: format!("{producer_did}#key-0"),
-                    key_type: vta_sdk::keys::KeyType::Ed25519,
-                    private_key_multibase: secrets.signing_key.clone(),
-                },
-                vta_sdk::did_secrets::SecretEntry {
-                    key_id: format!("{producer_did}#key-1"),
-                    key_type: vta_sdk::keys::KeyType::X25519,
-                    private_key_multibase: secrets.key_agreement_key.clone(),
-                },
-            ],
-        },
-        did_hosting_common::server::vta_setup::ExportAssertionMode::DidSigned {
-            signing_key_multibase: secrets.signing_key.clone(),
-            verification_method: format!("{producer_did}#key-0"),
-        },
-        &revoked,
-    )
-    .await?;
-
-    if let Some(ref digest_path) = digest_out {
-        if let Some(parent) = digest_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(digest_path, format!("{}\n", info.digest))?;
-    }
-
-    let producer_pub = affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(
-        &secrets.signing_key,
-        None,
-    )?
-    .get_public_keymultibase()?;
-
-    eprintln!();
-    eprintln!("  Sealed export ready.");
-    eprintln!();
-    eprintln!("  Out:            {}", info.out_path.display());
-    eprintln!("  Recipient DID:  {}", info.recipient_did);
-    eprintln!("  Bundle id:      {}", info.bundle_id_hex);
-    eprintln!();
-    eprintln!("  SHA-256 digest (send OOB to receiver):");
-    eprintln!("    {}", info.digest);
-    if let Some(ref p) = digest_out {
-        eprintln!("  Digest also written to {}", p.display());
-    }
-    eprintln!();
-    eprintln!("  Producer assertion mode: DidSigned. The bundle is signed by");
-    eprintln!("  this witness's `#key-0` Ed25519 key. Receivers who pin the");
-    eprintln!("  pubkey get cryptographic verification; without it the OOB");
-    eprintln!("  digest stays the only anchor.");
-    eprintln!();
-    eprintln!("  Producer pubkey (share with receiver — matches #key-0):");
-    eprintln!("    {producer_pub}");
-    eprintln!();
-    eprintln!("  Next on the receiver:");
-    eprintln!(
-        "    webvh-witness import-sealed --bundle {} \\\n      --expect-digest {} \\\n      --producer-pubkey {producer_pub}",
-        info.out_path.display(),
-        info.digest
-    );
-    eprintln!();
-
-    Ok(())
-}
-
-/// `import-sealed`'s `--force` and `--offline`.
-struct ImportSealedFlags {
-    force: bool,
-    offline: bool,
-}
-
-async fn run_import_sealed(
-    config_path: Option<PathBuf>,
-    bundle: PathBuf,
-    expect_digest: String,
-    seed: PathBuf,
-    producer_pubkey: Option<String>,
-    jwt_key: Option<String>,
-    ImportSealedFlags { force, offline }: ImportSealedFlags,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use affinidi_tdk::secrets_resolver::secrets::Secret;
-    use did_hosting_common::server::vta_setup::{
-        generate_ed25519_multibase, open_sealed_did_secrets,
-    };
-
-    let config = AppConfig::load(config_path)?;
-    let secret_store = secret_store::create_secret_store(&config)?;
-
-    if !force && let Ok(Some(_)) = secret_store.get().await {
-        return Err("secrets already exist — use --force to overwrite".into());
-    }
-
-    let expected_pubkey_bytes = match producer_pubkey.as_deref() {
-        Some(mb) => Some(decode_ed25519_pubkey_multibase(mb)?),
-        None => None,
-    };
-
-    let armor =
-        std::fs::read_to_string(&bundle).map_err(|e| format!("read {}: {e}", bundle.display()))?;
-    let result = open_sealed_did_secrets(
-        &armor,
-        &expect_digest,
-        &seed,
-        expected_pubkey_bytes.as_ref(),
-    )?;
-
-    Secret::from_multibase(&result.signing_key_multibase, None)
-        .map_err(|e| format!("invalid signing key in bundle: {e}"))?;
-    Secret::from_multibase(&result.key_agreement_multibase, None)
-        .map_err(|e| format!("invalid key-agreement key in bundle: {e}"))?;
-    // A key this witness has seen revoked is never stored again; a
-    // remembered set that cannot be read refuses. Checked against the
-    // imported identity's own DID log (a first import has no `server_did`
-    // yet), and the configured one's too when it names another DID.
-    {
-        use did_hosting_common::server::revocation;
-        let store = store::Store::open_with(&config.store, &config.fjall).await?;
-        let document = revocation::current_document(&store, &result.did, offline).await?;
-        let revoked = revocation::RevokedSet::load_for_import(
-            &store,
-            &result.did,
-            document.as_ref(),
-            config.server_did.as_deref(),
-            offline,
-        )
-        .await?;
-        revocation::refuse_private_if_revoked(
-            "signing key",
-            &result.signing_key_multibase,
-            &revoked,
-        )?;
-        revocation::refuse_private_if_revoked(
-            "key-agreement key",
-            &result.key_agreement_multibase,
-            &revoked,
-        )?;
-    }
-
-    let resolved_jwt = match jwt_key {
-        Some(key) => {
-            Secret::from_multibase(&key, None)
-                .map_err(|e| format!("invalid JWT signing key: {e}"))?;
-            key
-        }
-        None => {
-            eprintln!("  Generated JWT signing key.");
-            generate_ed25519_multibase()
-        }
-    };
-
-    let server_secrets = secret_store::ServerSecrets {
-        signing_key: result.signing_key_multibase,
-        key_agreement_key: result.key_agreement_multibase,
-        jwt_signing_key: resolved_jwt,
-        vta_credential: None,
-        retired: Vec::new(),
-        operating_keys: Default::default(),
-    };
-
-    secret_store.set(&server_secrets).await?;
-
-    eprintln!();
-    eprintln!("  Sealed bundle opened and imported.");
-    eprintln!();
-    eprintln!("  DID:            {}", result.did);
-    if result.assertion_verified {
-        eprintln!(
-            "  Producer DID:   {} (DidSigned — signature verified)",
-            result.producer_did
-        );
-    } else {
-        eprintln!(
-            "  Producer DID:   {} (informational — no producer pubkey supplied)",
-            result.producer_did
-        );
-    }
-    eprintln!();
-    eprintln!(
-        "  Note: update server_did in config.toml to {} if not already set.",
-        result.did
-    );
-    eprintln!();
-
-    Ok(())
-}
-
-fn decode_ed25519_pubkey_multibase(mb: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    let (_, raw) =
-        multibase::decode(mb).map_err(|e| format!("invalid producer pubkey multibase: {e}"))?;
-    let pk_bytes: &[u8] = if raw.len() == 34 && raw[0] == 0xed && raw[1] == 0x01 {
-        &raw[2..]
-    } else {
-        &raw[..]
-    };
-    pk_bytes
-        .try_into()
-        .map_err(|_| "producer pubkey is not a 32-byte Ed25519 key".into())
 }
 
 fn print_banner() {

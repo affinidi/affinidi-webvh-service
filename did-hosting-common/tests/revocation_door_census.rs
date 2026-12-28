@@ -123,6 +123,36 @@ const EXEMPT: &[Exemption] = &[
         "constructs a backend; reads no key",
     ),
     (
+        "did-hosting-common/src/server/key_pull_loop.rs::open_secret_store",
+        "fn open_secret_store(&self)->Result<Box<dyn SecretStore>,AppError>",
+        1,
+        "constructs the backend the key pull installs into; reads no key",
+    ),
+    (
+        "did-hosting-control/src/identity_rotation.rs::open_secret_store",
+        "fn open_secret_store(&self)->Result<Box<dyn SecretStore>,AppError>",
+        1,
+        "constructs the backend the key pull installs into; reads no key",
+    ),
+    (
+        "did-hosting-server/src/identity_rotation.rs::open_secret_store",
+        "fn open_secret_store(&self)->Result<Box<dyn SecretStore>,AppError>",
+        1,
+        "constructs the backend the key pull installs into; reads no key",
+    ),
+    (
+        "webvh-watcher/src/identity_rotation.rs::open_secret_store",
+        "fn open_secret_store(&self)->Result<Box<dyn SecretStore>,AppError>",
+        1,
+        "constructs the backend the key pull installs into; reads no key",
+    ),
+    (
+        "webvh-witness/src/identity_rotation.rs::open_secret_store",
+        "fn open_secret_store(&self)->Result<Box<dyn SecretStore>,AppError>",
+        1,
+        "constructs the backend the key pull installs into; reads no key",
+    ),
+    (
         "did-hosting-control/src/secret_store/mod.rs::create_secret_store",
         "fn create_secret_store(config:&AppConfig)",
         1,
@@ -347,7 +377,7 @@ const EXEMPT: &[Exemption] = &[
     ),
     (
         "did-hosting-common/src/server/cli.rs::install_bundle_cli",
-        "fn install_bundle_cli<C:ServiceConfig>(config:&C",
+        "fn install_bundle_cli<C:KeysConfig>(config:&C",
         1,
         "hands a bundle and the held secrets to install_bundle, which loads the RevokedSet",
     ),

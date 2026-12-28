@@ -4927,3 +4927,143 @@ async fn a_crash_between_the_reload_writes_keeps_the_replaced_keys_grace_period(
     fx.restart().await;
     assert!(!fx.decrypts(&old_kid).await);
 }
+
+// -- the loop every service runs --------------------------------------------
+
+/// A service whose messaging is not up.
+#[cfg(feature = "store-fjall")]
+#[derive(Clone)]
+struct Service {
+    fx: Arc<Rotation>,
+    config: Arc<crate::server::config::IdentityConfig>,
+    reloads: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "store-fjall")]
+impl Service {
+    async fn new() -> Self {
+        Self {
+            fx: Arc::new(Rotation::new().await),
+            config: Arc::default(),
+            reloads: Arc::default(),
+        }
+    }
+
+    /// Run the loop. Dropping the sender, or sending, stops it.
+    fn start(
+        &self,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(crate::server::key_pull_loop::run(self.clone(), stopped));
+        (stop, run)
+    }
+}
+
+#[cfg(feature = "store-fjall")]
+#[async_trait::async_trait]
+impl crate::server::own_mediator::MessagingHost for Service {
+    const LISTENER_ID: &'static str = "test";
+
+    fn identity(&self) -> Option<&Arc<ServiceIdentity>> {
+        Some(&self.fx.identity)
+    }
+    fn store(&self) -> &Store {
+        &self.fx.store
+    }
+    fn messaging(&self) -> Option<&affinidi_messaging_didcomm_service::DIDCommService> {
+        None
+    }
+    async fn start_service(
+        &self,
+        _listeners: Vec<affinidi_messaging_didcomm_service::ListenerConfig>,
+        _shutdown: tokio_util::sync::CancellationToken,
+    ) -> Result<affinidi_messaging_didcomm_service::DIDCommService, AppError> {
+        Err(AppError::Internal("no messaging in this test".into()))
+    }
+}
+
+#[cfg(feature = "store-fjall")]
+#[async_trait::async_trait]
+impl crate::server::key_pull_loop::KeyPullHost for Service {
+    fn identity_config(&self) -> &crate::server::config::IdentityConfig {
+        &self.config
+    }
+    fn server_did(&self) -> Option<&str> {
+        Some(&self.fx.did)
+    }
+    fn open_secret_store(&self) -> Result<Box<dyn SecretStore>, AppError> {
+        Ok(Box::new(self.fx.secret_store.clone()))
+    }
+    async fn reload_identity(&self) -> Result<(), AppError> {
+        self.reloads.fetch_add(1, Ordering::SeqCst);
+        self.fx.reload().await;
+        Ok(())
+    }
+}
+
+/// The loop fetches at once, installs, and reloads the service onto the key
+/// its document lists, without waiting for the reload interval.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_loop_installs_the_fetched_keys_and_reloads() {
+    let service = Service::new().await;
+    let fx = &service.fx;
+    fx.wanting(Scripted::document(fx.bundle().await)).await;
+    let (stop, run) = service.start();
+    let new_kid = format!("{}#key-2", fx.did);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !fx.decrypts(&new_kid).await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the rotated key is taken up");
+    assert_eq!(service.reloads.load(Ordering::SeqCst), 1);
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
+/// A VTA that does not answer does not hold a shutdown up.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_loop_stops_with_a_fetch_in_flight() {
+    let service = Service::new().await;
+    let slow = KeyPullConfig {
+        timeout_secs: 60,
+        ..config(3)
+    };
+    let pull = KeyPull::new(&slow, &vta(), Arc::new(Silent)).unwrap();
+    service.fx.identity.attach_key_pull(pull.clone());
+    let (stop, run) = service.start();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while pull.try_begin().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first tick starts at once");
+    stop.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("stopped without waiting for the VTA")
+        .unwrap();
+}
+
+/// Keys withdrawn while messaging is still starting: its listener may yet
+/// come up, so the loop goes on looking for one to stop.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_before_messaging_is_up_still_stops_the_listener_later() {
+    let service = Service::new().await;
+    let fx = &service.fx;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    crate::server::key_pull_loop::pull_keys(&service).await;
+    assert!(fx.identity.withdrawn());
+    assert_eq!(service.reloads.load(Ordering::SeqCst), 0);
+    assert!(pull.listener_needs_stopping(&fx.identity));
+}

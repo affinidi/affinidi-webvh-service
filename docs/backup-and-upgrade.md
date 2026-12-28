@@ -25,7 +25,7 @@ Two things are never in a store backup:
   Kubernetes Secret). The OS keyring is not a backup target; a node whose keys
   live only in a host keyring is lost with the host. To move a node's identity
   to another host, use `export-sealed` on the old host and `import-sealed` on
-  the new one (server, control, witness), or `import-secrets` from a VTA bundle.
+  the new one (every service), or `import-secrets` from a VTA bundle.
 - **Live sign-in sessions and refresh tokens.** Users sign in again after a
   restore. (Passkey credentials *are* kept.)
 

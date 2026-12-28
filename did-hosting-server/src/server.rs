@@ -686,17 +686,15 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
 
     // The runtime key pull, its own task: a fetch waits on the VTA for up to
     // its timeout, which must hold up neither the sweep nor anything else.
-    if state
-        .identity
-        .as_ref()
-        .is_some_and(|i| i.key_pull().is_some())
-    {
+    if did_hosting_common::server::key_pull_loop::enabled(&state) {
         let pull_state = state.clone();
         sup.spawn(
             Stage::Workers,
             tasks::IDENTITY_KEY_PULL,
             Policy::Restart,
-            move |sd| crate::identity_rotation::run_key_pull_loop(pull_state.clone(), sd.watch()),
+            move |sd| {
+                did_hosting_common::server::key_pull_loop::run(pull_state.clone(), sd.watch())
+            },
         );
     }
 

@@ -8,6 +8,7 @@ use affinidi_messaging_didcomm_service::DIDCommService;
 use axum::routing::get;
 use did_hosting_common::server::identity::{self, ServiceIdentity};
 use did_hosting_common::server::init;
+use did_hosting_common::server::key_pull_loop;
 use did_hosting_common::server::replay::ReplayCache;
 use did_hosting_common::server::secret_store::ServerSecrets;
 use did_hosting_common::server::store::KS_DIDS;
@@ -143,6 +144,18 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     )
     .await;
 
+    // The runtime pull of the identity's keys from its VTA, which every
+    // reload feeds and a loop of its own runs.
+    if let Some(identity) = identity.as_deref() {
+        did_hosting_common::server::key_pull::attach(
+            identity,
+            &config.identity,
+            &config.vta,
+            &store,
+        )
+        .await;
+    }
+
     let std_listener = if config.features.http_listener {
         let addr = format!("{}:{}", config.server.host, config.server.port);
         let listener = std::net::TcpListener::bind(&addr).map_err(AppError::Io)?;
@@ -225,6 +238,14 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         crate::identity_rotation::run_identity_sweep_loop(identity_state, identity_shutdown_rx)
             .await;
     });
+    // The runtime key pull, its first tick at once; apart from the sweep, so
+    // a fetch waiting on the VTA holds up no expiry or reload.
+    let key_pull_handle = key_pull_loop::enabled(&state).then(|| {
+        tokio::spawn(key_pull_loop::run(
+            state.clone(),
+            identity_shutdown_tx.subscribe(),
+        ))
+    });
 
     // TSP and DIDComm on the mediator connection. A shutdown requested
     // meanwhile is taken at once.
@@ -255,6 +276,11 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     let _ = identity_shutdown_tx.send(true);
     if let Err(e) = identity_handle.await {
         warn!("identity sweep task didn't shut down cleanly: {e}");
+    }
+    if let Some(handle) = key_pull_handle
+        && let Err(e) = handle.await
+    {
+        warn!("key pull task didn't shut down cleanly: {e}");
     }
 
     messaging_shutdown.cancel();

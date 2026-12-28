@@ -69,6 +69,27 @@ fn default_store() -> StoreConfig {
     }
 }
 
+impl did_hosting_common::server::cli::KeysConfig for AppConfig {
+    fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+    fn store(&self) -> &StoreConfig {
+        &self.store
+    }
+    fn secrets(&self) -> &SecretsConfig {
+        &self.secrets
+    }
+    fn server_did(&self) -> Option<&str> {
+        self.server_did.as_deref()
+    }
+    fn mediator_did(&self) -> Option<&str> {
+        self.mediator_did.as_deref()
+    }
+    fn identity(&self) -> &did_hosting_common::server::config::IdentityConfig {
+        &self.identity
+    }
+}
+
 impl AppConfig {
     pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
         let path = config_path

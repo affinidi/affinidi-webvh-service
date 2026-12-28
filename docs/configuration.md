@@ -271,14 +271,15 @@ explains how to size them.
 
 ## `[vta]` — `VtaConfig`
 
-| Key | Env (server / control / witness) |
+| Key | Env (server / control / witness / watcher) |
 | --- | --- |
-| `url` | `DID_HOSTING_VTA_URL`, `CONTROL_VTA_URL`, `WITNESS_VTA_URL` |
+| `url` | `DID_HOSTING_VTA_URL`, `CONTROL_VTA_URL`, `WITNESS_VTA_URL`, `WATCHER_VTA_URL` |
 | `did` | `…_VTA_DID` |
 | `context_id` | `…_VTA_CONTEXT_ID` |
 
-Written by setup; used by setup-time and CLI paths, not by the running
-service. A self-managed daemon has no `[vta]`.
+Setup writes `url` and `did`. `context_id` is yours to set: without it the
+service does not fetch its keys. The running service uses them, with the VTA credential in its
+secret store, to fetch its keys ([key pull](identity-rotation-runbook.md#7-fetching-the-keys-from-the-vta-at-runtime)). A self-managed daemon has no `[vta]`.
 
 ## Edge server only (`did-hosting-server`)
 

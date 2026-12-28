@@ -19,10 +19,13 @@ use std::time::Duration;
 
 use affinidi_messaging_didcomm_service::{DIDCommService, ListenerConfig};
 use async_trait::async_trait;
+use did_hosting_common::server::config::IdentityConfig;
 use did_hosting_common::server::identity::{
     self, DEFAULT_RELOAD_INTERVAL, DEFAULT_SWEEP_INTERVAL, ReloadOutcome, ServiceIdentity,
 };
+use did_hosting_common::server::key_pull_loop::KeyPullHost;
 use did_hosting_common::server::own_mediator::{self, MessagingHost};
+use did_hosting_common::server::secret_store::SecretStore;
 use did_hosting_common::server::store::Store;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -182,6 +185,25 @@ impl MessagingHost for AppState {
         shutdown: CancellationToken,
     ) -> Result<DIDCommService, AppError> {
         crate::server::start_own_service(self, listeners, shutdown).await
+    }
+}
+
+#[async_trait]
+impl KeyPullHost for AppState {
+    fn identity_config(&self) -> &IdentityConfig {
+        &self.config.identity
+    }
+
+    fn server_did(&self) -> Option<&str> {
+        self.config.server_did.as_deref()
+    }
+
+    fn open_secret_store(&self) -> Result<Box<dyn SecretStore>, AppError> {
+        create_secret_store(&self.config)
+    }
+
+    async fn reload_identity(&self) -> Result<(), AppError> {
+        reload_now(self).await
     }
 }
 

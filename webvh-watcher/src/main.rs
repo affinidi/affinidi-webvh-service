@@ -53,6 +53,10 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub static MALLOC_CONF: &[u8; 63] =
     b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000\0";
 
+/// The binary the shared commands run in.
+const SERVICE: did_hosting_common::server::cli::Service =
+    did_hosting_common::server::cli::Service::Watcher;
+
 #[derive(Parser)]
 #[command(
     name = "webvh-watcher",
@@ -103,6 +107,9 @@ enum Command {
         strict: bool,
     },
     IdentityLiftSuspension(did_hosting_common::server::cli::LiftSuspensionArgs),
+    IdentityClearWithdrawal(did_hosting_common::server::cli::ClearWithdrawalArgs),
+    #[command(flatten)]
+    Keys(did_hosting_common::server::cli::KeysCommand),
 }
 
 #[tokio::main]
@@ -144,6 +151,20 @@ async fn main() {
                 Err(e) => Err(e.into()),
             };
             did_hosting_common::server::cli::exit_on_error("Error", result);
+        }
+        Some(Command::IdentityClearWithdrawal(args)) => {
+            let result = match AppConfig::load(cli.config) {
+                Ok(config) => args.run(&config).await,
+                Err(e) => Err(e.into()),
+            };
+            did_hosting_common::server::cli::exit_on_error("Error", result);
+        }
+        Some(Command::Keys(cmd)) => {
+            let load = || AppConfig::load(cli.config).map_err(Into::into);
+            did_hosting_common::server::cli::exit_on_error(
+                "Error",
+                cmd.run(SERVICE, Box::new(load)).await,
+            );
         }
         None => run_watcher(cli.config).await,
     }

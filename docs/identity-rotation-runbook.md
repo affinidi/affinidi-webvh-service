@@ -24,7 +24,8 @@ and for a retired one `retiredAt` / `expiresAt`) and `rotationGraceSeconds`.
 
 An edge, witness or watcher has no live identity task. Use
 `identity-list` against a stopped edge (or control plane, or daemon), and the
-logs below for the witness and watcher.
+logs below for the witness and watcher. All of them fetch their keys from the
+VTA themselves ([§7](#7-fetching-the-keys-from-the-vta-at-runtime)).
 
 ---
 
@@ -673,8 +674,8 @@ every path that uses a held key goes through it:
   when the signing or key-agreement key is revoked, or deleted. The sealing
   step itself refuses a revoked key, whatever its caller checked.
 - **A document that cannot be read.** The CLI doors (`import-secrets`,
-  `import-sealed`, `export-sealed`, `bootstrap-did`, `recreate-did`, the
-  witness's `export-sealed` and `import-sealed`) read the identity's
+  `import-sealed`, `export-sealed`, `bootstrap-did`, `recreate-did`, on
+  every service that has them) read the identity's
   current DID document from the log this store hosts. A log is the
   identity's only when the DID it names is the identity's, SCID and host
   included: two root DIDs on different hosts share `.well-known`, and one's
@@ -851,14 +852,14 @@ Serve a did:web identity only from a host you control, or use did:webvh.
 
 ## 7. Fetching the keys from the VTA at runtime
 
-A control plane, daemon or server provisioned online holds a VTA credential
+A control plane, daemon, server, witness or watcher provisioned online holds a VTA credential
 (`ServerSecrets.vta_credential`: the context-scoped admin its setup minted).
 When a reload finds keys its DID document lists and it does not hold — a
 rotation it refused for want of the new key, a coverage gap, a signing key the
 document lists and the secret store lacks — it asks its VTA for them with
 `vta/contexts/secrets` instead of waiting for an `import-secrets`. The
 fetch runs on its own tick (`identity-key-pull` on the control plane; the
-identity sweep on a server), never inside the reload, on the transport the
+key pull task on a server, witness or watcher), never inside the reload, on the transport the
 VTA's DID document advertises (TSP, then DIDComm, then REST).
 
 **Which version.** On the same session, the service first reads the VTA's
@@ -880,6 +881,8 @@ signed discovery answer, then asks:
 
 ```toml
 [vta]
+# Setup does not write this; without it nothing is fetched. The context must
+# have this service's DID as its own: one context per service.
 context_id = "my-service"        # the context whose DID is this service's
 
 [identity.key_pull]

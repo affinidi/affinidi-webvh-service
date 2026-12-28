@@ -21,11 +21,14 @@ use std::time::Duration;
 
 use affinidi_messaging_didcomm_service::{DIDCommService, ListenerConfig};
 use async_trait::async_trait;
+use did_hosting_common::server::config::IdentityConfig;
 use did_hosting_common::server::identity::{
     self, DEFAULT_RELOAD_INTERVAL, DEFAULT_SWEEP_INTERVAL, ReloadOutcome, ServiceIdentity,
     mnemonic_from_did,
 };
+use did_hosting_common::server::key_pull_loop::KeyPullHost;
 use did_hosting_common::server::own_mediator::{self, MessagingHost};
+use did_hosting_common::server::secret_store::SecretStore;
 use did_hosting_common::server::store::Store;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -204,55 +207,6 @@ pub async fn reload_now(state: &AppState) -> Result<(), AppError> {
     own_mediator::follow(state).await.map(|_| ())
 }
 
-/// One tick of the runtime key pull: when a reload found keys the DID
-/// document lists and the secret store does not hold, fetch them from the
-/// VTA and install them through the one install path, then reload; once the
-/// identity has stopped operating, stop the listener (its rebuild removes it
-/// and adds nothing back). See [`did_hosting_common::server::key_pull`].
-pub async fn pull_keys(state: &AppState) {
-    use did_hosting_common::server::key_pull::{PullContext, PullOutcome};
-    let Some(identity) = state.identity.as_ref() else {
-        return;
-    };
-    let Some(pull) = identity.key_pull() else {
-        return;
-    };
-    // One tick at a time: a fetch can take up to its timeout.
-    let Some(_running) = pull.try_begin() else {
-        return;
-    };
-    let secret_store = match create_secret_store(&state.config) {
-        Ok(store) => store,
-        Err(e) => {
-            warn!("the runtime key pull cannot open the secret store: {e}");
-            return;
-        }
-    };
-    let ctx = PullContext {
-        identity,
-        store: &state.store,
-        secret_store: secret_store.as_ref(),
-        server_did: state.config.server_did.as_deref(),
-        retain_secs: state
-            .config
-            .identity
-            .rotation_grace_secs(identity.mediator_did().is_some()),
-    };
-    if let PullOutcome::Installed { .. } = pull.tick(&ctx).await
-        && let Err(e) = reload_now(state).await
-    {
-        error!("identity reload after the key pull failed: {e}");
-    }
-    // Whenever the identity has stopped operating (withdrawn, halted, or
-    // restored withdrawn at boot), the listener goes, retried until it has.
-    if pull.listener_needs_stopping(identity) {
-        match own_mediator::rebuild(state).await {
-            Ok(()) => pull.note_listener_stopped(),
-            Err(e) => error!("stopping the listener of a withdrawn identity failed: {e}"),
-        }
-    }
-}
-
 #[async_trait]
 impl MessagingHost for AppState {
     const LISTENER_ID: &'static str = LISTENER_ID;
@@ -275,6 +229,25 @@ impl MessagingHost for AppState {
         shutdown: CancellationToken,
     ) -> Result<DIDCommService, AppError> {
         crate::server::start_own_service(self, listeners, shutdown).await
+    }
+}
+
+#[async_trait]
+impl KeyPullHost for AppState {
+    fn identity_config(&self) -> &IdentityConfig {
+        &self.config.identity
+    }
+
+    fn server_did(&self) -> Option<&str> {
+        self.config.server_did.as_deref()
+    }
+
+    fn open_secret_store(&self) -> Result<Box<dyn SecretStore>, AppError> {
+        create_secret_store(&self.config)
+    }
+
+    async fn reload_identity(&self) -> Result<(), AppError> {
+        reload_now(self).await
     }
 }
 
@@ -316,28 +289,6 @@ pub async fn run_identity_sweep_loop(state: AppState, mut shutdown: watch::Recei
             _ = reload.tick() => {
                 if let Err(e) = reload_now(&state).await {
                     debug!("identity backstop reload failed: {e}");
-                }
-            }
-            _ = shutdown.changed() => break,
-        }
-    }
-}
-
-/// The runtime key pull's own loop ([`pull_keys`] at once, then every
-/// [`did_hosting_common::server::key_pull::TICK_INTERVAL`]), apart from the
-/// identity sweep so a fetch waiting on the VTA never holds up an expiry or
-/// a reload. The first tick is the boot pull. Stops at shutdown, a fetch in
-/// flight with it.
-pub async fn run_key_pull_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
-    let mut tick = tokio::time::interval(did_hosting_common::server::key_pull::TICK_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                // A fetch in flight is dropped at shutdown, not waited out.
-                tokio::select! {
-                    _ = pull_keys(&state) => {}
-                    _ = shutdown.changed() => break,
                 }
             }
             _ = shutdown.changed() => break,
