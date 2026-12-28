@@ -89,23 +89,30 @@ impl ProofSetPeers {
         }
     }
 
-    /// Remove `did`'s record; what it held.
-    pub async fn forget(&self, did: &str) -> Result<Option<ProofSetPeer>, AppError> {
-        let held = self.0.get(key(did)).await?;
-        if held.is_some() {
+    /// Remove `did`'s record, readable or not. Whether there was one. `did`
+    /// may be a name [`Self::list`] gave for an unreadable record.
+    pub async fn forget(&self, did: &str) -> Result<bool, AppError> {
+        let held = self.0.get_raw(key(did)).await?.is_some();
+        if held {
             self.0.remove(key(did)).await?;
         }
         Ok(held)
     }
 
-    /// Every record.
-    pub async fn list(&self) -> Result<Vec<ProofSetPeer>, AppError> {
-        self.0
-            .prefix_iter_raw(PREFIX)
-            .await?
-            .into_iter()
-            .map(|(_, value)| Ok(serde_json::from_slice(&value)?))
-            .collect()
+    /// Every record, and the names (a SCID or a DID) of those that cannot be
+    /// read.
+    pub async fn list(&self) -> Result<(Vec<ProofSetPeer>, Vec<String>), AppError> {
+        let (mut peers, mut unreadable) = (Vec::new(), Vec::new());
+        for (key, value) in self.0.prefix_iter_raw(PREFIX).await? {
+            match serde_json::from_slice(&value) {
+                Ok(peer) => peers.push(peer),
+                Err(_) => {
+                    let key = String::from_utf8_lossy(&key);
+                    unreadable.push(key.strip_prefix(PREFIX).unwrap_or(&key).to_string());
+                }
+            }
+        }
+        Ok((peers, unreadable))
     }
 
     /// Learn from `document`, which verified whole as signed by `did` under
@@ -115,16 +122,29 @@ impl ProofSetPeers {
     /// Only a set with a classical and an ML-DSA proof teaches it, and only of
     /// an identity whose document declares `hybrid` or `pq`. The caller answers
     /// for the verification, and for `did` being one this service deals with:
-    /// nobody else may make it keep a record.
+    /// nobody else may make it keep a record. A record that cannot be read is
+    /// replaced.
     pub async fn learn<P>(
         &self,
         resolver: &DIDCacheClient,
         did: &str,
         document: &TrustTask<P>,
     ) -> bool {
-        if !carries_hybrid_set(document) || self.is_known(did).await {
+        if !carries_hybrid_set(document) {
             return false;
         }
+        let held = match self.0.get_raw(key(did)).await {
+            Ok(Some(raw)) if serde_json::from_slice::<ProofSetPeer>(&raw).is_ok() => return false,
+            Ok(held) => held,
+            Err(e) => {
+                tracing::error!(
+                    did = %crate::log_safe(did),
+                    error = %e,
+                    "whether this DID accepts proof sets cannot be read"
+                );
+                return false;
+            }
+        };
         if !matches!(
             posture_of(resolver, did).await,
             Ok(CryptoPosture::Hybrid | CryptoPosture::Pq)
@@ -136,7 +156,7 @@ impl ProofSetPeers {
             learned_at: affinidi_time::now(),
         };
         let written = match serde_json::to_vec(&record) {
-            Ok(value) => self.0.compare_and_swap_raw(key(did), None, value).await,
+            Ok(value) => self.0.compare_and_swap_raw(key(did), held, value).await,
             Err(e) => Err(e.into()),
         };
         match written {

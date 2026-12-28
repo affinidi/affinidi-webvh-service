@@ -14,7 +14,8 @@
   a `hybrid` peer in every reply and, in a request, once that peer has sent a
   verified proof set itself. Everything else carries one Ed25519 proof, which
   every release reads. If the node does not hold the ML-DSA-65 key its document
-  lists, it does not sign what needs a set.
+  lists, it does not sign what needs a set. Until it has read its own document
+  after a start, it signs nothing that would go with one proof.
 - A hybrid node answers a peer whose document lacks the required post-quantum
   proof with a signed refusal, where an edge, watcher or witness used to stay
   silent. The refusal teaches a hybrid sender to use proof sets, and never
@@ -30,7 +31,9 @@ witnesses, then the VTAs that send them proof sets, and set a node's document to
 `hybrid` last: from then on it refuses a single Ed25519 proof from a caller that
 lists an ML-DSA key. A control plane from before this release settles an outbox
 entry when a hybrid edge refuses its proof; the edge's next registration (every
-10 minutes) queues what was missed. A `pq` service signs its wallet sign-in
+10 minutes) queues what was missed. A watcher never registers, so what is lost
+there comes back only when the DID is published again: update the control plane
+before a watcher goes `hybrid`. A `pq` service signs its wallet sign-in
 replies with a proof set, so it needs wallets that read them; the browser plugin
 at `VTI-Fig` does not.
 

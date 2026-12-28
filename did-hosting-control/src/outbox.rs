@@ -314,14 +314,15 @@ mod metric {
 }
 
 /// Count and log an enqueue that failed: the change it carried reaches the
-/// target only on its next registration.
+/// target only on its next registration, a watcher only when the DID is
+/// published again.
 pub fn note_enqueue_failure(target_did: &str, what: &str, error: &AppError) {
     metric::enqueue_failure();
     warn!(
         target_did,
         what,
         error = %error,
-        "outbox: enqueue failed; the target converges on its next registration"
+        "outbox: enqueue failed; an edge converges on its next registration, a watcher when the DID is published again"
     );
 }
 
@@ -1472,7 +1473,7 @@ async fn process_target(state: &AppState, ctx: &SendCtx, target: &str) -> TickRe
                 unacked = entry.unacked,
                 age_secs = now.saturating_sub(entry.enqueued_at),
                 last_error = entry.last_error.as_deref().unwrap_or(""),
-                "outbox: dropping entry past its retry budget; the target converges on its next registration"
+                "outbox: dropping entry past its retry budget; an edge converges on its next registration, a watcher when the DID is published again"
             );
             metric::dropped();
             if let Err(e) = retire_locked(state, &key, &entry).await {

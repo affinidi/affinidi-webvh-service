@@ -564,7 +564,8 @@ pub struct DocumentSigner {
 impl DocumentSigner {
     /// Whether `doc` needs a proof set.
     ///
-    /// Always when this service's own posture is `pq`. Otherwise by the
+    /// Always when this service's own posture is `pq`. (While it is not known,
+    /// a document that needs none is not signed at all.) Otherwise by the
     /// effective posture its recipient's DID document declares:
     ///
     /// - `pq`: yes. It cannot accept anything less.
@@ -643,6 +644,15 @@ impl SignsDocuments for DocumentSigner {
             return Ok(None);
         }
         if !self.needs_set(doc).await {
+            // Its document lists an ML-DSA key and has not been read since the
+            // service started, so its posture may be `pq`.
+            if self.own_posture.state() == PostureState::Unread {
+                return Err(SignError(
+                    "this service's own DID document has not been read yet, so whether one \
+                     classical proof is enough is not known"
+                        .into(),
+                ));
+            }
             return Ok(None);
         }
         match &self.post_quantum {
@@ -844,7 +854,24 @@ mod tests {
         // A posture that drops to classical ends it.
         cache.add_did_document(HYBRID, document(HYBRID, None)).await;
         assert_eq!(sets(&signer, false).await, [false, false, true, false]);
-        assert!(peers.list().await.unwrap().is_empty());
+        assert!(peers.list().await.unwrap().0.is_empty());
+
+        // A record that cannot be read is named, can be removed, and is
+        // replaced when the peer teaches it again.
+        let rows = store.keyspace(crate::server::store::KS_IDENTITY).unwrap();
+        let damage = async || {
+            let key = format!("proof_set_peer:{PQ}");
+            rows.insert_raw(key, b"{".to_vec()).await.unwrap();
+        };
+        damage().await;
+        let (known, unreadable) = peers.list().await.unwrap();
+        assert!(known.is_empty());
+        assert_eq!(unreadable, [PQ]);
+        assert!(peers.forget(&unreadable[0]).await.unwrap());
+        assert!(!peers.forget(PQ).await.unwrap());
+        damage().await;
+        assert!(peers.learn(&cache, PQ, &set).await);
+        assert!(peers.is_known(PQ).await);
 
         // A `pq` service never signs with less.
         identity.own_posture().note(CryptoPosture::Pq, None);
@@ -860,6 +887,16 @@ mod tests {
         assert!(sign_document(&request(PQ), &missing).await.is_err());
         let doc = sign_document(&request(CLASSICAL), &missing).await.unwrap();
         assert!(!doc.proof.unwrap().is_set());
+
+        // Before its own document is read its posture may be `pq`: one proof
+        // is not enough to go by, a set always is.
+        let unread = DocumentSigner {
+            own_posture: OwnPosture::default(),
+            ..identity_document_signer(&identity, ME).unwrap()
+        };
+        assert!(sign_document(&request(CLASSICAL), &unread).await.is_err());
+        let doc = sign_document(&request(PQ), &unread).await.unwrap();
+        assert!(doc.proof.unwrap().is_set());
     }
 
     const PURPOSES: &[&str] = &["authentication", "assertionMethod"];

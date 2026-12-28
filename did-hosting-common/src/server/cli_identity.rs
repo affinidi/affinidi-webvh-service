@@ -231,8 +231,8 @@ pub async fn run_proof_sets(store_config: &StoreConfig, forget: Option<&str>) ->
     let store = Store::open(store_config).await?;
     let peers = crate::server::proof_set_peers::ProofSetPeers::open(&store)?;
     let Some(did) = forget else {
-        let known = peers.list().await?;
-        if known.is_empty() {
+        let (known, unreadable) = peers.list().await?;
+        if known.is_empty() && unreadable.is_empty() {
             eprintln!("  No DID is known to accept a proof set.");
         }
         for peer in known {
@@ -242,16 +242,17 @@ pub async fn run_proof_sets(store_config: &StoreConfig, forget: Option<&str>) ->
                 affinidi_time::format_rfc3339(peer.learned_at)?
             );
         }
+        for name in unreadable {
+            eprintln!("  The record of {name} cannot be read; --forget {name} removes it.");
+        }
         return Ok(());
     };
-    match peers.forget(did).await? {
-        Some(peer) => {
-            store.persist().await?;
-            eprintln!("  Forgotten: {}", peer.did);
-            Ok(())
-        }
-        None => Err(format!("{did} is not known to accept a proof set").into()),
+    if !peers.forget(did).await? {
+        return Err(format!("{did} is not known to accept a proof set").into());
     }
+    store.persist().await?;
+    eprintln!("  Forgotten: {did}");
+    Ok(())
 }
 
 /// `identity-lift-suspension` — list the suspended keys, or lift the
