@@ -5650,7 +5650,6 @@ dependencies = [
  "uuid",
  "vta-signing",
  "vti-specs",
- "vti-specs-rooms",
  "zeroize",
 ]
 
@@ -5743,11 +5742,7 @@ checksum = "753619957c97951433d97c8de9d2f1ea88adc5f9d8a079910cd7039c209b1453"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
- "vti-specs-hcp",
- "vti-specs-rooms",
  "vti-specs-vta",
- "vti-specs-vtc",
- "vti-specs-vtn",
 ]
 
 [[package]]
@@ -5761,50 +5756,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "vti-specs-hcp"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53cc03e42cd9c04be73d565d6cec3f516c2022887854b502c2b2efeff5f88700"
-dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
-]
-
-[[package]]
-name = "vti-specs-rooms"
-version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98d44cfd962d9261f8bbf92124b106bdadce2aad92e2011d44aa405b997e4328"
-dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
-]
-
-[[package]]
 name = "vti-specs-vta"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91fb58db5ed1f41a77389bbd37bc307b712027e1ecdd1ad101e77ec9519db654"
-dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
-]
-
-[[package]]
-name = "vti-specs-vtc"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13c5de3e6ad3e33fa35d247223ada68db16fe28b6facebdfb88df61f97fcf0c2"
-dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
-]
-
-[[package]]
-name = "vti-specs-vtn"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "196151b884eb0f4ca4eac840c8d89dee342f07122eb8104655f025692ea9de79"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
