@@ -347,6 +347,80 @@ pub async fn touch_last_seen(
     Ok(true)
 }
 
+/// What [`update_session_with`] did.
+#[derive(Debug)]
+#[must_use = "a session that has ended or moved on was not updated"]
+pub enum SessionUpdate {
+    /// The session as it now stands.
+    Updated(Box<Session>),
+    /// The session is there, but the caller no longer accepts it as the one
+    /// it was acting on. Nothing was written.
+    Refused,
+    /// The session has ended. Nothing was written.
+    Gone,
+}
+
+/// How many times [`update_session_with`] reads a row again that another
+/// process changed. This process's writers wait for the row's lock instead.
+const SESSION_UPDATE_ATTEMPTS: usize = 64;
+
+/// Change the session `session_id` in place, as it is stored now.
+///
+/// `change` is given the stored session and returns whether it is still one
+/// the caller may change; `false` writes nothing. It runs under the session's
+/// row lock, and the write replaces only the row it was given, so a session
+/// that ended or changed since the caller last read it is neither brought back
+/// nor put back as it was. It never creates a row. `change` may run more than
+/// once.
+///
+/// The row lock holds within one process. Between processes sharing a store,
+/// the conditional write is what keeps an ended session ended; a whole-row
+/// write made there at the same moment ([`touch_last_seen`], a demotion) can
+/// still undo this change, though not the end of a session made here.
+///
+/// The session's id, subject, bound key and refresh token are written with the
+/// index rows that name them, so `change` must leave them alone: a change to
+/// one is an error.
+pub async fn update_session_with<F>(
+    sessions: &KeyspaceHandle,
+    session_id: &str,
+    mut change: F,
+) -> Result<SessionUpdate, AppError>
+where
+    F: FnMut(&mut Session) -> bool,
+{
+    let _row = lock_session(session_id).await;
+    for _ in 0..SESSION_UPDATE_ATTEMPTS {
+        let Some(raw) = sessions.get_raw(session_key(session_id)).await? else {
+            return Ok(SessionUpdate::Gone);
+        };
+        let stored: Session = serde_json::from_slice(&raw)?;
+        let mut session = stored.clone();
+        if !change(&mut session) {
+            return Ok(SessionUpdate::Refused);
+        }
+        if session.session_id != stored.session_id
+            || session.did != stored.did
+            || session.session_pubkey_b58btc != stored.session_pubkey_b58btc
+            || session.refresh_token != stored.refresh_token
+        {
+            return Err(AppError::Internal(
+                "a session update may not change an indexed member".into(),
+            ));
+        }
+        let new = serde_json::to_vec(&session)?;
+        if sessions
+            .compare_and_swap_raw(session_key(session_id), Some(raw), new)
+            .await?
+        {
+            return Ok(SessionUpdate::Updated(Box::new(session)));
+        }
+    }
+    Err(AppError::Internal(format!(
+        "session {session_id} kept changing while it was being updated"
+    )))
+}
+
 /// Delete a single session and its refresh and per-DID indexes, in one
 /// atomic write.
 pub async fn delete_session(sessions: &KeyspaceHandle, session_id: &str) -> Result<(), AppError> {
@@ -1954,5 +2028,179 @@ mod settlement_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+/// [`update_session_with`]: the one way to change a session outside this
+/// module.
+#[cfg(all(test, feature = "store-fjall"))]
+mod update_tests {
+    use super::*;
+    use crate::server::config::StoreConfig;
+    use crate::server::store::{KS_SESSIONS, Store};
+    use std::path::PathBuf;
+
+    const ID: &str = "s-1";
+
+    async fn seeded() -> (KeyspaceHandle, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&StoreConfig {
+            data_dir: PathBuf::from(dir.path()),
+            ..StoreConfig::default()
+        })
+        .await
+        .unwrap();
+        let ks = store.keyspace(KS_SESSIONS).unwrap();
+        let session = Session {
+            session_id: ID.into(),
+            did: "did:example:dana".into(),
+            challenge: String::new(),
+            state: SessionState::Authenticated,
+            created_at: now_epoch(),
+            last_seen: 0,
+            refresh_token: Some("refresh-1".into()),
+            refresh_expires_at: Some(now_epoch() + 3600),
+            tee_attested: false,
+            token_id: Some("jti-1".into()),
+            session_pubkey_b58btc: None,
+            amr: vec!["did".into()],
+            acr: "aal1".into(),
+            acr_expires_at: None,
+            not_after: None,
+        };
+        store_session(&ks, &session).await.unwrap();
+        store_refresh_index(&ks, "refresh-1", ID).await.unwrap();
+        (ks, dir)
+    }
+
+    fn elevate(s: &mut Session) -> bool {
+        s.acr = "aal2".into();
+        true
+    }
+
+    /// The change is made to the row as stored, and its indexes still name it.
+    #[tokio::test]
+    async fn an_update_changes_the_stored_session() {
+        let (ks, _dir) = seeded().await;
+        let updated = update_session_with(&ks, ID, elevate).await.unwrap();
+        assert!(matches!(updated, SessionUpdate::Updated(s) if s.acr == "aal2"));
+        assert_eq!(get_session(&ks, ID).await.unwrap().unwrap().acr, "aal2");
+        assert_eq!(
+            get_session_by_refresh(&ks, "refresh-1").await.unwrap(),
+            Some(ID.into())
+        );
+        delete_session(&ks, ID).await.unwrap();
+        assert_eq!(
+            get_session_by_refresh(&ks, "refresh-1").await.unwrap(),
+            None
+        );
+    }
+
+    /// An ended session is reported and not written, whatever the caller asks.
+    #[tokio::test]
+    async fn an_ended_session_is_gone_and_no_row_is_made() {
+        let (ks, _dir) = seeded().await;
+        delete_session(&ks, ID).await.unwrap();
+        let updated = update_session_with(&ks, ID, elevate).await.unwrap();
+        assert!(matches!(updated, SessionUpdate::Gone));
+        assert!(get_session(&ks, ID).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_session_is_left_as_it_is() {
+        let (ks, _dir) = seeded().await;
+        let updated = update_session_with(&ks, ID, |s| {
+            s.acr = "aal2".into();
+            s.token_id.as_deref() == Some("another")
+        })
+        .await
+        .unwrap();
+        assert!(matches!(updated, SessionUpdate::Refused));
+        assert_eq!(get_session(&ks, ID).await.unwrap().unwrap().acr, "aal1");
+    }
+
+    #[tokio::test]
+    async fn an_indexed_member_cannot_be_changed() {
+        let (ks, _dir) = seeded().await;
+        for change in [
+            |s: &mut Session| s.session_id = "s-2".into(),
+            |s: &mut Session| s.did = "did:example:erin".into(),
+            |s: &mut Session| s.session_pubkey_b58btc = Some("z6Mk".into()),
+            |s: &mut Session| s.refresh_token = None,
+        ] {
+            let result = update_session_with(&ks, ID, |s| {
+                change(s);
+                true
+            })
+            .await;
+            assert!(result.is_err());
+        }
+    }
+
+    /// Another process, which does not share the row lock, ends or changes
+    /// the session between the read and the write. `change` is where the test
+    /// can act in that moment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_from_another_process_is_seen_before_the_update_lands() {
+        for end in [true, false] {
+            let (ks, _dir) = seeded().await;
+            let handle = tokio::runtime::Handle::current();
+            let mut runs = 0;
+            let updated = update_session_with(&ks, ID, |s| {
+                runs += 1;
+                if runs == 1 {
+                    let (ks, mut row) = (ks.clone(), s.clone());
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(async {
+                            if end {
+                                ks.remove(session_key(ID)).await.unwrap();
+                            } else {
+                                row.last_seen = 77;
+                                ks.insert(session_key(ID), &row).await.unwrap();
+                            }
+                        })
+                    });
+                }
+                elevate(s)
+            })
+            .await
+            .unwrap();
+            let stored = get_session(&ks, ID).await.unwrap();
+            if end {
+                assert!(matches!(updated, SessionUpdate::Gone));
+                assert!(stored.is_none(), "an ended session came back");
+            } else {
+                assert!(matches!(updated, SessionUpdate::Updated(_)));
+                let stored = stored.unwrap();
+                assert_eq!((stored.last_seen, stored.acr.as_str()), (77, "aal2"));
+            }
+        }
+    }
+
+    /// Updates and activity touches at once: none is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn updates_and_touches_at_once_lose_nothing() {
+        let (ks, _dir) = seeded().await;
+        let read = get_session(&ks, ID).await.unwrap().unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..16 {
+            let (ks, read) = (ks.clone(), read.clone());
+            tasks.spawn(async move {
+                let updated = update_session_with(&ks, ID, |s| {
+                    s.amr.push(format!("m{i}"));
+                    true
+                })
+                .await
+                .unwrap();
+                assert!(matches!(updated, SessionUpdate::Updated(_)));
+                touch_last_seen(&ks, &read, now_epoch()).await.unwrap();
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done.unwrap();
+        }
+        let stored = get_session(&ks, ID).await.unwrap().unwrap();
+        assert_eq!(stored.amr.len(), 17, "{:?}", stored.amr);
+        assert!(stored.last_seen > 0);
     }
 }

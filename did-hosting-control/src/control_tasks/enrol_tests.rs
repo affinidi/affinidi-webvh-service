@@ -3212,3 +3212,140 @@ async fn a_redemption_racing_an_acl_removal_does_not_recreate_the_entry() {
             .is_none()
     );
 }
+
+/// Sign `session_id` out as another request would, if it is signed in.
+/// Whether it was.
+async fn sign_out(state: AppState, session_id: String) -> bool {
+    use did_hosting_common::server::auth::session::{delete_session, get_session};
+    let live = get_session(&state.sessions_ks, &session_id)
+        .await
+        .unwrap()
+        .is_some();
+    delete_session(&state.sessions_ks, &session_id)
+        .await
+        .unwrap();
+    live
+}
+
+/// Whether `access_token` still authenticates.
+async fn token_works(state: &AppState, access_token: &str) -> bool {
+    use axum::extract::FromRequestParts;
+    let (mut parts, ()) = axum::http::Request::builder()
+        .header("authorization", format!("Bearer {access_token}"))
+        .body(())
+        .unwrap()
+        .into_parts();
+    crate::auth::AuthClaims::from_request_parts(&mut parts, state)
+        .await
+        .is_ok()
+}
+
+/// A session signed out while its step-up is being approved stays signed
+/// out, at whichever point the sign-out lands.
+#[tokio::test]
+async fn a_step_up_approval_does_not_bring_back_a_session_signed_out_meanwhile() {
+    let (state, _dir) = state().await;
+    let dana = member(&state, 150, Role::Owner).await;
+    for pause in 0.. {
+        let tokens = session_for(&state, &dana).await;
+        let payload = step_up_payload(&state, &dana, &tokens.session_id).await;
+        let decision = json!({
+            "challenge": payload["challenge"],
+            "decision": "approved",
+            "subject": dana.did,
+            "sessionId": tokens.session_id,
+        });
+        let (_, signed_out) = crate::test_support::interleaved(
+            call(&state, Via::Https, &dana, &t(STEP_UP_APPROVE), decision),
+            pause,
+            sign_out(state.clone(), tokens.session_id.clone()),
+        )
+        .await;
+        if signed_out.is_none() {
+            assert!(pause > 0, "the approval never waited");
+            break;
+        }
+        assert!(
+            !token_works(&state, &tokens.access_token).await,
+            "signed out at pause {pause}, and its token works again"
+        );
+        assert!(session_row(&state, &tokens.session_id).await.is_none());
+    }
+}
+
+/// The same for the step-up a signed-in console makes with a login passkey.
+#[tokio::test]
+async fn a_passkey_step_up_does_not_bring_back_a_session_signed_out_meanwhile() {
+    let (state, _dir) = state().await;
+    let admin = member(&state, 151, Role::Admin).await;
+    let dana = member(&state, 152, Role::Owner).await;
+    let mut passkey = SoftPasskey::new();
+    let issued = issue(&state, &admin, &dana.did, "session").await;
+    ok(
+        &redeem(
+            &state,
+            Via::Https,
+            &stranger(153),
+            &issued,
+            &mut passkey,
+            None,
+        )
+        .await,
+        &t(REDEEM_FINISH),
+    );
+    for pause in 0.. {
+        let tokens = session_for(&state, &dana).await;
+        let bearer = || crate::auth::AuthClaims {
+            did: dana.did.clone(),
+            role: Role::Owner,
+            session_id: tokens.session_id.clone(),
+            session_pubkey_b58btc: None,
+            amr: vec!["did".into()],
+            acr: "aal1".into(),
+        };
+        let start = super::harness::signed(
+            request(
+                &t(LOGIN_START),
+                &dana.did,
+                json!({ "purpose": "stepUp", "subject": dana.did }),
+            ),
+            &dana.key,
+        )
+        .await;
+        let start = ok(
+            &super::harness::https(&state, Some(bearer()), start).await,
+            &t(LOGIN_START),
+        );
+        let finish = super::harness::signed(
+            request(
+                &t(LOGIN_FINISH),
+                &dana.did,
+                json!({
+                    "authId": start["authId"],
+                    "credential": passkey.assert(&start["options"]),
+                }),
+            ),
+            &dana.key,
+        )
+        .await;
+        let (reply, signed_out) = crate::test_support::interleaved(
+            super::harness::https(&state, Some(bearer()), finish),
+            pause,
+            sign_out(state.clone(), tokens.session_id.clone()),
+        )
+        .await;
+        if signed_out.is_none() {
+            assert_eq!(
+                ok(&reply, &t(LOGIN_FINISH))["session"]["acr"],
+                "aal2",
+                "{reply}"
+            );
+            break;
+        }
+        assert!(
+            !token_works(&state, &tokens.access_token).await,
+            "signed out at pause {pause}, and its token works again"
+        );
+        assert!(session_row(&state, &tokens.session_id).await.is_none());
+    }
+}
