@@ -39,6 +39,12 @@ whatever document the network served as the current one, at start and at every
 reload. For a `did:webvh` and a `did:webs` it now compares versions, keeps the
 highest seen, and does not go back.
 
+The highest version seen now counts a document the service read and refused, for
+instance one that retires the signing key while the new one is not held. Signing
+stopped for that reason stays stopped over a restart until a document at least
+as new lists the key. A service that hosts its own log refuses to start on an
+older one put back meanwhile (`identity-accept-older-log` accepts it).
+
 ### Fixed — a service could lose its messaging connection to its own request
 
 A publish that reached the control plane or the server over TSP or DIDComm and

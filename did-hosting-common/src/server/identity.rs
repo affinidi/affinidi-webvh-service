@@ -69,6 +69,9 @@ const GEN_PREFIX: &str = "identity:gen:";
 /// ([`super::own_mediator::MediatorDrain`]), as a list.
 const KEY_DRAINS: &str = "identity:mediator-drains";
 
+/// A [`DocumentSuspension`], while one holds.
+const KEY_SUSPENDED_BY: &str = "identity:suspended-by-document";
+
 /// Zero-padded so the raw prefix iteration comes back in id order.
 fn gen_key(id: u64) -> String {
     format!("{GEN_PREFIX}{id:020}")
@@ -802,6 +805,21 @@ impl ServiceIdentity {
         (self.ka_missing.load(std::sync::atomic::Ordering::SeqCst)
             && self.secret(&self.current().ka_kid).is_none())
             || self.ka_uncleared.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The document whose suspension holds, alone or beside another cause, when
+    /// its version is known.
+    fn document_suspension(&self) -> Option<DocumentSuspension> {
+        let held = self
+            .signing_suspended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let held = held.as_ref()?;
+        Some(DocumentSuspension {
+            did: self.did.clone(),
+            version: held.version?,
+            reason: held.document.clone()?,
+        })
     }
 
     /// Whether signing is suspended in a way no document resumes: a current
@@ -2825,6 +2843,11 @@ pub async fn accept_older_local_log(store: &Store, did: &str) -> Result<(u64, u6
     save_current_generation(store, &identity_ks, &current)
         .await
         .map_err(|e| e.to_string())?;
+    // What the newer log made of the signing key goes with its version.
+    identity_ks
+        .remove(KEY_SUSPENDED_BY.as_bytes().to_vec())
+        .await
+        .map_err(|e| e.to_string())?;
     store.persist().await.map_err(|e| e.to_string())?;
     error!(
         did = did,
@@ -3440,6 +3463,22 @@ pub async fn load_identity(
         }
     };
 
+    let suspended_by = match identity_ks
+        .get::<DocumentSuspension>(KEY_SUSPENDED_BY.as_bytes().to_vec())
+        .await
+    {
+        Ok(held) => held.filter(|s| s.did == did),
+        Err(e) => {
+            error!(
+                did = did,
+                security_alert = true,
+                "whether a DID document retired the signing key cannot be read ({e}); refusing \
+                 to start rather than sign with it"
+            );
+            return None;
+        }
+    };
+
     // The hosted log when there is one, else the network document.
     let (resolved, stated) = match from_log {
         Some(from_log) => {
@@ -3456,6 +3495,7 @@ pub async fn load_identity(
     // which holds when the document has since dropped the method or cannot
     // be read. Never loaded, from any generation, extra or held-over key.
     let document_read = resolved.is_some();
+    let document_version = resolved.as_ref().and_then(|d| d.version);
     // What the document makes peers rely on, checked once the keys are loaded.
     let required = resolved.as_ref().map(|d| d.required.clone());
     let revoked = match super::revocation::remembered(&identity_ks).await {
@@ -3790,6 +3830,11 @@ pub async fn load_identity(
     if let Some(required) = required {
         identity.check_coverage(&required);
     }
+    if let Some(held) = suspended_by.filter(|s| document_version.is_none_or(|v| v < s.version)) {
+        identity
+            .suspend_signing(held.reason, Some(held.version))
+            .await;
+    }
     identity.own_messaging.set_wanted_mediator(wanted_mediator);
     if let Some(messaging) = messaging {
         let mut found = super::own_messaging::disagreements(policy, &messaging);
@@ -3982,6 +4027,50 @@ pub enum ReloadOutcome {
         metadata_changed: bool,
         held_over: usize,
     },
+}
+
+/// A document that retired the signing key the service still holds, as recorded
+/// for the next start: one that does not read a document at least as new does
+/// not sign with that key either.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DocumentSuspension {
+    did: String,
+    version: u64,
+    reason: String,
+}
+
+/// Record the version of a document this service has read, also when the reload
+/// refused what it says, and whether it suspended signing: an older document
+/// put back is then refused, now and at the next start.
+///
+/// Nothing is recorded before the first generation is: until then the current
+/// one is a guess, which must not be stored.
+async fn remember_document(
+    identity: &ServiceIdentity,
+    store: &Store,
+    version: Option<u64>,
+) -> Result<(), AppError> {
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let stored: Option<u64> = identity_ks.get(KEY_CURRENT.as_bytes().to_vec()).await?;
+    if stored.is_none() {
+        return Ok(());
+    }
+    let current = identity.current();
+    if version > current.doc_version {
+        let seen = IdentityGeneration {
+            doc_version: version,
+            ..current
+        };
+        update_current_generation_in_place(identity, store, &identity_ks, &seen).await?;
+    }
+    let holds = identity.document_suspension();
+    let key = KEY_SUSPENDED_BY.as_bytes().to_vec();
+    let recorded: Option<DocumentSuspension> = identity_ks.get(key.clone()).await?;
+    match holds {
+        holds if holds == recorded => Ok(()),
+        Some(holds) => identity_ks.insert(key, &holds).await,
+        None => identity_ks.remove(key).await,
+    }
 }
 
 /// The mediators recorded as draining. A store from before they were recorded
@@ -4191,6 +4280,7 @@ async fn reload_service_identity_locked(
     let doc = match screen_document(identity, &document, version).await {
         Ok(doc) => doc,
         Err(outcome) => {
+            remember_document(identity, store, version).await?;
             // Not followed, but what it marks revoked still is.
             enforce_revocations(
                 identity,
@@ -4241,7 +4331,7 @@ async fn reload_service_identity_locked(
         &doc,
     )
     .await;
-    match outcome {
+    let outcome = match outcome {
         Ok(outcome) => Ok(settle_signing(identity, &doc, outcome).await),
         // The document was read: an error changing the identity still
         // suspends a key it no longer lists — and never resumes one.
@@ -4251,7 +4341,9 @@ async fn reload_service_identity_locked(
             }
             Err(e)
         }
-    }
+    };
+    remember_document(identity, store, doc.version).await?;
+    outcome
 }
 
 /// What a reload makes of the document it read, before anything changes.

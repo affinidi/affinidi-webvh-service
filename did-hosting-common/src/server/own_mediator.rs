@@ -222,7 +222,7 @@ pub trait MessagingHost: Clone + Send + Sync + 'static {
 }
 
 /// Start the service's messaging, with its main listener if the mediator's DID
-/// document can be read soon ([`START_WAIT`]), and without one otherwise:
+/// document can be read within ten seconds, and without one otherwise:
 /// [`keep_following`] adds it. So neither an unreachable mediator nor none at
 /// all keeps a service from starting, or from stopping. `None` when it may not
 /// message as its DID at all.
@@ -286,7 +286,7 @@ pub async fn start<H: MessagingHost>(
 }
 
 /// [`follow`] at once and then for as long as the service runs: often while
-/// something is not as it should be, every [`WATCH`] otherwise. Ends at
+/// something is not as it should be, every 30 seconds otherwise. Ends at
 /// `shutdown`.
 pub async fn keep_following<H: MessagingHost>(host: H, shutdown: CancellationToken) {
     let mut wait = FIRST_RETRY;

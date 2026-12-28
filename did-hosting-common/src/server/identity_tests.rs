@@ -6325,3 +6325,80 @@ async fn the_connect_hook_registers_each_new_listener_before_it_receives() {
     );
     assert_eq!(fx.identity.messaging_aliases(), vec!["server".to_string()]);
 }
+
+/// A newer document retires the signing key while the replacement is not held:
+/// the reload is refused and signing stops. The document that lists the old
+/// key, put back before a restart, does not bring it back; one at least as new
+/// as the newest seen does.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_restart_remembers_the_document_that_retired_the_signing_key() {
+    use super::super::proven_document::pin_for_tests;
+    let did = "did:webvh:QmRetired:retired.example";
+    let (signing, ka) = (
+        Secret::generate_ed25519(None, None),
+        Secret::generate_x25519(None, None).unwrap(),
+    );
+    let next = Secret::generate_ed25519(None, None);
+    let listing = |signer: &Secret, fragment: &str| {
+        let method = |id: &str, key: &Secret| {
+            serde_json::json!({
+                "id": format!("{did}#{id}"), "type": "Multikey", "controller": did,
+                "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+            })
+        };
+        let signer_id = format!("{did}#{fragment}");
+        serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1"], "id": did,
+            "verificationMethod": [method(fragment, signer), method("key-1", &ka)],
+            "authentication": [signer_id], "assertionMethod": [signer_id],
+            "keyAgreement": [format!("{did}#key-1")],
+        })
+    };
+    let store = fjall_store().await;
+    let secrets = server_secrets(&signing, &ka, Vec::new());
+    let secret_store = MockSecretStore::new(secrets.clone());
+    let off = ProtocolSet {
+        didcomm: false,
+        tsp: false,
+    };
+    let load = || async {
+        load_identity(Some(did), None, off, &secrets, &store)
+            .await
+            .expect("starts")
+    };
+    let reload = |identity: Arc<ServiceIdentity>| {
+        let (store, secret_store) = (&store, &secret_store);
+        async move {
+            reload_service_identity(&identity, store, secret_store, None, off, 3600)
+                .await
+                .unwrap()
+        }
+    };
+
+    pin_for_tests(did, listing(&signing, "key-0"), 1);
+    let identity = load().await;
+    assert!(identity.signing_suspension().is_none());
+    pin_for_tests(did, listing(&next, "key-2"), 2);
+    let outcome = reload(identity.clone()).await;
+    assert!(matches!(outcome, ReloadOutcome::Refused { .. }));
+    assert!(identity.signing_suspension().is_some());
+    assert_eq!(identity.current().doc_version, Some(2));
+    drop(identity);
+
+    pin_for_tests(did, listing(&signing, "key-0"), 1);
+    let identity = load().await;
+    assert!(identity.signing_suspension().is_some(), "refused at start");
+    let outcome = reload(identity.clone()).await;
+    assert!(matches!(outcome, ReloadOutcome::Refused { .. }));
+    assert!(identity.signing_suspension().is_some(), "and after it");
+    drop(identity);
+
+    pin_for_tests(did, listing(&signing, "key-0"), 3);
+    let identity = load().await;
+    assert!(identity.signing_suspension().is_none(), "listed again");
+    reload(identity).await;
+    pin_for_tests(did, listing(&signing, "key-0"), 2);
+    let identity = load().await;
+    assert!(identity.signing_suspension().is_none(), "nothing recorded");
+}
