@@ -116,7 +116,9 @@ pub(crate) async fn config(
     if let Some(url) = c.did_hosting_url.as_deref().and_then(without_credentials) {
         body.insert("didHostingUrl".into(), json!(url));
     }
-    if let Some(mediator) = &c.mediator_did {
+    // The one in use, which follows the DID document where the config names none.
+    let in_use = state.identity.as_deref().and_then(|i| i.mediator_did());
+    if let Some(mediator) = in_use.as_ref().or(c.mediator_did.as_ref()) {
         body.insert("mediatorDid".into(), json!(mediator));
     }
     // What is served now: the DID document decides where the config is silent.

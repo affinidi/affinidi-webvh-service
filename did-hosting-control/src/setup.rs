@@ -328,7 +328,10 @@ fn online_config(
             ..Default::default()
         },
         server_did: Some(outcome.integration_did.clone()),
-        mediator_did,
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &outcome.integration_did,
+            mediator_did.as_deref(),
+        ),
         public_url: runtime.public_url,
         did_hosting_url: Some(did_shape.hosting_url.clone()),
         server: ServerConfig {
@@ -1039,7 +1042,10 @@ pub async fn run_setup_offline_complete(
             ..Default::default()
         },
         server_did: Some(result.did.clone()),
-        mediator_did: state.mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &result.did,
+            state.mediator_did.as_deref(),
+        ),
         public_url: state.public_url.clone(),
         did_hosting_url: Some(state.did_hosting_url.clone()),
         server: ServerConfig {

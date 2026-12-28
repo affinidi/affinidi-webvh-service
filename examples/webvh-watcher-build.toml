@@ -27,7 +27,9 @@ log_format = "text"
 data_dir = "data/webvh-watcher"
 
 [identity]
-# The mediator the watcher's DID advertises for TSP and DIDComm.
+# The mediator the watcher's DID document lists for TSP and DIDComm. Setup
+# leaves it out of the config it writes: the watcher follows its DID document
+# from then on.
 mediator_did = "did:webvh:mediator.example.com"
 
 [vta]

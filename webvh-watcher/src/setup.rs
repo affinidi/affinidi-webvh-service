@@ -307,7 +307,10 @@ pub async fn apply_recipe(
             ..Default::default()
         },
         server_did: Some(did.clone()),
-        mediator_did: recipe.identity.mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &did,
+            recipe.identity.mediator_did.as_deref(),
+        ),
         server: ServerConfig {
             host: recipe
                 .server

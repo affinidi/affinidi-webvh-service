@@ -58,7 +58,7 @@ Below, `<P>` stands for a binary's env prefix.
 | Key | Read by | Env | Meaning |
 | --- | --- | --- | --- |
 | `server_did` | all | `<P>_SERVER_DID` | **This node's own DID**, whatever the node is (the name is historical: on the control plane, witness and watcher it is that service's DID). Every signed request is addressed to it and every reply signed by it. Written by setup. |
-| `mediator_did` | all | `<P>_MEDIATOR_DID` | The mediator the node's TSP / DIDComm listener connects through. Set, it wins over the node's own DID document. Unset: the mediator the document lists, followed without a restart when it changes ([runbook](identity-rotation-runbook.md)); none listed: the node is HTTP-only. |
+| `mediator_did` | all | `<P>_MEDIATOR_DID` | The mediator the node's TSP / DIDComm listener connects through. Set, it wins over the node's own DID document. Unset: the mediator the document lists, followed without a restart when it changes ([runbook](identity-rotation-runbook.md)); none listed: the node is HTTP-only. Setup writes it only for a `did:web`, whose document cannot be followed. |
 | `public_url` | server, control, daemon | `<P>_PUBLIC_URL` | The node's public base URL. On the control plane and daemon it is also the WebAuthn origin (passkeys are enabled only when it is set) and, without `did_hosting_url`, the hosting base a published DID's host is checked against. |
 | `did_hosting_url` | control, daemon | `CONTROL_DID_HOSTING_URL`, `DAEMON_DID_HOSTING_URL` | The base URL DIDs are hosted at, when it differs from `public_url`. |
 | `control_did` | server | `DID_HOSTING_CONTROL_DID` | **Required.** The DID of the control plane that drives this edge; the only signer whose Trust Tasks it applies. The edge does not start without it. |

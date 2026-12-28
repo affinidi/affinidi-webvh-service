@@ -1283,7 +1283,6 @@ async fn run_health(
     health::check_value("server_did", &config.server_did);
     health::check_value("public_url", &config.public_url);
     health::check_value("did_hosting_url", &config.did_hosting_url);
-    health::check_value("mediator_did", &config.mediator_did);
 
     // ── Compile Features ───────────────────────────────────────────
     health::section("Compile Features");
@@ -1369,13 +1368,13 @@ async fn run_health(
     if let Some(ref did) = config.server_did {
         health::section("DID Resolution");
         health::check_did_resolution(&mut report, "Server DID resolves", did).await;
-        did_hosting_common::server::own_messaging::check_health(&mut report, did, &config.features)
-            .await;
-    }
-
-    if let Some(ref did) = config.mediator_did {
-        health::section("Mediator DID Resolution");
-        health::check_did_resolution(&mut report, "Mediator DID resolves", did).await;
+        did_hosting_common::server::own_messaging::check_health(
+            &mut report,
+            did,
+            &config.features,
+            config.mediator_did.as_deref(),
+        )
+        .await;
     }
 
     Ok(report)

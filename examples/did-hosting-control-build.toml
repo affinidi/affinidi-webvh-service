@@ -34,8 +34,9 @@ did_path = "services/control"
 # users see in their browser when authenticating.
 public_url = "https://control.example.com"
 
-# DIDComm mediator. Required for the control plane (it accepts inbound
-# server-register / sync messages over DIDComm).
+# The mediator the control plane's DID document lists. Required (it accepts
+# registration and sync messages over TSP and DIDComm). Setup leaves it out of
+# the config it writes: the service follows its DID document from then on.
 mediator_did = "did:webvh:mediator.example.com"
 
 # Messaging transport(s) the node advertises and its mediator listener

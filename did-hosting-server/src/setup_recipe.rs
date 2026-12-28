@@ -122,10 +122,7 @@ pub async fn apply_recipe(
     let messages: Arc<dyn OperatorMessages> = Arc::new(WebvhServerMessages);
 
     // One ask packages the server's own DID for both online and
-    // offline-prepare. The server hosts its own DID documents via HTTP and
-    // doesn't mint DIDComm into its DID document (sync uses a separate
-    // `mediator_did` at runtime), so it's always HTTP-only — the builder
-    // selects `did-hosting-daemon`. `public_url` carries the DID path in its
+    // offline-prepare. `public_url` carries the DID path in its
     // path component, so split it back out and let the builder fold it in.
     let public_url_owned = recipe
         .identity
@@ -257,7 +254,10 @@ pub async fn apply_recipe(
             ..Default::default()
         },
         server_did: Some(server_did.clone()),
-        mediator_did: recipe.identity.mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &server_did,
+            recipe.identity.mediator_did.as_deref(),
+        ),
         public_url: Some(public_url_owned.clone()),
         server: ServerConfig {
             host,

@@ -30,6 +30,24 @@ pub use self::{cli::*, export::*, offline::*, online::*};
 pub const SELF_MANAGED_DAEMON_ONLY: &str = "self-managed mode is daemon-only in v1 — re-run setup with did-hosting-daemon. \
      See docs/self-managed-mode-spec.md for the full rationale.";
 
+/// The `mediator_did` setup writes to the config of a service whose DID is
+/// `server_did` and lists `mediator`.
+///
+/// None for a DID whose documents prove their version: the service follows its
+/// DID document, so a new mediator takes a new document and nothing else. A
+/// `did:web` proves none, so its service moves nowhere by itself
+/// ([`super::own_mediator`]) and needs the setting.
+pub fn configured_mediator(server_did: &str, mediator: Option<&str>) -> Option<String> {
+    let mediator = mediator?;
+    if super::proven_document::has_proof(server_did) {
+        eprintln!("  Mediator: {mediator}, as the DID document lists it.");
+        eprintln!("  To change it, publish a new document: the service follows it. A");
+        eprintln!("  mediator_did added to the config by hand wins over the document.");
+        return None;
+    }
+    Some(mediator.to_string())
+}
+
 /// Atomically write `bytes` to `path` with mode 0600 on Unix.
 ///
 /// Implementation: write to a sibling `<path>.tmp.<rand>` file with
@@ -170,3 +188,21 @@ pub fn generate_ed25519_multibase() -> String {
 #[cfg(test)]
 #[path = "vta_setup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod configured_mediator_tests {
+    use super::configured_mediator;
+
+    #[test]
+    fn the_mediator_is_written_only_where_the_document_cannot_be_followed() {
+        let m = Some("did:web:mediator.example");
+        assert_eq!(configured_mediator("did:webvh:Qm1:a.example", m), None);
+        assert_eq!(configured_mediator("did:webs:a.example:Eabc", m), None);
+        assert_eq!(
+            configured_mediator("did:web:a.example", m).as_deref(),
+            m,
+            "a did:web service stays where it is"
+        );
+        assert_eq!(configured_mediator("did:web:a.example", None), None);
+    }
+}

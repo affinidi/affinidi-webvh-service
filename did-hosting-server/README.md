@@ -81,7 +81,7 @@ Every key and environment variable is listed in
 
 ```toml
 server_did = "did:webvh:<scid>:edge1.example.com"   # written by setup
-mediator_did = "did:webvh:mediator.example.com"     # omit for HTTP-only
+# mediator_did = "did:web:..."                      # not set: the one the DID document lists
 public_url = "https://edge1.example.com"
 control_did = "did:webvh:<scid>:control.example.com"  # required
 

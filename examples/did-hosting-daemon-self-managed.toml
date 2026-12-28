@@ -36,7 +36,8 @@ data_dir = "data/daemon"
 # The daemon's DID is minted for this origin and its log is served here.
 # Loopback http is accepted for local use; anything else must be https.
 public_url = "http://localhost:8534"
-# Optional: a mediator makes the daemon reachable over TSP / DIDComm.
+# Optional: a mediator makes the daemon reachable over TSP / DIDComm. Its DID
+# document lists it, and the daemon follows the document.
 # mediator_did = "did:webvh:mediator.example.com"
 # transport = "both"
 

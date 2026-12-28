@@ -689,13 +689,31 @@ pub async fn check_health(
     report: &mut super::health::HealthReport,
     did: &str,
     features: &FeaturesConfig,
+    mediator_did: Option<&str>,
 ) {
     let policy = TransportPolicy::from(features);
     let Some(document) = resolve_document(did).await else {
         report.warn("Messaging: the service's own DID document could not be read");
         return;
     };
-    let found = disagreements(policy, &ListedMessaging::from_document(&document));
+    let listed = ListedMessaging::from_document(&document);
+    let proven = super::proven_document::has_proof(did);
+    let (mediator, differ) =
+        super::own_mediator::choose(policy, mediator_did, &listed, proven, None);
+    let mut found = disagreements(policy, &listed);
+    found.extend(differ);
+    match &mediator {
+        Some(m) if mediator_did.is_some() => {
+            super::health::info_msg(&format!("Mediator: {m}, set by mediator_did in the config"));
+        }
+        Some(m) => super::health::info_msg(&format!(
+            "Mediator: {m}, as the DID document lists it (mediator_did is not set)"
+        )),
+        None => super::health::skip("Mediator: none in the config, and none to follow"),
+    }
+    if let Some(m) = &mediator {
+        super::health::check_did_resolution(report, "Mediator DID resolves", m).await;
+    }
     if found.is_empty() {
         report.pass("Messaging: the config and the DID document agree");
     }

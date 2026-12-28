@@ -887,3 +887,22 @@ async fn drains_that_cannot_be_read_are_not_overwritten() {
     assert_eq!(service.drained().await, [b]);
     service.stop().await;
 }
+
+/// A service that starts with a transport off that its own document lists says
+/// so from the start, in health and by name, also when both are off.
+#[tokio::test]
+async fn a_transport_that_is_off_and_listed_shows_from_the_start() {
+    for (didcomm, codes) in [
+        (None, &["tspListedButOff"][..]),
+        (Some(false), &["didcommListedButOff", "tspListedButOff"]),
+    ] {
+        let features = FeaturesConfig {
+            didcomm,
+            tsp: Some(false),
+            ..FeaturesConfig::default()
+        };
+        let service = Service::start(true, None, features).await;
+        assert_eq!(health(&service), codes);
+        service.stop().await;
+    }
+}

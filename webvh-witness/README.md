@@ -64,7 +64,7 @@ no `[auth]` table.
 
 ```toml
 server_did = "did:webvh:witness.example.com"
-mediator_did = "did:webvh:mediator.example.com"
+# mediator_did = "did:web:..."   # not set: the mediator the DID document lists
 
 [features]
 didcomm = true

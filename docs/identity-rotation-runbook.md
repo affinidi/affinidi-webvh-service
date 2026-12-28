@@ -267,9 +267,12 @@ A `did:web` cannot, so a service with one stays where it is, health shows
 
 **With `mediator_did` set**, the config wins: the service stays on the pinned
 mediator, logs an error, and `GET /api/health` shows
-`"warnings": ["mediatorPinned"]`. Setup writes the setting, so most nodes have
-it. Remove the line and restart once to follow the document from then on; or
-change it and restart, and the old mediator is drained all the same.
+`"warnings": ["mediatorPinned"]`. Setup used to write the setting, so nodes set
+up before that have it. Remove the line and restart once to follow the document
+from then on; or change it and restart, and the old mediator is drained all the
+same. The `health` command names the mediator chosen, and whether the config or
+the document chose it. The one a running service uses is in the console under
+**Settings**, and in the log line `messaging service started`.
 
 Expect:
 

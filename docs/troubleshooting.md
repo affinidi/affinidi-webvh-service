@@ -100,7 +100,7 @@ On the edge:
 | Log | Fix |
 |---|---|
 | `no control_did configured — skipping registration` | Set `control_did`. |
-| `timed out waiting for mediator connection — skipping registration` | The edge cannot reach its mediator, or the mediator refuses it. Check `mediator_did` resolves and the edge's own DID resolves (the mediator authenticates it). |
+| `timed out waiting for mediator connection — skipping registration` | The edge cannot reach its mediator, or the mediator refuses it. The `health` command names the mediator chosen, and why. Check that its DID resolves and the edge's own DID resolves (the mediator authenticates it). |
 | `control-plane document rejected: …` | A document claiming to be from the control plane failed verification (replay, freshness, wrong signer). |
 
 The control plane's outbox resends unacknowledged updates with backoff and drops

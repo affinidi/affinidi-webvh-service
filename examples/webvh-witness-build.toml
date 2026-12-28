@@ -27,7 +27,9 @@ data_dir = "data/webvh-witness"
 did_hosting_url = "https://did.example.com"
 did_path = "services/witness"
 
-# Mediator for inbound DIDComm (witness-proof requests).
+# The mediator the witness's DID document lists, for witness-proof requests.
+# Setup leaves it out of the config it writes: the witness follows its DID
+# document from then on.
 # mediator_did = "did:webvh:mediator.example.com"
 
 [vta]

@@ -28,7 +28,9 @@ data_dir = "data/did-hosting-server"
 [identity]
 # Public URL that becomes the server's did:webvh identifier.
 public_url = "https://server1.example.com"
-# DIDComm mediator for runtime sync (NOT embedded in the DID document).
+# The mediator the server's DID document lists, for sync with the control
+# plane. Setup leaves it out of the config it writes: the server follows its
+# DID document from then on.
 # mediator_did = "did:webvh:mediator.example.com"
 # Messaging transport(s): "didcomm", "tsp", or "both" (default). Only
 # applies when `mediator_did` is set; both ride the mediator socket.

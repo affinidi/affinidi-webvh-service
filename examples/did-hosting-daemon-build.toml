@@ -47,8 +47,9 @@ data_dir = "data/daemon"
 # The daemon's public URL. Used for the DID's host component
 # (.well-known by default; URL-path-derived otherwise).
 public_url = "https://daemon.example.com"
-# DIDComm mediator DID. Empty means no DIDComm — the daemon won't
-# be reachable for tenant DID provisioning over DIDComm.
+# The mediator the daemon's DID document lists. Left out, the daemon is not
+# reachable over TSP or DIDComm. Setup leaves it out of the config it writes:
+# the daemon follows its DID document from then on.
 # mediator_did = "did:webvh:mediator.example.com"
 # Messaging transport(s): "didcomm", "tsp", or "both" (default). Only
 # applies when `mediator_did` is set; both ride the mediator socket. A

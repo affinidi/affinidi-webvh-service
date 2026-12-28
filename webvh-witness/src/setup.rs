@@ -205,7 +205,10 @@ pub async fn run_wizard(
             ..Default::default()
         },
         server_did: Some(outcome.integration_did.clone()),
-        mediator_did,
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &outcome.integration_did,
+            mediator_did.as_deref(),
+        ),
         server: ServerConfig {
             host,
             port,
@@ -840,7 +843,10 @@ pub async fn run_setup_offline_complete(
             ..Default::default()
         },
         server_did: Some(result.did.clone()),
-        mediator_did: state.mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &result.did,
+            state.mediator_did.as_deref(),
+        ),
         server: ServerConfig {
             host: state.host.clone(),
             port: state.port,

@@ -203,7 +203,10 @@ pub async fn run_wizard(
         auth: AuthConfig::default(),
         secrets: secrets_config,
         server_did: Some(outcome.integration_did.clone()),
-        mediator_did: mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &outcome.integration_did,
+            mediator_did.as_deref(),
+        ),
         public_url: Some(public_url.clone()),
         did_hosting_url: Some(public_url.clone()),
         store: StoreConfig {
@@ -1081,7 +1084,10 @@ async fn run_self_managed_setup(
         secrets: secrets_config,
         // server_did is populated by finalize_daemon_setup after import.
         server_did: None,
-        mediator_did: mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            doc["id"].as_str().unwrap_or_default(),
+            mediator_did.as_deref(),
+        ),
         public_url: Some(public_url.clone()),
         did_hosting_url: Some(public_url.clone()),
         store: StoreConfig {
@@ -1459,7 +1465,10 @@ pub async fn run_setup_offline_complete(
         auth: AuthConfig::default(),
         secrets: state.secrets.clone(),
         server_did: Some(result.did.clone()),
-        mediator_did: state.mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &result.did,
+            state.mediator_did.as_deref(),
+        ),
         public_url: Some(state.public_url.clone()),
         did_hosting_url: Some(state.public_url.clone()),
         store: StoreConfig {

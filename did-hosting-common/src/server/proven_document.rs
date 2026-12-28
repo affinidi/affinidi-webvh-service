@@ -31,19 +31,23 @@ pub(crate) struct ProvenDocument {
     pub version: u64,
 }
 
+/// Whether the method of `did` proves which version a document is.
+pub(crate) fn has_proof(did: &str) -> bool {
+    did.starts_with("did:webvh:") || did.starts_with("did:webs:")
+}
+
 /// Read `did`'s current document with its version. `None` when its method
 /// proves none; an error when it should, and the history could not be read or
 /// does not verify.
 pub(crate) async fn read(did: &str) -> Result<Option<ProvenDocument>, String> {
-    let webvh = did.starts_with("did:webvh:");
-    if !webvh && !did.starts_with("did:webs:") {
+    if !has_proof(did) {
         return Ok(None);
     }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(pinned) = pinned::get(did) {
         return pinned.map(Some);
     }
-    if webvh {
+    if did.starts_with("did:webvh:") {
         read_webvh(did, HostPolicy::PublicOnly).await.map(Some)
     } else {
         read_webs(did).await.map(Some)

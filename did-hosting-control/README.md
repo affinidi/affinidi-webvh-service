@@ -84,7 +84,7 @@ Every key and environment variable (prefix `CONTROL_`) is listed in
 
 ```toml
 server_did = "did:webvh:control.example.com"
-mediator_did = "did:webvh:mediator.example.com"
+# mediator_did = "did:web:..."   # not set: the mediator the DID document lists
 public_url = "https://control.example.com"
 
 [features]
