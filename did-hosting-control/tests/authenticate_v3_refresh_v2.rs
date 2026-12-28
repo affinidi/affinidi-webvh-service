@@ -106,8 +106,11 @@ async fn sign(doc: Value, key: &Key, purpose: &str) -> Value {
 }
 
 async fn post(h: &TestServer, doc: &Value) -> (StatusCode, Value) {
-    let resp = h
-        .router()
+    post_to(h.router(), doc).await
+}
+
+async fn post_to(router: axum::Router, doc: &Value) -> (StatusCode, Value) {
+    let resp = router
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -1411,4 +1414,126 @@ async fn capping_a_refresh_does_not_bring_back_a_session_signed_out_meanwhile() 
         }
     }
     assert!(signed_out_once, "no sign-out landed after the rotation");
+}
+
+/// A refresh, and a sign-out that lands at any moment of it: once signed out,
+/// the session stays signed out, and what the refresh answered is worth
+/// nothing.
+#[tokio::test]
+async fn a_refresh_does_not_bring_back_a_session_signed_out_meanwhile() {
+    let h = harness().await;
+    let (principal, delegate, session_key) = (key(45), key(46), key(47));
+    let mut signed_out_once = false;
+    for pause in 0.. {
+        let (refresh_token, _, session_id) =
+            proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+        let d = signed_refresh(&refresh_token, &session_key).await;
+        let ((_, body), signed_out) = did_hosting_control::test_support::interleaved(
+            post(&h, &d),
+            pause,
+            sign_out_once_issued(h.state.clone(), session_id.clone(), None),
+        )
+        .await;
+        let Some(true) = signed_out else { break };
+        signed_out_once = true;
+        assert!(
+            session_of(&h, &session_id).await.is_none(),
+            "signed out at pause {pause}, and the session is back"
+        );
+        if let Some(token) = body["payload"]["tokens"]["refreshToken"].as_str() {
+            let (status, body) = post(&h, &signed_refresh(token, &session_key).await).await;
+            assert_ne!(status, StatusCode::OK, "pause {pause}: {body}");
+        }
+    }
+    assert!(signed_out_once, "no sign-out landed during the refresh");
+}
+
+async fn signed_refresh(refresh_token: &str, session_key: &Key) -> Value {
+    sign(
+        refresh_doc(refresh_token, &session_key.did),
+        session_key,
+        "authentication",
+    )
+    .await
+}
+
+/// Two tabs refresh with one token, the second at any moment of the first:
+/// one is answered, and the session it was answered goes on. So does a client
+/// that repeats a refresh whose answer it had.
+#[tokio::test]
+async fn a_repeated_refresh_leaves_the_session_signed_in() {
+    let h = harness().await;
+    let (principal, delegate, session_key) = (key(48), key(49), key(50));
+    for pause in 0.. {
+        let (refresh_token, _, session_id) =
+            proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+        let first = signed_refresh(&refresh_token, &session_key).await;
+        let second = signed_refresh(&refresh_token, &session_key).await;
+        let router = h.router();
+        let (one, other) =
+            did_hosting_control::test_support::interleaved(post(&h, &first), pause, async move {
+                post_to(router, &second).await
+            })
+            .await;
+        let done = other.is_none();
+        let other = match other {
+            Some(other) => other,
+            // The first was over before the second came: a repeat.
+            None => post(&h, &signed_refresh(&refresh_token, &session_key).await).await,
+        };
+        let answered: Vec<_> = [&one, &other]
+            .into_iter()
+            .filter(|(status, _)| *status == StatusCode::OK)
+            .collect();
+        assert_eq!(answered.len(), 1, "pause {pause}: {one:?} {other:?}");
+        assert!(session_of(&h, &session_id).await.is_some());
+        let token = answered[0].1["payload"]["tokens"]["refreshToken"]
+            .as_str()
+            .unwrap();
+        let (status, body) = post(&h, &signed_refresh(token, &session_key).await).await;
+        assert_eq!(status, StatusCode::OK, "pause {pause}: {body}");
+        if done {
+            break;
+        }
+    }
+}
+
+/// Requests and a step-up go on while the client refreshes. The refresh
+/// succeeds whatever they write, and so does the next one.
+#[tokio::test]
+async fn a_refresh_succeeds_beside_activity_and_a_step_up() {
+    use did_hosting_common::server::auth::session::{touch_last_seen, update_session_with};
+    let h = harness().await;
+    let (principal, delegate, session_key) = (key(51), key(52), key(53));
+    for pause in 0.. {
+        let (refresh_token, _, session_id) =
+            proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+        let read = session_of(&h, &session_id).await.unwrap();
+        let ks = h.state.sessions_ks.clone();
+        let refresh = signed_refresh(&refresh_token, &session_key).await;
+        let ((status, body), other) =
+            did_hosting_control::test_support::interleaved(post(&h, &refresh), pause, async move {
+                touch_last_seen(&ks, &read, now_secs() + 120).await.unwrap();
+                let _ = update_session_with(&ks, &read.session_id, |s| {
+                    s.acr = "aal2".into();
+                    s.amr.push("passkey".into());
+                    true
+                })
+                .await
+                .unwrap();
+            })
+            .await;
+        assert_eq!(status, StatusCode::OK, "pause {pause}: {body}");
+        if other.is_none() {
+            break;
+        }
+        assert_eq!(
+            session_of(&h, &session_id).await.unwrap().acr,
+            "aal2",
+            "the step-up at pause {pause} was lost"
+        );
+        let token = body["payload"]["tokens"]["refreshToken"].as_str().unwrap();
+        let (status, body) = post(&h, &signed_refresh(token, &session_key).await).await;
+        assert_eq!(status, StatusCode::OK, "pause {pause}: {body}");
+    }
 }
