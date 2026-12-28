@@ -184,10 +184,21 @@ their proofs are checked under strict resolution and rate bounds.
   follows the `cryptoPosture` of its **own** DID document, read again at every
   reload: at `hybrid`, an issuer that lists a post-quantum key for the purpose
   must include a proof by it; at `pq`, every issuer must. A `classical` node
-  verifies what it is given. A node that is `hybrid` or `pq` signs with both
-  of its keys to a peer whose document says the same, and with its Ed25519 key
-  to any other. The documents of `auth/oob` and the step-up approval request
-  still carry one proof.
+  verifies what it is given.
+- **When a node signs with a set.** A `pq` node always does. A node that holds
+  the ML-DSA-65 key its document lists sends a set to a `pq` peer always, and
+  to a `hybrid` peer in every reply and refusal. A request goes to a `hybrid`
+  peer as a set only once that peer has sent a verified set of its own, since a
+  posture does not say that its software reads one; until then, and to any
+  `classical` peer, it carries one Ed25519 proof. What was learned is kept per
+  DID log (its SCID) in the `identity` keyspace, until the peer's posture drops
+  to `classical` or an operator removes it (`identity-proof-sets --forget`). A
+  hybrid peer that refuses one proof says so in a refusal signed with a set,
+  which teaches the sender: the outbox entry it refused is sent again as a set,
+  never settled by it. A node whose document lists an ML-DSA key it does not
+  hold signs nothing that needs a set. A sign-in step (`auth/oob`) is addressed
+  to a wallet's one-off key, which has no posture: only a `pq` service signs it
+  with a set.
 
 ## How nodes reach each other: the DID document is authoritative
 

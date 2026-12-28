@@ -213,6 +213,38 @@ async fn dispatch_inner(
     }
 }
 
+/// The id of the document `doc`, a reply, answers.
+fn answered_document(doc: &trust_tasks_rs::TrustTask<Value>) -> Option<&str> {
+    doc.thread_id.as_deref().or_else(|| {
+        doc.payload
+            .get("inResponseTo")
+            .and_then(|r| r.get("id"))
+            .and_then(Value::as_str)
+    })
+}
+
+/// `sender`, the proven issuer of `doc`, refused the proof of a document it was
+/// sent: send that outbox entry again now if it went with one proof and goes
+/// with a set next, otherwise leave it for its next attempt.
+pub(crate) async fn resend_refused_proof(
+    state: &AppState,
+    sender: &str,
+    doc: &trust_tasks_rs::TrustTask<Value>,
+) {
+    let Some(refused) = answered_document(doc) else {
+        return;
+    };
+    match crate::outbox::rearm_with_proof_set(state, sender, refused).await {
+        Ok(refusal) => {
+            crate::outbox::warn_refused_proof(sender, refused, refusal);
+            if refusal == crate::outbox::ProofRefusal::Rearmed {
+                state.outbox_notify.notify_one();
+            }
+        }
+        Err(e) => warn!(sender, error = %e, "failed to re-arm an outbox entry"),
+    }
+}
+
 /// Settle the outbox entry an acknowledgement answers: the document it threads
 /// to, from the server that signed it. Only a Service-role signer settles
 /// anything — `sender` is the proven issuer.
@@ -221,13 +253,7 @@ pub(crate) async fn acknowledge_outbox(
     sender: &str,
     doc: &trust_tasks_rs::TrustTask<Value>,
 ) {
-    let thread = doc.thread_id.as_deref().or_else(|| {
-        doc.payload
-            .get("inResponseTo")
-            .and_then(|r| r.get("id"))
-            .and_then(Value::as_str)
-    });
-    let Some(thread) = thread else {
+    let Some(thread) = answered_document(doc) else {
         return;
     };
     // A registered Service settles what it was sent; so does a configured

@@ -22,7 +22,9 @@
 //!
 //! A document that does not verify gets **no reply at all**: a signed refusal
 //! would settle a directive the control plane never sent, and an unsigned one
-//! is an answer too. A document that could not be checked *just now* (its
+//! is an answer too. One is answered: a document whose proofs are the control
+//! plane's, but without the post-quantum one this server's posture requires
+//! ([`Refusal::PostQuantumRequired`]). A document that could not be checked *just now* (its
 //! signer's DID could not be resolved, the replay cache is full) is
 //! [`Inbound::Deferred`]: still unanswered over DIDComm and TSP, where the
 //! control plane re-sends what it is not answered, and `503` with
@@ -131,6 +133,12 @@ pub enum Refusal {
     /// this server, stale, a replay — or this server cannot check it. It gets
     /// no reply; the reason is kept for logs and tests.
     Unverified(trust_tasks_rs::RejectReason),
+    /// The control plane's own document, whose proofs verified, but which
+    /// carries no post-quantum proof and this server's posture requires one.
+    /// Answered with a signed `proofInvalid`: a hybrid control plane learns
+    /// from it that this server reads proof sets, and re-sends the document as
+    /// one.
+    PostQuantumRequired(trust_tasks_rs::RejectReason),
     /// The document verified, but its proven issuer is not this server's
     /// configured control plane. Answered with the task's `notAuthorized`.
     NotAuthorized {
@@ -160,7 +168,9 @@ impl Refusal {
     /// The framework rejection this refusal is logged (or answered) as.
     pub fn reject_reason(&self) -> trust_tasks_rs::RejectReason {
         match self {
-            Refusal::Unverified(reason) | Refusal::Deferred(reason) => reason.clone(),
+            Refusal::Unverified(reason)
+            | Refusal::PostQuantumRequired(reason)
+            | Refusal::Deferred(reason) => reason.clone(),
             Refusal::NotAuthorized { issuer } => trust_tasks_rs::RejectReason::PermissionDenied {
                 reason: format!("{issuer} is not this server's control plane"),
             },
@@ -237,31 +247,49 @@ where
     // The proof is checked against the in-band issuer, which the pre-check
     // above has already pinned to `control_did` — so a document that reaches
     // here either verifies as the control plane's, or does not verify at all.
-    let did = verify_sender_bound(doc, None, transport_sender, my_did, verifier)
-        .await
-        .map_err(|e| {
-            if e.is_transient() {
-                warn!(
+    // Named as the expected issuer, the control plane is also learned from
+    // (`proof_set_peers`).
+    let verified =
+        verify_sender_bound(doc, Some(control_did), transport_sender, my_did, verifier).await;
+    // Answered once per document: a copy of one already refused gets silence.
+    // Under an id of its own, so that a document stripped of a proof on the
+    // way cannot stop the whole one from being accepted.
+    let unanswered = |e: &did_hosting_common::server::trust_tasks::BoundError| {
+        e.answers_issuer()
+            && state
+                .replay_cache
+                .check(
                     control_did,
-                    type_uri = %doc.type_uri,
-                    error = %e,
-                    "control-plane document not verified: the signer's DID could not be \
-                     resolved from this server (is its did.jsonl reachable?); it will be re-sent"
-                );
-            } else {
-                warn!(
-                    sender = transport_sender.unwrap_or("unknown"),
-                    type_uri = %doc.type_uri,
-                    error = %e,
-                    "control-plane document rejected: it does not verify"
-                );
-            }
-            if e.is_transient() {
-                Refusal::Deferred(e.reject_reason())
-            } else {
-                Refusal::Unverified(e.reject_reason())
-            }
-        })?;
+                    &format!("{}#refused", doc.id),
+                    doc.issued_at.as_ref().map(|t| t.system_time()),
+                )
+                .is_ok()
+    };
+    let did = verified.map_err(|e| {
+        if e.is_transient() {
+            warn!(
+                control_did,
+                type_uri = %doc.type_uri,
+                error = %e,
+                "control-plane document not verified: the signer's DID could not be \
+                 resolved from this server (is its did.jsonl reachable?); it will be re-sent"
+            );
+        } else {
+            warn!(
+                sender = transport_sender.unwrap_or("unknown"),
+                type_uri = %doc.type_uri,
+                error = %e,
+                "control-plane document rejected: it does not verify"
+            );
+        }
+        if e.is_transient() {
+            Refusal::Deferred(e.reject_reason())
+        } else if unanswered(&e) {
+            Refusal::PostQuantumRequired(e.reject_reason())
+        } else {
+            Refusal::Unverified(e.reject_reason())
+        }
+    })?;
     // Defense in depth: the pre-check above already refused any document
     // whose claimed issuer isn't `control_did`, and `verify_sender_bound`
     // binds the proven issuer to that same claimed value, so `did` is always
@@ -432,6 +460,14 @@ pub async fn dispatch_control_plane_op(
                 doc.reject_with(reply_id, payload),
             )));
         }
+        Err(Refusal::PostQuantumRequired(reason)) => {
+            let mut payload: trust_tasks_rs::ErrorPayload = reason.into();
+            payload.message =
+                Some(did_hosting_common::server::trust_tasks::bound::POST_QUANTUM_REQUIRED.into());
+            return Some(ControlPlaneReply::Reply(error_value(
+                doc.reject_with(reply_id, payload),
+            )));
+        }
         Err(refusal) => {
             let error = error_value(doc.reject_with(reply_id, refusal.reject_reason()));
             return Some(match refusal.deferred() {
@@ -463,7 +499,7 @@ pub async fn dispatch_control_plane_op(
 }
 
 /// An error document as the untyped reply shape the transports carry.
-fn error_value(err: trust_tasks_rs::ErrorResponse) -> trust_tasks_rs::TrustTask<Value> {
+pub(crate) fn error_value(err: trust_tasks_rs::ErrorResponse) -> trust_tasks_rs::TrustTask<Value> {
     let value = serde_json::to_value(&err).expect("error document serialises");
     serde_json::from_value(value).expect("error document re-reads as a TrustTask")
 }
@@ -671,6 +707,30 @@ pub async fn dispatch_inbound_document(
             Some(ControlPlaneReply::Unverified(_)) | None => Inbound::NoReply,
             Some(ControlPlaneReply::Deferred(_, deferred)) => Inbound::Deferred(deferred),
         };
+    }
+    // The control plane's account of a request it refused. Nothing to do about
+    // it here: the request is made again on its own schedule. Verified for what
+    // it teaches: a hybrid control plane that refused one proof signed this
+    // with a set, so the next request goes as one.
+    if doc.type_uri == did_hosting_common::server::trust_tasks::framework_error_type_uri() {
+        if doc.proof.is_some()
+            && let Some(verifier) = state_verifier(state)
+            && let Ok(control) = verify_control_plane(state, sender, &doc, &verifier).await
+        {
+            let text = |member| {
+                doc.payload
+                    .get(member)
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            };
+            warn!(
+                control_did = %control.did,
+                code = %did_hosting_common::log_safe(text("code")),
+                message = %did_hosting_common::log_safe(text("message")),
+                "the control plane refused a request of this server"
+            );
+        }
+        return Inbound::NoReply;
     }
     if crate::trust_tasks_infra::owns(&type_uri) {
         // The other infrastructure tasks take no answer.

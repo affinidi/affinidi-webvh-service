@@ -176,6 +176,15 @@ impl Fleet {
         out
     }
 
+    /// The head of the edge's outbox.
+    async fn head(&self) -> Option<(Vec<u8>, crate::outbox::OutboxEntry)> {
+        crate::outbox::list_pending_for_target(&self.control.store, &self.edge_did)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+    }
+
     /// Deliver the head of the edge's outbox over `via` — signed at send time,
     /// recorded as awaiting its ack — and hand the edge's reply back to the
     /// control plane over the same transport. Returns the edge's reply.
@@ -197,9 +206,15 @@ impl Fleet {
             crate::outbox::signed_document(&self.control_did, &self.edge_did, &prepared, &signer)
                 .await
                 .unwrap();
-        crate::outbox::record_prepared_sent(&self.control.store, key, &prepared, &doc.id)
-            .await
-            .unwrap();
+        crate::outbox::record_prepared_sent(
+            &self.control.store,
+            key,
+            &prepared,
+            &doc.id,
+            doc.proof.as_ref().is_some_and(|p| p.is_set()),
+        )
+        .await
+        .unwrap();
         let doc = serde_json::to_value(&doc).unwrap();
 
         let reply = self.to_edge(via, doc).await.expect("the edge answers");
@@ -531,11 +546,13 @@ async fn hybrid_fleet() -> Fleet {
         cache.add_did_document(&f.edge_did, edge_doc.clone()).await;
     }
 
+    control.keep_proof_set_peers(&f.control.store).unwrap();
+    edge.keep_proof_set_peers(&f.edge.store).unwrap();
+
     let mut config = (*f.control.config).clone();
     config.server_did = Some(f.control_did.clone());
     f.control.config = Arc::new(config);
-    f.control.trust_tasks_verifier =
-        did_hosting_common::server::trust_tasks::build_service_verifier(Some(&control));
+    f.control.trust_tasks_verifier = cached_documents_verifier(&control);
     f.control.identity = Some(control);
     store_acl_entry(
         &f.control.acl_ks,
@@ -556,8 +573,18 @@ async fn hybrid_fleet() -> Fleet {
     config.server_did = Some(f.edge_did.clone());
     config.control_did = Some(f.control_did.clone());
     f.edge.config = Arc::new(config);
-    f.edge = f.edge.with_identity(Some(edge));
+    f.edge = f.edge.with_identity(Some(edge.clone()));
+    f.edge.trust_tasks_verifier = cached_documents_verifier(&edge);
     f
+}
+
+/// `node`'s verifier in service, except that it never drops a cached document
+/// to fetch it again: the test nodes' documents are in the cache only.
+fn cached_documents_verifier(
+    node: &ServiceIdentity,
+) -> Option<Arc<did_hosting_common::server::trust_tasks::TransportBoundVerifier>> {
+    did_hosting_common::server::trust_tasks::build_service_verifier(Some(node))
+        .map(|verifier| Arc::new(verifier.without_forced_refresh()))
 }
 
 /// The cryptosuite of each of `doc`'s proofs.
@@ -570,17 +597,34 @@ fn cryptosuites(doc: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// Two hybrid nodes sign every request and every reply between them with both
-/// keys, and each accepts the other's: a hybrid node requires the
-/// post-quantum proof of a peer that publishes the key for one.
+/// Two hybrid nodes that do not know each other yet: the first request goes
+/// with one proof and is refused, the refusal, signed with both keys, teaches
+/// its sender, and the outbox entry goes again with both. From then on every
+/// request and every reply between them carries both, and each accepts the
+/// other's.
 #[tokio::test]
-async fn hybrid_nodes_sign_with_both_keys_and_accept_each_other() {
+async fn hybrid_nodes_learn_to_sign_with_both_keys() {
     const BOTH: [&str; 2] = ["eddsa-jcs-2022", "mldsa65-jcs-2024"];
     for via in VIAS {
         let f = hybrid_fleet().await;
         crate::server_push::send_domain_purge(&f.control, &f.edge_did, "edge.example.com")
             .await
             .unwrap();
+        let refusal = f.pump(via).await;
+        assert_eq!(
+            refusal["payload"]["code"], "proofInvalid",
+            "{via:?} {refusal}"
+        );
+        assert_eq!(cryptosuites(&refusal), BOTH, "{via:?}");
+        let (_, entry) = f.head().await.expect("still queued");
+        assert_eq!(
+            crate::outbox::head_action(
+                &entry,
+                did_hosting_common::server::auth::session::now_epoch()
+            ),
+            crate::outbox::HeadAction::Send,
+            "{via:?}: due at once"
+        );
         // The directive, applied by the edge and settled by its reply.
         let reply = f.pump(via).await;
         assert_eq!(cryptosuites(&reply), BOTH, "{via:?} {reply}");
@@ -610,12 +654,87 @@ async fn hybrid_nodes_sign_with_both_keys_and_accept_each_other() {
     }
 }
 
+/// The other way round: an edge whose one proof the control plane refuses
+/// learns from the refusal.
+#[tokio::test]
+async fn a_hybrid_edge_learns_from_the_control_planes_refusal() {
+    for via in VIAS {
+        let f = hybrid_fleet().await;
+        let request = did_hosting_server::replication::list_request(&f.edge, None)
+            .await
+            .unwrap();
+        assert!(!request.proof.as_ref().unwrap().is_set());
+        let refusal = f.ask_control(via, request).await.unwrap();
+        assert_eq!(refusal.payload["code"], "proofInvalid", "{via:?}");
+        assert!(refusal.proof.as_ref().unwrap().is_set(), "{via:?}");
+        assert!(
+            f.to_edge(via, serde_json::to_value(&refusal).unwrap())
+                .await
+                .is_none(),
+            "{via:?}: a refusal is not answered"
+        );
+        let request = did_hosting_server::replication::list_request(&f.edge, None)
+            .await
+            .unwrap();
+        assert!(request.proof.as_ref().unwrap().is_set(), "{via:?}");
+        let reply = f.ask_control(via, request).await.unwrap();
+        assert!(reply.type_uri.is_response(), "{via:?} {reply:?}");
+    }
+}
+
+/// Someone on the way removes the ML-DSA proof from a set. The edge refuses
+/// what is left, once, and that refusal settles nothing: the entry stays
+/// queued for its next attempt.
+#[tokio::test]
+async fn a_stripped_proof_set_does_not_settle_its_entry() {
+    for via in VIAS {
+        let f = hybrid_fleet().await;
+        crate::server_push::send_domain_purge(&f.control, &f.edge_did, "edge.example.com")
+            .await
+            .unwrap();
+        f.pump(via).await; // each learns of the other
+        let (key, entry) = f.head().await.unwrap();
+        let prepared = crate::outbox::prepare(&f.control, &entry)
+            .await
+            .unwrap()
+            .unwrap();
+        let signer = crate::signing::control_document_signer(&f.control, &f.control_did).unwrap();
+        let doc = crate::outbox::signed_document(&f.control_did, &f.edge_did, &prepared, &signer)
+            .await
+            .unwrap();
+        crate::outbox::record_prepared_sent(&f.control.store, key, &prepared, &doc.id, true)
+            .await
+            .unwrap();
+        let mut stripped = serde_json::to_value(&doc).unwrap();
+        assert_eq!(cryptosuites(&stripped).len(), 2);
+        stripped["proof"] = stripped["proof"][0].clone();
+        let refusal = f.to_edge(via, stripped.clone()).await.expect("refused");
+        assert!(f.to_edge(via, stripped).await.is_none(), "answered once");
+        f.to_control(via, refusal).await;
+        let (_, entry) = f.head().await.expect("still queued");
+        assert_eq!(entry.awaiting_ack.as_deref(), Some(doc.id.as_str()));
+
+        // The whole document is still accepted.
+        let reply = f
+            .to_edge(via, serde_json::to_value(&doc).unwrap())
+            .await
+            .expect("applied");
+        f.to_control(via, reply).await;
+        assert!(f.head().await.is_none(), "{via:?}: settled");
+    }
+}
+
 /// A hybrid node sends a peer that is not hybrid one proof, which a release
 /// that predates proof sets can read.
 #[tokio::test]
 async fn a_hybrid_node_sends_a_classical_peer_one_proof() {
     let f = hybrid_fleet().await;
     let (classical, _) = crate::signing::test_util::did_key_signer(&[93; 32]);
+    // Known only after its first set.
+    crate::server_push::send_domain_purge(&f.control, &f.edge_did, "edge.example.com")
+        .await
+        .unwrap();
+    f.pump(Via::Tsp).await;
     let signer = crate::signing::control_document_signer(&f.control, &f.control_did).unwrap();
     for (peer, set) in [(&f.edge_did, true), (&classical, false)] {
         let doc = did_hosting_common::server::trust_tasks::send::build_signed_request(

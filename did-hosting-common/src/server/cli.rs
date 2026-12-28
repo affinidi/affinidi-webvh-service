@@ -237,6 +237,21 @@ pub enum IdentityCommand {
     },
     IdentityClearWithdrawal(ClearWithdrawalArgs),
     IdentityLiftSuspension(LiftSuspensionArgs),
+    /// List the DIDs known to accept a Trust Task signed with a proof set, or
+    /// forget one.
+    ///
+    /// A service whose DID lists an ML-DSA key signs its requests to a
+    /// `hybrid` peer with both keys once that peer has sent it a proof set
+    /// itself. Forget a DID whose service was moved back to a release from
+    /// before proof sets, which refuses them; it is learned again from the
+    /// next set it sends.
+    ///
+    /// The service must be STOPPED (the store is exclusively locked).
+    IdentityProofSets {
+        /// The DID to forget. Any DID of the same log will do.
+        #[arg(long, value_name = "DID")]
+        forget: Option<String>,
+    },
     /// Stop honouring a superseded identity generation immediately.
     ///
     /// The offline kill switch, for a compromised key. Messages still addressed
@@ -391,6 +406,9 @@ impl IdentityCommand {
             Self::IdentityClearWithdrawal(args) => args.run(&config).await,
             Self::IdentityLiftSuspension(args) => {
                 args.run(config.store(), config.server_did()).await
+            }
+            Self::IdentityProofSets { forget } => {
+                cli_identity::run_proof_sets(config.store(), forget.as_deref()).await
             }
             Self::IdentityRetireNow { generation } => {
                 cli_identity::run_retire_generation(

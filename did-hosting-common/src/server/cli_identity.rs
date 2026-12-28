@@ -225,6 +225,35 @@ pub async fn run_clear_withdrawal(
     Ok(())
 }
 
+/// `identity-proof-sets` — list the DIDs known to accept a proof set
+/// ([`crate::server::proof_set_peers`]), or forget one. Offline.
+pub async fn run_proof_sets(store_config: &StoreConfig, forget: Option<&str>) -> CliResult {
+    let store = Store::open(store_config).await?;
+    let peers = crate::server::proof_set_peers::ProofSetPeers::open(&store)?;
+    let Some(did) = forget else {
+        let known = peers.list().await?;
+        if known.is_empty() {
+            eprintln!("  No DID is known to accept a proof set.");
+        }
+        for peer in known {
+            println!(
+                "{}  since {}",
+                peer.did,
+                affinidi_time::format_rfc3339(peer.learned_at)?
+            );
+        }
+        return Ok(());
+    };
+    match peers.forget(did).await? {
+        Some(peer) => {
+            store.persist().await?;
+            eprintln!("  Forgotten: {}", peer.did);
+            Ok(())
+        }
+        None => Err(format!("{did} is not known to accept a proof set").into()),
+    }
+}
+
 /// `identity-lift-suspension` — list the suspended keys, or lift the
 /// suspension of `key` ([`crate::server::revocation::lift_suspension`]).
 /// Offline.

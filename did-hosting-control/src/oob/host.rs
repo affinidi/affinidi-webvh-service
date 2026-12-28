@@ -255,6 +255,19 @@ impl OobHost for DidHostingOob<'_> {
                     .into(),
             );
         }
+        // Addressed to the wallet's lock key, which has no document to read a
+        // posture from: a `pq` service signs with a set, any other with one
+        // proof.
+        if proof == StepProof::Authentication {
+            let signer = crate::signing::control_document_signer(self.state, did)
+                .map_err(|e| e.to_string())?;
+            let document = parse(response).map_err(|e| e.to_string())?;
+            let signed = did_hosting_common::server::trust_tasks::sign_document(&document, &signer)
+                .await
+                .map_err(|e| e.to_string())?;
+            *response = serde_json::to_value(&signed).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         *response = sign_trust_task(
             response,
             &secret,

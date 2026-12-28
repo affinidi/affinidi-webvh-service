@@ -206,6 +206,25 @@ async fn a_hybrid_vta_manages_a_control_plane_with_proof_sets() {
     h.add_acl(VTA, Role::Admin).await;
     let tok = token(&h, VTA, None).await;
 
+    vta.keep_proof_set_peers(&h.state.store).unwrap();
+    // What the host's own first set taught the VTA.
+    let taught = sign_document(
+        &serde_json::from_value(json!({
+            "id": "urn:uuid:taught",
+            "type": "https://trusttasks.org/spec/webvh/sync/delete/0.1#response",
+            "issuer": HOST, "recipient": VTA, "payload": {},
+        }))
+        .unwrap(),
+        &identity_document_signer(&host, HOST).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        vta.proof_set_peers()
+            .unwrap()
+            .learn(&vta.did_resolver, HOST, &taught)
+            .await
+    );
     let signer = identity_document_signer(&vta, VTA).unwrap();
     let request = || async {
         let mut doc = list_doc(Some(VTA));
@@ -232,9 +251,19 @@ async fn a_hybrid_vta_manages_a_control_plane_with_proof_sets() {
         .await
         .expect("the VTA accepts the reply");
 
+    // Refused, and told so with a proof set: what teaches a caller that signs
+    // with one proof that this service reads and makes them.
     let (status, body) = post(&h, &tok, &stripped(request().await)).await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert_eq!(body["payload"]["code"], "proofInvalid", "{body}");
+    let refusal: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(body).unwrap();
+    assert!(
+        refusal.proof.as_ref().is_some_and(|p| p.is_set()),
+        "{refusal:?}"
+    );
+    verify_sender_bound(&refusal, Some(HOST), None, VTA, &vta_verifier)
+        .await
+        .expect("the VTA can verify the refusal");
 
     let mut altered = request().await;
     altered["payload"] = json!({ "pageSize": 1 });

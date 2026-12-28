@@ -134,6 +134,25 @@ pub async fn dispatch_inbound_document(
                 error = %e,
                 "trust task not answered: it does not verify"
             );
+            // The issuer's own document, without the post-quantum proof this
+            // service's posture requires: the one failure it is told of, once
+            // per document. Under an id of its own, so that a document
+            // stripped of a proof on the way cannot stop the whole one.
+            let issuer = did_hosting_common::scid::identity(doc.issuer.as_deref()?);
+            if e.answers_issuer()
+                && state
+                    .replay_cache
+                    .check(
+                        &issuer,
+                        &format!("{}#refused", doc.id),
+                        doc.issued_at.as_ref().map(|t| t.system_time()),
+                    )
+                    .is_ok()
+            {
+                let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+                let refusal = error_value(doc.reject_with(id, e.refusal()));
+                return seal(state, my_did, &issuer, refusal).await;
+            }
             return None;
         }
     };

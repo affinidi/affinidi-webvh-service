@@ -62,8 +62,8 @@ pub mod verifier;
 
 pub use bound::{
     BoundError, BoundKeyError, DocumentSigner, SignsDocuments, can_sign, identity_document_signer,
-    identity_signing_secret, precheck_sender_bound, sign_document, verify_bound_key,
-    verify_sender_bound, verify_sender_bound_approval,
+    identity_signing_secret, precheck_sender_bound, refuses_the_proof, sign_document,
+    verify_bound_key, verify_sender_bound, verify_sender_bound_approval,
 };
 /// The `did:webvh` log host policy a [`TransportBoundVerifier`] reads a signer's
 /// log under. Re-exported so a caller can build a verifier that trusts a

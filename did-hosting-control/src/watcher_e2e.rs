@@ -149,9 +149,15 @@ impl Pair {
         )
         .await
         .unwrap();
-        crate::outbox::record_prepared_sent(&self.control.store, key, &prepared, &doc.id)
-            .await
-            .unwrap();
+        crate::outbox::record_prepared_sent(
+            &self.control.store,
+            key,
+            &prepared,
+            &doc.id,
+            doc.proof.as_ref().is_some_and(|p| p.is_set()),
+        )
+        .await
+        .unwrap();
         let doc = serde_json::to_value(&doc).unwrap();
         let reply = match via {
             Via::Tsp => webvh_watcher::tsp::run_tsp_trust_task(

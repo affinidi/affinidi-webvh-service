@@ -531,6 +531,10 @@ pub struct ServiceIdentity {
     /// The cryptographic posture the DID document gives this service, which
     /// its proof verifier reads for every proof ([`Self::own_posture`]).
     own_posture: super::own_posture::OwnPosture,
+
+    /// The identities known to accept a proof set ([`Self::proof_set_peers`]).
+    /// Unset for an identity with no store behind it.
+    proof_set_peers: std::sync::OnceLock<super::proof_set_peers::ProofSetPeers>,
 }
 
 /// A listener connection [`ServiceIdentity::apply_tsp_decryption_kids`]
@@ -596,6 +600,18 @@ impl SuspensionCause {
     }
 }
 
+/// What [`ServiceIdentity::post_quantum_signing_key`] found.
+#[derive(Clone)]
+pub enum PostQuantumSigningKey {
+    /// The DID document lists no ML-DSA key.
+    NotListed,
+    /// The ML-DSA-65 key to sign with.
+    Held(Box<Secret>),
+    /// The DID document lists these ML-DSA keys, and none is an ML-DSA-65 key
+    /// this service holds.
+    Missing(Vec<String>),
+}
+
 impl ServiceIdentity {
     /// This service's own cryptographic posture, shared: what it requires of
     /// a proof follows its DID document as it changes.
@@ -603,22 +619,46 @@ impl ServiceIdentity {
         &self.own_posture
     }
 
+    /// The identities known to accept a proof set, when this identity has a
+    /// store to keep them in.
+    pub fn proof_set_peers(&self) -> Option<&super::proof_set_peers::ProofSetPeers> {
+        self.proof_set_peers.get()
+    }
+
+    /// Keep [`Self::proof_set_peers`] in `store`, from now on. The first store
+    /// given stays.
+    pub fn keep_proof_set_peers(&self, store: &Store) -> Result<(), AppError> {
+        let peers = super::proof_set_peers::ProofSetPeers::open(store)?;
+        let _ = self.proof_set_peers.set(peers);
+        Ok(())
+    }
+
     /// The post-quantum operational key this service signs with beside its
-    /// Ed25519 key, when it holds one its document lists: an ML-DSA-65 key
-    /// first, the one a hybrid posture requires.
-    pub fn post_quantum_signing_secret(&self) -> Option<Secret> {
+    /// Ed25519 key.
+    ///
+    /// Only an ML-DSA-65 key, the one a hybrid posture requires. A document
+    /// that lists ML-DSA keys of which none can be used is told apart from one
+    /// that lists none: its readers expect a post-quantum proof.
+    pub fn post_quantum_signing_key(&self) -> PostQuantumSigningKey {
         use affinidi_tdk::secrets_resolver::secrets::KeyType;
-        let kids = self
-            .live
-            .read()
-            .expect("identity lock")
-            .signing_extra
-            .clone();
-        let held: Vec<Secret> = kids.iter().filter_map(|kid| self.secret(kid)).collect();
-        held.iter()
-            .find(|s| s.get_key_type() == KeyType::MlDsa65)
-            .or(held.first())
-            .cloned()
+        let (held, listed) = {
+            let live = self.live.read().expect("identity lock");
+            let listed: Vec<String> = live
+                .generations
+                .first()
+                .map(|g| g.pq_signing_set.iter().map(|m| m.kid.clone()).collect())
+                .unwrap_or_default();
+            (live.signing_extra.clone(), listed)
+        };
+        let key = held
+            .iter()
+            .filter_map(|kid| self.secret(kid))
+            .find(|s| s.get_key_type() == KeyType::MlDsa65);
+        match key {
+            Some(key) => PostQuantumSigningKey::Held(Box::new(key)),
+            None if listed.is_empty() => PostQuantumSigningKey::NotListed,
+            None => PostQuantumSigningKey::Missing(listed),
+        }
     }
 
     /// An identity whose DID document declares a hybrid cryptographic posture
@@ -658,6 +698,7 @@ impl ServiceIdentity {
         }
         {
             let mut live = identity.live.write().expect("identity lock");
+            live.generations[0].pq_signing_set = pq_signing_set(did, &document);
             live.signing_extra.push(ml_dsa.id.clone());
             live.secrets.push(ml_dsa);
         }
@@ -1683,6 +1724,7 @@ impl ServiceIdentity {
             key_pull: std::sync::OnceLock::new(),
             own_messaging: Default::default(),
             own_posture: super::own_posture::OwnPosture::classical(),
+            proof_set_peers: Default::default(),
         }))
     }
 
@@ -1765,6 +1807,7 @@ impl ServiceIdentity {
             key_pull: std::sync::OnceLock::new(),
             own_messaging: Default::default(),
             own_posture: super::own_posture::OwnPosture::classical(),
+            proof_set_peers: Default::default(),
         }))
     }
 }
@@ -4105,7 +4148,11 @@ pub async fn load_identity(
         key_pull: std::sync::OnceLock::new(),
         own_messaging: super::own_messaging::OwnMessaging::new(policy),
         own_posture: Default::default(),
+        proof_set_peers: Default::default(),
     });
+    if let Err(e) = identity.keep_proof_set_peers(store) {
+        warn!(did = did, error = %e, "which peers accept proof sets cannot be kept");
+    }
     // A key the document advertises but this service does not hold: degraded,
     // loudly, rather than advertising what cannot be served. Only against a
     // document read; a stored generation says nothing about the services.

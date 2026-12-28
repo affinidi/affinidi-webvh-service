@@ -100,6 +100,7 @@ async fn identity_with(
     }
     Arc::new(ServiceIdentity {
         own_messaging: Default::default(),
+        proof_set_peers: Default::default(),
         own_posture: Default::default(),
         did: DID.to_string(),
         did_resolver,

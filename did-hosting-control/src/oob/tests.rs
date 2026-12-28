@@ -1082,6 +1082,47 @@ async fn a_level_read_for_another_key_is_never_believed() {
     assert_eq!(status, 200, "the operational exchange still serves: {body}");
 }
 
+/// The wallet's lock key publishes no posture. A `hybrid` service answers it
+/// with one proof, which every wallet reads; a `pq` one never signs with less
+/// than both its keys.
+///
+/// On a thread of its own: an unoptimised ML-DSA signature under a dispatch
+/// this deep takes more than the 2 MiB a test thread has.
+#[test]
+fn only_a_pq_service_signs_its_steps_with_a_proof_set() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(oob_steps_by_posture());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn oob_steps_by_posture() {
+    use affinidi_did_common::posture::CryptoPosture;
+    let mut w = world(false).await;
+    let (identity, _) = did_hosting_common::server::identity::ServiceIdentity::hybrid_for_tests(
+        harness::CONTROL,
+        9,
+    )
+    .await
+    .unwrap();
+    w.state.identity = Some(identity.clone());
+    for (posture, set) in [(CryptoPosture::Hybrid, false), (CryptoPosture::Pq, true)] {
+        identity.own_posture().note(posture, None);
+        let rid = w.request().await;
+        let (status, body) = w.claim(Exchange::Operational, &rid).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["proof"].is_array(), set, "{posture} {body}");
+    }
+}
+
 // ---- a real role-separated identity ----------------------------------------
 
 /// A key-role DID document for this control plane: its operational,

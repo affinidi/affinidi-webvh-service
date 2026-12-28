@@ -683,6 +683,8 @@ pub struct TransportBoundVerifier {
     /// This service's own posture, which the published-algorithm rule
     /// follows; `None` for a verifier that applies no such rule.
     own_posture: Option<OwnPosture>,
+    /// Where [`Self::learn_proof_sets`] records; `None` keeps nothing.
+    proof_set_peers: Option<crate::server::proof_set_peers::ProofSetPeers>,
     /// Set by [`Self::for_session_ceremony`].
     session_ceremony: bool,
 }
@@ -719,10 +721,12 @@ pub fn build_service_verifier(
     identity: Option<&crate::server::identity::ServiceIdentity>,
 ) -> Option<Arc<TransportBoundVerifier>> {
     identity.map(|identity| {
-        Arc::new(
-            TransportBoundVerifier::with_did_cache(identity.did_resolver.clone())
-                .with_own_posture(identity.own_posture().clone()),
-        )
+        let verifier = TransportBoundVerifier::with_did_cache(identity.did_resolver.clone())
+            .with_own_posture(identity.own_posture().clone());
+        Arc::new(match identity.proof_set_peers() {
+            Some(peers) => verifier.with_proof_set_peers(peers.clone()),
+            None => verifier,
+        })
     })
 }
 
@@ -743,6 +747,7 @@ impl TransportBoundVerifier {
             reply_refresher: None,
             did_cache: None,
             own_posture: None,
+            proof_set_peers: None,
             session_ceremony: false,
         }
     }
@@ -804,6 +809,7 @@ impl TransportBoundVerifier {
             })),
             did_cache: Some(client),
             own_posture: None,
+            proof_set_peers: None,
             session_ceremony: false,
             options: VerifyOptions::default(),
             delegate: None,
@@ -908,6 +914,28 @@ impl TransportBoundVerifier {
         Self {
             refresher: None,
             ..self.clone()
+        }
+    }
+
+    /// Keep in `peers` which signers are known to accept a proof set
+    /// ([`Self::learn_proof_sets`]).
+    pub fn with_proof_set_peers(
+        mut self,
+        peers: crate::server::proof_set_peers::ProofSetPeers,
+    ) -> Self {
+        self.proof_set_peers = Some(peers);
+        self
+    }
+
+    /// Learn from `doc`, which this verifier verified as signed by `did`, that
+    /// `did` accepts a proof set
+    /// ([`crate::server::proof_set_peers::ProofSetPeers::learn`]). Whether
+    /// this is news. `did` must be one this service deals with, never a
+    /// stranger.
+    pub async fn learn_proof_sets<P>(&self, did: &str, doc: &TrustTask<P>) -> bool {
+        match (&self.proof_set_peers, &self.did_cache) {
+            (Some(peers), Some(cache)) => peers.learn(cache, did, doc).await,
+            _ => false,
         }
     }
 

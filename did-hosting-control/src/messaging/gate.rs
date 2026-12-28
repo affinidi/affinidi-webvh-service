@@ -245,7 +245,8 @@ fn rejected(
 /// A server's *signed*, non-retryable refusal of an op this control plane sent
 /// settles that outbox entry: the target has said it will not apply it, so
 /// re-sending would only stall its queue. An unsigned error settles nothing —
-/// anyone could send one.
+/// anyone could send one. Nor does a refusal of the document's proof, signed or
+/// not: whoever carries a proof set can strip a member and so provoke one.
 async fn settle_peer_error(
     state: &AppState,
     sender: &str,
@@ -280,7 +281,6 @@ async fn settle_peer_error(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if doc.proof.is_some()
-        && !retryable
         && (crate::server_push::is_configured_watcher(state, sender)
             || matches!(
                 did_hosting_common::server::acl::get_acl_entry(&state.acl_ks, sender).await,
@@ -288,7 +288,14 @@ async fn settle_peer_error(
             ))
         && let Ok(signer) = verify_sender_bound(doc, None, Some(sender), my_vid, verifier).await
     {
-        crate::messaging::infra::acknowledge_outbox(state, &signer, doc).await;
+        verifier.learn_proof_sets(&signer, doc).await;
+        // A refusal of the proof is not one of the op: the entry stays, and
+        // goes again at once if it can go with a proof set now.
+        if did_hosting_common::server::trust_tasks::refuses_the_proof(&doc.payload) {
+            crate::messaging::infra::resend_refused_proof(state, &signer, doc).await;
+        } else if !retryable {
+            crate::messaging::infra::acknowledge_outbox(state, &signer, doc).await;
+        }
     }
 }
 
@@ -695,14 +702,21 @@ impl Gate<'_, '_> {
             bound.as_ref().ok().map(String::as_str),
         );
         match bound {
-            Ok(principal) => Ok(Verified {
-                principal,
-                self_certified,
-                self_registered,
-            }),
+            Ok(principal) => {
+                // Only of a signer this service has a standing relationship
+                // with: a stranger does not make it keep a record.
+                if listed_signer {
+                    verifier.learn_proof_sets(&principal, doc).await;
+                }
+                Ok(Verified {
+                    principal,
+                    self_certified,
+                    self_registered,
+                })
+            }
             Err(e) => {
                 warn!(sender, %type_uri, error = %e, "trust task refused: not bound to its sender");
-                Err(rejected(doc, e.reject_reason()))
+                Err(rejected(doc, e.refusal()))
             }
         }
     }
