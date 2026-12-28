@@ -110,10 +110,10 @@ jobs:
             results-receiver.actions.githubusercontent.com:443
             *.blob.core.windows.net:443
 
-      # Swap and disk, as every Rust job in ci.yml has. Without it the
-      # sanitizer-instrumented release build of did-hosting-common outgrows the
-      # standard runner and is killed mid-compile with a shutdown signal (exit
-      # 143) before any fuzzing runs.
+      # Swap and disk, as every Rust job in ci.yml has. The two largest crates of
+      # this build, vti-specs-core and vti-specs-vta, take about 10 GiB each to
+      # compile. A build that outgrows memory and swap is killed mid-compile with
+      # a shutdown signal (exit 143) before any fuzzing runs.
       - uses: ./.github/actions/prepare-runner
 
       - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb # nightly
@@ -149,6 +149,10 @@ jobs:
       - name: Fuzz ${{ matrix.target }} for ${{ env.MAX_TOTAL_TIME }}s
         env:
           CARGO_NET_OFFLINE: "true"
+          # Two crates at a time: with one job per core, the two large crates
+          # (see the swap step) compile beside two more and nearly fill memory
+          # and swap. This bounds the build, not the fuzzing.
+          CARGO_BUILD_JOBS: "2"
           FUZZ_FEATURES: ${{ matrix.features }}
         run: |
           cargo +nightly fuzz run ${FUZZ_FEATURES:+--features "$FUZZ_FEATURES"} "${{ matrix.target }}" -- \
