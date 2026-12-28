@@ -2968,4 +2968,78 @@ mod update_tests {
         );
         assert_eq!(get_session(&ks, ID).await.unwrap().unwrap().acr, "aal1");
     }
+
+    /// A login replaces the subject's session, and takes no row lock. Landing
+    /// at any point of another change to the session, it stands: the change
+    /// neither puts the old session back nor rotates it.
+    #[tokio::test]
+    async fn a_login_during_another_change_is_kept() {
+        use std::task::Poll;
+
+        for change in ["touch", "demote", "settle", "rotate"] {
+            for pauses in 1..40 {
+                let (ks, _dir) = seeded().await;
+                let _ = update_session_with(&ks, ID, elevate).await.unwrap();
+                let read = get_session(&ks, ID).await.unwrap().unwrap();
+                let rotated = rotation_of(&read);
+                let mut login = read.clone();
+                login.refresh_token = Some("refresh-login".into());
+                login.token_id = Some("jti-login".into());
+                login.acr = "aal1".into();
+
+                let mut op = Box::pin(async {
+                    match change {
+                        "touch" => {
+                            let _ = touch_last_seen(&ks, &read, now_epoch()).await.unwrap();
+                        }
+                        "demote" => {
+                            let _ = demote_non_passkey_step_up_sessions(&ks, &read.did)
+                                .await
+                                .unwrap();
+                        }
+                        "settle" => {
+                            let _ =
+                                settle_subject_sessions(&ks, &read.did, |_| SessionFate::Demote)
+                                    .await
+                                    .unwrap();
+                        }
+                        _ => {
+                            let _ = rotate_session(&ks, &read, &rotated, "refresh-1")
+                                .await
+                                .unwrap();
+                        }
+                    }
+                });
+                let mut left = pauses;
+                let done = std::future::poll_fn(|cx| match op.as_mut().poll(cx) {
+                    Poll::Ready(()) => Poll::Ready(true),
+                    Poll::Pending => {
+                        left -= 1;
+                        if left == 0 {
+                            Poll::Ready(false)
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                })
+                .await;
+                if done {
+                    break;
+                }
+                // Let the store call under way finish before the login lands.
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                store_session_with_refresh(&ks, &login, "refresh-login", None)
+                    .await
+                    .unwrap();
+                op.await;
+
+                let row = get_session(&ks, ID).await.unwrap().unwrap();
+                assert_eq!(
+                    (row.token_id.as_deref(), row.acr.as_str()),
+                    (Some("jti-login"), "aal1"),
+                    "login during {change}, pause {pauses}"
+                );
+            }
+        }
+    }
 }
