@@ -1041,7 +1041,7 @@ async fn refresh_v2_arm(
         }
     }
 
-    let backend = crate::auth::DidHostingControlAuthBackend::from_state(state)
+    let backend = crate::auth::DidHostingControlAuthBackend::for_refresh(state, &refresh_token)
         .map_err(|e| denied(&doc, "refresh/backend", e))?;
 
     let presented_refresh_token = refresh_token.clone();
