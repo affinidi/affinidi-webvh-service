@@ -546,6 +546,10 @@ struct Suspension {
     /// The did:webvh version number of the document that suspended, when known.
     version: Option<u64>,
     cause: SuspensionCause,
+    /// Why a DID document suspended signing, when one did, whatever `cause`
+    /// is held: it outlasts a revocation that is lifted. Not told from
+    /// `version`, which a document resolved over the network has not.
+    document: Option<String>,
 }
 
 /// What suspended signing, and so what may lift it.
@@ -663,9 +667,21 @@ impl ServiceIdentity {
     /// holds (`lift_outgoing_revocation`), or a new identity is
     /// imported and the service restarted: no document alone resumes it.
     pub async fn suspend_for_revocation(&self, keys: &[&str]) {
+        self.suspend_revoked(keys, false).await;
+    }
+
+    /// [`Self::suspend_for_revocation`]; `halted`, another current key is
+    /// refused by a halt, which takes a step of its own to end.
+    async fn suspend_revoked(&self, keys: &[&str], halted: bool) {
+        let clear = if halted {
+            ", run `identity-clear-withdrawal` (the service has also halted)"
+        } else {
+            ""
+        };
         let reason = format!(
             "the DID log revokes this service's current {} key; it is deleted. Import a new \
-             identity (`import-secrets` with a bundle for keys the DID log lists), then restart",
+             identity (`import-secrets` with a bundle for keys the DID log lists){clear}, then \
+             restart",
             keys.join(" and ")
         );
         let cause = SuspensionCause::Revoked {
@@ -791,9 +807,16 @@ impl ServiceIdentity {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             // A suspension no document resumes is never replaced by a lesser
-            // one, and one only a restart ends stays that.
+            // one, which is kept beside it: it holds once that one is lifted.
+            if let Some(prev) = held.as_mut().filter(|s| s.cause.sticky())
+                && !cause.sticky()
+            {
+                prev.version = prev.version.max(version);
+                prev.document = Some(reason);
+                return;
+            }
+            // One only a restart ends stays that.
             let cause = match held.as_ref().map(|s| s.cause) {
-                Some(prev) if prev.sticky() && !cause.sticky() => return,
                 Some(SuspensionCause::UntilRestart) => SuspensionCause::UntilRestart,
                 _ => cause,
             };
@@ -806,12 +829,17 @@ impl ServiceIdentity {
                      refused `unavailable`, until the reason is fixed"
                 );
             }
+            let first = held.is_none();
             // Never forget a newer document's suspension for an older one's.
             let version = match held.as_ref() {
                 Some(prev) => prev.version.max(version),
                 None => version,
             };
-            if held.is_none() {
+            let document = match cause {
+                SuspensionCause::Document => Some(reason.clone()),
+                _ => held.take().and_then(|prev| prev.document),
+            };
+            if first {
                 self.signing_state
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -819,6 +847,7 @@ impl ServiceIdentity {
                 reason,
                 version,
                 cause,
+                document,
             });
         }
         for kid in self.signing_kids() {
@@ -831,8 +860,8 @@ impl ServiceIdentity {
     /// key-agreement keys and every other key the document advertises. A held
     /// key is never a revoked one (a reload drops those first). Lifts only
     /// that suspension: one a halt, an unverified document or a withdrawal
-    /// made stays, as does one an earlier document made, which this puts back
-    /// for [`Self::resume_signing`] to judge.
+    /// made stays, as does one a document made before or since, which this puts
+    /// back for [`Self::resume_signing`] to judge.
     async fn lift_outgoing_revocation(&self) {
         let current = self.current();
         let held = [&current.signing_kid, &current.ka_kid]
@@ -853,7 +882,8 @@ impl ServiceIdentity {
                 SuspensionCause::Revoked { generation } if generation != current.id => {}
                 _ => return,
             }
-            if suspension.version.is_some() {
+            if let Some(reason) = suspension.document.clone() {
+                suspension.reason = reason;
                 suspension.cause = SuspensionCause::Document;
                 return;
             }
@@ -4335,7 +4365,9 @@ pub(crate) async fn enforce_revocations(
         identity.suspend_for_unverified(&current_suspended).await;
     }
     if !current_revoked.is_empty() {
-        identity.suspend_for_revocation(&current_revoked).await;
+        identity
+            .suspend_revoked(&current_revoked, !current_halted.is_empty())
+            .await;
     }
 
     in_log?;

@@ -28,7 +28,8 @@ key the document lists is refused, and withdraws nothing. If the secret store
 cannot be written, the withdrawn keys leave memory at once and the next attempt
 deletes them. Signing, stopped when a withdrawn key is the current one, resumes
 once the reload has moved on to its replacement and every advertised key is
-held; no restart is needed. A held `staged` key the release says nothing of stays staged. When
+held; no restart is needed. A document that stopped listing the signing key
+meanwhile still stops it, until one at least as new lists it. A held `staged` key the release says nothing of stays staged. When
 a `staged` key goes live, the key it replaces is kept in the retired set only,
 until its hold or grace period ends, a crash midway included. A halt now also refuses the suspended keys the
 service holds. After the install the

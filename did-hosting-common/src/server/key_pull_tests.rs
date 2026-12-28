@@ -4764,6 +4764,49 @@ async fn only_the_outgoing_keys_revocation_is_lifted() {
     }
 }
 
+/// A document that stops listing the signing key while a revocation already
+/// suspends signing is remembered beside it: moving on from the revoked key
+/// does not make the service sign with a key a newer document retired, though
+/// an older one that lists it is put back.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_document_cause_beside_a_revocation_outlasts_it() {
+    let fx = Rotation::following().await;
+    let next = Secret::generate_x25519(None, None).unwrap();
+    let staged = Secret::generate_x25519(None, None).unwrap();
+    fx.replace_key_agreement(&next).await;
+    fx.reload().await;
+    let mnemonic = identity::mnemonic_from_did(&fx.did).unwrap();
+    let key = crate::did_ops::content_log_key(&mnemonic);
+    let dids = fx.store.keyspace(crate::server::store::KS_DIDS).unwrap();
+    let listing_it = dids.get_raw(key.clone()).await.unwrap().unwrap();
+    let release = fx
+        .release_replacing(&next, vec![fx.entry("key-4", &staged, "staged")])
+        .await;
+    fx.pull(release).await;
+    fx.identity.suspend_for_revocation(&["key agreement"]).await;
+
+    let other = public_of(&Secret::generate_ed25519(None, None));
+    fx.publish(|doc, did| {
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-0")) {
+                vm["id"] = json!(format!("{did}#key-7"));
+                vm["publicKeyMultibase"] = json!(other);
+            }
+        }
+        for role in ["authentication", "assertionMethod"] {
+            doc[role] = json!([format!("{did}#key-7")]);
+        }
+    })
+    .await;
+    fx.reload().await;
+    assert!(!fx.signs(), "the newer document retired the key");
+
+    dids.insert_raw(key, listing_it).await.unwrap();
+    fx.reload().await;
+    assert!(!fx.signs(), "an older document does not bring it back");
+}
+
 /// While the document advertises a further key that is not held, the revoked
 /// one's suspension stays; the reload that finds every key held lifts it.
 #[cfg(feature = "store-fjall")]
