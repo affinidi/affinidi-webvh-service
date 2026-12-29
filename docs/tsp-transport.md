@@ -295,7 +295,8 @@ recovery re-invites.
   assurance level (aal1 → aal2). A document sent over TSP or DIDComm carries
   no session — it is authorised by its own proof — so there is nothing to
   step up: a step-up is opened over HTTPS with the session's access token,
-  and refused here. The approver's decision may come over any transport. And the destructive tasks that require an aal2 session over HTTPS
-  are not gated that way when a signer's own key sends them. If an op ever
+  and refused here. The approver's decision may come over any transport. The
+  destructive tasks that require an aal2 session over HTTPS are not gated that
+  way when a signer's own key sends them. If an op ever
   needs a second factor over messaging, define a messaging-native assurance
   model then rather than shoehorning the session one onto it.
