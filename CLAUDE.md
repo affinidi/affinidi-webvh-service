@@ -554,7 +554,8 @@ Also worth knowing before you go looking for them:
   release/<major.minor>` label. See `RELEASES.md`.
 
   The tooling (`scripts/release_lib.py::set_version`) also moves the internal
-  path-dep pins and refreshes `fuzz/Cargo.lock`. That detached workspace's
+  path-dep pins (`major.minor` at a cut, the full version for a patch) and
+  refreshes `fuzz/Cargo.lock`. That detached workspace's
   committed lock records `did-hosting-common`'s version, and the Fuzz job
   gates on `cargo fetch --locked` — so a **dependency-requirement bump** in a
   normal PR also needs `fuzz/Cargo.lock` refreshed (`cargo update
