@@ -622,36 +622,19 @@ mod tests {
         );
     }
 
-    /// Poll `op` until it has been pending `pauses` times, let the store call
-    /// under way finish, run `other`, then finish `op`. `None` when `op` was
-    /// done before that.
+    /// Run `op` until it has paused `pauses` times, run `other`, then finish
+    /// `op`. `None` when `op` was done before that.
     async fn interrupted<T>(
         op: impl Future<Output = T>,
         pauses: usize,
         other: impl Future<Output = ()>,
     ) -> Option<T> {
-        use std::task::Poll;
-
-        let mut op = std::pin::pin!(op);
-        let mut left = pauses;
-        let done = std::future::poll_fn(|cx| match op.as_mut().poll(cx) {
-            Poll::Ready(_) => Poll::Ready(true),
-            Poll::Pending => {
-                left -= 1;
-                if left == 0 {
-                    Poll::Ready(false)
-                } else {
-                    Poll::Pending
-                }
-            }
-        })
-        .await;
-        if done {
+        let mut op = crate::server::store::test_support::Turns::new(op);
+        if op.pause(pauses).await.is_some() {
             return None;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         other.await;
-        Some(op.await)
+        Some(op.finish().await)
     }
 
     /// A plain write that lands while a take, an increment or a swap is under
