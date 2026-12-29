@@ -193,7 +193,7 @@ pub trait KeyspaceOps: Send + Sync {
     /// (Redis `GETDEL`, DynamoDB `DeleteItem` + `ReturnValues=ALL_OLD`,
     /// a Cosmos DB `If-Match` delete, a Firestore transaction).
     /// Single-replica backends (fjall) wrap the non-atomic `get + remove`
-    /// in a process-local mutex.
+    /// in a process-local lock.
     fn take_raw_atomic(&self, key: Vec<u8>) -> BoxFuture<'_, Result<Option<Vec<u8>>, AppError>>;
 
     /// Atomically increment a counter stored under `key` and return its new
@@ -212,13 +212,14 @@ pub trait KeyspaceOps: Send + Sync {
     /// `INCR`, DynamoDB `UpdateItem` with an `ADD` expression, Cosmos DB an
     /// ETag-conditional create/replace, Firestore a read-write transaction.
     /// Only fjall — single-process by construction — uses a process-local
-    /// mutex.
+    /// lock.
     fn incr_raw(&self, key: Vec<u8>) -> BoxFuture<'_, Result<u64, AppError>>;
 
     /// Atomically write `new` under `key` only if the key currently holds
     /// exactly `expected` (`None`: the key is absent). Returns whether the
     /// write happened; `false` means the key held something else, and
-    /// nothing was written.
+    /// nothing was written. That holds against every write, plain writes and
+    /// batches included: none lands between the comparison and the write.
     ///
     /// **Required for state that must move forward once across replicas**
     /// — a witness's furthest-witnessed mark is the first user. A plain
@@ -229,7 +230,7 @@ pub trait KeyspaceOps: Send + Sync {
     /// Redis a Lua script, DynamoDB a conditional `PutItem`, Cosmos DB a
     /// create or an `If-Match` replace, Firestore a read-write transaction.
     /// Only fjall, single-process by construction, uses a process-local
-    /// mutex.
+    /// lock, which every write to the keyspace takes.
     fn compare_and_swap_raw(
         &self,
         key: Vec<u8>,

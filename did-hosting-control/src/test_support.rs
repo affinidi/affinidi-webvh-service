@@ -29,8 +29,11 @@
 //! to vary goes through [`TestServerOptions`]; anything it needs to inspect is a
 //! `pub` field on [`TestServer::state`].
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use did_hosting_common::did_ops::{DidRecord, did_key, owner_key};
 use did_hosting_common::server::acl::{AclEntry, Role, store_acl_entry};
@@ -110,6 +113,128 @@ pub async fn bare_state(
     state.trust_tasks_verifier = None;
     state.webauthn = None;
     state
+}
+
+/// Run `request`, letting `other` in once `request` has paused `pause` times
+/// and once more, a store call being a pause however busy the machine is:
+/// `other` runs until it finishes, or until it can go no further because it
+/// waits for something `request` holds. Called for 0, 1, 2, … this lets another
+/// request in at every point where `request` waits.
+///
+/// Returns what `request` answered, and what `other` did: `None` once `pause`
+/// is past the last point where `request` waits, when `other` was not run.
+pub async fn interleaved<R, O>(request: R, pause: usize, other: O) -> (R::Output, Option<O::Output>)
+where
+    R: Future,
+    O: Future + Send + 'static,
+    O::Output: Send,
+{
+    let mut request = Turns::new(request);
+    if let Some(answer) = request.pause(pause + 1).await {
+        return (answer, None);
+    }
+    let mut other = Turns::new(other);
+    if let Some(done) = other.run().await {
+        return (request.finish().await, Some(done));
+    }
+    let (answer, done) = tokio::join!(request.finish(), other.finish());
+    (answer, Some(done))
+}
+
+/// A runtime that finishes blocking work, and so the store's calls, one at a
+/// time and in order.
+static ONE_AT_A_TIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+    std::sync::LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("build a runtime")
+    });
+
+/// A future run one store call at a time, so that something else can act
+/// between any two of them. How busy the machine is makes no difference: a
+/// store call never finishes in the poll that starts it, and every one is a
+/// pause of its own.
+struct Turns<F: Future> {
+    future: Pin<Box<F>>,
+    woken: Arc<Woken>,
+}
+
+struct Woken(tokio::sync::Notify);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+impl<F: Future> Turns<F> {
+    fn new(future: F) -> Self {
+        let woken = Woken(tokio::sync::Notify::new());
+        // The first turn waits for nothing.
+        woken.0.notify_one();
+        Self {
+            future: Box::pin(future),
+            woken: Arc::new(woken),
+        }
+    }
+
+    /// Go on, once there is something to go on with, to the next pause. What
+    /// the future returned, or `None` when it paused: the store call it
+    /// started is then finished, and the future has yet to see its result.
+    async fn turn(&mut self) -> Option<F::Output> {
+        self.woken.0.notified().await;
+        let polled = {
+            // The only thread for blocking work waits until the poll is over.
+            let (held, release) = std::sync::mpsc::channel::<()>();
+            ONE_AT_A_TIME.spawn_blocking(move || release.recv());
+            let _held = held;
+            let _runtime = ONE_AT_A_TIME.enter();
+            let waker = Arc::clone(&self.woken).into();
+            self.future
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+        };
+        match polled {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => {
+                // Its turn comes after the store call.
+                ONE_AT_A_TIME.spawn_blocking(|| ()).await.unwrap();
+                None
+            }
+        }
+    }
+
+    /// Pause `n` times. What the future returned if it was done before.
+    async fn pause(&mut self, n: usize) -> Option<F::Output> {
+        for _ in 0..n {
+            if let Some(output) = self.turn().await {
+                return Some(output);
+            }
+        }
+        None
+    }
+
+    /// Run to the end. `None` when it waits for something that is not a store
+    /// call under way, such as a lock that a paused future holds.
+    async fn run(&mut self) -> Option<F::Output> {
+        let patience = std::time::Duration::from_millis(200);
+        loop {
+            let ready = tokio::time::timeout(patience, self.woken.0.notified());
+            ready.await.ok()?;
+            self.woken.0.notify_one();
+            if let Some(output) = self.turn().await {
+                return Some(output);
+            }
+        }
+    }
+
+    /// The rest of it, without pauses.
+    async fn finish(self) -> F::Output {
+        self.future.await
+    }
 }
 
 /// A running in-process control plane over a temporary fjall store.

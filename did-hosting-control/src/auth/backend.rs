@@ -50,6 +50,15 @@ impl DidHostingControlAuthBackend {
             jwt_keys,
         })
     }
+
+    /// The backend for one refresh that presents `refresh_token`
+    /// ([`DidHostingSessionStore::for_refresh`]).
+    pub fn for_refresh(state: &AppState, refresh_token: &str) -> Result<Self, AppError> {
+        Ok(Self {
+            sessions: DidHostingSessionStore::for_refresh(state.sessions_ks.clone(), refresh_token),
+            ..Self::from_state(state)?
+        })
+    }
 }
 
 #[async_trait]

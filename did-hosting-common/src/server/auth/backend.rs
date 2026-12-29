@@ -16,6 +16,8 @@
 //! transport (REST id_token vs DIDComm) and in role / ACL
 //! resolution.
 
+use std::sync::{Arc, Mutex};
+
 use async_trait::async_trait;
 
 use vti_common::auth::backend::SessionStore;
@@ -33,11 +35,41 @@ use crate::server::store::KeyspaceHandle;
 #[derive(Clone)]
 pub struct DidHostingSessionStore {
     inner: KeyspaceHandle,
+    /// Set on the store handed to one refresh.
+    refresh: Option<Arc<Refresh>>,
+}
+
+/// The refresh a [`DidHostingSessionStore::for_refresh`] store serves.
+struct Refresh {
+    /// The refresh token its client presented.
+    presented: String,
+    /// The session as the refresh read it.
+    read: Mutex<Option<Session>>,
 }
 
 impl DidHostingSessionStore {
     pub fn new(inner: KeyspaceHandle) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            refresh: None,
+        }
+    }
+
+    /// The store for one `/auth/refresh` that presents `refresh_token`: the
+    /// session it stores replaces the one it read only while that session
+    /// still issues `refresh_token` ([`session::rotate_session`]).
+    ///
+    /// Only for as long as the canonical handler writes without a condition:
+    /// once it stores through `SessionStore::rotate_session`, that method takes
+    /// this one's place.
+    pub fn for_refresh(inner: KeyspaceHandle, refresh_token: &str) -> Self {
+        Self {
+            inner,
+            refresh: Some(Arc::new(Refresh {
+                presented: refresh_token.to_string(),
+                read: Mutex::new(None),
+            })),
+        }
     }
 
     pub fn handle(&self) -> &KeyspaceHandle {
@@ -50,11 +82,30 @@ impl SessionStore for DidHostingSessionStore {
     type Error = AppError;
 
     async fn store_session(&self, s: &Session) -> Result<(), Self::Error> {
-        session::store_session(&self.inner, s).await
+        let Some(refresh) = &self.refresh else {
+            return session::store_session(&self.inner, s).await;
+        };
+        let read = refresh
+            .read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| AppError::Internal("a refresh stored before it read".into()))?;
+        if session::rotate_session(&self.inner, &read, s, &refresh.presented).await? {
+            Ok(())
+        } else {
+            Err(AppError::Authentication(
+                "the session ended while the refresh was in flight".into(),
+            ))
+        }
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Option<Session>, Self::Error> {
-        session::get_session(&self.inner, session_id).await
+        let session = session::get_session(&self.inner, session_id).await?;
+        if let Some(refresh) = &self.refresh {
+            *refresh.read.lock().unwrap_or_else(|e| e.into_inner()) = session.clone();
+        }
+        Ok(session)
     }
 
     async fn delete_session(&self, session_id: &str) -> Result<(), Self::Error> {
@@ -74,6 +125,11 @@ impl SessionStore for DidHostingSessionStore {
         refresh_token: &str,
         session_id: &str,
     ) -> Result<(), Self::Error> {
+        // A rotation writes the index with the session: written again here, it
+        // could outlive a session that ended since.
+        if self.refresh.is_some() {
+            return Ok(());
+        }
         session::store_refresh_index(&self.inner, refresh_token, session_id).await
     }
 
