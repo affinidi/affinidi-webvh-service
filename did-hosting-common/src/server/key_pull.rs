@@ -89,6 +89,7 @@
 //!   the credential's `vtaDid` in `verify_reply` — and this module checks it
 //!   again over the document as received, so the decision to destroy keys
 //!   rests on a check in this repository;
+//! - its `issuer`, when it names one, is the VTA's DID too;
 //! - its `recipient` is the credential's DID and its `issuedAt` is within
 //!   [`MAX_REPLY_SKEW_SECS`] of now (the 1.0 policy requires both on the
 //!   response);
@@ -667,9 +668,9 @@ pub struct ReplyExpectation<'a> {
 }
 
 /// Read a reply: believed only when its proof verifies, its signer is the
-/// VTA, its `recipient` is the requester and its `issuedAt` is fresh
-/// (`check_provenance`); and a response only when its payload validates
-/// against the pinned response schema.
+/// VTA, it names no other `issuer`, its `recipient` is the requester and its
+/// `issuedAt` is fresh (`check_provenance`); and a response only when its
+/// payload validates against the pinned response schema.
 pub async fn read_reply(
     mut document: ReplyDocument,
     expect: &ReplyExpectation<'_>,
@@ -736,9 +737,9 @@ fn is_error_type(kind: &str) -> bool {
 }
 
 /// Whether `document` is the VTA's answer to this requester, now: a proof
-/// that verifies over the document as received, by the VTA's DID; the
-/// requester as `recipient`; an `issuedAt` within [`MAX_REPLY_SKEW_SECS`].
-/// That it answers this request, and not another, is checked where the
+/// that verifies over the document as received, by the VTA's DID; no other
+/// `issuer`; the requester as `recipient`; an `issuedAt` within
+/// [`MAX_REPLY_SKEW_SECS`]. That it answers this request, and not another, is checked where the
 /// request is known ([`Fetched::Reply`]).
 async fn check_provenance(
     document: &Value,
@@ -754,6 +755,18 @@ async fn check_provenance(
     if signer != expect.vta_did {
         return Err(format!(
             "it is signed by {signer}, not the VTA ({})",
+            expect.vta_did
+        ));
+    }
+    // The proof says who signed, `issuer` who claims to speak: a reply the VTA
+    // signed in another's name is not its answer. The two are compared as
+    // exact strings (SPEC §4.8). `issuer` is optional: a reply that names none
+    // speaks for its signer.
+    if let Some(issuer) = document.get("issuer").filter(|issuer| !issuer.is_null())
+        && issuer.as_str() != Some(expect.vta_did)
+    {
+        return Err(format!(
+            "it is issued by {issuer}, not the VTA ({})",
             expect.vta_did
         ));
     }

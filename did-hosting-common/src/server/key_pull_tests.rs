@@ -1728,7 +1728,8 @@ fn unbelieved(reply: Result<Reply, ReadError>) -> Option<String> {
 
 /// The invariants "verified" rests on, checked here over the document as
 /// received (the SDK checks the first two too): a proof that verifies, by
-/// the VTA's DID; the requester as `recipient`; a fresh `issuedAt`.
+/// the VTA's DID; no other `issuer`; the requester as `recipient`; a fresh
+/// `issuedAt`.
 #[tokio::test]
 async fn replies_are_believed_only_from_the_vta_to_us_now() {
     let now = now_epoch();
@@ -1769,6 +1770,19 @@ async fn replies_are_believed_only_from_the_vta_to_us_now() {
     let forged = signed_by(&other, refusal_body(WITHDRAWN_CODE, now)).await;
     let why = unbelieved(read(forged, now).await).expect("another signer");
     assert!(why.contains("not the VTA"), "{why}");
+
+    for issuer in [json!("did:key:z6MkSomeoneElse"), json!({ "id": vta_did() })] {
+        let mut in_anothers_name = refusal_body(WITHDRAWN_CODE, now);
+        in_anothers_name["issuer"] = issuer;
+        let in_anothers_name = signed_by(&vta_secret(), in_anothers_name).await;
+        let why = unbelieved(read(in_anothers_name, now).await).expect("another issuer");
+        assert!(why.contains("issued by"), "{why}");
+    }
+    // `issuer` is optional: a reply that names none is its signer's.
+    let mut unnamed = refusal_body(WITHDRAWN_CODE, now);
+    unnamed.as_object_mut().unwrap().remove("issuer");
+    let unnamed = signed_by(&vta_secret(), unnamed).await;
+    assert_eq!(unbelieved(read(unnamed, now).await), None);
 
     let mut misaddressed = refusal_body(WITHDRAWN_CODE, now);
     misaddressed["recipient"] = json!("did:key:z6MkSomeoneElse");
