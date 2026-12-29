@@ -198,6 +198,23 @@ pub(crate) async fn send(state: &AppState, via: Via, sender: &Caller, doc: Value
     }
 }
 
+/// An access token the session `session_id` is pinned to right now.
+async fn current_token(state: &AppState, session_id: &str) -> Option<String> {
+    let session =
+        did_hosting_common::server::auth::session::get_session(&state.sessions_ks, session_id)
+            .await
+            .unwrap()?;
+    let keys = state.jwt_keys.as_deref()?;
+    let mut claims = did_hosting_common::server::auth::jwt::JwtKeys::new_claims(
+        session.did,
+        session.session_id,
+        "owner".into(),
+        300,
+    );
+    claims.jti = session.token_id?;
+    Some(keys.encode(&claims).unwrap())
+}
+
 /// Deliver `doc` to `POST /api/trust-tasks`, with `bearer` as the session the
 /// request presents, and return the reply document.
 pub(crate) async fn https(state: &AppState, bearer: Option<AuthClaims>, doc: Value) -> Value {
@@ -207,7 +224,12 @@ pub(crate) async fn https(state: &AppState, bearer: Option<AuthClaims>, doc: Val
     // Boxed, as `call` boxes `send`: the dispatch future is deep enough that
     // a test awaiting several in a row overflows a debug-build test thread's
     // stack (seen with `method-webs` builds).
-    let headers = axum::http::HeaderMap::new();
+    let mut headers = axum::http::HeaderMap::new();
+    if let Some(bearer) = &bearer
+        && let Some(token) = current_token(state, &bearer.session_id).await
+    {
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    }
     let response = Box::pin(crate::routes::trust_tasks::dispatch_trust_task(
         bearer,
         axum::extract::State(state.clone()),

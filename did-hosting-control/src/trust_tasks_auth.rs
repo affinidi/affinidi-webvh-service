@@ -988,6 +988,7 @@ async fn refresh_v2_arm(
     // excludes it). So a session with a bound key passes `None` below: this
     // check is what stands in for it.
     let mut bound_key_verified = false;
+    let mut read_token_id = None;
     if let Some(session_id) = get_session_by_refresh(&state.sessions_ks, &refresh_token)
         .await
         .map_err(|e| unavailable(&doc, "refresh/peek", e))?
@@ -1021,6 +1022,7 @@ async fn refresh_v2_arm(
                 )
             })?;
         bound_key_verified = session.session_pubkey_b58btc.is_some();
+        read_token_id = session.token_id.clone();
 
         if let Some(meta) = get_auth_proxy_meta(state, &session_id)
             .await
@@ -1106,6 +1108,20 @@ async fn refresh_v2_arm(
             value["session"]["amr"] = serde_json::json!(["did"]);
         }
         _ => {}
+    }
+    // The same sign-in goes on under a new token id. A step-up waiting for its
+    // approval that can't be brought along has to be started again; that is no
+    // reason to withhold the tokens.
+    if let Some(from) = read_token_id.filter(|_| !rotated_token_id.is_empty())
+        && let Err(e) = crate::control_tasks::auth::carry_step_up(
+            state,
+            &new_session_id,
+            &from,
+            &rotated_token_id,
+        )
+        .await
+    {
+        warn!(session_id = %new_session_id, error = %e, "could not keep a pending step-up open");
     }
     if let Some(meta) = get_auth_proxy_meta(state, &new_session_id)
         .await
