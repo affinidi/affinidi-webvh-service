@@ -60,7 +60,7 @@ name = "did-hosting-server"
 path = "src/main.rs"
 
 [dependencies]
-did-hosting-common = { version = "0.12", path = "../did-hosting-common", features = ["server-core", "setup-wizard"] }
+did-hosting-common = { version = "0.12.1", path = "../did-hosting-common", features = ["server-core", "setup-wizard"] }
 # OpenAPI spec generation (behind the off-by-default `openapi` feature).
 utoipa = { version = "6", optional = true }
 vti-common = { version = "0.70", default-features = false }

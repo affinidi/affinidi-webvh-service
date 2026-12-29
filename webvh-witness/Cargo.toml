@@ -45,7 +45,7 @@ name = "webvh-witness"
 path = "src/main.rs"
 
 [dependencies]
-did-hosting-common = { version = "0.12", path = "../did-hosting-common", features = ["server-core", "setup-wizard"] }
+did-hosting-common = { version = "0.12.1", path = "../did-hosting-common", features = ["server-core", "setup-wizard"] }
 async-trait = { workspace = true }
 affinidi-tdk = { workspace = true }
 affinidi-messaging-didcomm-service = { workspace = true }

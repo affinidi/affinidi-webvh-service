@@ -45,7 +45,7 @@ name = "webvh-watcher"
 path = "src/main.rs"
 
 [dependencies]
-did-hosting-common = { version = "0.12", path = "../did-hosting-common", features = ["server-core", "setup-wizard"] }
+did-hosting-common = { version = "0.12.1", path = "../did-hosting-common", features = ["server-core", "setup-wizard"] }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-didcomm = { workspace = true }
 affinidi-messaging-didcomm-service = { workspace = true }

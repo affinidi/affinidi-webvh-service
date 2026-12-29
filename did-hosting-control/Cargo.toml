@@ -86,7 +86,7 @@ path = "src/main.rs"
 
 [dependencies]
 agent-names = { workspace = true }
-did-hosting-common = { version = "0.12", path = "../did-hosting-common", features = ["server-core", "passkey", "setup-wizard"] }
+did-hosting-common = { version = "0.12.1", path = "../did-hosting-common", features = ["server-core", "passkey", "setup-wizard"] }
 # vti-common consumed transitively via did-hosting-common, but
 # this crate also references `vti_common::auth::handlers::*` +
 # `AuthenticateInput` directly when dispatching to canonical
