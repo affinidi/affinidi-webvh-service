@@ -148,8 +148,9 @@ Resolution is public and unauthenticated, and each request reads the store.
 may make per window. A client may spend the whole allowance at once, and
 regains one request every `window_secs / max_per_window`; past it the client
 gets `429 Too Many Requests` with `Retry-After` until its next request, and
-the service logs one warning per client per window. It is off by default. The Trust Task listener has its
-own limiter and is not counted.
+the service logs one warning per client per window. It is off by default, and the
+service warns at startup while it is. The Trust Task listener has its own
+limiter and is not counted.
 
 A client is its address, and an IPv6 client its network of
 `server.client_ipv6_prefix` bits (default 64), as in every other

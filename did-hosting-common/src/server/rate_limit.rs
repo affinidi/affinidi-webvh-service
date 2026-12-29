@@ -199,12 +199,18 @@ pub struct ResolveRateLimiter {
 impl ResolveRateLimiter {
     /// The limiter `server.resolve_rate_limit` describes, attributing
     /// requests through `clients` (the service's own, built from the same
-    /// `server.trusted_proxies`). Warns when a limit is set with no trusted
-    /// proxies: behind a load balancer every client would then share one
-    /// budget.
+    /// `server.trusted_proxies`). Warns when no limit is set, and when one is
+    /// set with no trusted proxies: behind a load balancer every client would
+    /// then share one budget.
     pub fn new(server: &ServerConfig, clients: &ClientIps) -> Self {
         let config = &server.resolve_rate_limit;
         let Some(max) = config.max_per_window else {
+            warn!(
+                "public DID resolution has no per-client limit here: every request reads the \
+                 store, so one client can slow resolution for everyone. Set \
+                 server.resolve_rate_limit.max_per_window (behind a load balancer, set \
+                 server.trusted_proxies first), or limit requests in front of this service"
+            );
             return Self::disabled();
         };
         if server.trusted_proxies.is_empty() {
@@ -724,6 +730,47 @@ mod tests {
 
     async fn status(app: &axum::Router, request: Request<Body>) -> StatusCode {
         app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    /// A log the tests read back.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Without a limit the operator is told which setting sets one; with one,
+    /// not.
+    #[test]
+    fn a_missing_resolution_limit_is_warned_about() {
+        let logged = |max_per_window| {
+            let log = Captured::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                resolve_limiter(max_per_window, &["10.0.0.0/8"])
+            });
+            let bytes = log.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+        let unset = logged(None);
+        assert!(unset.contains("WARN"), "{unset}");
+        assert!(
+            unset.contains("server.resolve_rate_limit.max_per_window"),
+            "{unset}"
+        );
+        let set = logged(Some(10));
+        assert!(!set.contains("WARN"), "{set}");
     }
 
     /// Unset, the limit lets everything through, even a request with no peer

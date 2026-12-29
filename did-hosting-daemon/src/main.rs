@@ -540,12 +540,13 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
     // chain is logged once a minute whichever path met it.
     let client_ips =
         did_hosting_common::server::rate_limit::ClientIps::from_server_config(&config.server)?;
-    let resolve_limit = Arc::new(
-        did_hosting_common::server::rate_limit::ResolveRateLimiter::new(
-            &config.server,
-            &client_ips,
-        ),
-    );
+    // Without the server and the watcher nothing here resolves DIDs, so there
+    // is nothing to limit, or to warn about.
+    let resolve_limit = Arc::new(if config.enable.server || config.enable.watcher {
+        did_hosting_common::server::rate_limit::ResolveRateLimiter::new(&config.server, &client_ips)
+    } else {
+        did_hosting_common::server::rate_limit::ResolveRateLimiter::disabled()
+    });
     // Sweeps idle clients out of every rate limiter the daemon serves, until
     // the HTTP server stops.
     let rate_limit_gc = sup.signal(Stage::Listeners).token();

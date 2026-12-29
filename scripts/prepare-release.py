@@ -11,7 +11,9 @@ Merging that PR is the release: `release-tag.yml` tags `v<RELEASE>`.
   ga     0.9.0-rc.N -> 0.9.0          RELEASE; CHANGELOG `## Unreleased`
                                       and the `changelog.d/` fragments
                                       become `## 0.9.0 (date)`.
-  patch  0.9.N      -> 0.9.N+1        every crate's version; RELEASE; a
+  patch  0.9.N      -> 0.9.N+1        every crate's version, and what the
+                                      crates ask of each other (0.9.N+1 or
+                                      later); both lockfiles; RELEASE; a
                                       CHANGELOG section listing the commits
                                       since the last tag.
 

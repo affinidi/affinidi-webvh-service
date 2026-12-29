@@ -141,7 +141,9 @@ impl ResolveCacheConfig {
 #[serde(deny_unknown_fields)]
 pub struct ResolveRateLimitConfig {
     /// Resolution requests one client address may make per window. Unset
-    /// (default) means no limit.
+    /// (default) means no limit, which is logged as a warning at start. There
+    /// is no default number: behind a load balancer without
+    /// `trusted_proxies`, it would apply to all clients together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_per_window: Option<u64>,
     /// The window the allowance refills over, in seconds. Default 10.

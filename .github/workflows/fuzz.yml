@@ -138,6 +138,15 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
 
+      - name: Check the fuzzing time
+        # A manual run types it in, so it is data: read from the environment
+        # (never expanded into a script) and refused unless it is a number.
+        run: |
+          if ! [[ "$MAX_TOTAL_TIME" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            echo "::error::max_total_time must be a number of seconds from 1 to 999999"
+            exit 1
+          fi
+
       # Enforce the committed lockfile (SEC-3899). cargo-fuzz has no --locked
       # passthrough, so gate on `cargo fetch --locked`: it fails if fuzz/Cargo.lock
       # is missing or out of date, which is exactly when an unreviewed dependency
@@ -146,8 +155,9 @@ jobs:
       - name: Verify fuzz lockfile is current (pin gate)
         run: cargo +nightly fetch --locked --manifest-path fuzz/Cargo.toml
 
-      - name: Fuzz ${{ matrix.target }} for ${{ env.MAX_TOTAL_TIME }}s
+      - name: Fuzz ${{ matrix.target }}
         env:
+          FUZZ_TARGET: ${{ matrix.target }}
           CARGO_NET_OFFLINE: "true"
           # Two crates at a time: with one job per core, the two large crates
           # (see the swap step) compile beside two more and nearly fill memory
@@ -155,8 +165,8 @@ jobs:
           CARGO_BUILD_JOBS: "2"
           FUZZ_FEATURES: ${{ matrix.features }}
         run: |
-          cargo +nightly fuzz run ${FUZZ_FEATURES:+--features "$FUZZ_FEATURES"} "${{ matrix.target }}" -- \
-            -max_total_time="${{ env.MAX_TOTAL_TIME }}" \
+          cargo +nightly fuzz run ${FUZZ_FEATURES:+--features "$FUZZ_FEATURES"} "$FUZZ_TARGET" -- \
+            -max_total_time="$MAX_TOTAL_TIME" \
             -print_final_stats=1
 
       # On a crash, libfuzzer writes a reproducer to fuzz/artifacts/. Preserve
