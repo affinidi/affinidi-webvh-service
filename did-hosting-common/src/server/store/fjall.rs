@@ -1,10 +1,10 @@
 //! The embedded fjall store backend.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use fjall::{KeyspaceCreateOptions, PersistMode, Readable};
-use tokio::sync::Mutex;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use tracing::info;
 
 use crate::server::config::{FjallTuning, StoreConfig, human_bytes};
@@ -18,13 +18,7 @@ use super::{BatchOps, BoxFuture, KeyspaceOps, PrefixPage, RawKvPair, StorageBack
 
 pub struct FjallBackend {
     db: fjall::Database,
-    /// The `take_raw_atomic` / `incr_raw` mutexes, one pair per keyspace
-    /// *name*. [`StorageBackend::keyspace`] mints a fresh `FjallKeyspace`
-    /// on every call, so a mutex owned by that instance would only exclude
-    /// callers that happened to share one handle — two handlers that each
-    /// opened `sessions` would race the get-then-remove freely. Keying the
-    /// locks on the name makes every handle to a keyspace share them.
-    locks: StdMutex<HashMap<String, Arc<KeyspaceLocks>>>,
+    locks: Arc<KeyspaceLocks>,
     /// Keeps fjall's memtables flushed (see [`super::flusher`]). Shared
     /// with every keyspace handle, so it runs as long as anything can
     /// still write.
@@ -37,19 +31,31 @@ pub struct FjallBackend {
 /// (`fjall::file::VERSION_MARKER`, which the crate does not re-export).
 const FJALL_VERSION_MARKER: &str = "version";
 
-/// The read-modify-write locks shared by every handle to one keyspace.
+/// One lock per keyspace *name*, which every write to that keyspace takes.
+///
+/// A write that depends on what the key holds (`take_raw_atomic`, `incr_raw`,
+/// `compare_and_swap_raw`) reads and then writes, and fjall does not make the
+/// two one step. It holds the lock exclusively. A plain write and a batch hold
+/// it shared: beside each other, but never between that read and that write,
+/// where theirs would be overwritten unseen. fjall is a single-process
+/// embedded store, so excluding this process's writers is enough.
+///
+/// Keyed on the name, and shared with every handle and batch:
+/// [`StorageBackend::keyspace`] mints a fresh `FjallKeyspace` on every call,
+/// so a lock owned by that instance would exclude only callers that happened
+/// to share one handle.
+///
+/// The guard moves into the blocking task that writes. A caller that is
+/// dropped while it waits does not stop that task, and the lock must not be
+/// free before the task is done.
 #[derive(Default)]
-struct KeyspaceLocks {
-    /// Held across the get-then-remove of `take_raw_atomic`. fjall is a
-    /// single-process embedded store so process-local mutual exclusion is
-    /// sufficient — no cross-replica coordination is required.
-    take: Mutex<()>,
-    /// Held across the get-then-write of `incr_raw`. Same single-process
-    /// rationale as `take`.
-    incr: Mutex<()>,
-    /// Held across the get-compare-write of `compare_and_swap_raw`. Same
-    /// single-process rationale as `take`.
-    cas: Mutex<()>,
+struct KeyspaceLocks(StdMutex<HashMap<String, Arc<RwLock<()>>>>);
+
+impl KeyspaceLocks {
+    fn of(&self, name: &str) -> Arc<RwLock<()>> {
+        let mut locks = self.0.lock().expect("keyspace lock table poisoned");
+        locks.entry(name.to_string()).or_default().clone()
+    }
 }
 
 /// fjall's own rule (`fjall::keyspace::name::is_valid_keyspace_name`) —
@@ -137,15 +143,10 @@ impl FjallBackend {
 
         Ok(Self {
             db,
-            locks: StdMutex::new(HashMap::new()),
+            locks: Arc::default(),
             flusher: Arc::new(flusher),
             data_dir: config.data_dir.clone(),
         })
-    }
-
-    fn locks_for(&self, name: &str) -> Arc<KeyspaceLocks> {
-        let mut locks = self.locks.lock().expect("keyspace lock table poisoned");
-        locks.entry(name.to_string()).or_default().clone()
     }
 }
 
@@ -157,7 +158,7 @@ impl StorageBackend for FjallBackend {
             Arc::new(FjallKeyspace {
                 db: self.db.clone(),
                 keyspace: ks,
-                locks: self.locks_for(name),
+                lock: self.locks.of(name),
                 _flusher: self.flusher.clone(),
             }),
         ))
@@ -167,6 +168,8 @@ impl StorageBackend for FjallBackend {
         Box::new(FjallBatch {
             db: self.db.clone(),
             batch: self.db.batch(),
+            locks: self.locks.clone(),
+            keyspaces: BTreeSet::new(),
             error: None,
         })
     }
@@ -222,10 +225,49 @@ struct FjallKeyspace {
     db: fjall::Database,
     keyspace: fjall::Keyspace,
     /// Shared with every other handle to the same keyspace name — see
-    /// [`FjallBackend::locks`].
-    locks: Arc<KeyspaceLocks>,
+    /// [`KeyspaceLocks`].
+    lock: Arc<RwLock<()>>,
     /// See [`FjallBackend::flusher`].
     _flusher: Arc<super::flusher::Flusher>,
+}
+
+impl FjallKeyspace {
+    /// Run a plain write, beside others but not inside [`Self::exclusive`].
+    async fn shared(
+        &self,
+        write: impl FnOnce(&fjall::Keyspace) -> fjall::Result<()> + Send + 'static,
+    ) -> Result<(), AppError> {
+        let guard = self.lock.clone().read_owned().await;
+        let ks = self.keyspace.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            write(&ks)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
+        .map_err(|e| AppError::Store(e.to_string()))
+    }
+
+    /// Read `key`, and let `write` act on what it holds, with no other write
+    /// to the keyspace in between.
+    async fn exclusive<T: Send + 'static>(
+        &self,
+        key: Vec<u8>,
+        write: impl FnOnce(&fjall::Keyspace, Vec<u8>, Option<Vec<u8>>) -> fjall::Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T, AppError> {
+        let guard = self.lock.clone().write_owned().await;
+        let (db, ks) = (self.db.clone(), self.keyspace.clone());
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let current = db.snapshot().get(&ks, &key)?.map(|v| v.to_vec());
+            write(&ks, key, current)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
+        .map_err(|e| AppError::Store(e.to_string()))
+    }
 }
 
 impl KeyspaceOps for FjallKeyspace {
@@ -233,14 +275,7 @@ impl KeyspaceOps for FjallKeyspace {
         true
     }
     fn insert_raw(&self, key: Vec<u8>, value: Vec<u8>) -> BoxFuture<'_, Result<(), AppError>> {
-        let ks = self.keyspace.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || ks.insert(key, value))
-                .await
-                .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
-                .map_err(|e| AppError::Store(e.to_string()))?;
-            Ok(())
-        })
+        Box::pin(self.shared(move |ks| ks.insert(key, value)))
     }
 
     fn get_raw(&self, key: Vec<u8>) -> BoxFuture<'_, Result<Option<Vec<u8>>, AppError>> {
@@ -255,14 +290,7 @@ impl KeyspaceOps for FjallKeyspace {
     }
 
     fn remove(&self, key: Vec<u8>) -> BoxFuture<'_, Result<(), AppError>> {
-        let ks = self.keyspace.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || ks.remove(key))
-                .await
-                .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
-                .map_err(|e| AppError::Store(e.to_string()))?;
-            Ok(())
-        })
+        Box::pin(self.shared(move |ks| ks.remove(key)))
     }
 
     fn contains_key(&self, key: Vec<u8>) -> BoxFuture<'_, Result<bool, AppError>> {
@@ -351,56 +379,23 @@ impl KeyspaceOps for FjallKeyspace {
     }
 
     fn take_raw_atomic(&self, key: Vec<u8>) -> BoxFuture<'_, Result<Option<Vec<u8>>, AppError>> {
-        Box::pin(async move {
-            // Per-keyspace mutex serialises the get-then-remove so two
-            // concurrent callers cannot both observe the value before
-            // one of them removes it. fjall is single-process, so
-            // process-local mutual exclusion is the correct primitive.
-            let _guard = self.locks.take.lock().await;
-            let (db, ks) = (self.db.clone(), self.keyspace.clone());
-            let key2 = key.clone();
-            let value = tokio::task::spawn_blocking(move || db.snapshot().get(&ks, key2))
-                .await
-                .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
-                .map_err(|e| AppError::Store(e.to_string()))?
-                .map(|v| v.to_vec());
-            if value.is_some() {
-                let ks = self.keyspace.clone();
-                tokio::task::spawn_blocking(move || ks.remove(key))
-                    .await
-                    .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
-                    .map_err(|e| AppError::Store(e.to_string()))?;
+        Box::pin(self.exclusive(key, |ks, key, current| {
+            if current.is_some() {
+                ks.remove(key)?;
             }
-            Ok(value)
-        })
+            Ok(current)
+        }))
     }
 
     fn incr_raw(&self, key: Vec<u8>) -> BoxFuture<'_, Result<u64, AppError>> {
-        Box::pin(async move {
-            // Per-keyspace mutex serialises the get-then-write so two
-            // concurrent callers cannot both read the same count and both
-            // write back the same next value. fjall is single-process, so
-            // process-local mutual exclusion is the correct primitive.
-            let _guard = self.locks.incr.lock().await;
-            let (db, ks) = (self.db.clone(), self.keyspace.clone());
-            let key2 = key.clone();
-            let current = tokio::task::spawn_blocking(move || db.snapshot().get(&ks, key2))
-                .await
-                .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
-                .map_err(|e| AppError::Store(e.to_string()))?
-                .map(|v| v.to_vec());
+        Box::pin(self.exclusive(key, |ks, key, current| {
             let next = current
                 .map(|bytes| decode_counter(&bytes))
                 .unwrap_or(0)
                 .saturating_add(1);
-            let ks = self.keyspace.clone();
-            let value = encode_counter(next);
-            tokio::task::spawn_blocking(move || ks.insert(key, value))
-                .await
-                .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
-                .map_err(|e| AppError::Store(e.to_string()))?;
+            ks.insert(key, encode_counter(next))?;
             Ok(next)
-        })
+        }))
     }
 
     fn compare_and_swap_raw(
@@ -409,28 +404,13 @@ impl KeyspaceOps for FjallKeyspace {
         expected: Option<Vec<u8>>,
         new: Vec<u8>,
     ) -> BoxFuture<'_, Result<bool, AppError>> {
-        Box::pin(async move {
-            // Per-keyspace mutex serialises the get-compare-write. fjall is
-            // single-process, so process-local mutual exclusion is the
-            // correct primitive.
-            let _guard = self.locks.cas.lock().await;
-            let (db, ks) = (self.db.clone(), self.keyspace.clone());
-            let key2 = key.clone();
-            let current = tokio::task::spawn_blocking(move || db.snapshot().get(&ks, key2))
-                .await
-                .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
-                .map_err(|e| AppError::Store(e.to_string()))?
-                .map(|v| v.to_vec());
+        Box::pin(self.exclusive(key, move |ks, key, current| {
             if current != expected {
                 return Ok(false);
             }
-            let ks = self.keyspace.clone();
-            tokio::task::spawn_blocking(move || ks.insert(key, new))
-                .await
-                .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))?
-                .map_err(|e| AppError::Store(e.to_string()))?;
+            ks.insert(key, new)?;
             Ok(true)
-        })
+        }))
     }
 }
 
@@ -451,6 +431,9 @@ fn encode_counter(n: u64) -> Vec<u8> {
 struct FjallBatch {
     db: fjall::Database,
     batch: fjall::OwnedWriteBatch,
+    locks: Arc<KeyspaceLocks>,
+    /// The keyspaces written to, whose locks `commit` takes, in one order.
+    keyspaces: BTreeSet<String>,
     /// The first operation that could not be staged. A batch is all or
     /// nothing: once one op is lost, committing the rest would write a
     /// partial update the caller believes was atomic, so `commit` returns
@@ -464,7 +447,10 @@ impl FjallBatch {
             return None;
         }
         match open_keyspace(&self.db, keyspace) {
-            Ok(ks) => Some(ks),
+            Ok(ks) => {
+                self.keyspaces.insert(keyspace.to_string());
+                Some(ks)
+            }
             Err(e) => {
                 tracing::error!(keyspace, error = %e, "batch {op}: keyspace lookup failed");
                 self.error = Some(AppError::Store(format!(
@@ -495,8 +481,13 @@ impl BatchOps for FjallBatch {
                 // Dropping the uncommitted batch discards every staged op.
                 return Err(e);
             }
+            let mut guards: Vec<OwnedRwLockReadGuard<()>> = Vec::new();
+            for keyspace in &self.keyspaces {
+                guards.push(self.locks.of(keyspace).read_owned().await);
+            }
             let batch = self.batch;
             tokio::task::spawn_blocking(move || {
+                let _guards = guards;
                 batch.commit().map_err(|e| AppError::Store(e.to_string()))
             })
             .await
@@ -629,6 +620,103 @@ mod tests {
             winners.iter().all(|w| *w == 1),
             "every key must be claimed exactly once, got {winners:?}"
         );
+    }
+
+    /// Run `op` until it has paused `pauses` times, run `other`, then finish
+    /// `op`. `None` when `op` was done before that.
+    async fn interrupted<T>(
+        op: impl Future<Output = T>,
+        pauses: usize,
+        other: impl Future<Output = ()>,
+    ) -> Option<T> {
+        let mut op = crate::server::store::test_support::Turns::new(op);
+        if op.pause(pauses).await.is_some() {
+            return None;
+        }
+        other.await;
+        Some(op.finish().await)
+    }
+
+    /// A plain write that lands while a take, an increment or a swap is under
+    /// way comes after it. None of them writes over it, having read the key
+    /// before it.
+    #[tokio::test]
+    async fn a_plain_write_is_not_lost_to_a_conditional_one() {
+        let (store, _dir) = temp_store().await;
+        // Separate handles: the lock belongs to the keyspace, not the handle.
+        let ks = store.keyspace("test").unwrap();
+        let plain = store.keyspace("test").unwrap();
+        let before = super::encode_counter(5);
+        for op in ["take", "incr", "swap"] {
+            for write in ["insert", "remove", "batch insert", "batch remove"] {
+                for pauses in 1..10 {
+                    ks.insert_raw("k", before.clone()).await.unwrap();
+                    let conditional = async {
+                        match op {
+                            "take" => {
+                                ks.take_raw("k").await.unwrap();
+                            }
+                            "incr" => {
+                                ks.incr_raw("k").await.unwrap();
+                            }
+                            _ => {
+                                ks.compare_and_swap_raw("k", Some(before.clone()), "swapped")
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                    };
+                    let other = async {
+                        let mut batch = store.batch();
+                        match write {
+                            "insert" => plain.insert_raw("k", "plain").await.unwrap(),
+                            "remove" => plain.remove("k").await.unwrap(),
+                            "batch insert" => batch.insert_raw(&plain, "k", "plain"),
+                            _ => batch.remove(&plain, "k"),
+                        }
+                        batch.commit().await.unwrap();
+                    };
+                    if interrupted(conditional, pauses, other).await.is_none() {
+                        break;
+                    }
+                    let expected = write.ends_with("insert").then(|| b"plain".to_vec());
+                    assert_eq!(
+                        ks.get_raw("k").await.unwrap(),
+                        expected,
+                        "{write} during {op}, pause {pauses}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Batches over the same keyspaces, staged in either order, do not wait
+    /// for each other in a circle, with conditional writes queued between them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn batches_across_keyspaces_do_not_deadlock() {
+        let (store, _dir) = temp_store().await;
+        let mut tasks = Vec::new();
+        for n in 0..16 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                let (a, b) = (store.keyspace("a").unwrap(), store.keyspace("b").unwrap());
+                for _ in 0..200 {
+                    let (first, second) = if n % 2 == 0 { (&a, &b) } else { (&b, &a) };
+                    let mut batch = store.batch();
+                    batch.insert_raw(first, "k", "v");
+                    batch.insert_raw(second, "k", "v");
+                    batch.commit().await.unwrap();
+                    first.incr_raw("n").await.unwrap();
+                }
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        })
+        .await
+        .expect("every batch commits");
     }
 
     /// A committed batch is seen whole or not at all. fjall applies a batch

@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use did_hosting_common::server::auth::session::{
-    Session, SessionState, create_authenticated_session, delete_session, get_session, now_epoch,
-    store_session,
+    Session, SessionState, SessionUpdate, create_authenticated_session, delete_session,
+    get_session, now_epoch, update_session_with,
 };
 use did_hosting_common::server::didcomm_profile::ObservedTransport;
 use did_hosting_common::server::passkey::invite::Purpose;
@@ -65,6 +65,33 @@ fn wire_session(session: &Session, expires_at: u64) -> Value {
 // ---------------------------------------------------------------------------
 // Step-up
 // ---------------------------------------------------------------------------
+
+/// Raise `subject`'s signed-in session `session_id` to [`STEP_UP_ACR`],
+/// adding `factor`. `None`, and nothing written, when there is no such
+/// session any more.
+async fn elevate(
+    state: &AppState,
+    session_id: &str,
+    subject: &str,
+    factor: &str,
+) -> Result<Option<Session>, AppError> {
+    let update = update_session_with(&state.sessions_ks, session_id, |s| {
+        if s.state != SessionState::Authenticated || s.did != subject {
+            return false;
+        }
+        if !s.amr.iter().any(|m| m == factor) {
+            s.amr.push(factor.into());
+        }
+        s.acr = STEP_UP_ACR.to_string();
+        s.acr_expires_at = None;
+        true
+    })
+    .await?;
+    Ok(match update {
+        SessionUpdate::Updated(session) => Some(*session),
+        SessionUpdate::Refused | SessionUpdate::Gone => None,
+    })
+}
 
 /// A step-up challenge bound to one session.
 ///
@@ -503,15 +530,16 @@ pub(crate) async fn approve_response(
         ));
     }
 
-    let mut session = get_session(&state.sessions_ks, &session_id)
+    let ended = || {
+        TaskError::Declared(
+            error_codes::CHALLENGE_UNKNOWN,
+            "the session has ended".into(),
+        )
+    };
+    let session = get_session(&state.sessions_ks, &session_id)
         .await?
         .filter(|s| s.state == SessionState::Authenticated && s.did == pending.subject)
-        .ok_or_else(|| {
-            TaskError::Declared(
-                error_codes::CHALLENGE_UNKNOWN,
-                "the session has ended".into(),
-            )
-        })?;
+        .ok_or_else(ended)?;
     // The ACL still gates: elevation does not outlive an ACL entry.
     check_acl(&state.acl_ks, &session.did).await?;
     let factor = if matches!(p.evidence, Some(Evidence::Webauthn { .. })) {
@@ -519,12 +547,9 @@ pub(crate) async fn approve_response(
     } else {
         "did"
     };
-    if !session.amr.iter().any(|m| m == factor) {
-        session.amr.push(factor.into());
-    }
-    session.acr = STEP_UP_ACR.to_string();
-    session.acr_expires_at = None;
-    store_session(&state.sessions_ks, &session).await?;
+    let session = elevate(state, &session_id, &pending.subject, factor)
+        .await?
+        .ok_or_else(ended)?;
     info!(did = %session.did, session_id = %session_id, "step-up approved: session elevated to aal2");
     let expires_at = session.refresh_expires_at.unwrap_or(session.created_at);
     typed(
@@ -976,21 +1001,14 @@ pub(crate) async fn login_finish(
                     "a step-up needs the subject's own session".into(),
                 )
             })?;
-        let mut session = get_session(&state.sessions_ks, &bearer.session_id)
+        let session = elevate(state, &bearer.session_id, &bearer.did, "passkey")
             .await?
-            .filter(|s| s.state == SessionState::Authenticated)
             .ok_or_else(|| {
                 TaskError::Declared(
                     error_codes::STEP_UP_SESSION_NOT_FOUND,
                     "no live session".into(),
                 )
             })?;
-        if !session.amr.iter().any(|a| a == "passkey") {
-            session.amr.push("passkey".into());
-        }
-        session.acr = STEP_UP_ACR.to_string();
-        session.acr_expires_at = None;
-        store_session(&state.sessions_ks, &session).await?;
         info!(did = %user.did, "passkey step-up complete: session elevated to aal2");
         let expires_at = session.refresh_expires_at.unwrap_or(session.created_at);
         return typed(

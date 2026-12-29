@@ -106,8 +106,11 @@ async fn sign(doc: Value, key: &Key, purpose: &str) -> Value {
 }
 
 async fn post(h: &TestServer, doc: &Value) -> (StatusCode, Value) {
-    let resp = h
-        .router()
+    post_to(h.router(), doc).await
+}
+
+async fn post_to(router: axum::Router, doc: &Value) -> (StatusCode, Value) {
+    let resp = router
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -1111,4 +1114,261 @@ async fn legacy_siop_proxied_login_is_unchanged() {
         claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(),
         auth.access_token_expiry
     );
+}
+
+/// Sign the session out as another request would, once it issues a token
+/// other than `before`. Whether it did.
+async fn sign_out_once_issued(
+    state: did_hosting_control::server::AppState,
+    session_id: String,
+    before: Option<String>,
+) -> bool {
+    use did_hosting_common::server::auth::session::{SessionState, delete_session, get_session};
+    let issued = get_session(&state.sessions_ks, &session_id)
+        .await
+        .unwrap()
+        .is_some_and(|s| s.state == SessionState::Authenticated && s.token_id != before);
+    if issued {
+        delete_session(&state.sessions_ks, &session_id)
+            .await
+            .unwrap();
+    }
+    issued
+}
+
+async fn session_of(
+    h: &TestServer,
+    session_id: &str,
+) -> Option<did_hosting_common::server::auth::session::Session> {
+    did_hosting_common::server::auth::session::get_session(&h.state.sessions_ks, session_id)
+        .await
+        .unwrap()
+}
+
+/// A mandate-backed login sets the session's end after making the session. One
+/// signed out in between stays signed out.
+#[tokio::test]
+async fn bounding_a_login_to_its_mandate_does_not_bring_back_a_session_signed_out_meanwhile() {
+    let h = harness().await;
+    let (principal, delegate) = (key(40), key(41));
+    h.add_acl(&principal.did, Role::Owner).await;
+    let mut signed_out_once = false;
+    for pause in 0.. {
+        let (challenge, challenge_id) = challenge(&h, &principal).await;
+        let mandate =
+            mandate_credential_valid_for(&principal.did, &delegate.did, &principal, Some(3600))
+                .await;
+        let d = proxied_authenticate(
+            &delegate,
+            &principal.did,
+            &challenge,
+            &challenge_id,
+            delegation_evidence("mandateCredential", mandate),
+            None,
+        )
+        .await;
+        // The session's id is its subject.
+        let before = session_of(&h, &principal.did)
+            .await
+            .and_then(|s| s.token_id);
+        let ((status, body), signed_out) = did_hosting_control::test_support::interleaved(
+            post(&h, &d),
+            pause,
+            sign_out_once_issued(h.state.clone(), principal.did.clone(), before),
+        )
+        .await;
+        match signed_out {
+            Some(true) => {
+                signed_out_once = true;
+                assert!(
+                    session_of(&h, &principal.did).await.is_none(),
+                    "signed out at pause {pause}, and the session is back"
+                );
+            }
+            Some(false) => assert_eq!(status, StatusCode::OK, "{body}"),
+            None => break,
+        }
+    }
+    assert!(signed_out_once, "no sign-out landed after the login");
+}
+
+/// A refresh caps the rotated session at its absolute end. One signed out
+/// after the rotation stays signed out.
+#[tokio::test]
+async fn capping_a_refresh_does_not_bring_back_a_session_signed_out_meanwhile() {
+    let h = harness().await;
+    let (principal, delegate, session_key) = (key(42), key(43), key(44));
+    let mut signed_out_once = false;
+    for pause in 0.. {
+        let (refresh_token, _, session_id) =
+            proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+        // A ceiling nearer than the refresh token's own lifetime.
+        let ceiling = now_secs() + 600;
+        h.state
+            .sessions_ks
+            .insert(
+                format!("auth-proxy-meta:{session_id}"),
+                &json!({ "absolute_expires_at": ceiling }),
+            )
+            .await
+            .unwrap();
+        // And later than the session's own deadline: one already at the ceiling
+        // is not refreshed.
+        let mut session = session_of(&h, &session_id).await.unwrap();
+        session.refresh_expires_at = Some(now_secs() + 300);
+        did_hosting_common::server::auth::session::store_session(&h.state.sessions_ks, &session)
+            .await
+            .unwrap();
+        let before = session.token_id;
+        let d = sign(
+            refresh_doc(&refresh_token, &session_key.did),
+            &session_key,
+            "authentication",
+        )
+        .await;
+        let ((status, body), signed_out) = did_hosting_control::test_support::interleaved(
+            post(&h, &d),
+            pause,
+            sign_out_once_issued(h.state.clone(), session_id.clone(), before),
+        )
+        .await;
+        match signed_out {
+            Some(true) => {
+                signed_out_once = true;
+                assert!(
+                    session_of(&h, &session_id).await.is_none(),
+                    "signed out at pause {pause}, and the session is back"
+                );
+            }
+            Some(false) => assert_eq!(status, StatusCode::OK, "{body}"),
+            None => {
+                let capped = session_of(&h, &session_id).await.unwrap();
+                assert_eq!(capped.refresh_expires_at, Some(ceiling));
+                break;
+            }
+        }
+    }
+    assert!(signed_out_once, "no sign-out landed after the rotation");
+}
+
+/// A refresh, and a sign-out that lands at any moment of it: once signed out,
+/// the session stays signed out, and what the refresh answered is worth
+/// nothing.
+#[tokio::test]
+async fn a_refresh_does_not_bring_back_a_session_signed_out_meanwhile() {
+    let h = harness().await;
+    let (principal, delegate, session_key) = (key(45), key(46), key(47));
+    let mut signed_out_once = false;
+    for pause in 0.. {
+        let (refresh_token, _, session_id) =
+            proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+        let d = signed_refresh(&refresh_token, &session_key).await;
+        let ((_, body), signed_out) = did_hosting_control::test_support::interleaved(
+            post(&h, &d),
+            pause,
+            sign_out_once_issued(h.state.clone(), session_id.clone(), None),
+        )
+        .await;
+        let Some(true) = signed_out else { break };
+        signed_out_once = true;
+        assert!(
+            session_of(&h, &session_id).await.is_none(),
+            "signed out at pause {pause}, and the session is back"
+        );
+        if let Some(token) = body["payload"]["tokens"]["refreshToken"].as_str() {
+            let (status, body) = post(&h, &signed_refresh(token, &session_key).await).await;
+            assert_ne!(status, StatusCode::OK, "pause {pause}: {body}");
+        }
+    }
+    assert!(signed_out_once, "no sign-out landed during the refresh");
+}
+
+async fn signed_refresh(refresh_token: &str, session_key: &Key) -> Value {
+    sign(
+        refresh_doc(refresh_token, &session_key.did),
+        session_key,
+        "authentication",
+    )
+    .await
+}
+
+/// Two tabs refresh with one token, the second at any moment of the first:
+/// one is answered, and the session it was answered goes on. So does a client
+/// that repeats a refresh whose answer it had.
+#[tokio::test]
+async fn a_repeated_refresh_leaves_the_session_signed_in() {
+    let h = harness().await;
+    let (principal, delegate, session_key) = (key(48), key(49), key(50));
+    for pause in 0.. {
+        let (refresh_token, _, session_id) =
+            proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+        let first = signed_refresh(&refresh_token, &session_key).await;
+        let second = signed_refresh(&refresh_token, &session_key).await;
+        let router = h.router();
+        let (one, other) =
+            did_hosting_control::test_support::interleaved(post(&h, &first), pause, async move {
+                post_to(router, &second).await
+            })
+            .await;
+        let done = other.is_none();
+        let other = match other {
+            Some(other) => other,
+            // The first was over before the second came: a repeat.
+            None => post(&h, &signed_refresh(&refresh_token, &session_key).await).await,
+        };
+        let answered: Vec<_> = [&one, &other]
+            .into_iter()
+            .filter(|(status, _)| *status == StatusCode::OK)
+            .collect();
+        assert_eq!(answered.len(), 1, "pause {pause}: {one:?} {other:?}");
+        assert!(session_of(&h, &session_id).await.is_some());
+        let token = answered[0].1["payload"]["tokens"]["refreshToken"]
+            .as_str()
+            .unwrap();
+        let (status, body) = post(&h, &signed_refresh(token, &session_key).await).await;
+        assert_eq!(status, StatusCode::OK, "pause {pause}: {body}");
+        if done {
+            break;
+        }
+    }
+}
+
+/// Requests and a step-up go on while the client refreshes. The refresh
+/// succeeds whatever they write, and so does the next one.
+#[tokio::test]
+async fn a_refresh_succeeds_beside_activity_and_a_step_up() {
+    use did_hosting_common::server::auth::session::{touch_last_seen, update_session_with};
+    let h = harness().await;
+    let (principal, delegate, session_key) = (key(51), key(52), key(53));
+    for pause in 0.. {
+        let (refresh_token, _, session_id) =
+            proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+        let read = session_of(&h, &session_id).await.unwrap();
+        let ks = h.state.sessions_ks.clone();
+        let refresh = signed_refresh(&refresh_token, &session_key).await;
+        let ((status, body), other) =
+            did_hosting_control::test_support::interleaved(post(&h, &refresh), pause, async move {
+                touch_last_seen(&ks, &read, now_secs() + 120).await.unwrap();
+                let _ = update_session_with(&ks, &read.session_id, |s| {
+                    s.acr = "aal2".into();
+                    s.amr.push("passkey".into());
+                    true
+                })
+                .await
+                .unwrap();
+            })
+            .await;
+        assert_eq!(status, StatusCode::OK, "pause {pause}: {body}");
+        if other.is_none() {
+            break;
+        }
+        assert_eq!(
+            session_of(&h, &session_id).await.unwrap().acr,
+            "aal2",
+            "the step-up at pause {pause} was lost"
+        );
+        let token = body["payload"]["tokens"]["refreshToken"].as_str().unwrap();
+        let (status, body) = post(&h, &signed_refresh(token, &session_key).await).await;
+        assert_eq!(status, StatusCode::OK, "pause {pause}: {body}");
+    }
 }
