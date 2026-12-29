@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.12.1 (2026-12-29)
+
+### Fixed — the fjall store does not lose a write to a conditional one
+
+With the embedded fjall store, a compare-and-swap, a take and an increment now
+exclude every other write to their keyspace, plain writes and batches included.
+A write that landed between their read and their write was overwritten: a login
+could be undone by a change to the session it replaced.
+
+### Fixed — a session is changed as it is stored
+
+The control plane's step-ups, and the limits it puts on a mandate-backed login
+and on a refresh, change the session as it is stored at that moment. A session
+that has ended is reported as ended.
+
+A refresh replaces the session only while it still issues the refresh token
+presented, and keeps activity and step-ups that landed meanwhile. The activity
+record and demotions change the stored session too.
+
+`did-hosting-common` gains `server::auth::session::update_session_with`, which
+changes a session under its row lock and says whether it was updated, refused
+or gone, and `rotate_session` and `DidHostingSessionStore::for_refresh` for a
+refresh.
+
+The sweep of expired sessions removes only the session it read. A sign-in with
+the same DID, or a challenge answered, while the sweep runs is kept.
+
+`elevate_session`, which no service here calls, raises only the session it
+read: one that ended or changed meanwhile is refused, and its tokens never
+outlive the session's `not_after`. Ending a session also retires the refresh
+token of a refresh that landed in the same moment.
+
+A sign-in with the same DID, stored while a session is signed out, can still be
+found and ended when that DID loses its access.
+
+### Commits
+
+- fix: change a session as it is stored (#573)
+
 ## 0.12.0 (2026-11-25)
 
 ### Breaking — `did-hosting-common` lock-guard and invite signatures
