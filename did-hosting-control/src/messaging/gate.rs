@@ -9,8 +9,9 @@ use super::*;
 /// browser's `Origin`, its `User-Agent`) and the body's size. `None` on the
 /// messaging transports.
 ///
-/// Read only by a bound-key row's admission and handler (`ProofRule::
-/// BoundKey`), which is served over HTTPS alone.
+/// Read by a bound-key row's admission and handler (`ProofRule::BoundKey`),
+/// which is served over HTTPS alone, and for the id of the access token a
+/// step-up is opened with (`Cx::bearer_token_id`).
 pub(crate) struct HttpsFacts<'a> {
     /// The client address, as `routes::trust_tasks` resolved it; `None` for a
     /// direct call with no socket (tests), which shares one bucket.

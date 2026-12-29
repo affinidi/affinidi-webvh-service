@@ -73,10 +73,10 @@ The rows of the control plane's Trust Task table (`did-hosting-control/src/contr
 | `did-management/stats/timeseries` | 0.2 | `Authentication` | slot owner or admin (domain series: admin) |
 | `did-management/identity/list` | 0.1 | `Authentication` | admin |
 | `did-management/identity/retire` | 0.1 | `Authentication` | admin; an `aal2` session over HTTPS when one is presented |
-| `auth/step-up/start` | 0.2 | `Authentication` | the session's subject |
+| `auth/step-up/start` | 0.2 | `Authentication` | the session's subject, over HTTPS with the session's access token |
 | `auth/step-up/approve-response` | 0.7 | `AssertionMethod` | the approver named in the step-up request (an ACL member) |
 | `auth/revoke-session` | 0.2 | `Authentication` | the session's subject |
-| `auth/passkey/login/start` | 0.2 | `Optional` | anyone (unsigned allowed) |
+| `auth/passkey/login/start` | 0.2 | `Optional` | anyone (unsigned allowed); a step-up: over HTTPS with the session's access token |
 | `auth/passkey/login/finish` | 0.2 | `SessionKey` | the `did:key` the login ceremony is bound to; the passkey's subject must be in the ACL |
 | `auth/passkey/enroll/invite` | 0.3 | `Authentication` | admin, with an `aal2` session or a request signed by the admin's own DID key |
 | `auth/passkey/enroll/redeem/start` | 0.1 | `Optional` | the invite token and claim code (unsigned allowed) |
