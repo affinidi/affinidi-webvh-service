@@ -1537,3 +1537,73 @@ async fn a_refresh_succeeds_beside_activity_and_a_step_up() {
         assert_eq!(status, StatusCode::OK, "pause {pause}: {body}");
     }
 }
+
+/// Start a step-up of the session `session_id` of `who`; its challenge.
+async fn start_step_up(h: &TestServer, who: &Key, session_id: &str) -> String {
+    let doc = doc(
+        "auth/step-up/start/0.2",
+        &who.did,
+        json!({ "sessionId": session_id }),
+    );
+    let (status, body) = post(h, &sign(doc, who, "authentication").await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["payload"]["approveRequest"]["payload"]["challenge"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn approve_step_up(
+    h: &TestServer,
+    who: &Key,
+    session_id: &str,
+    challenge: &str,
+) -> (StatusCode, Value) {
+    let doc = doc(
+        "auth/step-up/approve-response/0.7",
+        &who.did,
+        json!({
+            "challenge": challenge,
+            "decision": "approved",
+            "subject": who.did,
+            "sessionId": session_id,
+        }),
+    );
+    post(h, &sign(doc, who, "assertionMethod").await).await
+}
+
+/// A step-up waits for its approval while the client refreshes: the sign-in is
+/// the same, so the approval still raises it. A refresh of a later sign-in
+/// does not make that step-up its own.
+#[tokio::test]
+async fn a_pending_step_up_follows_the_refreshes_of_its_sign_in_only() {
+    let h = harness().await;
+    let (principal, delegate, session_key) = (key(54), key(55), key(56));
+
+    let (mut token, _, session_id) =
+        proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+    let challenge = start_step_up(&h, &principal, &session_id).await;
+    for _ in 0..2 {
+        let (status, body) = post(&h, &signed_refresh(&token, &session_key).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        token = body["payload"]["tokens"]["refreshToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    }
+    let (status, body) = approve_step_up(&h, &principal, &session_id, &challenge).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(session_of(&h, &session_id).await.unwrap().acr, "aal2");
+
+    let (_, _, session_id) =
+        proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+    let challenge = start_step_up(&h, &principal, &session_id).await;
+    let (later, _, later_id) =
+        proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
+    assert_eq!(later_id, session_id);
+    let (status, body) = post(&h, &signed_refresh(&later, &session_key).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = approve_step_up(&h, &principal, &session_id, &challenge).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(session_of(&h, &session_id).await.unwrap().acr, "aal1");
+}
