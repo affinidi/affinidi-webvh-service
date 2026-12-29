@@ -35,6 +35,9 @@ pub struct DidHostingControlAuthBackend {
     state: Arc<AppState>,
     sessions: DidHostingSessionStore,
     jwt_keys: Arc<JwtKeys>,
+    /// For a refresh, the access token id its session was pinned to when the
+    /// refresh began.
+    refreshes: Option<String>,
 }
 
 impl DidHostingControlAuthBackend {
@@ -48,6 +51,7 @@ impl DidHostingControlAuthBackend {
             state: Arc::new(state.clone()),
             sessions,
             jwt_keys,
+            refreshes: None,
         })
     }
 
@@ -58,6 +62,13 @@ impl DidHostingControlAuthBackend {
             sessions: DidHostingSessionStore::for_refresh(state.sessions_ks.clone(), refresh_token),
             ..Self::from_state(state)?
         })
+    }
+
+    /// Keep a step-up opened in the session open across this refresh. `token_id`
+    /// is the access token id that session is pinned to now.
+    pub(crate) fn keeping_step_up(mut self, token_id: Option<String>) -> Self {
+        self.refreshes = token_id;
+        self
     }
 }
 
@@ -99,6 +110,16 @@ impl AuthBackend for DidHostingControlAuthBackend {
         // to the session's `token_id`, and the `AuthClaims` extractor rejects
         // any token whose `jti` doesn't match it.
         claims.jti = jti.to_string();
+        // The canonical refresh mints first and then pins the session to this
+        // token, so the step-up knows the new id before the session has it. One
+        // that can't be kept has to be started again; that is no reason to
+        // withhold the tokens.
+        if let Some(from) = &self.refreshes
+            && let Err(e) =
+                crate::control_tasks::auth::carry_step_up(&self.state, session_id, from, jti).await
+        {
+            tracing::warn!(session_id, error = %e, "could not keep a pending step-up open");
+        }
         self.jwt_keys
             .encode(&claims)
             .map_err(|e| AppError::Internal(format!("jwt encode failed: {e:?}")))

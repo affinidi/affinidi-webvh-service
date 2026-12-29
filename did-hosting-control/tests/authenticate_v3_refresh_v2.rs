@@ -110,12 +110,21 @@ async fn post(h: &TestServer, doc: &Value) -> (StatusCode, Value) {
 }
 
 async fn post_to(router: axum::Router, doc: &Value) -> (StatusCode, Value) {
+    post_with(router, None, doc).await
+}
+
+/// Post `doc`, with the access token `bearer` if any.
+async fn post_with(router: axum::Router, bearer: Option<&str>, doc: &Value) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/trust-tasks")
+        .header("content-type", "application/json");
+    if let Some(token) = bearer {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
     let resp = router
         .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/trust-tasks")
-                .header("content-type", "application/json")
+            request
                 .body(Body::from(serde_json::to_vec(doc).unwrap()))
                 .unwrap(),
         )
@@ -1373,14 +1382,17 @@ async fn a_refresh_succeeds_beside_activity_and_a_step_up() {
     }
 }
 
-/// Start a step-up of the session `session_id` of `who`; its challenge.
-async fn start_step_up(h: &TestServer, who: &Key, session_id: &str) -> String {
+/// Start a step-up of the session of `who` that `login` answered; its challenge.
+async fn start_step_up(h: &TestServer, who: &Key, login: &Value) -> String {
+    let session_id = &login["payload"]["session"]["id"];
+    let token = login["payload"]["tokens"]["accessToken"].as_str();
     let doc = doc(
         "auth/step-up/start/0.2",
         &who.did,
         json!({ "sessionId": session_id }),
     );
-    let (status, body) = post(h, &sign(doc, who, "authentication").await).await;
+    let doc = sign(doc, who, "authentication").await;
+    let (status, body) = post_with(h.router(), token, &doc).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["payload"]["approveRequest"]["payload"]["challenge"]
         .as_str()
@@ -1415,9 +1427,9 @@ async fn a_pending_step_up_follows_the_refreshes_of_its_sign_in_only() {
     let h = harness().await;
     let (principal, delegate, session_key) = (key(54), key(55), key(56));
 
-    let (mut token, _, session_id) =
+    let (mut token, login, session_id) =
         proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
-    let challenge = start_step_up(&h, &principal, &session_id).await;
+    let challenge = start_step_up(&h, &principal, &login).await;
     for _ in 0..2 {
         let (status, body) = post(&h, &signed_refresh(&token, &session_key).await).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1430,9 +1442,9 @@ async fn a_pending_step_up_follows_the_refreshes_of_its_sign_in_only() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(session_of(&h, &session_id).await.unwrap().acr, "aal2");
 
-    let (_, _, session_id) =
+    let (_, login, session_id) =
         proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
-    let challenge = start_step_up(&h, &principal, &session_id).await;
+    let challenge = start_step_up(&h, &principal, &login).await;
     let (later, _, later_id) =
         proxied_login_binding_session_key(&h, &principal, &delegate, &session_key).await;
     assert_eq!(later_id, session_id);

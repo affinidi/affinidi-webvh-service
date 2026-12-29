@@ -67,19 +67,23 @@ fn wire_session(session: &Session, expires_at: u64) -> Value {
 // ---------------------------------------------------------------------------
 
 /// Raise `subject`'s session `session_id` to [`STEP_UP_ACR`], adding `factor`,
-/// while it is still the sign-in `sign_in` ([`PendingStepUp::sign_in`]).
+/// while it is pinned to one of `sign_ins` ([`PendingStepUp::sign_ins`]).
 /// `None`, and nothing written, when that sign-in is over, also when a later
 /// one has the same session id.
+///
+/// That pin decides which session is raised. The subject is compared as
+/// [`did_hosting_common::scid::same_reference`] does everywhere: a `did:scid`
+/// is the same DID whichever `src` it was presented with.
 async fn elevate(
     state: &AppState,
     session_id: &str,
-    sign_in: &str,
+    sign_ins: &[String],
     subject: &str,
     factor: &str,
 ) -> Result<Option<Session>, AppError> {
     let update = update_session_with(&state.sessions_ks, session_id, |s| {
         if s.state != SessionState::Authenticated
-            || s.token_id.as_deref() != Some(sign_in)
+            || !s.token_id.as_ref().is_some_and(|id| sign_ins.contains(id))
             || !did_hosting_common::scid::same_reference(&s.did, subject)
         {
             return false;
@@ -113,11 +117,12 @@ struct PendingStepUp {
     /// The sign-in this was opened in, by the id of the access token its
     /// session is pinned to. A session id is not enough: `auth/authenticate`
     /// uses the subject's DID, so the next sign-in has the same one. A refresh
-    /// replaces the token id and brings this along ([`carry_step_up`]).
+    /// replaces the token id, and adds the new one here first
+    /// ([`carry_step_up`]).
     ///
-    /// `None` only on a record an earlier release wrote; it raises nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sign_in: Option<String>,
+    /// Empty only on a record an earlier release wrote; it raises nothing.
+    #[serde(default)]
+    sign_ins: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     webauthn: Option<webauthn_rs::prelude::PasskeyAuthentication>,
 }
@@ -126,9 +131,10 @@ fn step_up_key(session_id: &str) -> String {
     format!("stepup-task:{session_id}")
 }
 
-/// Keep the step-up opened in the sign-in `from` open once a refresh of that
-/// same sign-in has pinned its session to the access token `to`. One opened in
-/// any other sign-in is left as it is.
+/// Keep the step-up opened in the sign-in `from` open across a refresh that is
+/// about to pin that session to the access token `to`. Until it has, and if it
+/// never does, the session is still pinned to `from`, so both count. One opened
+/// in any other sign-in is left as it is.
 pub(crate) async fn carry_step_up(
     state: &AppState,
     session_id: &str,
@@ -140,10 +146,10 @@ pub(crate) async fn carry_step_up(
         return Ok(());
     };
     let mut pending: PendingStepUp = serde_json::from_slice(&raw)?;
-    if pending.sign_in.as_deref() != Some(from) {
+    if !pending.sign_ins.iter().any(|id| id == from) {
         return Ok(());
     }
-    pending.sign_in = Some(to.to_string());
+    pending.sign_ins = vec![from.to_string(), to.to_string()];
     let carried = serde_json::to_vec(&pending)?;
     // Answered or replaced meanwhile: then there is nothing to carry.
     state
@@ -225,8 +231,14 @@ pub(crate) async fn revoke_session(
 /// answer. Elevates nothing: only a verified `approve-response` does.
 ///
 /// The session must be live and belong to the proven caller, or the proof must
-/// have been made with the session's recorded key; the three failing cases
-/// (no such session, someone else's, not live) answer alike.
+/// have been made with the session's recorded key, and the request must carry
+/// the session's current access token: its id says which session is meant, the
+/// token which sign-in. Only HTTPS carries one, so a start over DIDComm or TSP
+/// is refused. All failing cases answer alike.
+///
+/// A refresh that completes while this runs leaves the step-up with the token
+/// id it replaced. Its approval is then refused, and it has to be started
+/// again.
 pub(crate) async fn step_up_start(
     cx: &Cx<'_>,
     p: step_up_start::v0_2::Payload,
@@ -239,7 +251,8 @@ pub(crate) async fn step_up_start(
     let unknown = || {
         TaskError::Declared(
             error_codes::SESSION_UNKNOWN,
-            "no live session of yours has that id".into(),
+            "no live session of yours has that id, or the request did not carry its access token"
+                .into(),
         )
     };
     let session = get_session(&state.sessions_ks, &session_id)
@@ -252,14 +265,8 @@ pub(crate) async fn step_up_start(
     if session.state != SessionState::Authenticated || (session.did != caller && !key_matches) {
         return Err(unknown());
     }
-    // Presented with the session's own token: the sign-in that token is from,
-    // not one that replaced it since.
     let sign_in = session.token_id.clone().ok_or_else(unknown)?;
-    if cx
-        .bearer_session()
-        .is_some_and(|b| b.session_id == session_id)
-        && cx.bearer_token_id().as_deref() != Some(sign_in.as_str())
-    {
+    if cx.bearer_token_id().as_deref() != Some(sign_in.as_str()) {
         return Err(unknown());
     }
     let target = p
@@ -365,7 +372,7 @@ pub(crate) async fn step_up_start(
                 challenge,
                 subject: session.did.clone(),
                 expires_at,
-                sign_in: Some(sign_in),
+                sign_ins: vec![sign_in],
                 webauthn: gate.take().map(|(_, auth_state)| auth_state),
             },
         )
@@ -461,7 +468,6 @@ pub(crate) async fn approve_response(
             "the step-up challenge has expired".into(),
         ));
     }
-    let sign_in = pending.sign_in.as_deref().ok_or_else(unknown)?;
     if p.subject.as_str() != pending.subject {
         return Err(TaskError::Declared(
             error_codes::SUBJECT_MISMATCH,
@@ -590,7 +596,10 @@ pub(crate) async fn approve_response(
     };
     let session = get_session(&state.sessions_ks, &session_id)
         .await?
-        .filter(|s| s.state == SessionState::Authenticated && s.did == pending.subject)
+        .filter(|s| {
+            s.state == SessionState::Authenticated
+                && did_hosting_common::scid::same_reference(&s.did, &pending.subject)
+        })
         .ok_or_else(ended)?;
     // The ACL still gates: elevation does not outlive an ACL entry.
     check_acl(&state.acl_ks, &session.did).await?;
@@ -599,9 +608,15 @@ pub(crate) async fn approve_response(
     } else {
         "did"
     };
-    let session = elevate(state, &session_id, sign_in, &pending.subject, factor)
-        .await?
-        .ok_or_else(ended)?;
+    let session = elevate(
+        state,
+        &session_id,
+        &pending.sign_ins,
+        &pending.subject,
+        factor,
+    )
+    .await?
+    .ok_or_else(ended)?;
     info!(did = %session.did, session_id = %session_id, "step-up approved: session elevated to aal2");
     let expires_at = session.refresh_expires_at.unwrap_or(session.created_at);
     typed(
@@ -623,9 +638,9 @@ struct CeremonyMeta {
     subject: Option<String>,
     expires_at: u64,
     /// For a step-up, the sign-in it was opened in, as in
-    /// [`PendingStepUp::sign_in`], and the only one it can raise. `None` when
-    /// it was opened outside any session, or by an earlier release: it then
-    /// raises nothing. A refresh does not bring it along: one client opens and
+    /// [`PendingStepUp::sign_ins`], and the only one it can raise. `None` for a
+    /// login, and on a step-up an earlier release opened, which then raises
+    /// nothing. A refresh does not bring it along: one client opens and
     /// finishes a ceremony within moments, and can open another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sign_in: Option<String>,
@@ -772,6 +787,8 @@ fn decoy_credentials(key: &[u8], subject: &str) -> Result<Value, TaskError> {
 
 /// `auth/passkey/login/start/0.2`: open a login (or, `purpose: stepUp`, a
 /// step-up) ceremony. Accepted unsigned — the assertion at finish is the gate.
+/// A step-up must carry the access token of the session it is for, whoever's
+/// passkey it names.
 ///
 /// Opening a ceremony tells an unauthenticated caller nothing about who is
 /// enrolled here:
@@ -829,6 +846,16 @@ pub(crate) async fn login_start(
     }
     let webauthn = require_webauthn(state)?;
     let step_up = matches!(p.purpose, Some(PayloadPurpose::StepUp));
+    let sign_in = if step_up {
+        Some(cx.bearer_token_id().ok_or_else(|| {
+            TaskError::Standard(
+                trust_tasks_rs::StandardCode::PermissionDenied,
+                "a step-up needs the access token of the session it is for".into(),
+            )
+        })?)
+    } else {
+        None
+    };
     let subject = p.subject.as_ref().map(|s| s.to_string());
     let discoverable = || {
         webauthn
@@ -897,7 +924,7 @@ pub(crate) async fn login_start(
                 step_up,
                 subject,
                 expires_at: now_epoch() + CEREMONY_TTL_SECS,
-                sign_in: step_up.then(|| cx.bearer_token_id()).flatten(),
+                sign_in,
                 ceremony: Some(ceremony),
             },
         )
@@ -1068,10 +1095,16 @@ pub(crate) async fn login_finish(
                 "the session this step-up was opened in has ended".into(),
             )
         };
-        let sign_in = meta.sign_in.as_deref().ok_or_else(ended)?;
-        let session = elevate(state, &bearer.session_id, sign_in, &bearer.did, "passkey")
-            .await?
-            .ok_or_else(ended)?;
+        let sign_in = meta.sign_in.ok_or_else(ended)?;
+        let session = elevate(
+            state,
+            &bearer.session_id,
+            &[sign_in],
+            &bearer.did,
+            "passkey",
+        )
+        .await?
+        .ok_or_else(ended)?;
         info!(did = %user.did, "passkey step-up complete: session elevated to aal2");
         let expires_at = session.refresh_expires_at.unwrap_or(session.created_at);
         return typed(

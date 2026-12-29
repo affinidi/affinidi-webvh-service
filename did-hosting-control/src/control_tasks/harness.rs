@@ -265,6 +265,34 @@ pub(crate) async fn call(
     Box::pin(send(state, via, caller, doc)).await
 }
 
+/// Sign `payload` as a `type_uri` request from `caller` and deliver it over
+/// HTTPS with the access token of its session `session_id`.
+pub(crate) async fn in_session(
+    state: &AppState,
+    caller: &Caller,
+    session_id: &str,
+    type_uri: &str,
+    payload: Value,
+) -> Value {
+    let doc = signed(request(type_uri, &caller.did, payload), &caller.key).await;
+    let bearer = AuthClaims {
+        did: caller.did.clone(),
+        role: caller.role.clone(),
+        session_id: session_id.to_string(),
+        session_pubkey_b58btc: None,
+        amr: vec!["did".into()],
+        acr: "aal1".into(),
+    };
+    Box::pin(https(state, Some(bearer), doc)).await
+}
+
+/// Open a step-up for `caller`'s session `session_id`, with its access token.
+pub(crate) async fn start_step_up(state: &AppState, caller: &Caller, session_id: &str) -> Value {
+    let uri = "https://trusttasks.org/spec/auth/step-up/start/0.2";
+    let payload = json!({ "sessionId": session_id });
+    in_session(state, caller, session_id, uri, payload).await
+}
+
 /// The reply's payload when it is the task's `#response`, else a panic naming
 /// what came back.
 pub(crate) fn ok(reply: &Value, type_uri: &str) -> Value {

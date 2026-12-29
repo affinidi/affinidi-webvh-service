@@ -1044,7 +1044,8 @@ async fn refresh_v2_arm(
     }
 
     let backend = crate::auth::DidHostingControlAuthBackend::for_refresh(state, &refresh_token)
-        .map_err(|e| denied(&doc, "refresh/backend", e))?;
+        .map_err(|e| denied(&doc, "refresh/backend", e))?
+        .keeping_step_up(read_token_id);
 
     let presented_refresh_token = refresh_token.clone();
     let resp = handle_refresh(
@@ -1108,20 +1109,6 @@ async fn refresh_v2_arm(
             value["session"]["amr"] = serde_json::json!(["did"]);
         }
         _ => {}
-    }
-    // The same sign-in goes on under a new token id. A step-up waiting for its
-    // approval that can't be brought along has to be started again; that is no
-    // reason to withhold the tokens.
-    if let Some(from) = read_token_id.filter(|_| !rotated_token_id.is_empty())
-        && let Err(e) = crate::control_tasks::auth::carry_step_up(
-            state,
-            &new_session_id,
-            &from,
-            &rotated_token_id,
-        )
-        .await
-    {
-        warn!(session_id = %new_session_id, error = %e, "could not keep a pending step-up open");
     }
     if let Some(meta) = get_auth_proxy_meta(state, &new_session_id)
         .await
