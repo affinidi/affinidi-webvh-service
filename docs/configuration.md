@@ -98,7 +98,9 @@ watcher and the daemon. Each value at most one year.
 
 Per-client-address limit on public resolution; off by default. Read by the
 edge, the watcher and the daemon (one budget across the daemon's server,
-watcher and root fallback, which also serves the UI).
+watcher and root fallback, which also serves the UI). A service that resolves
+DIDs without a limit logs a warning at start; ignore it if a proxy or firewall
+in front of the service limits requests.
 
 | Key | Default | Env |
 | --- | --- | --- |
