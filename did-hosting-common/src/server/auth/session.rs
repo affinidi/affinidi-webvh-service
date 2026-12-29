@@ -2274,6 +2274,7 @@ mod settlement_tests {
 mod update_tests {
     use super::*;
     use crate::server::config::StoreConfig;
+    use crate::server::store::test_support::Turns;
     use crate::server::store::{KS_SESSIONS, Store};
     use std::path::PathBuf;
 
@@ -2444,42 +2445,25 @@ mod update_tests {
     }
 
     /// Run `writer`, and let `other`, another process that does not share the
-    /// row lock, run once `writer` has waited `pause` times. What `writer`
-    /// returned, and whether it was still running then.
+    /// row lock, run once `writer` has made `pause` store calls and one more.
+    /// What `writer` returned, and whether it was still running then.
     async fn with_other_at<W: std::future::Future>(
         pause: usize,
         writer: W,
         other: impl std::future::Future<Output = ()>,
     ) -> (W::Output, bool) {
-        use std::task::Poll;
-        let mut writer = Box::pin(writer);
-        let mut left = pause;
-        let done = std::future::poll_fn(|cx| match writer.as_mut().poll(cx) {
-            Poll::Ready(out) => Poll::Ready(Some(out)),
-            Poll::Pending if left == 0 => Poll::Ready(None),
-            Poll::Pending => {
-                left -= 1;
-                Poll::Pending
-            }
-        })
-        .await;
-        match done {
-            Some(out) => (out, false),
-            None => {
-                // Let the store call under way finish, then `other` acts before
-                // `writer` goes on. If `writer` holds what `other` waits for,
-                // they go on together.
-                use std::time::Duration;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                let mut other = Box::pin(other);
-                let first = tokio::time::timeout(Duration::from_millis(200), other.as_mut());
-                if first.await.is_ok() {
-                    return (writer.await, true);
-                }
-                let (out, ()) = tokio::join!(writer, other);
-                (out, true)
-            }
+        let mut writer = Turns::new(writer);
+        if let Some(out) = writer.pause(pause + 1).await {
+            return (out, false);
         }
+        // `other` acts before `writer` goes on. If `writer` holds what `other`
+        // waits for, they go on together.
+        let mut other = Turns::new(other);
+        if other.run().await.is_some() {
+            return (writer.finish().await, true);
+        }
+        let (out, ()) = tokio::join!(writer.finish(), other.finish());
+        (out, true)
     }
 
     /// [`with_other_at`], where the other process sets the session's end.
@@ -2719,7 +2703,6 @@ mod update_tests {
     /// subject.
     #[tokio::test]
     async fn a_sign_in_during_a_sign_out_can_still_be_ended() {
-        use std::{future::Future, task::Poll, time::Duration};
         for _ in 0..5 {
             let (ks, _dir) = seeded().await;
             let mut login = get_session(&ks, ID).await.unwrap().unwrap();
@@ -2727,17 +2710,15 @@ mod update_tests {
             login.refresh_token = Some("refresh-login".into());
 
             // Step the sign-out until the row is gone, and hold it there.
-            let mut signing_out = Box::pin(delete_session(&ks, ID));
+            let mut signing_out = Turns::new(delete_session(&ks, ID));
             while get_session(&ks, ID).await.unwrap().is_some() {
-                let step = std::future::poll_fn(|cx| Poll::Ready(signing_out.as_mut().poll(cx)));
-                let step = step.await;
-                assert!(step.is_pending(), "the sign-out was not caught in between");
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                let done = signing_out.turn().await;
+                assert!(done.is_none(), "the sign-out was not caught in between");
             }
             store_session_with_refresh(&ks, &login, "refresh-login", None)
                 .await
                 .unwrap();
-            signing_out.await.unwrap();
+            signing_out.finish().await.unwrap();
 
             let settled = settle_subject_sessions(&ks, &login.did, |_| SessionFate::End)
                 .await
@@ -2931,8 +2912,6 @@ mod update_tests {
     /// neither puts the old session back nor rotates it.
     #[tokio::test]
     async fn a_login_during_another_change_is_kept() {
-        use std::task::Poll;
-
         for change in ["touch", "demote", "settle", "rotate"] {
             for pauses in 1..40 {
                 let (ks, _dir) = seeded().await;
@@ -2944,7 +2923,7 @@ mod update_tests {
                 login.token_id = Some("jti-login".into());
                 login.acr = "aal1".into();
 
-                let mut op = Box::pin(async {
+                let mut op = Turns::new(async {
                     match change {
                         "touch" => {
                             let _ = touch_last_seen(&ks, &read, now_epoch()).await.unwrap();
@@ -2967,28 +2946,13 @@ mod update_tests {
                         }
                     }
                 });
-                let mut left = pauses;
-                let done = std::future::poll_fn(|cx| match op.as_mut().poll(cx) {
-                    Poll::Ready(()) => Poll::Ready(true),
-                    Poll::Pending => {
-                        left -= 1;
-                        if left == 0 {
-                            Poll::Ready(false)
-                        } else {
-                            Poll::Pending
-                        }
-                    }
-                })
-                .await;
-                if done {
+                if op.pause(pauses).await.is_some() {
                     break;
                 }
-                // Let the store call under way finish before the login lands.
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 store_session_with_refresh(&ks, &login, "refresh-login", None)
                     .await
                     .unwrap();
-                op.await;
+                op.finish().await;
 
                 let row = get_session(&ks, ID).await.unwrap().unwrap();
                 assert_eq!(
