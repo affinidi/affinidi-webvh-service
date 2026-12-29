@@ -393,6 +393,20 @@ impl IdentityCommand {
     }
 }
 
+/// How long a superseded key is kept when a command is given no period. A
+/// service that follows its DID document has no `mediator_did` in its config,
+/// so whether it has a mediator is read from what it recorded; not known, it
+/// is taken to have one, which keeps a key longer.
+fn default_grace_secs(
+    config: &impl ServiceConfig,
+    generations: Option<&[super::identity::IdentityGeneration]>,
+) -> u64 {
+    let current = generations.and_then(|g| g.first());
+    let mediator =
+        config.mediator_did().is_some() || current.is_none_or(|g| g.mediator_did.is_some());
+    config.identity().rotation_grace_secs(mediator)
+}
+
 /// `identity-rotate-keys` — rotate the service's own keys, offline.
 ///
 /// Writes the new DID log entry, the new key material (carrying the outgoing key
@@ -414,13 +428,24 @@ async fn rotate_keys<C: ServiceConfig>(
         .ok_or("server_did is not set — this service has no identity to rotate")?;
 
     let which = RotateKeys::parse(keys)?;
-    let grace_secs = match grace.as_deref() {
-        Some(s) => super::pending_purge::parse_grace_string(s)
-            .map_err(|e| format!("invalid --grace: {e}"))?,
-        None => config.identity().rotation_grace_secs(),
+    let given = match grace.as_deref() {
+        Some(s) => Some(
+            super::pending_purge::parse_grace_string(s)
+                .and_then(|secs| super::hold::check_hold(secs).map(|()| secs))
+                .map_err(|e| format!("invalid --grace: {e}"))?,
+        ),
+        None => None,
     };
 
     let store = Store::open(config.store()).await?;
+    let grace_secs = match given {
+        Some(secs) => secs,
+        None => {
+            let now = super::auth::session::now_epoch();
+            let generations = super::key_import::live_generations(&store, now).await;
+            default_grace_secs(config, generations.as_deref())
+        }
+    };
     let secret_store = create_secret_store(config.secrets(), config.config_path())?;
 
     let report = rotate_keys(
@@ -776,11 +801,13 @@ async fn install_bundle_cli<C: ServiceConfig>(
     let store = super::store::Store::open(config.store())
         .await
         .map_err(|e| format!("the store cannot be opened: {e}"))?;
+    let now = super::auth::session::now_epoch();
+    let generations = super::key_import::live_generations(&store, now).await;
     let target = super::key_import::InstallTarget {
         document: document.as_ref(),
         server_did: config.server_did(),
-        now: super::auth::session::now_epoch(),
-        retain_secs: config.identity().rotation_grace_secs(),
+        now,
+        retain_secs: default_grace_secs(config, generations.as_deref()),
     };
     let plan =
         super::key_import::install_bundle(&store, secret_store, bundle, target, existing, flags)
@@ -945,7 +972,7 @@ async fn import_secrets<C: ServiceConfig>(
             &revoked,
             generations.as_deref(),
             now,
-            config.identity().rotation_grace_secs(),
+            default_grace_secs(config, generations.as_deref()),
         )?;
         secret_store.set(&plan.secrets).await?;
         report_import_plan(&plan);

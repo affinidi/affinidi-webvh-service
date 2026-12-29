@@ -18,6 +18,7 @@ use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, HostingConfig, IdentityConfig, SecretsConfig, ServerConfig,
     StoreConfig,
 };
+use did_hosting_common::server::identity::ProtocolSet;
 use did_hosting_common::server::store::{KS_DIDS, Store};
 
 use crate::config::AppConfig;
@@ -223,6 +224,11 @@ pub enum DidCommand {
         /// which names one of the witnesses that server hosts.
         #[arg(long)]
         witness_did: Option<String>,
+        /// The DID of the mediator the new DID lists (auto-bootstrap only).
+        /// Without it: `mediator_did` in the config, else the mediator the
+        /// service's current DID document lists or the service last used
+        #[arg(long, value_name = "DID", conflicts_with = "did_log")]
+        mediator: Option<String>,
         /// Mint even when the service's current DID document cannot be read
         /// (no hosted log, no resolution): only the revocations it remembers
         /// are checked against its keys, with a warning
@@ -234,6 +240,11 @@ pub enum DidCommand {
         /// DID path/mnemonic to recreate (e.g. "webvh/server1")
         #[arg(long, visible_alias = "mnemonic")]
         path: String,
+        /// The DID of the mediator the new DID lists. Without it:
+        /// `mediator_did` in the config, else the mediator the service's
+        /// current DID document lists or the service last used
+        #[arg(long, value_name = "DID")]
+        mediator: Option<String>,
         /// Mint even when the service's current DID document cannot be read
         /// (no hosted log, no resolution): only the revocations it remembers
         /// are checked against its keys, with a warning
@@ -294,6 +305,7 @@ impl DidCommand {
                 witness_url,
                 witness_id,
                 witness_did,
+                mediator,
                 offline,
             } => {
                 bootstrap_did(
@@ -303,13 +315,16 @@ impl DidCommand {
                     did_log,
                     did_witness,
                     witness_url.zip(witness_id).zip(witness_did),
+                    mediator,
                     offline,
                 )
                 .await
             }
-            Self::RecreateDid { path, offline } => {
-                recreate_did(&config, binary, path, offline).await
-            }
+            Self::RecreateDid {
+                path,
+                mediator,
+                offline,
+            } => recreate_did(&config, binary, path, mediator, offline).await,
             Self::RecoverDid { path } => recover_did(config.store(), &path).await,
             Self::LoadDid {
                 path,
@@ -352,8 +367,137 @@ fn own_did_at<C: ServiceConfig>(config: &C, did: &str, mnemonic: &str) -> bool {
         && did_host == our_host.as_deref()
 }
 
-/// The service's signing and key-agreement secrets, and the mediator its
-/// DID should advertise: what minting a DID for it needs.
+/// What minting a DID for the service needs.
+struct MintingInputs {
+    signing: affinidi_tdk::secrets_resolver::secrets::Secret,
+    ka: Option<affinidi_tdk::secrets_resolver::secrets::Secret>,
+    messaging: MintedMessaging,
+}
+
+/// The messaging services a minted DID lists: both at one mediator.
+#[derive(Debug, PartialEq)]
+struct MintedMessaging {
+    mediator: Option<String>,
+    didcomm: bool,
+    tsp: bool,
+}
+
+/// The mediator and the transports a DID minted for the service lists.
+///
+/// The mediator is the first known of `--mediator`, `mediator_did`, the one the
+/// service's current DID document lists, and the one it last used. The config
+/// has none when the service follows its document, so without the last two a
+/// new DID would drop the mediator and with it the service's messaging. When
+/// neither can be read, or the config turns a transport on, having none is an
+/// error rather than a DID nobody can reach.
+async fn minted_messaging<C: ServiceConfig>(
+    config: &C,
+    store: &Store,
+    given: Option<String>,
+) -> Result<MintedMessaging, Box<dyn std::error::Error>> {
+    use did_hosting_common::server::identity::{load_generations, own_document};
+    use did_hosting_common::server::own_messaging::{ListedMessaging, Transport};
+    for (from, value) in [
+        ("--mediator", given.as_deref()),
+        ("mediator_did", config.mediator_did()),
+    ] {
+        if let Some(value) = value
+            && !value.starts_with("did:")
+        {
+            return Err(format!("{from} takes the mediator's DID, not {value}").into());
+        }
+    }
+    let features = config.features();
+    let (mut listed, mut used) = (None, None);
+    if let Some(did) = config.server_did() {
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .map_err(|e| format!("no DID resolver: {e}"))?;
+        let wait = std::time::Duration::from_secs(10);
+        listed = tokio::time::timeout(wait, own_document(store, did, &resolver))
+            .await
+            .ok()
+            .flatten()
+            .map(|document| ListedMessaging::from_document(&document));
+        let now = did_hosting_common::server::auth::session::now_epoch();
+        let identity = store.keyspace(did_hosting_common::server::store::KS_IDENTITY)?;
+        used = load_generations(&identity, now)
+            .await?
+            .into_iter()
+            .next()
+            .filter(|g| g.did == did);
+    }
+    // A document that lists messaging at something other than a DID says as
+    // little about the mediator as one that cannot be read.
+    let unnamed = listed
+        .as_ref()
+        .is_none_or(|l| l.transports.didcomm || l.transports.tsp);
+    let of = |transport, setting: Option<bool>| {
+        let listed = listed.as_ref().filter(|_| setting != Some(false))?;
+        listed.mediator(transport).map(str::to_string)
+    };
+    let tsp = of(Transport::Tsp, features.tsp);
+    let didcomm = of(Transport::Didcomm, features.didcomm);
+    let named = given.or_else(|| config.mediator_did().map(str::to_string));
+    if named.is_none()
+        && let (Some(tsp), Some(didcomm)) = (&tsp, &didcomm)
+        && tsp != didcomm
+    {
+        return Err(format!(
+            "the service's current DID document lists the mediator {tsp} for TSP and {didcomm} \
+             for DIDComm, and the new DID lists one for both. Name it with --mediator <DID>. \
+             Nothing was changed"
+        )
+        .into());
+    }
+    let in_document = tsp.or(didcomm);
+    let mediator = named.or(in_document).or_else(|| {
+        used.as_ref()
+            .filter(|_| unnamed)
+            .and_then(|g| g.mediator_did.clone())
+    });
+    let Some(mediator) = mediator.filter(|_| features.may_message()) else {
+        // The service last ran without a mediator.
+        let ran_without = listed.is_none() && used.is_some();
+        let lost = config.server_did().is_some() && unnamed && !ran_without;
+        let wanted = features.didcomm_on() || features.tsp_on();
+        if features.may_message() && (lost || wanted) {
+            return Err(
+                "no mediator is known for the new DID: mediator_did is not set, and the \
+                        service's current DID document lists none or cannot be read. Give it with \
+                        --mediator <DID>, or turn messaging off in the config ([features] didcomm \
+                        = false, tsp = false). Nothing was changed"
+                    .into(),
+            );
+        }
+        eprintln!("  No mediator: the new DID lists no messaging service");
+        return Ok(MintedMessaging {
+            mediator: None,
+            didcomm: false,
+            tsp: false,
+        });
+    };
+    // A transport the config leaves to the document is listed as it was; both
+    // when it is not known, or was listed for neither.
+    let was = listed
+        .map(|l| l.transports)
+        .or(used.map(|g| g.protocols))
+        .filter(|p| p.didcomm || p.tsp);
+    let listed_before = |of: fn(&ProtocolSet) -> bool| was.as_ref().is_none_or(of);
+    let messaging = MintedMessaging {
+        didcomm: features.didcomm.unwrap_or(listed_before(|p| p.didcomm)),
+        tsp: features.tsp.unwrap_or(listed_before(|p| p.tsp)),
+        mediator: Some(mediator),
+    };
+    if let Some(mediator) = &messaging.mediator {
+        eprintln!("  Mediator: {mediator}");
+    }
+    Ok(messaging)
+}
+
+/// The service's signing and key-agreement secrets and its messaging: what
+/// minting a DID for it needs.
 ///
 /// `mnemonic` is the path being minted, and `offline` the command's
 /// `--offline` ([`did_hosting_common::server::revocation::RevokedSet::load_current`]).
@@ -362,15 +506,9 @@ async fn minting_inputs<C: ServiceConfig>(
     store: &did_hosting_common::server::store::Store,
     binary: &str,
     mnemonic: &str,
+    mediator: Option<String>,
     offline: bool,
-) -> Result<
-    (
-        affinidi_tdk::secrets_resolver::secrets::Secret,
-        Option<affinidi_tdk::secrets_resolver::secrets::Secret>,
-        Option<String>,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> Result<MintingInputs, Box<dyn std::error::Error>> {
     use affinidi_tdk::secrets_resolver::secrets::Secret;
     let secret_store = did_hosting_common::server::secret_store::create_secret_store(
         config.secrets(),
@@ -411,16 +549,14 @@ async fn minting_inputs<C: ServiceConfig>(
             revocation::refuse_secret_if_revoked("key-agreement key", ka, &revoked)?;
         }
     }
-    // The mediator the DID's DIDCommMessaging service points at.
-    let mediator_uri = match config.mediator_did() {
-        Some(vta_did) => {
-            did_hosting_common::server::didcomm_profile::resolve_mediator_did(vta_did, None).await
-        }
-        None => None,
-    };
-    Ok((signing, ka, mediator_uri))
+    Ok(MintingInputs {
+        signing,
+        ka,
+        messaging: minted_messaging(config, store, mediator).await?,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bootstrap_did<C: ServiceConfig>(
     config: &C,
     binary: &str,
@@ -428,6 +564,7 @@ async fn bootstrap_did<C: ServiceConfig>(
     did_log: Option<PathBuf>,
     did_witness: Option<PathBuf>,
     witness: Option<((String, String), String)>,
+    mediator: Option<String>,
     offline: bool,
 ) -> CliResult {
     use crate::bootstrap;
@@ -473,16 +610,19 @@ async fn bootstrap_did<C: ServiceConfig>(
         result
     } else {
         // Auto-bootstrap: generate a new DID
-        let (signing_secret, ka_secret, mediator_uri) =
-            minting_inputs(config, &store, binary, &mnemonic, offline).await?;
+        let MintingInputs {
+            signing: signing_secret,
+            ka: ka_secret,
+            messaging,
+        } = minting_inputs(config, &store, binary, &mnemonic, mediator, offline).await?;
         let result = bootstrap::bootstrap_did(
             &store,
             &dids_ks,
             &signing_secret,
             ka_secret.as_ref(),
-            mediator_uri.as_deref(),
-            config.features().didcomm,
-            config.features().tsp,
+            messaging.mediator.as_deref(),
+            messaging.didcomm,
+            messaging.tsp,
             public_url,
             &mnemonic,
             config.hosting().scid_also_known_as,
@@ -543,6 +683,7 @@ async fn recreate_did<C: ServiceConfig>(
     config: &C,
     binary: &str,
     mnemonic: String,
+    mediator: Option<String>,
     offline: bool,
 ) -> CliResult {
     use crate::did_ops::{DidRecord, content_log_key, content_witness_key, did_key, owner_key};
@@ -579,8 +720,11 @@ async fn recreate_did<C: ServiceConfig>(
 
     // Every key the new DID would be minted over is checked before anything
     // is removed: a revoked held key refuses with the old DID still in place.
-    let (signing_secret, ka_secret, mediator_uri) =
-        minting_inputs(config, &store, binary, &mnemonic, offline).await?;
+    let MintingInputs {
+        signing: signing_secret,
+        ka: ka_secret,
+        messaging,
+    } = minting_inputs(config, &store, binary, &mnemonic, mediator, offline).await?;
 
     // Delete the DID at this path, if any. The record is read first so the
     // right `owner:{owner}:{mnemonic}` reverse-index entry goes with it — not
@@ -608,9 +752,9 @@ async fn recreate_did<C: ServiceConfig>(
         &dids_ks,
         &signing_secret,
         ka_secret.as_ref(),
-        mediator_uri.as_deref(),
-        config.features().didcomm,
-        config.features().tsp,
+        messaging.mediator.as_deref(),
+        messaging.didcomm,
+        messaging.tsp,
         public_url,
         &mnemonic,
         config.hosting().scid_also_known_as,
@@ -985,7 +1129,7 @@ mod tests {
             store.persist().await.unwrap();
         }
 
-        let err = recreate_did(&config, "test", ".well-known".into(), false)
+        let err = recreate_did(&config, "test", ".well-known".into(), None, false)
             .await
             .expect_err("a revoked signing key refuses");
         assert!(err.to_string().contains("revoked"), "{err}");
@@ -1005,6 +1149,132 @@ mod tests {
                 .contains(&did),
             "server_did unchanged"
         );
+    }
+
+    /// A service that follows its DID document has no `mediator_did`: the DID
+    /// recreated for it lists the mediator and the transports the old one
+    /// did, and with nothing to take them from the command refuses, before it
+    /// removes anything.
+    #[tokio::test]
+    async fn a_recreated_did_keeps_the_mediator_the_document_listed() {
+        use did_hosting_common::server::own_messaging::{ListedMessaging, Transport};
+        let mediator = "did:web:mediator.example";
+        let root = || ".well-known".to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path(), Some("https://example.com"), None);
+        let signing = Secret::generate_ed25519(None, None);
+        let ka = Secret::generate_x25519(None, None).unwrap();
+        own_root_did(&mut config, &signing, &ka).await;
+        async fn listed(config: &AppConfig) -> ListedMessaging {
+            let store = Store::open(config.store()).await.unwrap();
+            let ks = store.keyspace(KS_DIDS).unwrap();
+            let log = ks.get_raw(content_log_key(".well-known")).await.unwrap();
+            let log = String::from_utf8(log.expect("a log")).unwrap();
+            let entry: serde_json::Value =
+                serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            ListedMessaging::from_document(&entry["state"])
+        }
+        // Publish the document with each messaging service replaced.
+        async fn list_endpoints(
+            config: &AppConfig,
+            signing: &Secret,
+            replace: impl Fn(serde_json::Value) -> Vec<serde_json::Value>,
+        ) {
+            let store = Store::open(config.store()).await.unwrap();
+            let dids = store.keyspace(KS_DIDS).unwrap();
+            let key = content_log_key(".well-known");
+            let log = dids.get_raw(key.clone()).await.unwrap().unwrap();
+            let log = String::from_utf8(log).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            let mut document = last["state"].clone();
+            let services = document["service"].as_array_mut().unwrap();
+            *services = std::mem::take(services)
+                .into_iter()
+                .flat_map(replace)
+                .collect();
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            let (log, _) = did_hosting_common::server::own_did_entry::append_own_document_entry(
+                &log, signing, &document,
+            )
+            .await
+            .unwrap();
+            dids.insert_raw(key, log.into_bytes()).await.unwrap();
+            store.persist().await.unwrap();
+        }
+        let follow = |config: &mut AppConfig| {
+            let written = std::fs::read_to_string(&config.config_path).unwrap();
+            let written: toml::Table = toml::from_str(&written).unwrap();
+            config.server_did = written["server_did"].as_str().map(str::to_string);
+        };
+
+        // The document listed none, so neither does the new one.
+        recreate_did(&config, "test", root(), None, false)
+            .await
+            .unwrap();
+        follow(&mut config);
+        assert_eq!(listed(&config).await, ListedMessaging::default());
+
+        // TSP alone, as the operator chose then.
+        config.features.didcomm = Some(false);
+        recreate_did(&config, "test", root(), Some(mediator.into()), false)
+            .await
+            .unwrap();
+        follow(&mut config);
+        config.features.didcomm = None;
+        recreate_did(&config, "test", root(), None, false)
+            .await
+            .unwrap();
+        follow(&mut config);
+        let kept = listed(&config).await;
+        assert_eq!(kept.mediator(Transport::Tsp), Some(mediator));
+        assert!(!kept.transports.didcomm, "as it was listed");
+
+        let url = Some("https://m.example".to_string());
+        let refused = recreate_did(&config, "test", root(), url, false)
+            .await
+            .expect_err("a URL is no mediator");
+        assert!(refused.to_string().contains("DID"), "{refused}");
+
+        config.mediator_did = Some("https://m.example".into());
+        let refused = recreate_did(&config, "test", root(), None, false)
+            .await
+            .expect_err("nor is one in the config");
+        assert!(refused.to_string().contains("mediator_did"), "{refused}");
+        config.mediator_did = None;
+
+        // The document lists another mediator for each transport: neither is
+        // dropped without a word.
+        list_endpoints(&config, &signing, |service| {
+            let mut didcomm = service.clone();
+            didcomm["id"] = "#other".into();
+            didcomm["type"] = "DIDCommMessaging".into();
+            didcomm["serviceEndpoint"] =
+                serde_json::json!([{ "uri": "did:web:other.example", "accept": ["didcomm/v2"] }]);
+            vec![service, didcomm]
+        })
+        .await;
+        let refused = recreate_did(&config, "test", root(), None, false)
+            .await
+            .expect_err("two mediators");
+        assert!(refused.to_string().contains("other.example"), "{refused}");
+
+        // The document lists messaging at no DID, and the service never ran.
+        list_endpoints(&config, &signing, |mut service| {
+            service["serviceEndpoint"] = "https://m.example".into();
+            vec![service]
+        })
+        .await;
+        let refused = recreate_did(&config, "test", root(), None, false)
+            .await
+            .expect_err("nothing names the mediator");
+        assert!(refused.to_string().contains("--mediator"), "{refused}");
+        assert!(listed(&config).await.transports.tsp, "nothing was removed");
+        config.features.didcomm = Some(false);
+        config.features.tsp = Some(false);
+        recreate_did(&config, "test", root(), None, false)
+            .await
+            .expect("messaging is off on purpose");
     }
 
     /// L4 / L5 (pass 10): `recreate-did` remembers every revocation the old
@@ -1057,7 +1327,7 @@ mod tests {
             store.persist().await.unwrap();
         }
 
-        recreate_did(&config, "test", ".well-known".into(), false)
+        recreate_did(&config, "test", ".well-known".into(), None, false)
             .await
             .unwrap();
 

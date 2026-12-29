@@ -80,9 +80,10 @@ pub async fn sync_to_control_messaging(
         }
     };
 
-    let fallback = TransportFallback::from_config(
+    let fallback = TransportFallback::of_service(
+        state.identity.as_deref(),
         state.config.mediator_did.as_deref(),
-        state.config.features.tsp,
+        &state.config.features,
     );
     let sent =
         match build_signed_request(MSG_STATS_SYNC, server_did, control_did, body, &signer).await {

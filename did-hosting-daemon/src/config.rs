@@ -661,14 +661,14 @@ context_id = "webvh"
     fn a_written_config_loads_and_typos_are_refused() {
         let (_dir, path) = write_temp_config(SELF_MANAGED_TOML);
         let mut cfg = DaemonConfig::load(Some(path.clone())).expect("load");
-        cfg.features.didcomm = true;
+        cfg.features.didcomm = Some(true);
         cfg.features.http_listener = true;
         cfg.hosting.disable_purge_grace =
             did_hosting_common::server::config::GracePeriod::parse("3d").unwrap();
         cfg.enable.watcher = true;
         std::fs::write(&path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
         let loaded = DaemonConfig::load(Some(path.clone())).expect("written config loads");
-        assert!(loaded.features.didcomm && loaded.features.http_listener);
+        assert!(loaded.features.didcomm_on() && loaded.features.http_listener);
         assert!(loaded.enable.watcher);
         assert_eq!(
             loaded

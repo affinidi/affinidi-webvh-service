@@ -161,9 +161,10 @@ pub async fn register_via_didcomm(state: &AppState, didcomm_svc: &DIDCommService
     // bare-message form it replaced carried no proof and is no longer routed.
     // The binding — TSP or the DIDComm envelope — follows the control plane's
     // DID document.
-    let fallback = TransportFallback::from_config(
+    let fallback = TransportFallback::of_service(
+        state.identity.as_deref(),
         state.config.mediator_did.as_deref(),
-        state.config.features.tsp,
+        &state.config.features,
     );
     let signer = match state.identity.as_deref() {
         Some(identity) => {

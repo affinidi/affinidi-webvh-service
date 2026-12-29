@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::hosting::{GracePeriod, deserialize_grace_in};
+use crate::server::hold::{KeyHold, check_hold, hold_secs};
 
 /// VTA (Verifiable Trust Architecture) connection configuration.
 ///
@@ -47,10 +48,12 @@ pub struct IdentityConfig {
     ///
     /// This exists because peers cache DID documents. After a key rotation they
     /// keep encrypting to the *old* key-agreement key until their cache
-    /// expires, and those messages only decrypt while we still hold the old
-    /// secret. The window should comfortably exceed the longest DID-document
-    /// cache TTL among your peers; the resolver in this workspace defaults to
-    /// 300s, so `"1h"` is a wide margin.
+    /// expires, and a mediator may hold what they sent for days more; those
+    /// messages only decrypt while we still hold the old secret. Left out,
+    /// the window covers both ([`crate::server::hold`]): eight days for a
+    /// service with a mediator, one without, longer if the DID's own `ttl`
+    /// is, up to thirty days. Set, it is exactly this long, up to ninety days
+    /// ([`crate::server::hold::MAX_HOLD_SECS`]); a longer one is refused.
     ///
     /// Setting `"0"` is the right choice for a **compromised** key — you want
     /// the old key to stop being honoured at once and you accept that in-flight
@@ -59,10 +62,11 @@ pub struct IdentityConfig {
     /// Parsed when the config is loaded: a value that is not a duration
     /// stops the service at startup, naming this key.
     #[serde(
-        default = "default_rotation_grace_period",
-        deserialize_with = "deserialize_rotation_grace_period"
+        default,
+        deserialize_with = "deserialize_rotation_grace_period",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub rotation_grace_period: GracePeriod,
+    pub rotation_grace_period: Option<GracePeriod>,
 
     /// Self-managed mode only: when the service's own DID document lacks the
     /// `SignInPortal` or `TrustTaskHTTPS` service that wallet sign-in needs
@@ -156,21 +160,20 @@ fn default_true() -> bool {
     true
 }
 
-fn default_rotation_grace_period() -> GracePeriod {
-    GracePeriod::parse("1h").expect("the default grace parses")
-}
-
 fn deserialize_rotation_grace_period<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> Result<GracePeriod, D::Error> {
-    deserialize_grace_in("identity", "rotation_grace_period", d)
+) -> Result<Option<GracePeriod>, D::Error> {
+    let period = deserialize_grace_in("identity", "rotation_grace_period", d)?;
+    check_hold(period.as_secs())
+        .map_err(|e| serde::de::Error::custom(format!("[identity] rotation_grace_period: {e}")))?;
+    Ok(Some(period))
 }
 
 impl Default for IdentityConfig {
     fn default() -> Self {
         Self {
             mode: IdentityMode::default(),
-            rotation_grace_period: default_rotation_grace_period(),
+            rotation_grace_period: None,
             auto_publish_sign_in_services: true,
             key_pull: KeyPullConfig::default(),
         }
@@ -178,9 +181,20 @@ impl Default for IdentityConfig {
 }
 
 impl IdentityConfig {
-    /// The grace period in seconds. The value was validated when the config
-    /// was loaded, so there is nothing to fall back from here.
-    pub fn rotation_grace_secs(&self) -> u64 {
-        self.rotation_grace_period.as_secs()
+    /// How long a superseded key is kept: the period set, or what the DID
+    /// document and the mediator call for.
+    pub fn rotation_hold(&self) -> KeyHold {
+        self.rotation_grace_period
+            .as_ref()
+            .map_or(KeyHold::Document, |set| KeyHold::Fixed(set.as_secs()))
+    }
+
+    /// [`Self::rotation_hold`] in seconds, where the DID document is not at
+    /// hand, for a service that is reached through a `mediator` or not.
+    pub fn rotation_grace_secs(&self, mediator: bool) -> u64 {
+        match self.rotation_hold() {
+            KeyHold::Fixed(secs) => secs,
+            KeyHold::Document => hold_secs(None, mediator),
+        }
     }
 }

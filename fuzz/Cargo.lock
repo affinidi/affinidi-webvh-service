@@ -1803,6 +1803,7 @@ dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
+ "affinidi-did-webs",
  "affinidi-encoding",
  "affinidi-messaging-didcomm",
  "affinidi-messaging-didcomm-service",

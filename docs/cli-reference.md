@@ -522,6 +522,9 @@ Options:
       --witness-did <WITNESS_DID>
           The witness server's own DID (its `server_did`), required with --witness-url. The sign-in is addressed to it, and the witness server refuses one addressed elsewhere. This is not --witness-id, which names one of the witnesses that server hosts
 
+      --mediator <DID>
+          The DID of the mediator the new DID lists (auto-bootstrap only). Without it: `mediator_did` in the config, else the mediator the service's current DID document lists or the service last used
+
       --offline
           Mint even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked against its keys, with a warning
 
@@ -544,6 +547,9 @@ Options:
           DID path/mnemonic to recreate (e.g. "webvh/server1")
 
           [alias: --mnemonic]
+
+      --mediator <DID>
+          The DID of the mediator the new DID lists. Without it: `mediator_did` in the config, else the mediator the service's current DID document lists or the service last used
 
       --offline
           Mint even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked against its keys, with a warning
@@ -2517,6 +2523,9 @@ Options:
       --witness-did <WITNESS_DID>
           The witness server's own DID (its `server_did`), required with --witness-url. The sign-in is addressed to it, and the witness server refuses one addressed elsewhere. This is not --witness-id, which names one of the witnesses that server hosts
 
+      --mediator <DID>
+          The DID of the mediator the new DID lists (auto-bootstrap only). Without it: `mediator_did` in the config, else the mediator the service's current DID document lists or the service last used
+
       --offline
           Mint even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked against its keys, with a warning
 
@@ -2539,6 +2548,9 @@ Options:
           DID path/mnemonic to recreate (e.g. "webvh/server1")
 
           [alias: --mnemonic]
+
+      --mediator <DID>
+          The DID of the mediator the new DID lists. Without it: `mediator_did` in the config, else the mediator the service's current DID document lists or the service last used
 
       --offline
           Mint even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked against its keys, with a warning

@@ -322,13 +322,16 @@ fn online_config(
     let (didcomm, tsp) = did_shape.transport.as_flags();
     AppConfig {
         features: FeaturesConfig {
-            didcomm,
-            tsp,
+            didcomm: FeaturesConfig::transport_choice(didcomm, tsp).0,
+            tsp: FeaturesConfig::transport_choice(didcomm, tsp).1,
             http_listener: true,
             ..Default::default()
         },
         server_did: Some(outcome.integration_did.clone()),
-        mediator_did,
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &outcome.integration_did,
+            mediator_did.as_deref(),
+        ),
         public_url: runtime.public_url,
         did_hosting_url: Some(did_shape.hosting_url.clone()),
         server: ServerConfig {
@@ -1033,13 +1036,16 @@ pub async fn run_setup_offline_complete(
     let (didcomm, tsp) = TransportSelection::parse(&state.transport)?.as_flags();
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm,
-            tsp,
+            didcomm: FeaturesConfig::transport_choice(didcomm, tsp).0,
+            tsp: FeaturesConfig::transport_choice(didcomm, tsp).1,
             http_listener: true,
             ..Default::default()
         },
         server_did: Some(result.did.clone()),
-        mediator_did: state.mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &result.did,
+            state.mediator_did.as_deref(),
+        ),
         public_url: state.public_url.clone(),
         did_hosting_url: Some(state.did_hosting_url.clone()),
         server: ServerConfig {

@@ -4,9 +4,8 @@
 use std::sync::{Arc, OnceLock};
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use affinidi_messaging_didcomm_service::{DIDCommService, DIDCommServiceConfig};
+use affinidi_messaging_didcomm_service::DIDCommService;
 use affinidi_tdk::secrets_resolver::ThreadedSecretsResolver;
-use did_hosting_common::server::didcomm_profile::build_own_listener;
 use did_hosting_common::server::identity::{self, ServiceIdentity};
 use did_hosting_common::server::init;
 use did_hosting_common::server::path_locks::PathLocks;
@@ -147,10 +146,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     let identity = identity::load_identity(
         config.server_did.as_deref(),
         config.mediator_did.as_deref(),
-        identity::ProtocolSet {
-            didcomm: config.features.didcomm,
-            tsp: config.features.tsp,
-        },
+        &config.features,
         &secrets,
         &store,
     )
@@ -187,12 +183,9 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         }
     );
     info!(
-        "  DIDComm  : {}",
-        if state.config.features.didcomm {
-            "enabled"
-        } else {
-            "disabled"
-        }
+        "  messaging    : DIDComm {}, TSP {}",
+        did_hosting_common::server::own_messaging::setting_label(state.config.features.didcomm),
+        did_hosting_common::server::own_messaging::setting_label(state.config.features.tsp)
     );
     if let Some(ref did) = state.config.server_did {
         info!("  server DID   : {did}");
@@ -244,27 +237,10 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         warn!("failed to establish the service identity from its DID document: {e}");
     }
 
-    // Start the mediator messaging service when *either* transport is enabled —
-    // a TSP-only witness (didcomm off, tsp on) still needs its listener.
-    let didcomm_shutdown = CancellationToken::new();
-    if state.config.features.didcomm || state.config.features.tsp {
-        match start_didcomm_service(&state, didcomm_shutdown.clone()).await {
-            Ok(Some(svc)) => {
-                let _ = state.didcomm_service.set(svc);
-            }
-            Ok(None) => {}
-            Err(e) => warn!("failed to start DIDComm service: {e}"),
-        }
-    }
-    let didcomm_service = state.didcomm_service.get();
-
-    // 3b. Reconnect to any mediator we rotated away from but whose grace period
-    // has not elapsed — a restart mid-window must not abandon that queue.
-    crate::identity_rotation::resume_mediator_drains(&state);
-
-    // 4. Spawn the identity sweep. The witness hosts no DIDs, so it has no
+    // 3a. Spawn the identity sweep. The witness hosts no DIDs, so it has no
     // publish hook — this sweep is its *only* way to notice its own DID rotated,
-    // as well as what expires a superseded generation's key material.
+    // as well as what expires a superseded generation's key material. Before
+    // messaging: nothing about a mediator holds it up.
     let (identity_shutdown_tx, identity_shutdown_rx) = watch::channel(false);
     let identity_state = state.clone();
     let identity_handle = tokio::spawn(async move {
@@ -272,8 +248,35 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
             .await;
     });
 
+    // 3b. The mediator messaging service, when *either* transport is enabled —
+    // a TSP-only witness (didcomm off, tsp on) still needs its listener. A
+    // shutdown requested meanwhile is taken at once.
+    let mut signal = std::pin::pin!(init::shutdown_signal());
+    let mut interrupted = false;
+    let didcomm_shutdown = CancellationToken::new();
+    if state.config.features.may_message() {
+        tokio::select! {
+            started = start_didcomm_service(&state, didcomm_shutdown.clone()) => match started {
+                Ok(Some(svc)) => {
+                    let _ = state.didcomm_service.set(svc);
+                }
+                Ok(None) => {}
+                Err(e) => warn!("failed to start DIDComm service: {e}"),
+            },
+            _ = &mut signal => interrupted = true,
+        }
+    }
+    let didcomm_service = state.didcomm_service.get();
+
+    // 4. Keep the connection where it should be, and at any mediator we moved
+    // away from and still drain — a restart part-way must not abandon that
+    // queue.
+    crate::identity_rotation::spawn_follow_mediator(&state, didcomm_shutdown.clone());
+
     // Wait for shutdown signal
-    init::shutdown_signal().await;
+    if !interrupted {
+        signal.await;
+    }
 
     // Ordered shutdown: identity -> DIDComm -> REST -> Storage
     let mut any_panic = false;
@@ -329,67 +332,33 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
 // DIDComm service startup
 // ---------------------------------------------------------------------------
 
+/// Start a messaging service for this service's own DID with `listeners`: the
+/// main one at boot, or one draining an old mediator. Both take the same
+/// handlers, behind the same transport gate
+/// (`did_hosting_common::server::own_messaging`).
+pub(crate) async fn start_own_service(
+    state: &AppState,
+    listeners: Vec<affinidi_messaging_didcomm_service::ListenerConfig>,
+    shutdown: CancellationToken,
+) -> Result<DIDCommService, AppError> {
+    let router = messaging::build_witness_router(state.clone())
+        .map_err(|e| AppError::Internal(format!("failed to build DIDComm router: {e}")))?;
+    did_hosting_common::server::own_messaging::own_service_builder(
+        listeners,
+        router,
+        crate::tsp::WitnessTspHandler::new(state.clone()),
+        state.identity.clone(),
+    )
+    .start(shutdown)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))
+}
+
 async fn start_didcomm_service(
     state: &AppState,
     shutdown: CancellationToken,
 ) -> Result<Option<DIDCommService>, AppError> {
-    let identity = match state.identity.as_ref() {
-        Some(identity) => identity,
-        None => {
-            info!("DIDComm not configured — server_did not set");
-            return Ok(None);
-        }
-    };
-
-    let mediator_did = match identity.mediator_did() {
-        Some(did) => did,
-        None => {
-            info!("mediator_did not configured — DIDComm messaging disabled");
-            return Ok(None);
-        }
-    };
-
-    // DIDComm and/or TSP ride the same mediator socket. The listener carries
-    // every transport the witness's own DID document advertises, whatever the
-    // config flags say — the document is how peers reach it. Built by the same
-    // function the identity rebuild uses, so a rotation cannot come back with a
-    // different listener.
-    let (listener, transports) = build_own_listener(
-        crate::identity_rotation::LISTENER_ID,
-        identity,
-        &mediator_did,
-        &state.store,
-    )
-    .await?;
-    let tsp_enabled = transports.tsp;
-
-    let router = messaging::build_witness_router(state.clone())
-        .map_err(|e| AppError::Internal(format!("failed to build DIDComm router: {e}")))?;
-
-    let config = DIDCommServiceConfig {
-        listeners: vec![listener],
-    };
-    // The TSP handler is installed whether or not this listener carries TSP
-    // yet: the service holds one handler for its lifetime and the listener's
-    // `protocols` gate whether TSP frames reach it, so a service started
-    // without one could never dispatch TSP after a rotation rebuilt the
-    // listener with TSP on (`rebuild_own_listener`).
-    // The on-connect hook names the held TSP decryption keys on each new
-    // listener ATM (the first connect, every restart, every rebuild) before
-    // the listener unpacks a TSP frame.
-    let svc = DIDCommService::builder(config, router)
-        .tsp_handler(crate::tsp::WitnessTspHandler::new(state.clone()))
-        .on_connect(
-            did_hosting_common::server::didcomm_profile::identity_connect_hook(
-                state.identity.clone(),
-            ),
-        )
-        .start(shutdown)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to start messaging service: {e}")))?;
-
-    info!(tsp = tsp_enabled, witness_did = %identity.did, "messaging service started");
-    Ok(Some(svc))
+    did_hosting_common::server::own_mediator::start(state, shutdown).await
 }
 
 // ---------------------------------------------------------------------------

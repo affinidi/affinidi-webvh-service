@@ -21,7 +21,6 @@ pub async fn run_health(config_path: Option<PathBuf>) -> Result<HealthReport, Bo
     let listen = format!("{}:{}", config.server.host, config.server.port);
     report.pass(&format!("Listen address: {listen}"));
     health::check_value("server_did", &config.server_did);
-    health::check_value("mediator_did", &config.mediator_did);
     health::info_msg(&format!("Sync sources: {}", config.sync.source_count()));
 
     // ── Compile Features ───────────────────────────────────────────
@@ -43,6 +42,13 @@ pub async fn run_health(config_path: Option<PathBuf>) -> Result<HealthReport, Bo
     if let Some(ref did) = config.server_did {
         health::section("DID Resolution");
         health::check_did_resolution(&mut report, "Watcher DID resolves", did).await;
+        did_hosting_common::server::own_messaging::check_health(
+            &mut report,
+            did,
+            &config.features,
+            config.mediator_did.as_deref(),
+        )
+        .await;
     }
 
     Ok(report)

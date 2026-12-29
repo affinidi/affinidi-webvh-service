@@ -64,7 +64,7 @@ A daemon config looks like:
 server_did = "did:webvh:<scid>:did.example.com"
 public_url = "https://did.example.com"
 did_hosting_url = "https://did.example.com"
-# mediator_did = "did:webvh:..."   # optional: TSP / DIDComm reachability
+# mediator_did = "did:web:..."   # not set: the mediator the DID document lists
 
 [server]
 host = "0.0.0.0"

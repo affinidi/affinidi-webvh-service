@@ -221,6 +221,8 @@ pub async fn apply_recipe(
     // `both`); both ride the mediator socket, so a mediator-less identity
     // is HTTP-only. Applies to both VTA-provisioned and self-managed modes.
     let (didcomm, tsp) = recipe.identity.transport_flags()?;
+    let (didcomm, tsp) =
+        did_hosting_common::server::config::FeaturesConfig::transport_choice(didcomm, tsp);
     let features = did_hosting_common::server::config::FeaturesConfig {
         http_listener: enable.control || enable.server,
         didcomm,
@@ -245,7 +247,10 @@ pub async fn apply_recipe(
         auth: AuthConfig::default(),
         secrets: secrets_config.clone(),
         server_did: server_did_opt.clone(),
-        mediator_did: recipe.identity.mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            server_did_opt.as_deref().unwrap_or("did:webvh:"),
+            recipe.identity.mediator_did.as_deref(),
+        ),
         public_url: Some(public_url.clone()),
         did_hosting_url: Some(public_url.clone()),
         store: StoreConfig {
@@ -556,6 +561,32 @@ mod force_reprovision_tests {
             reprovision: ReprovisionSection::default(),
             watcher: WatcherSection::default(),
             daemon: DaemonSection::default(),
+        }
+    }
+
+    /// The mediator goes into the DID document, which the service follows, and
+    /// not into the config, where it would win over the document.
+    #[tokio::test]
+    async fn the_mediator_is_left_to_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let mut recipe = recipe(
+            config_path.clone(),
+            dir.path().join("data"),
+            "https://host.example",
+        );
+        recipe.identity.mediator_did = Some("did:web:mediator.example".into());
+        apply_recipe(recipe, None, false).await.expect("setup");
+
+        let config = DaemonConfig::load(Some(config_path)).unwrap();
+        assert_eq!(config.mediator_did, None);
+        assert!(config.features.didcomm_on() && config.features.tsp_on());
+        let store = Store::open(&config.store).await.unwrap();
+        let dids_ks = store.keyspace(KS_DIDS).unwrap();
+        let record: DidRecord = dids_ks.get(did_key(".well-known")).await.unwrap().unwrap();
+        let services = record.services.unwrap();
+        for listed in ["TSPTransport", "DIDCommMessaging"] {
+            assert!(services.iter().any(|s| s == listed), "{services:?}");
         }
     }
 

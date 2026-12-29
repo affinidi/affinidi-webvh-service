@@ -37,6 +37,7 @@ method-webplus = []
 
 metrics = ["server-core"]
 server-core = [
+    "dep:affinidi-did-webs",
     "dep:vti-secrets",
     "dep:axum", "dep:axum-extra", "dep:jsonwebtoken", "dep:ed25519-dalek",
     "dep:multibase", "dep:affinidi-time", "dep:rand", "dep:tokio", "dep:tokio-util",
@@ -114,8 +115,10 @@ affinidi-did-common = { workspace = true, features = ["ml-dsa"] }
 # whose update or witness keys are not Ed25519 (did:webvh 1.0 signs only with
 # `eddsa-jcs-2022`), and `server::didcomm_unpack` reads an `id_token` key's type.
 affinidi-encoding = { workspace = true }
-# `method-webs` only. Resolution-side only (no `create` feature) — see the
-# workspace manifest for why the hosting service never holds KERI keys.
+# `method-webs` hosts did:webs logs with it; `server-core` reads the version of
+# a service's own did:webs document (`server::proven_document`; the resolver
+# above builds it in either case). Resolution-side only (no `create` feature):
+# see the workspace manifest for why the hosting service never holds KERI keys.
 affinidi-did-webs = { workspace = true, optional = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

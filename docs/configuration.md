@@ -58,7 +58,7 @@ Below, `<P>` stands for a binary's env prefix.
 | Key | Read by | Env | Meaning |
 | --- | --- | --- | --- |
 | `server_did` | all | `<P>_SERVER_DID` | **This node's own DID**, whatever the node is (the name is historical: on the control plane, witness and watcher it is that service's DID). Every signed request is addressed to it and every reply signed by it. Written by setup. |
-| `mediator_did` | all | `<P>_MEDIATOR_DID` | The mediator the node's TSP / DIDComm listener connects through. Unset: the node is HTTP-only. |
+| `mediator_did` | all | `<P>_MEDIATOR_DID` | The mediator the node's TSP / DIDComm listener connects through. Set, it wins over the node's own DID document. Unset: the mediator the document lists, followed without a restart when it changes ([runbook](identity-rotation-runbook.md)); none listed: the node is HTTP-only. Setup writes it only for a `did:web`, whose document cannot be followed. |
 | `public_url` | server, control, daemon | `<P>_PUBLIC_URL` | The node's public base URL. On the control plane and daemon it is also the WebAuthn origin (passkeys are enabled only when it is set) and, without `did_hosting_url`, the hosting base a published DID's host is checked against. |
 | `did_hosting_url` | control, daemon | `CONTROL_DID_HOSTING_URL`, `DAEMON_DID_HOSTING_URL` | The base URL DIDs are hosted at, when it differs from `public_url`. |
 | `control_did` | server | `DID_HOSTING_CONTROL_DID` | **Required.** The DID of the control plane that drives this edge; the only signer whose Trust Tasks it applies. The edge does not start without it. |
@@ -67,8 +67,8 @@ Below, `<P>` stands for a binary's env prefix.
 
 | Key | Default | Env | Meaning |
 | --- | --- | --- | --- |
-| `didcomm` | `false` | `<P>_FEATURES_DIDCOMM` | Carry DIDComm on the mediator connection (needs `mediator_did`). |
-| `tsp` | `false` | `<P>_FEATURES_TSP` | Carry TSP on the same mediator socket; the DID advertises `TSPTransport`. Preferred over DIDComm when a peer advertises both. |
+| `didcomm` | not set | `<P>_FEATURES_DIDCOMM` | Serve DIDComm on the mediator connection. Not set: served while the node's own DID document lists `DIDCommMessaging`, with no restart when that changes. `false`: off on purpose; requests are refused with an answer, and health warns while the document lists it ([TSP transport](tsp-transport.md#configuration)). |
+| `tsp` | not set | `<P>_FEATURES_TSP` | Serve TSP on the same mediator socket; not set and `false` as for `didcomm`, for the `TSPTransport` service. Preferred over DIDComm when a peer advertises both. |
 | `http_listener` | `false` | `<P>_FEATURES_HTTP_LISTENER` (former `<P>_FEATURES_REST_API` still read; the new name wins) | Run the HTTP listener: the UI, `POST /api/trust-tasks`, `/api/health`, `/livez`, `/readyz`, and a witness's or watcher's public routes. Read by control, witness and watcher. A control plane needs at least one of `http_listener`, `didcomm`, `tsp`. The edge and the daemon always serve HTTP and do not read it. Alias: `rest_api`. |
 | `agent_names` | `true` | `<P>_FEATURES_AGENT_NAMES` | Serve the `/@{name}` redirects. Off: every `/@…` path is 404. |
 | `deployment_mode` | `standalone` | — | Set to `daemon` by the daemon itself; changes only UI behaviour. |
@@ -249,7 +249,7 @@ stops the service, naming the key.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `mode` | `vta` | `vta`: a VTA provisions the node's keys. `self-managed`: the node mints its own keys and self-hosts its `did:webvh` (daemon only; env `DID_HOSTING_IDENTITY_MODE` on the daemon). |
-| `rotation_grace_period` | `"1h"` | How long a superseded identity generation stays usable after a rotation; `"0"` retires at once (for a compromised key). A value that does not parse is refused at load, naming the key. |
+| `rotation_grace_period` | not set | How long a superseded identity generation stays usable after a rotation. Not set: the document cache time (a day, or the DID's own `ttl` if longer and the service hosts its own log) plus, with a mediator, the seven days it may keep a message queued: eight days; `"0"` retires at once (for a compromised key). A value that does not parse is refused at load, naming the key. |
 | `auto_publish_sign_in_services` | `true` | Self-managed daemon only. When its own DID document lacks the `SignInPortal` or `TrustTaskHTTPS` service wallet sign-in needs, publish a new DID log version adding just those entries (from `public_url`; the portal only for an `https` origin). Nothing else in the document changes, and an entry that is present but wrong is only reported. `false` leaves the document alone and only warns. Never acts on a VTA-provisioned DID: its VTA holds the log, so the warning names the `pnm` command instead. |
 
 See [identity-rotation-design.md](identity-rotation-design.md).

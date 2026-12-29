@@ -467,7 +467,7 @@ mod tests {
     async fn agent_names_knob_is_isolated() {
         let ts = TestServer::start_with(TestServerOptions::default().agent_names(false)).await;
         assert!(!ts.state.config.features.agent_names);
-        assert!(!ts.state.config.features.didcomm);
+        assert!(!ts.state.config.features.didcomm_on());
         assert!(!ts.state.config.features.http_listener);
     }
 

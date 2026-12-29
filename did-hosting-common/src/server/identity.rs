@@ -65,16 +65,22 @@ const KEY_CURRENT: &str = "identity:current";
 /// Prefix for the per-generation records.
 const GEN_PREFIX: &str = "identity:gen:";
 
+/// The mediators moved away from and still collected from
+/// ([`super::own_mediator::MediatorDrain`]), as a list.
+const KEY_DRAINS: &str = "identity:mediator-drains";
+
+/// A [`DocumentSuspension`], while one holds.
+const KEY_SUSPENDED_BY: &str = "identity:suspended-by-document";
+
 /// Zero-padded so the raw prefix iteration comes back in id order.
 fn gen_key(id: u64) -> String {
     format!("{GEN_PREFIX}{id:020}")
 }
 
-/// The inbound transports a listener carries.
+/// The messaging transports a service serves, or a DID document lists.
 ///
-/// Note the framework currently reads only `tsp` — `TSP_ONLY` still dispatches
-/// inbound DIDComm if any shows up. We track both anyway rather than depend on
-/// that, since it reads like an upstream oversight rather than a guarantee.
+/// Not what a listener carries: every listener carries both, and a message on
+/// one that is off is refused ([`super::own_messaging`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolSet {
     pub didcomm: bool,
@@ -86,6 +92,13 @@ impl ProtocolSet {
         Self {
             didcomm: self.didcomm || other.didcomm,
             tsp: self.tsp || other.tsp,
+        }
+    }
+
+    pub fn has(self, transport: super::own_messaging::Transport) -> bool {
+        match transport {
+            super::own_messaging::Transport::Didcomm => self.didcomm,
+            super::own_messaging::Transport::Tsp => self.tsp,
         }
     }
 }
@@ -487,8 +500,8 @@ pub struct ServiceIdentity {
     /// listener (the main one, a drain per retiring mediator). A reconnect or
     /// rebuild arrives under the same alias on a new ATM and replaces the
     /// entry, so a dead ATM is released, and no live listener is ever evicted
-    /// to make room. A drain's entry goes when its generation does
-    /// ([`Self::forget_drain`]); an entry whose profile is gone goes on the
+    /// to make room. A drain's entry goes when it stops
+    /// ([`Self::forget_connection`]); an entry whose profile is gone goes on the
     /// next push.
     messaging: std::sync::Mutex<std::collections::BTreeMap<String, MessagingTarget>>,
 
@@ -510,6 +523,10 @@ pub struct ServiceIdentity {
     /// service runs one ([`Self::attach_key_pull`]): every reload tells it
     /// what the document lists that is not held.
     key_pull: std::sync::OnceLock<Arc<super::key_pull::KeyPull>>,
+
+    /// Which transports the config allows, and where the DID document
+    /// disagrees with it.
+    own_messaging: super::own_messaging::OwnMessaging,
 }
 
 /// A listener connection [`ServiceIdentity::apply_tsp_decryption_kids`]
@@ -790,6 +807,32 @@ impl ServiceIdentity {
             || self.ka_uncleared.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The newest version of its DID document this service has seen: the one it
+    /// follows, or a later one that stopped it signing. An older document is
+    /// not believed.
+    pub(crate) fn seen_version(&self) -> Option<u64> {
+        version_mark(
+            &self.did,
+            Some(&self.current()),
+            self.document_suspension().as_ref(),
+        )
+    }
+
+    /// The document whose suspension holds, alone or beside another cause, when
+    /// its version is known.
+    fn document_suspension(&self) -> Option<DocumentSuspension> {
+        let held = self
+            .signing_suspended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let held = held.as_ref()?;
+        Some(DocumentSuspension {
+            did: self.did.clone(),
+            version: held.version?,
+            reason: held.document.clone()?,
+        })
+    }
+
     /// Whether signing is suspended in a way no document resumes: a current
     /// key is revoked, refused for good by a halt, or suspended.
     pub fn suspended_for_revocation(&self) -> bool {
@@ -1009,17 +1052,41 @@ impl ServiceIdentity {
         live.secrets.iter().find(|s| s.id == kid).cloned()
     }
 
-    /// The union of every live generation's protocols.
-    ///
-    /// A generation retiring out of DIDComm while the current one is TSP-only
-    /// still needs DIDComm carried until it expires.
+    /// The transports served: those of every live generation, as one the
+    /// document stopped listing is served until the last generation that had
+    /// it expires, less those the config turned off.
     pub fn protocols(&self) -> ProtocolSet {
-        self.live
+        let policy = self.own_messaging.policy();
+        let live = self
+            .live
             .read()
             .expect("identity lock")
             .generations
             .iter()
-            .fold(ProtocolSet::default(), |acc, g| acc.union(g.protocols))
+            .fold(ProtocolSet::default(), |acc, g| acc.union(g.protocols));
+        ProtocolSet {
+            didcomm: live.didcomm && policy.didcomm != Some(false),
+            tsp: live.tsp && policy.tsp != Some(false),
+        }
+    }
+
+    /// Which transports the config allows, where the DID document disagrees,
+    /// and what was refused for it.
+    pub fn own_messaging(&self) -> &super::own_messaging::OwnMessaging {
+        &self.own_messaging
+    }
+
+    /// What a health answer warns about, as codes with no detail: the DID
+    /// document says something the config overrules. Not a reason to report
+    /// the service degraded, which would take a working node out of service
+    /// over a setting its operator chose.
+    pub fn health_warnings(identity: Option<&Self>) -> Vec<&'static str> {
+        identity
+            .map(|i| i.own_messaging.disagreements())
+            .unwrap_or_default()
+            .iter()
+            .map(super::own_messaging::Disagreement::code)
+            .collect()
     }
 
     /// The mediator the live listener connects to.
@@ -1341,14 +1408,13 @@ impl ServiceIdentity {
         }
     }
 
-    /// Forget the drain listener of generation `generation_id` (its alias
-    /// ends `-drain-<id>`): its service is stopping, and its ATM is released.
-    pub fn forget_drain(&self, generation_id: u64) {
-        let suffix = format!("-drain-{generation_id}");
+    /// Forget the listener connection registered under `alias`: its service
+    /// has stopped, and its ATM is released.
+    pub fn forget_connection(&self, alias: &str) {
         self.messaging
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|alias, _| !alias.ends_with(&suffix));
+            .remove(alias);
     }
 
     /// The aliases of the registered listener connections.
@@ -1498,6 +1564,7 @@ impl ServiceIdentity {
             kids_version: std::sync::atomic::AtomicU64::new(0),
             withdrawn: std::sync::atomic::AtomicBool::new(false),
             key_pull: std::sync::OnceLock::new(),
+            own_messaging: Default::default(),
         }))
     }
 
@@ -1578,39 +1645,8 @@ impl ServiceIdentity {
             kids_version: std::sync::atomic::AtomicU64::new(0),
             withdrawn: std::sync::atomic::AtomicBool::new(false),
             key_pull: std::sync::OnceLock::new(),
+            own_messaging: Default::default(),
         }))
-    }
-
-    /// Build a `ServiceIdentity` directly, for tests in sibling modules.
-    ///
-    /// `live` is private to this module, so `identity_drain`'s tests cannot
-    /// assemble one themselves. Carries no key material — the drain predicates
-    /// only read generations.
-    #[cfg(test)]
-    pub(crate) async fn for_test(did: &str, generations: Vec<IdentityGeneration>) -> Arc<Self> {
-        let did_resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .expect("local DID cache");
-        let (secrets_resolver, _handle) = ThreadedSecretsResolver::new(None).await;
-        Arc::new(Self {
-            did: did.to_string(),
-            did_resolver,
-            secrets_resolver: Arc::new(secrets_resolver),
-            scid_floors: None,
-            live: RwLock::new(LiveSet::plain(generations, Vec::new())),
-            rotation: tokio::sync::Mutex::new(()),
-            signing_suspended: std::sync::Mutex::new(None),
-            signing_state: std::sync::atomic::AtomicU64::new(0),
-            listener_built: std::sync::atomic::AtomicU64::new(0),
-            ka_missing: std::sync::atomic::AtomicBool::new(false),
-            ka_uncleared: std::sync::atomic::AtomicBool::new(false),
-            coverage_gaps: std::sync::Mutex::new(Vec::new()),
-            advertised: std::sync::Mutex::new(Vec::new()),
-            messaging: std::sync::Mutex::new(Default::default()),
-            kids_version: std::sync::atomic::AtomicU64::new(0),
-            withdrawn: std::sync::atomic::AtomicBool::new(false),
-            key_pull: std::sync::OnceLock::new(),
-        })
     }
 }
 
@@ -1701,68 +1737,12 @@ pub struct ResolvedIdentityDoc {
     pub key_agreement_set: Vec<MethodRef>,
     /// [`IdentityGeneration::pq_signing_set`], as this document gives it.
     pub pq_signing_set: Vec<MethodRef>,
+    /// What the document says about reaching the service over messaging.
+    pub messaging: super::own_messaging::ListedMessaging,
     /// The keys this document makes peers rely on beyond the X25519 key
     /// (which `ka_kid` names): what [`ServiceIdentity::check_coverage`]
     /// requires the service to hold ([`required_keys`]).
     pub required: Vec<RequiredKey>,
-}
-
-/// Resolve the service's own DID document.
-///
-/// The single authority on our own kids. Returns `None` when the document
-/// cannot be resolved, or carries neither an `authentication` nor a
-/// `keyAgreement` relationship — callers must then fall back to a stored
-/// generation rather than guess, since a guess persisted as a generation would
-/// cement the wrong kids into the store.
-pub async fn resolve_identity_doc(
-    did: &str,
-    did_resolver: &DIDCacheClient,
-) -> Option<ResolvedIdentityDoc> {
-    resolve_identity_doc_and_revoked(did, did_resolver).await.0
-}
-
-/// [`resolve_identity_doc`], with what the document marks revoked even when
-/// it names no usable key: a document revoking every key it lists says so,
-/// and the stored generation the caller falls back on must not load them.
-async fn resolve_identity_doc_and_revoked(
-    did: &str,
-    did_resolver: &DIDCacheClient,
-) -> (Option<ResolvedIdentityDoc>, RevokedSet) {
-    let doc = match did_resolver.resolve(did).await {
-        Ok(response) => response.doc,
-        Err(e) => {
-            warn!(did = did, "failed to resolve DID document: {e}");
-            return (None, RevokedSet::default());
-        }
-    };
-    let revoked = RevokedSet::in_document(Some(did), serde_json::to_value(&doc).ok().as_ref());
-    (identity_doc_of(did, &doc), revoked)
-}
-
-/// What a resolved `doc` gives for the service's identity `did`.
-fn identity_doc_of(did: &str, doc: &affinidi_did_common::Document) -> Option<ResolvedIdentityDoc> {
-    if doc.authentication.is_empty() && doc.key_agreement.is_empty() {
-        warn!(
-            did = did,
-            "DID document has no authentication or keyAgreement"
-        );
-        return None;
-    }
-    let current = match serde_json::to_value(doc) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(did = did, "could not read the resolved DID document: {e}");
-            return None;
-        }
-    };
-    let resolved = kids_from_document(did, &current)?;
-    debug!(
-        did = did,
-        signing = %resolved.signing_kid,
-        key_agreement = %resolved.ka_kid,
-        "resolved own DID document"
-    );
-    Some(resolved)
 }
 
 /// Extract the identity's kids from a locally-stored `did.jsonl`, without the
@@ -1772,7 +1752,7 @@ fn identity_doc_of(did: &str, doc: &affinidi_did_common::Document) -> Option<Res
 /// boot the public URL (often behind a load balancer that hasn't yet marked
 /// this instance healthy) 502s, before the HTTP listener is even up. Reading
 /// the validated current document from the local log avoids that round-trip.
-/// Mirrors [`resolve_identity_doc`]'s field extraction. Returns `None` when the
+/// Returns `None` when the
 /// log doesn't parse or has no auth/keyAgreement, so the caller falls back to
 /// the network path.
 pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<ResolvedIdentityDoc> {
@@ -1803,8 +1783,8 @@ pub fn version_number(version_id: &str) -> Option<u64> {
 /// Pure kid extraction from a DID document JSON — the shape `build_did_document`
 /// emits (`authentication`/`keyAgreement` are arrays of bare kid strings, and
 /// `publicKeyMultibase` is a flat property on the verification method). Split
-/// out so the mapping is unit-tested without a validated log, mirroring
-/// [`resolve_identity_doc`]'s extraction. Returns `None` when the document has
+/// out so the mapping is unit-tested without a validated log, as
+/// for any other document. Returns `None` when the document has
 /// neither relationship, so the caller falls back to the network path.
 pub fn kids_from_document(did: &str, current: &serde_json::Value) -> Option<ResolvedIdentityDoc> {
     match kids_from_document_checked(did, current) {
@@ -1880,6 +1860,7 @@ pub fn kids_from_document_checked(
         key_agreement_set: key_agreement_set(did, current),
         pq_signing_set: pq_signing_set(did, current),
         required: required_keys(did, current),
+        messaging: super::own_messaging::ListedMessaging::from_document(current),
         signing_kid,
         ka_kid,
     }))
@@ -2169,26 +2150,22 @@ pub(crate) fn live_public_keys(identity: &ServiceIdentity) -> RevokedSet {
 /// Drop every key the identity holds live — from the live set and from the
 /// secrets resolver the listener shares — whatever the secret store holds:
 /// a withdrawal ([`super::key_pull`]) leaves nothing that decrypts or signs.
-/// Every retired generation goes too, and with it its mediator drain.
+/// Every retired generation goes too; a mediator drain sees the withdrawal
+/// and stops (`own_mediator`).
 /// Returns how many keys were dropped.
 pub(crate) async fn drop_all_live(identity: &ServiceIdentity) -> usize {
-    let (doomed, retired): (Vec<String>, Vec<u64>) = {
+    let doomed: Vec<String> = {
         let mut live = identity.live.write().expect("identity lock");
         let doomed = live.secrets.iter().map(|s| s.id.clone()).collect();
         live.secrets.clear();
         live.held_over.clear();
         live.signing_extra.clear();
         live.current_extra.clear();
-        // Only the current generation stays (the identity is never without
-        // one): a retired generation's drain stops once it is not live
-        // (`identity_drain::wait_until_generation_retires`).
-        let retired = live.generations.iter().skip(1).map(|g| g.id).collect();
+        // Only the current generation stays: the identity is never without
+        // one.
         live.generations.truncate(1);
-        (doomed, retired)
+        doomed
     };
-    for generation in retired {
-        identity.forget_drain(generation);
-    }
     for kid in &doomed {
         identity.secrets_resolver.remove_secret(kid).await;
     }
@@ -2563,7 +2540,7 @@ pub fn separates_keys_by_role(document: &serde_json::Value) -> bool {
 
 /// The service's own current DID document: from its locally hosted log when
 /// this store holds it (authoritative, and no network; a log at its path
-/// naming another DID is not it), else resolved.
+/// naming another DID is not it), else read from the network.
 /// `None` when neither answers.
 pub async fn own_document(
     store: &Store,
@@ -2575,33 +2552,123 @@ pub async fn own_document(
         .map(|(document, _)| document)
 }
 
-/// [`own_document`], with the did:webvh version number of the log entry it
-/// came from when it came from the local log (`None` when resolved).
+/// [`own_document`], with the version its verified history gives it: the
+/// number of the log entry for a `did:webvh`, hosted here or not, and the
+/// sequence number of the key event log for a `did:webs`
+/// ([`super::proven_document`]). `None`: nothing proves how old it is. So for
+/// a document served in place of a local log that cannot be read.
 pub async fn own_document_versioned(
     store: &Store,
     did: &str,
     did_resolver: &DIDCacheClient,
 ) -> Option<(serde_json::Value, Option<u64>)> {
-    if let (Some(mnemonic), Ok(dids_ks)) = (
-        mnemonic_from_did(did),
-        store.keyspace(super::store::KS_DIDS),
-    ) && let Some(log) = dids_ks
-        .get_raw(crate::did_ops::content_log_key(&mnemonic))
-        .await
-        .ok()
-        .flatten()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        && !is_another_dids_log(&log, did)
-        && let Ok(state) = super::identity_rotate::load_validated_state(&log)
-        && let Some(last) = state.log_entries().last()
-    {
-        return Some((
-            last.log_entry.get_state().clone(),
-            version_number(last.log_entry.get_version_id()),
-        ));
+    match read_own_log(store, did).await {
+        OwnLog::NotHosted => {
+            // A record that cannot be read is taken as one: the reading that
+            // trusts less.
+            let mark = recorded_version(store, did).await.unwrap_or_else(|e| {
+                warn!(did, "the DID document version seen cannot be read: {e}");
+                Some(0)
+            });
+            network_document(did, did_resolver, mark).await
+        }
+        OwnLog::Hosted(log) => match log_document(&log) {
+            Some(current) => Some(current),
+            None => resolved_document(did, did_resolver)
+                .await
+                .map(|d| (d, None)),
+        },
+        OwnLog::Unreadable(_) => resolved_document(did, did_resolver)
+            .await
+            .map(|d| (d, None)),
     }
-    let doc = did_resolver.resolve(did).await.ok()?.doc;
-    serde_json::to_value(&doc).ok().map(|d| (d, None))
+}
+
+/// The newest version of `did`'s own document this service has seen, whether
+/// it followed that document or refused it.
+async fn recorded_version(store: &Store, did: &str) -> Result<Option<u64>, AppError> {
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let generations = load_generations_strict(&identity_ks, now_epoch()).await?;
+    let suspended_by: Option<DocumentSuspension> = identity_ks
+        .get(KEY_SUSPENDED_BY.as_bytes().to_vec())
+        .await?;
+    Ok(version_mark(
+        did,
+        generations.first(),
+        suspended_by.as_ref(),
+    ))
+}
+
+/// [`recorded_version`] from the records it is in.
+fn version_mark(
+    did: &str,
+    current: Option<&IdentityGeneration>,
+    suspended_by: Option<&DocumentSuspension>,
+) -> Option<u64> {
+    let followed = current.filter(|g| g.did == did).and_then(|g| g.doc_version);
+    followed.max(suspended_by.filter(|s| s.did == did).map(|s| s.version))
+}
+
+/// The current document of a did:webvh `log`, and its number; `None` when the
+/// log does not validate.
+fn log_document(log: &str) -> Option<(serde_json::Value, Option<u64>)> {
+    let state = super::identity_rotate::load_validated_state(log).ok()?;
+    let last = state.log_entries().last()?;
+    Some((
+        last.log_entry.get_state().clone(),
+        version_number(last.log_entry.get_version_id()),
+    ))
+}
+
+/// The document of a DID this store does not host, with its version where the
+/// DID method proves one. Where it should and the history cannot be read, what
+/// the resolver answers, with no version — unless a version was seen before
+/// (`mark`): whoever keeps the history back can serve an older document in its
+/// place, so nothing is read.
+async fn network_document(
+    did: &str,
+    did_resolver: &DIDCacheClient,
+    mark: Option<u64>,
+) -> Option<(serde_json::Value, Option<u64>)> {
+    match super::proven_document::read(did).await {
+        Ok(Some(proven)) => return Some((proven.document, Some(proven.version))),
+        Ok(None) => {}
+        Err(e) if mark.is_some() => {
+            warn!(
+                did,
+                "the history of this service's DID could not be read ({e}): it keeps the keys \
+                 and the mediator it has, as no other answer proves that it is not older than \
+                 the version already seen"
+            );
+            return None;
+        }
+        Err(e) => debug!(did, "the DID's history could not be read: {e}"),
+    }
+    resolved_document(did, did_resolver)
+        .await
+        .map(|d| (d, None))
+}
+
+async fn resolved_document(did: &str, did_resolver: &DIDCacheClient) -> Option<serde_json::Value> {
+    let doc = match did_resolver.resolve(did).await {
+        Ok(response) => response.doc,
+        Err(e) => {
+            warn!(did, "failed to resolve DID document: {e}");
+            return None;
+        }
+    };
+    serde_json::to_value(&doc).ok()
+}
+
+/// The cache time (`ttl`, seconds) the current entry of `did`'s own log states;
+/// `None` when it states none, or the store holds no readable log for it.
+pub(crate) async fn own_log_ttl(store: &Store, did: &str) -> Option<u64> {
+    let OwnLog::Hosted(log) = read_own_log(store, did).await else {
+        return None;
+    };
+    let state = super::identity_rotate::load_validated_state(&log).ok()?;
+    let ttl = state.log_entries().last()?.validated_parameters.ttl?;
+    Some(ttl.into())
 }
 
 /// Whether this store's copy of `did`'s own log ends deactivated:
@@ -2755,6 +2822,114 @@ fn screen_boot_log(
     Ok(Some(doc))
 }
 
+/// The boot rule for a document read from the network, beside
+/// [`screen_boot_log`]'s: one older than the newest version recorded for this
+/// DID is not used, and the service starts on what it recorded. A web host or
+/// a cache serving an old version is no reason to stop, nor to go back to the
+/// keys and the mediator it names. What it marks revoked is revoked all the
+/// same.
+///
+/// An error is why the document stops signing: it is current and names no key
+/// this service may sign with.
+fn screen_boot_document(
+    did: &str,
+    document: &serde_json::Value,
+    version: Option<u64>,
+    mark: Option<u64>,
+) -> (Result<Option<ResolvedIdentityDoc>, String>, RevokedSet) {
+    let stated = RevokedSet::in_document(Some(did), Some(document));
+    if let (Some(v), Some(m)) = (version, mark)
+        && v < m
+    {
+        error!(
+            did = did,
+            security_alert = true,
+            "the DID document read is version {v}, older than version {m} this service has \
+             already seen: it is not used, and the service starts on the keys and the mediator \
+             it recorded. {}",
+            publish_past(m)
+        );
+        return (Ok(None), stated);
+    }
+    let resolved = match kids_from_document(did, document) {
+        Some(mut doc) => {
+            doc.version = version;
+            Ok(Some(doc))
+        }
+        None => Err(NO_SIGNING_KEY.to_string()),
+    };
+    (resolved, stated)
+}
+
+/// Why a document that names no key for this service stops it signing.
+const NO_SIGNING_KEY: &str = "the DID document was read but names no key this service may sign \
+                              with (key roles with no operational key)";
+
+/// The way out for a service hosted elsewhere whose DID document went back:
+/// nothing on the service resets the version, as nobody there can tell a
+/// deliberate change from an old copy.
+fn publish_past(mark: u64) -> String {
+    format!("If the older document is the intended one, publish it again as a version past {mark}")
+}
+
+/// Record `version` of the DID document as seen, before anything can refuse the
+/// start: the version before it, put back, is then refused. Whether it is
+/// recorded; `stored` has it either way.
+async fn raise_version_mark(
+    store: &Store,
+    identity_ks: &KeyspaceHandle,
+    did: &str,
+    stored: &mut [IdentityGeneration],
+    version: Option<u64>,
+) -> bool {
+    let Some(current) = stored
+        .first_mut()
+        .filter(|g| g.did == did && version > g.doc_version)
+    else {
+        return true;
+    };
+    current.doc_version = version;
+    match save_current_generation(store, identity_ks, current).await {
+        Ok(()) => true,
+        Err(e) => {
+            error!(
+                did = did,
+                security_alert = true,
+                "the version of the DID document read cannot be recorded ({e}): a restart would \
+                 not refuse an older one put back"
+            );
+            false
+        }
+    }
+}
+
+/// Record that a document of a known `version` stopped this service signing, for
+/// the next start.
+async fn record_suspension(
+    identity_ks: &KeyspaceHandle,
+    did: &str,
+    version: Option<u64>,
+    reason: &str,
+) {
+    let Some(version) = version else { return };
+    let held = DocumentSuspension {
+        did: did.to_string(),
+        version,
+        reason: reason.to_string(),
+    };
+    if let Err(e) = identity_ks
+        .insert(KEY_SUSPENDED_BY.as_bytes().to_vec(), &held)
+        .await
+    {
+        error!(
+            did = did,
+            security_alert = true,
+            "that a DID document retired the signing key cannot be recorded ({e}): an older \
+             document put back could make the service sign with it"
+        );
+    }
+}
+
 /// `identity-accept-older-log`: deliberately accept a local log older than
 /// the newest version recorded for the service's own DID, resetting the mark
 /// to the log's version. Offline (the service stopped). Returns the previous
@@ -2794,6 +2969,11 @@ pub async fn accept_older_local_log(store: &Store, did: &str) -> Result<(u64, u6
         reported: false,
     });
     save_current_generation(store, &identity_ks, &current)
+        .await
+        .map_err(|e| e.to_string())?;
+    // What the newer log made of the signing key goes with its version.
+    identity_ks
+        .remove(KEY_SUSPENDED_BY.as_bytes().to_vec())
         .await
         .map_err(|e| e.to_string())?;
     store.persist().await.map_err(|e| e.to_string())?;
@@ -3333,10 +3513,11 @@ fn extra_kids_for(
 pub async fn load_identity(
     server_did: Option<&str>,
     mediator_did: Option<&str>,
-    protocols: ProtocolSet,
+    transports: impl Into<super::own_messaging::TransportPolicy>,
     secrets: &ServerSecrets,
     store: &Store,
 ) -> Option<Arc<ServiceIdentity>> {
+    let policy = transports.into();
     let did = match server_did {
         Some(did) => did,
         None => {
@@ -3382,7 +3563,7 @@ pub async fn load_identity(
     // Never act on, or persist over, generations that could not be read: an
     // empty reading would skip the older-log screen and overwrite the
     // recorded version mark.
-    let stored = match load_generations_strict(&identity_ks, now).await {
+    let mut stored = match load_generations_strict(&identity_ks, now).await {
         Ok(stored) => stored,
         Err(e) => {
             error!(
@@ -3402,6 +3583,12 @@ pub async fn load_identity(
     // healthy, and resolving over the wire is pointless when the authoritative
     // copy is right here.
     let own_log = read_own_log(store, did).await;
+    let mut recorded = true;
+    if let OwnLog::Hosted(log) = &own_log
+        && let Some((_, version)) = log_document(log)
+    {
+        recorded = raise_version_mark(store, &identity_ks, did, &mut stored, version).await;
+    }
     let from_log = match screen_boot_log(did, &own_log, stored.first()) {
         Ok(from_log) => from_log,
         Err(reason) => {
@@ -3410,19 +3597,57 @@ pub async fn load_identity(
         }
     };
 
-    // The hosted log when there is one, else the network document.
+    let suspended_by = match identity_ks
+        .get::<DocumentSuspension>(KEY_SUSPENDED_BY.as_bytes().to_vec())
+        .await
+    {
+        Ok(held) => held.filter(|s| s.did == did),
+        Err(e) => {
+            error!(
+                did = did,
+                security_alert = true,
+                "whether a DID document retired the signing key cannot be read ({e}); refusing \
+                 to start rather than sign with it"
+            );
+            return None;
+        }
+    };
+
+    // The hosted log when there is one, else the network document. `stops`: a
+    // current document that names no key to sign with, and its version.
+    let mut stops: Option<(String, Option<u64>)> = None;
+    let mut unread = false;
     let (resolved, stated) = match from_log {
         Some(from_log) => {
             let stated = from_log.revoked.clone();
             (Some(from_log), stated)
         }
-        None => resolve_identity_doc_and_revoked(did, &did_resolver).await,
+        None => {
+            let mark = version_mark(did, stored.first(), suspended_by.as_ref());
+            match network_document(did, &did_resolver, mark).await {
+                Some((document, version)) => {
+                    recorded =
+                        raise_version_mark(store, &identity_ks, did, &mut stored, version).await;
+                    let (screened, stated) = screen_boot_document(did, &document, version, mark);
+                    let resolved = screened.unwrap_or_else(|reason| {
+                        stops = Some((reason, version));
+                        None
+                    });
+                    (resolved, stated)
+                }
+                None => {
+                    unread = mark.is_some();
+                    (None, RevokedSet::default())
+                }
+            }
+        }
     };
     // Everything known revoked, remembered: what the document (over every
     // entry of a hosted log) marks revoked, and every revocation seen before,
     // which holds when the document has since dropped the method or cannot
     // be read. Never loaded, from any generation, extra or held-over key.
     let document_read = resolved.is_some();
+    let document_version = resolved.as_ref().and_then(|d| d.version);
     // What the document makes peers rely on, checked once the keys are loaded.
     let required = resolved.as_ref().map(|d| d.required.clone());
     let revoked = match super::revocation::remembered(&identity_ks).await {
@@ -3462,6 +3687,30 @@ pub async fn load_identity(
         return None;
     }
 
+    // The transports to serve: the config's, and where it is silent the
+    // document's (or, unread, what was served last).
+    let messaging = resolved.as_ref().map(|d| d.messaging.clone());
+    let protocols = policy.resolve(
+        messaging.as_ref().map(|m| m.transports),
+        stored.first().map(|g| g.protocols).unwrap_or_default(),
+    );
+    // The mediator: the last one used, so that a start changes it no
+    // differently than a reload does: `own_mediator::follow` moves to the one
+    // the config or the document names once it has proved that it connects.
+    // None used yet for this DID: there is nothing to move from.
+    let stored_mediator = stored
+        .first()
+        .filter(|g| g.did == did)
+        .and_then(|g| g.mediator_did.clone());
+    let (wanted_mediator, mediator_disagreements) = super::own_mediator::choose(
+        policy,
+        mediator_did,
+        &messaging.clone().unwrap_or_default(),
+        resolved.as_ref().is_some_and(|d| d.version.is_some()),
+        stored_mediator.as_deref(),
+    );
+    let mediator = stored_mediator.or_else(|| wanted_mediator.clone());
+    let mediator_did = mediator.as_deref();
     let current =
         resolve_current_generation(did, mediator_did, protocols, resolved, stored.first(), now)
             .await;
@@ -3479,7 +3728,7 @@ pub async fn load_identity(
     };
     let (current, persist) = match current {
         Some(generation) => {
-            let persist = stored.first() != Some(&generation);
+            let persist = !recorded || stored.first() != Some(&generation);
             (generation, persist)
         }
         None => {
@@ -3549,6 +3798,11 @@ pub async fn load_identity(
             security_alert = true,
             "{reason}"
         );
+        // Refused for what a current document lists: the one before it, put
+        // back, must not bring the key it retired to life.
+        if from_document {
+            record_suspension(&identity_ks, did, document_version, &reason).await;
+        }
         return None;
     }
 
@@ -3725,12 +3979,29 @@ pub async fn load_identity(
         kids_version: std::sync::atomic::AtomicU64::new(0),
         withdrawn: std::sync::atomic::AtomicBool::new(false),
         key_pull: std::sync::OnceLock::new(),
+        own_messaging: super::own_messaging::OwnMessaging::new(policy),
     });
     // A key the document advertises but this service does not hold: degraded,
     // loudly, rather than advertising what cannot be served. Only against a
     // document read; a stored generation says nothing about the services.
     if let Some(required) = required {
         identity.check_coverage(&required);
+    }
+    if let Some(held) = suspended_by.filter(|s| document_version.is_none_or(|v| v < s.version)) {
+        identity
+            .suspend_signing(held.reason, Some(held.version))
+            .await;
+    }
+    if let Some((reason, version)) = stops {
+        record_suspension(&identity_ks, did, version, &reason).await;
+        identity.suspend_signing(reason, version).await;
+    }
+    identity.own_messaging.note_document_unread(unread);
+    identity.own_messaging.set_wanted_mediator(wanted_mediator);
+    if let Some(messaging) = messaging {
+        let mut found = super::own_messaging::disagreements(policy, &messaging);
+        found.extend(mediator_disagreements);
+        identity.own_messaging.note_disagreements(did, found);
     }
     Some(identity)
 }
@@ -3920,6 +4191,158 @@ pub enum ReloadOutcome {
     },
 }
 
+/// A document that retired the signing key the service still holds, as recorded
+/// for the next start: one that does not read a document at least as new does
+/// not sign with that key either.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DocumentSuspension {
+    did: String,
+    version: u64,
+    reason: String,
+}
+
+/// Record the version of a document this service has read, also when the reload
+/// refused what it says, and whether it suspended signing: an older document
+/// put back is then refused, now and at the next start.
+///
+/// Nothing is recorded before the first generation is: until then the current
+/// one is a guess, which must not be stored.
+///
+/// A store that cannot take it changes nothing the reload did: what it changed
+/// is in effect, and its caller has to act on it. The next reload tries again.
+async fn remember_document(identity: &ServiceIdentity, store: &Store, version: Option<u64>) {
+    if let Err(e) = try_remember_document(identity, store, version).await {
+        error!(
+            did = %identity.did,
+            security_alert = true,
+            "the version of the DID document read cannot be recorded ({e}): until a reload \
+             records it, a restart would not refuse an older one put back"
+        );
+    }
+}
+
+async fn try_remember_document(
+    identity: &ServiceIdentity,
+    store: &Store,
+    version: Option<u64>,
+) -> Result<(), AppError> {
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let stored: Option<u64> = identity_ks.get(KEY_CURRENT.as_bytes().to_vec()).await?;
+    if stored.is_none() {
+        return Ok(());
+    }
+    let current = identity.current();
+    if version > current.doc_version {
+        let seen = IdentityGeneration {
+            doc_version: version,
+            ..current
+        };
+        update_current_generation_in_place(identity, store, &identity_ks, &seen).await?;
+    }
+    let holds = identity.document_suspension();
+    let key = KEY_SUSPENDED_BY.as_bytes().to_vec();
+    let recorded: Option<DocumentSuspension> = identity_ks.get(key.clone()).await?;
+    match holds {
+        holds if holds == recorded => Ok(()),
+        Some(holds) => identity_ks.insert(key, &holds).await,
+        None => identity_ks.remove(key).await,
+    }
+}
+
+/// The mediators recorded as draining. A store from before they were recorded
+/// has them in its retired `generations` instead.
+async fn recorded_drains(
+    identity_ks: &KeyspaceHandle,
+    generations: &[IdentityGeneration],
+) -> Result<Vec<super::own_mediator::MediatorDrain>, AppError> {
+    use super::own_mediator::MediatorDrain;
+    if let Some(recorded) = identity_ks.get(KEY_DRAINS.as_bytes().to_vec()).await? {
+        return Ok(recorded);
+    }
+    let retired = generations.iter().filter_map(|g| {
+        Some(MediatorDrain {
+            mediator_did: g.mediator_did.clone()?,
+            since: g.retired_at?,
+            until: g.expires_at?,
+        })
+    });
+    Ok(retired.collect())
+}
+
+/// Read the mediators recorded as draining. A failure leaves what is known,
+/// and is tried again at the next [`super::own_mediator::follow`]: nothing is
+/// written over a record that could not be read.
+pub(crate) async fn load_drains(identity: &ServiceIdentity, store: &Store) -> Result<(), AppError> {
+    let _guard = identity.rotation.lock().await;
+    let drains = recorded_drains(&store.keyspace(KS_IDENTITY)?, &identity.generations()).await?;
+    identity.own_messaging.set_drains(drains);
+    Ok(())
+}
+
+/// Make `mediator` the one the service uses, and record the one it leaves as
+/// draining, in one write. The caller connects to it and starts the drain
+/// ([`super::own_mediator::follow`]).
+pub(crate) async fn adopt_mediator(
+    identity: &ServiceIdentity,
+    store: &Store,
+    mediator: &str,
+) -> Result<(), AppError> {
+    use super::own_mediator::after_move;
+    let _guard = identity.rotation.lock().await;
+    if identity.withdrawn() {
+        return Err(AppError::Config(
+            "this service has stopped operating as its DID: its mediator does not change".into(),
+        ));
+    }
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let mut generation = identity.current();
+    let old = generation.mediator_did.replace(mediator.to_string());
+    let drains = after_move(
+        recorded_drains(&identity_ks, &identity.generations()).await?,
+        old.as_deref(),
+        mediator,
+        now_epoch(),
+        super::hold::document_hold_secs(store, &identity.did, true).await,
+    );
+    let mut batch = store.batch();
+    batch.insert(&identity_ks, KEY_DRAINS.as_bytes().to_vec(), &drains)?;
+    // The boot-time placeholder (kids guessed, nothing resolved yet) is never
+    // stored: the reload that establishes the identity stores the mediator.
+    let current: Option<u64> = identity_ks.get(KEY_CURRENT.as_bytes().to_vec()).await?;
+    if current.is_some() {
+        batch.insert(&identity_ks, gen_key(generation.id), &generation)?;
+    }
+    batch.commit().await?;
+    if let Some(first) = identity
+        .live
+        .write()
+        .expect("identity lock")
+        .generations
+        .first_mut()
+    {
+        *first = generation;
+    }
+    identity.own_messaging.set_drains(drains);
+    Ok(())
+}
+
+/// Forget a drain whose time is up.
+pub(crate) async fn end_drain(
+    identity: &ServiceIdentity,
+    store: &Store,
+    drain: &super::own_mediator::MediatorDrain,
+) -> Result<(), AppError> {
+    let _guard = identity.rotation.lock().await;
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let mut drains = recorded_drains(&identity_ks, &identity.generations()).await?;
+    drains.retain(|d| d != drain);
+    identity_ks
+        .insert(KEY_DRAINS.as_bytes().to_vec(), &drains)
+        .await?;
+    identity.own_messaging.set_drains(drains);
+    Ok(())
+}
+
 /// Re-read the service's own DID document and rotate the identity if it changed.
 ///
 /// Safe to call on every publish of our own DID: it is idempotent, it coalesces
@@ -3945,8 +4368,8 @@ pub async fn reload_service_identity(
     store: &Store,
     secret_store: &dyn SecretStore,
     mediator_did: Option<&str>,
-    protocols: ProtocolSet,
-    grace_secs: u64,
+    transports: impl Into<super::own_messaging::TransportPolicy>,
+    hold: impl Into<super::hold::KeyHold>,
 ) -> Result<ReloadOutcome, AppError> {
     // A service that has stopped operating as its DID (`key_pull`) loads no
     // key, whatever a document says: defence in depth behind the dropped live
@@ -3963,8 +4386,8 @@ pub async fn reload_service_identity(
         store,
         secret_store,
         mediator_did,
-        protocols,
-        grace_secs,
+        transports.into(),
+        hold.into(),
     )
     .await;
     // Evicted again now the new keys are installed: a resolution between the
@@ -3987,8 +4410,8 @@ async fn reload_service_identity_locked(
     store: &Store,
     secret_store: &dyn SecretStore,
     mediator_did: Option<&str>,
-    protocols: ProtocolSet,
-    grace_secs: u64,
+    policy: super::own_messaging::TransportPolicy,
+    hold: super::hold::KeyHold,
 ) -> Result<ReloadOutcome, AppError> {
     // Serialise rotations. A burst of publishes coalesces here; whoever loses
     // the race re-resolves below and finds nothing left to do.
@@ -4006,9 +4429,9 @@ async fn reload_service_identity_locked(
 
     // The local log first, as boot reads it: an edge or cache serving an
     // older version must not decide what this service signs with.
-    let Some((document, version)) =
-        own_document_versioned(store, &identity.did, &identity.did_resolver).await
-    else {
+    let read = own_document_versioned(store, &identity.did, &identity.did_resolver).await;
+    identity.own_messaging.note_document_unread(read.is_none());
+    let Some((document, version)) = read else {
         // Nothing read: still enforce what the hosted log and the remembered
         // set say is revoked.
         enforce_revocations(identity, store, secret_store, &RevokedSet::default()).await?;
@@ -4034,14 +4457,44 @@ async fn reload_service_identity_locked(
         Ok(doc) => doc,
         Err(outcome) => {
             // Not followed, but what it marks revoked still is.
-            enforce_revocations(
+            let enforced = enforce_revocations(
                 identity,
                 store,
                 secret_store,
                 &RevokedSet::in_document(Some(&identity.did), Some(&document)),
             )
-            .await?;
+            .await;
+            remember_document(identity, store, version).await;
+            enforced?;
             return Ok(outcome);
+        }
+    };
+
+    // The document was read and is followed: what it lists is served from now
+    // on unless the config says otherwise, whatever becomes of its keys.
+    identity.own_messaging.set_policy(policy);
+    let in_use = identity.mediator_did();
+    let (wanted, mediators) = super::own_mediator::choose(
+        policy,
+        mediator_did,
+        &doc.messaging,
+        doc.version.is_some(),
+        in_use.as_deref(),
+    );
+    let mut found = super::own_messaging::disagreements(policy, &doc.messaging);
+    found.extend(mediators);
+    identity
+        .own_messaging
+        .note_disagreements(&identity.did, found);
+    // Only recorded here: the caller moves to it (`own_mediator::follow`), so
+    // the current mediator stays the one in use until the new one works.
+    identity.own_messaging.set_wanted_mediator(wanted);
+    let protocols = policy.resolve(Some(doc.messaging.transports), identity.current().protocols);
+
+    let grace_secs = match hold {
+        super::hold::KeyHold::Fixed(secs) => secs,
+        super::hold::KeyHold::Document => {
+            super::hold::document_hold_secs(store, &identity.did, in_use.is_some()).await
         }
     };
 
@@ -4049,13 +4502,13 @@ async fn reload_service_identity_locked(
         identity,
         store,
         secret_store,
-        mediator_did,
+        in_use.as_deref(),
         protocols,
         grace_secs,
         &doc,
     )
     .await;
-    match outcome {
+    let outcome = match outcome {
         Ok(outcome) => Ok(settle_signing(identity, &doc, outcome).await),
         // The document was read: an error changing the identity still
         // suspends a key it no longer lists — and never resumes one.
@@ -4065,7 +4518,9 @@ async fn reload_service_identity_locked(
             }
             Err(e)
         }
-    }
+    };
+    remember_document(identity, store, doc.version).await;
+    outcome
 }
 
 /// What a reload makes of the document it read, before anything changes.
@@ -4079,20 +4534,20 @@ async fn screen_document(
     document: &serde_json::Value,
     version: Option<u64>,
 ) -> Result<ResolvedIdentityDoc, ReloadOutcome> {
-    let high = identity.current().doc_version;
+    let high = identity.seen_version();
     if let (Some(v), Some(h)) = (version, high)
         && v < h
     {
         let reason = format!(
-            "the DID document read is version {v}, older than version {h} already seen; ignored"
+            "the DID document read is version {v}, older than version {h} already seen; ignored. \
+             {}",
+            publish_past(h)
         );
         warn!(did = %identity.did, "{reason}");
         return Err(ReloadOutcome::Refused { reason });
     }
     let Some(mut doc) = kids_from_document(&identity.did, document) else {
-        let reason = "the DID document was read but names no key this service may sign with \
-                      (key roles with no operational key)"
-            .to_string();
+        let reason = NO_SIGNING_KEY.to_string();
         identity.suspend_signing(reason.clone(), version).await;
         return Err(ReloadOutcome::Refused { reason });
     };

@@ -11,6 +11,11 @@ use serde::Serialize;
 pub struct HealthResponse {
     pub status: &'static str,
     pub service: &'static str,
+    /// Where the config overrules the service's own DID document, as codes
+    /// (`ServiceIdentity::health_warnings`); absent when nowhere. The service
+    /// is healthy all the same.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<&'static str>,
 }
 
 /// `503 degraded` while signing is suspended because the DID log revokes
@@ -31,6 +36,7 @@ pub async fn health(
         Json(HealthResponse {
             status: if ok { "ok" } else { "degraded" },
             service: "webvh-watcher",
+            warnings: ServiceIdentity::health_warnings(identity),
         }),
     )
 }

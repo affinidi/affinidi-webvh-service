@@ -68,8 +68,16 @@ pub fn apply_env_overrides(
     }
 
     // Features
-    env_bool!(&format!("{prefix}_FEATURES_DIDCOMM"), features.didcomm);
-    env_bool!(&format!("{prefix}_FEATURES_TSP"), features.tsp);
+    macro_rules! env_opt_bool {
+        ($var:expr, $field:expr) => {
+            let var: &str = $var;
+            if let Ok(v) = std::env::var(var) {
+                $field = Some(parse_env_bool(var, &v)?);
+            }
+        };
+    }
+    env_opt_bool!(&format!("{prefix}_FEATURES_DIDCOMM"), features.didcomm);
+    env_opt_bool!(&format!("{prefix}_FEATURES_TSP"), features.tsp);
     // `_REST_API` is the flag's former name, read first so the current name
     // wins when both are set.
     env_bool!(

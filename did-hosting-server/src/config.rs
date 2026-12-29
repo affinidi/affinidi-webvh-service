@@ -554,8 +554,8 @@ mod tests {
         config.public_url = Some("https://server.example.com".into());
         config.control_did = Some("did:webvh:def:control.example.com".into());
         config.mediator_did = Some("did:webvh:ghi:mediator.example.com".into());
-        config.features.didcomm = true;
-        config.features.tsp = true;
+        config.features.didcomm = Some(true);
+        config.features.tsp = Some(true);
         config.hosting.unassigned_purge_grace =
             did_hosting_common::server::config::GracePeriod::parse("45m").unwrap();
         config.store.dynamodb_billing_mode = Some("provisioned".into());
@@ -564,7 +564,7 @@ mod tests {
         std::fs::write(&path, toml::to_string_pretty(&config).unwrap()).unwrap();
         let loaded = AppConfig::load(Some(path.clone())).expect("written config loads");
         assert_eq!(loaded.hosting.unassigned_purge_grace.as_secs(), 45 * 60);
-        assert!(loaded.features.didcomm && loaded.features.tsp);
+        assert!(loaded.features.didcomm_on() && loaded.features.tsp_on());
         assert_eq!(loaded.store.dynamodb_auto_create, Some(false));
         assert_eq!(loaded.store.cosmosdb_container.as_deref(), Some("kv2"));
 
@@ -577,7 +577,7 @@ mod tests {
 
     /// A malformed `trusted_proxy_cidrs` entry or `rotation_grace_period`
     /// stops the load, naming the key and the value, instead of being
-    /// dropped (the CIDR) or read as an hour (the grace period).
+    /// dropped (the CIDR) or read as the default (the grace period).
     #[test]
     fn a_bad_proxy_cidr_or_grace_period_is_refused_at_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -609,7 +609,7 @@ mod tests {
         .unwrap();
         let config = AppConfig::load(Some(path)).expect("valid values load");
         assert_eq!(config.server.trusted_proxy_cidrs.len(), 1);
-        assert_eq!(config.identity.rotation_grace_secs(), 15 * 60);
+        assert_eq!(config.identity.rotation_grace_secs(true), 15 * 60);
     }
 
     /// The documented `DID_HOSTING_` names reach the shared settings, the

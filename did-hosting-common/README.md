@@ -63,8 +63,9 @@ services share.
   and `MetricsReader`.
 - **`auth`**, **`passkey`** — session and challenge handling and WebAuthn
   (passkeys behind `passkey`).
-- **`identity`**, **`identity_rotate`**, **`identity_drain`** — the node's
-  own identity generations and rotation.
+- **`identity`**, **`identity_rotate`**, **`own_mediator`**,
+  **`own_messaging`** — the node's own identity generations and rotation, and
+  following the mediator and transports its DID document lists.
 - **`didcomm_profile`**, **`tsp_binding`**, **`tsp_relationship`** — the
   messaging transports, and `resolve_send_binding`, which picks how to reach
   a peer from its DID document.

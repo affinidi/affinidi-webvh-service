@@ -149,9 +149,9 @@ pub struct IdentitySection {
     /// from `public_url`'s path component (`.well-known` when empty).
     #[serde(default)]
     pub did_path: Option<String>,
-    /// DIDComm mediator DID. When set, the service's DID document
-    /// advertises a `DIDCommMessaging` service entry pointing at this
-    /// mediator. Required for daemon hosting external tenant DIDs.
+    /// The mediator the service's DID document lists for the transports in
+    /// `transport`. Not copied into the config of a service that can follow
+    /// its document (`vta_setup::configured_mediator`).
     #[serde(default)]
     pub mediator_did: Option<String>,
     /// Which messaging transport(s) the node advertises and its mediator

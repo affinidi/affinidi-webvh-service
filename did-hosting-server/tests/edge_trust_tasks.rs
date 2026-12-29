@@ -86,7 +86,7 @@ async fn edge_state() -> (AppState, tempfile::TempDir) {
     let config = AppConfig {
         fjall: Default::default(),
         features: FeaturesConfig {
-            tsp: true,
+            tsp: Some(true),
             ..Default::default()
         },
         server_did: Some(edge_did.clone()),

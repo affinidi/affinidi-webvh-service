@@ -93,7 +93,7 @@ load. An outline:
 
 ```toml
 server_did = "did:webvh:<scid>:example.com"   # written by setup
-mediator_did = "did:webvh:mediator.example.com" # omit for HTTP-only
+# mediator_did = "did:web:..."                 # not set: the one the DID document lists
 public_url = "https://example.com"             # also the passkey origin
 
 [identity]

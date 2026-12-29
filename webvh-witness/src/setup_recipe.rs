@@ -185,13 +185,16 @@ pub async fn apply_recipe(
 
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm: recipe.identity.mediator_did.is_some(),
-            tsp: recipe.identity.mediator_did.is_some(),
+            didcomm: recipe.identity.mediator_did.as_ref().map(|_| true),
+            tsp: recipe.identity.mediator_did.as_ref().map(|_| true),
             http_listener: true,
             ..Default::default()
         },
         server_did: Some(witness_did.clone()),
-        mediator_did: recipe.identity.mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &witness_did,
+            recipe.identity.mediator_did.as_deref(),
+        ),
         server: ServerConfig {
             host,
             port,

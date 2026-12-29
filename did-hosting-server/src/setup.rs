@@ -193,13 +193,16 @@ pub async fn run_wizard(
     // 10. Build and write config
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm,
-            tsp,
+            didcomm: FeaturesConfig::transport_choice(didcomm, tsp).0,
+            tsp: FeaturesConfig::transport_choice(didcomm, tsp).1,
             http_listener: false,
             ..Default::default()
         },
         server_did: Some(outcome.integration_did.clone()),
-        mediator_did,
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &outcome.integration_did,
+            mediator_did.as_deref(),
+        ),
         public_url: Some(public_url.clone()),
         server: ServerConfig {
             host,
@@ -792,13 +795,16 @@ pub async fn run_setup_offline_complete(
         .as_flags();
     let config = AppConfig {
         features: FeaturesConfig {
-            didcomm,
-            tsp,
+            didcomm: FeaturesConfig::transport_choice(didcomm, tsp).0,
+            tsp: FeaturesConfig::transport_choice(didcomm, tsp).1,
             http_listener: false,
             ..Default::default()
         },
         server_did: Some(result.did.clone()),
-        mediator_did: state.mediator_did.clone(),
+        mediator_did: did_hosting_common::server::vta_setup::configured_mediator(
+            &result.did,
+            state.mediator_did.as_deref(),
+        ),
         public_url: Some(state.public_url.clone()),
         server: ServerConfig {
             host: state.host.clone(),

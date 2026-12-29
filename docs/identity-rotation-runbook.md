@@ -111,7 +111,7 @@ This is the one that must be seamless, and there is now a single command for it.
 
 ```bash
 # Service STOPPED (the store is exclusively locked).
-did-hosting-daemon --config config.toml identity-rotate-keys --grace 1h
+did-hosting-daemon --config config.toml identity-rotate-keys
 ```
 
 It generates a new X25519 key-agreement key, publishes a signed v2 webvh log
@@ -169,11 +169,14 @@ did-hosting-daemon --config config.toml send-trust-task --key admin-key.json \
 ```
 
 - Generation 1: `current`, new fragment.
-- Generation 0: `retiredAt` set, `expiresAt ≈ retiredAt + 1h`.
+- Generation 0: `retiredAt` set, `expiresAt ≈ retiredAt + 8 days` (or the `--grace` given).
 
 **The behaviour that matters:** a peer whose cached DID document still names the
 *old* key can still reach you. Verify by sending from a peer that has not
-re-resolved — it should be delivered *and answered*, not dropped.
+re-resolved — it should be delivered and acted on, not dropped. The answer is
+sealed from the *new* key: a peer whose messaging library does not fetch the
+document again when it meets an unknown sender key cannot read it until its
+copy expires.
 
 ### Failure signatures
 
@@ -184,7 +187,9 @@ re-resolved — it should be delivered *and answered*, not dropped.
 | `service identity unchanged` | The document's kids/mediator/protocols did not actually change. |
 | `the DID document lists … as this service's signing key, but the secret store holds a different private key` | At level 2 or 3 the signing key must be the document's `operational` key. Import the VTA bundle again (`import-secrets` picks the key by role and `key_id`) and restart. At boot this stops the service; on a reload the service keeps its current identity. |
 | `SIGNING SUSPENDED: the current DID document no longer lists this service's signing key` | A reload found the document naming a signing key (or a key under the kid) the service does not hold — typically a raise to level 2 before the operational key was imported. The service signs nothing and refuses every Trust Task `unavailable`. Import the key the document lists (`import-secrets`) and restart, or publish a document listing the held key; the next reload of a document at least as new resumes signing (a document resolved over the network, with no local log, never resumes: restart). |
-| `the DID document read is version N, older than version M already seen; ignored` | A lagging edge or cache served an older version of the service's own DID. Nothing changes on it. |
+| `the DID document read is version N, older than version M already seen; ignored` (reload), or `… is version N, older than version M this service has already seen: it is not used` (start, security alert) | A lagging edge or cache served an older version of the service's own DID, or the log on its web host was replaced by an older copy. Nothing changes on it. If the host catches up, there is nothing to do. If the older document is the intended one, publish it again as a version past M (append entries to its log): on a service whose DID is hosted elsewhere nothing resets the version seen, and `identity-accept-older-log` does not apply. |
+| `the history of this service's DID could not be read (…): it keeps the keys and the mediator it has` | The DID's log could not be read or does not verify. What a resolver answers without it could be an older document, so nothing is taken from it: the service goes on, or starts, as last recorded, and reads again every five minutes. Check that the web host serves the DID's whole log. |
+| `the version of the DID document read cannot be recorded (…)` (security alert) | The store took no write. The reload is otherwise in effect. Fix the store: a restart before the next good reload would not refuse an older document put back. |
 | `the local DID log is at version N, older than version M this service has already seen` (boot refused, security alert) | The service's own hosted log is older than a version it has served — restored from an older backup, a replaced data directory, or tampering. It may list a signing key since retired, so the service will not start on it. Prefer restoring the newer log (or publishing a new version). If the older log is intended, stop the service, run `identity-accept-older-log` (logged as a security alert; it resets the recorded version to the log's), make sure the key it lists is not one you retired, and start the service. |
 | `this service hosts its own DID log but cannot read it` / `…but it does not validate…` (boot refused, security alert) | The local copy of the service's own DID log is present but unreadable, corrupt, or names no key this service may sign with. The service will not fall back to a network copy. Restore the log from a backup (then see the row above if it is older), or fix the store. |
 | `the identity store's generations cannot be read (…); refusing to start rather than overwrite them` (security alert) | A generation record in the identity keyspace cannot be decoded, the current-generation pointer names no record, or the store could not be read. The service will not start on a partial reading, and writes nothing over the records (they hold the version mark); `identity-rotate-keys` refuses the same way (`the identity generations cannot be read`) before writing anything. Restore the data directory from a backup, or fix or remove the named record by hand (removing it loses its version mark: see the note below). |
@@ -244,36 +249,73 @@ did not survive — that is a bug, and worth capturing the secret store's conten
 
 ---
 
-## 3. Mediator change — the drain
+## 3. Mediator change — the move and the drain
 
 The one case key overlap cannot cover: peers with a stale document keep
-delivering to the **old** mediator.
+delivering to the **old** mediator. The service moves by itself, with no
+restart, when its DID document lists another mediator, and stays connected to
+the old one for eight days: a day for cached copies of the document, and seven
+for messages the old mediator still holds.
 
-1. Point `mediator_did` at the new mediator in `config.toml`.
-2. Publish a DID document whose `DIDCommMessaging` service endpoint names the new
-   mediator.
-3. Restart (config is read at boot).
+**With `mediator_did` not set** (the document decides): register the DID with
+the new mediator, then publish a DID document whose `TSPTransport` and
+`DIDCommMessaging` services name it. The next reload (at once on the service
+that publishes its own document, within five minutes on the others) moves.
+Only a document whose version is proven moves a service, and never one older
+than the newest it has seen: a `did:webvh` or a `did:webs` proves it by its log.
+A `did:web` cannot, so a service with one stays where it is, health shows
+`mediatorNotProven`, and `mediator_did` has to be set. The same warning on a
+`did:webvh` or a `did:webs` means that its log has never been read yet.
+
+**With `mediator_did` set**, the config wins: the service stays on the pinned
+mediator, logs an error, and `GET /api/health` shows
+`"warnings": ["mediatorPinned"]`. Setup used to write the setting, so nodes set
+up before that have it. Remove the line and restart once to follow the document
+from then on; or change it and restart, and the old mediator is drained all the
+same. The `health` command names the mediator chosen, and whether the config or
+the document chose it. The one a running service uses is in the console under
+**Settings**, and in the log line `messaging service started`.
 
 Expect:
 
 ```
-INFO service identity rotated — rebuilding listener
+INFO moving to another mediator from=did:web:old… to=did:web:new…
 INFO DIDComm listener rebuilt on the new identity
 INFO connecting to the old mediator to drain messages from peers with a stale DID document
-     generation=0 mediator=did:web:old-mediator…
+     mediator=did:web:old… until=…
 ```
 
+The service first opens a trial session at the new mediator. If that does not
+connect within 30 seconds nothing changes: it stays on the old mediator, health
+shows `mediatorUnreachable`, and it goes on trying. That holds at start-up too:
+a service whose document changed while it was down starts on the mediator it
+used last. `mediatorDown` in health is another matter: the mediator in use has
+not been connected for a minute. `didDocumentUnread` beside it says that the
+service cannot read its own DID document, or the history that proves it current:
+a mediator that is served an older document refuses the login, so look at the
+host of the DID first. A document that lists different mediators for TSP and
+DIDComm shows `mediatorsDiffer`; TSP's is used.
+
+**A first start trusts the resolver.** A service that has recorded no version of
+its DID document has nothing to compare one with. When the history cannot be read
+then, the service takes the document the resolver answers with, which may be an
+older one: its keys and its mediator. Make sure the DID's log is reachable at the
+first start, or set `mediator_did`.
+
 **Verify the thing that actually matters:** have a peer that still holds the old
-document send you a message *after* the cutover. It lands at the old mediator, and
+document send you a message *after* the move. It lands at the old mediator, and
 the drain should pick it up **and reply**. A reply proves the drain is a real
 listener and not a one-way sink.
 
-At expiry (or on kill switch):
+When the time is up:
 
 ```
-INFO retired generation is no longer live — stopping its mediator drain
-INFO old-mediator drain stopped
+INFO old-mediator drain stopped mediator=did:web:old… over=true
 ```
+
+A restart before then connects to the old mediator again. Retiring an old key
+generation early (§4) does not end the drain: it decrypts with the keys still
+live, and a withdrawal of the service's keys does end it.
 
 ### Prerequisite the drain cannot fix
 
@@ -282,12 +324,14 @@ deregistered, the old mediator refuses the connection and those queued messages
 are unrecoverable:
 
 ```
-WARN could not connect to the old mediator to drain it: … Messages queued there
-     by peers holding a stale DID document will not be delivered.
+WARN could not connect to the old mediator to drain it: … If the DID has been
+     deregistered from that mediator, they cannot be recovered.
 ```
 
-So: **do not deregister from the old mediator until the grace period has
-elapsed.**
+At most four old mediators are drained at once. A fifth move within the eight
+days gives up the one that would end first, with an error in the log.
+
+So: **do not deregister from the old mediator until its drain has stopped.**
 
 ---
 
@@ -308,8 +352,9 @@ A document signed by the admin's own key and sent without a browser session is
 authorised by its proof alone; the console's step-up applies only to bearer
 sessions.
 
-This runs **in-process**: the key is gone from the running secrets resolver and
-the listener profile before the reply is written. Verify it actually stopped
+This runs **in-process**: the key is gone from the running secrets resolver,
+which the listener reads its keys from, before the reply is written. The
+listener keeps its connection. Verify it actually stopped
 being honoured — a peer still encrypting to the old key should now fail, and:
 
 ```bash
@@ -342,7 +387,7 @@ key.
 
 ## 5. Expiry
 
-Leave generation 0 alone for `rotation_grace_period` (default `1h`; set
+Leave generation 0 alone for `rotation_grace_period` (eight days when not set; set
 `[identity] rotation_grace_period = "3m"` to test quickly).
 
 Within 60s of expiry:

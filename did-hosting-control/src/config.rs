@@ -559,7 +559,7 @@ mod load_tests {
         config.server_did = Some("did:webvh:abc:control.example.com".into());
         config.public_url = Some("https://control.example.com".into());
         config.features.http_listener = true;
-        config.features.didcomm = true;
+        config.features.didcomm = Some(true);
         config.registry.instances.push(InstanceConfig {
             label: Some("edge".into()),
             service_type: crate::registry::ServiceType::Server,

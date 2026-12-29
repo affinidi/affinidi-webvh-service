@@ -99,6 +99,7 @@ async fn identity_with(
         secrets_resolver.insert(s.clone()).await;
     }
     Arc::new(ServiceIdentity {
+        own_messaging: Default::default(),
         did: DID.to_string(),
         did_resolver,
         secrets_resolver: Arc::new(secrets_resolver),
@@ -916,19 +917,23 @@ fn the_grace_period_is_read_from_the_parsed_config() {
     use crate::server::config::{GracePeriod, IdentityConfig};
 
     let cfg = IdentityConfig::default();
-    assert_eq!(cfg.rotation_grace_secs(), 3600, "default is 1h");
+    assert_eq!(
+        cfg.rotation_grace_secs(true),
+        8 * 86_400,
+        "a day and seven more"
+    );
 
     let cfg = IdentityConfig {
-        rotation_grace_period: GracePeriod::parse("30m").unwrap(),
+        rotation_grace_period: GracePeriod::parse("30m").ok(),
         ..Default::default()
     };
-    assert_eq!(cfg.rotation_grace_secs(), 1800);
+    assert_eq!(cfg.rotation_grace_secs(true), 1800);
 
     let cfg = IdentityConfig {
-        rotation_grace_period: GracePeriod::parse("0").unwrap(),
+        rotation_grace_period: GracePeriod::parse("0").ok(),
         ..Default::default()
     };
-    assert_eq!(cfg.rotation_grace_secs(), 0, "0 retires immediately");
+    assert_eq!(cfg.rotation_grace_secs(true), 0, "0 retires immediately");
 }
 
 #[cfg(feature = "store-fjall")]
@@ -1348,6 +1353,7 @@ async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_o
     let mediator = current.mediator_did.clone();
 
     let doc_with = |signing_kid: &str, public: Option<String>, version: u64| ResolvedIdentityDoc {
+        messaging: Default::default(),
         signing_kid: signing_kid.to_string(),
         ka_kid: current.ka_kid.clone(),
         ka_public_multibase: None,
@@ -3385,6 +3391,7 @@ async fn a_revoked_outgoing_key_gets_no_grace_period() {
         let new_kid = format!("{DID}#z6LSnew");
         let secret_store = MockSecretStore::new(server_secrets(&signing, &new_ka, Vec::new()));
         let doc = ResolvedIdentityDoc {
+            messaging: Default::default(),
             signing_kid: current.signing_kid.clone(),
             ka_kid: new_kid.clone(),
             ka_public_multibase: Some(new_ka.get_public_keymultibase().unwrap()),
@@ -3667,6 +3674,7 @@ async fn a_revoked_retired_key_is_deleted_by_an_unchanged_reload() {
     )
     .await;
     let doc = |revoked: Vec<String>, ka_public: Option<String>| ResolvedIdentityDoc {
+        messaging: Default::default(),
         signing_kid: current.signing_kid.clone(),
         ka_kid: current.ka_kid.clone(),
         ka_public_multibase: ka_public,
@@ -3754,6 +3762,7 @@ async fn a_revoked_signing_key_does_not_cost_the_key_agreement_key_its_grace() {
     let new_signing_kid = format!("{DID}#z6Mknew");
     let secret_store = MockSecretStore::new(server_secrets(&new_signing, &new_ka, Vec::new()));
     let doc = ResolvedIdentityDoc {
+        messaging: Default::default(),
         signing_kid: new_signing_kid,
         ka_kid: format!("{DID}#z6LSnew"),
         ka_public_multibase: Some(new_ka.get_public_keymultibase().unwrap()),
@@ -3906,6 +3915,7 @@ impl RevokedFixture {
 
     fn doc(&self, revoked: Vec<String>) -> ResolvedIdentityDoc {
         ResolvedIdentityDoc {
+            messaging: Default::default(),
             signing_kid: self.current.signing_kid.clone(),
             ka_kid: self.current.ka_kid.clone(),
             ka_public_multibase: None,
@@ -5053,8 +5063,10 @@ async fn a_document_revoking_every_key_still_states_them() {
     }))
     .unwrap();
     resolver.add_did_document(did, document).await;
-    let (identity, revoked) = resolve_identity_doc_and_revoked(did, &resolver).await;
-    assert!(identity.is_none());
+    let (document, version) = network_document(did, &resolver, None).await.unwrap();
+    assert_eq!(version, None, "nothing proves a did:web's version");
+    let (identity, revoked) = screen_boot_document(did, &document, version, None);
+    assert!(identity.is_err(), "and signing stops");
     assert!(revoked.is_suspended_only(&key.get_public_keymultibase().unwrap()));
 }
 
@@ -5216,6 +5228,7 @@ impl PqFixture {
     /// The document of the current generation, with `key_agreement_set`.
     fn doc(&self, key_agreement_set: Vec<MethodRef>, revoked: Vec<String>) -> ResolvedIdentityDoc {
         ResolvedIdentityDoc {
+            messaging: Default::default(),
             signing_kid: self.current.signing_kid.clone(),
             ka_kid: self.current.ka_kid.clone(),
             ka_public_multibase: self.current.ka_public_multibase.clone(),
@@ -5757,7 +5770,7 @@ fn test_mediator() -> String {
 /// A connection is registered once per profile, keyed by alias: the same
 /// alias on a new ATM (a reconnect) replaces the entry and releases the old
 /// ATM; another listener's alias stays (no eviction); a profile of another
-/// DID is never taken; a drain's entry goes with its generation.
+/// DID is never taken; a drain's entry goes when it stops.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
 async fn tsp_connections_are_keyed_by_alias_and_replaced_on_reconnect() {
@@ -5825,7 +5838,7 @@ async fn tsp_connections_are_keyed_by_alias_and_replaced_on_reconnect() {
         "the dead ATM is released"
     );
 
-    fx.identity.forget_drain(0);
+    fx.identity.forget_connection("server-drain-0");
     assert_eq!(fx.identity.messaging_aliases(), vec!["server".to_string()]);
 }
 
@@ -6311,4 +6324,235 @@ async fn the_connect_hook_registers_each_new_listener_before_it_receives() {
         "a connection that takes no list fails the attempt"
     );
     assert_eq!(fx.identity.messaging_aliases(), vec!["server".to_string()]);
+}
+
+/// A service hosted elsewhere, whose keys never change while the documents
+/// its DID method proves do.
+#[cfg(feature = "store-fjall")]
+struct Elsewhere {
+    did: String,
+    signing: Secret,
+    ka: Secret,
+    store: Store,
+    secrets: ServerSecrets,
+    secret_store: MockSecretStore,
+}
+
+#[cfg(feature = "store-fjall")]
+impl Elsewhere {
+    const OFF: ProtocolSet = ProtocolSet {
+        didcomm: false,
+        tsp: false,
+    };
+
+    /// `name`: the DID's host, as tests run at once and pin by DID.
+    async fn new(name: &str) -> Self {
+        let (signing, ka) = (
+            Secret::generate_ed25519(None, None),
+            Secret::generate_x25519(None, None).unwrap(),
+        );
+        let secrets = server_secrets(&signing, &ka, Vec::new());
+        Self {
+            did: format!("did:webvh:QmElsewhere:{name}.example"),
+            store: fjall_store().await,
+            secret_store: MockSecretStore::new(secrets.clone()),
+            signing,
+            ka,
+            secrets,
+        }
+    }
+
+    fn document(&self, signer: &Secret, fragment: &str) -> serde_json::Value {
+        let did = &self.did;
+        let method = |id: &str, key: &Secret| {
+            serde_json::json!({
+                "id": format!("{did}#{id}"), "type": "Multikey", "controller": did,
+                "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+            })
+        };
+        let signer_id = format!("{did}#{fragment}");
+        serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1"], "id": did,
+            "verificationMethod": [method(fragment, signer), method("key-1", &self.ka)],
+            "authentication": [signer_id], "assertionMethod": [signer_id],
+            "keyAgreement": [format!("{did}#key-1")],
+        })
+    }
+
+    /// The network serves `document` as `version`.
+    fn serves(&self, document: serde_json::Value, version: u64) {
+        super::super::proven_document::pin_for_tests(&self.did, document, version);
+    }
+
+    /// The network serves, as `version`, the document that lists the held keys.
+    fn lists_held(&self, version: u64) {
+        self.serves(self.document(&self.signing, "key-0"), version);
+    }
+
+    /// … and here one that lists another signing key.
+    fn retires_signing(&self, version: u64) {
+        let next = Secret::generate_ed25519(None, None);
+        self.serves(self.document(&next, "key-2"), version);
+    }
+
+    async fn load(&self) -> Option<Arc<ServiceIdentity>> {
+        load_identity(Some(&self.did), None, Self::OFF, &self.secrets, &self.store).await
+    }
+
+    /// Start, and whether the service signs.
+    async fn signs(&self) -> bool {
+        let identity = self.load().await.expect("starts");
+        identity.signing_suspension().is_none()
+    }
+
+    async fn reload(&self, identity: &ServiceIdentity) -> ReloadOutcome {
+        reload_service_identity(
+            identity,
+            &self.store,
+            &self.secret_store,
+            None,
+            Self::OFF,
+            3600,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+/// A newer document retires the signing key while the replacement is not held:
+/// the reload is refused and signing stops. The document that lists the old
+/// key, put back before a restart, does not bring it back; one at least as new
+/// as the newest seen does.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_restart_remembers_the_document_that_retired_the_signing_key() {
+    let fx = Elsewhere::new("reload").await;
+    fx.lists_held(1);
+    let identity = fx.load().await.expect("starts");
+    assert!(identity.signing_suspension().is_none());
+    fx.retires_signing(2);
+    let outcome = fx.reload(&identity).await;
+    assert!(matches!(outcome, ReloadOutcome::Refused { .. }));
+    assert!(identity.signing_suspension().is_some());
+    assert_eq!(identity.current().doc_version, Some(2));
+    drop(identity);
+
+    fx.lists_held(1);
+    let identity = fx.load().await.expect("starts");
+    assert!(identity.signing_suspension().is_some(), "refused at start");
+    let ReloadOutcome::Refused { reason } = fx.reload(&identity).await else {
+        panic!("the older document is not followed");
+    };
+    assert!(reason.contains("version past 2"), "the way out: {reason}");
+    assert!(identity.signing_suspension().is_some(), "and after it");
+    drop(identity);
+
+    fx.lists_held(3);
+    let identity = fx.load().await.expect("starts");
+    assert!(identity.signing_suspension().is_none(), "listed again");
+    fx.reload(&identity).await;
+    fx.lists_held(2);
+    assert!(fx.signs().await, "nothing recorded");
+}
+
+/// The same when a start is the first to read the document that retired the
+/// key: it is refused, and what it read is recorded all the same. Also when
+/// that was the service's first start, with nothing recorded before it.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_refused_start_records_the_document_it_read() {
+    for ran_before in [true, false] {
+        let fx = Elsewhere::new(&format!("start-{ran_before}")).await;
+        fx.lists_held(1);
+        if ran_before {
+            assert!(fx.signs().await);
+        }
+        fx.retires_signing(2);
+        assert!(fx.load().await.is_none(), "it does not start on that");
+        fx.lists_held(1);
+        let identity = fx.load().await.expect("starts");
+        assert!(identity.signing_suspension().is_some(), "{ran_before}");
+        let before = identity.current();
+        let outcome = fx.reload(&identity).await;
+        assert!(
+            matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("version 2")),
+            "{ran_before}: {outcome:?}"
+        );
+        assert_eq!(identity.current(), before, "nothing of it is taken");
+        assert!(identity.signing_suspension().is_some(), "{ran_before}");
+        fx.lists_held(3);
+        assert!(fx.signs().await, "listed again");
+    }
+}
+
+/// A proven, newer document that names no key to sign with stops signing at
+/// the start that reads it, and at the ones after.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_document_without_a_signing_key_stops_signing_at_a_start() {
+    let fx = Elsewhere::new("no-signer").await;
+    fx.lists_held(1);
+    assert!(fx.signs().await);
+    let mut document = fx.document(&fx.signing, "key-0");
+    // Keys separated by role, with none to sign with.
+    document["keyRoles"] = serde_json::json!({ "messaging": [format!("{}#key-1", fx.did)] });
+    fx.serves(document, 2);
+    assert!(!fx.signs().await);
+    fx.lists_held(1);
+    assert!(!fx.signs().await, "the older one put back");
+    fx.lists_held(3);
+    assert!(fx.signs().await);
+}
+
+/// Whoever withholds a DID's history and answers with a document alone is not
+/// believed once a version was seen: at a start, at a reload, or by anything
+/// else that reads the service's own document.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_document_without_its_history_is_not_used_once_a_version_was_seen() {
+    let fx = Elsewhere::new("withheld").await;
+    let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    let parsed = serde_json::from_value(fx.document(&fx.signing, "key-0")).unwrap();
+    resolver.add_did_document(&fx.did, parsed).await;
+    let read = || own_document_versioned(&fx.store, &fx.did, &resolver);
+
+    let (_, version) = read().await.expect("nothing was seen yet");
+    assert_eq!(version, None);
+    fx.lists_held(2);
+    assert_eq!(read().await.unwrap().1, Some(2));
+    let identity = fx.load().await.unwrap();
+    super::super::proven_document::unpin_for_tests(&fx.did);
+    assert!(read().await.is_none(), "not without its history");
+    let outcome = fx.reload(&identity).await;
+    assert_eq!(outcome, ReloadOutcome::Unresolvable);
+    drop(identity);
+    let identity = fx.load().await.expect("starts on what it recorded");
+    assert_eq!(identity.current().doc_version, Some(2));
+    assert!(identity.signing_suspension().is_none());
+}
+
+/// A store that cannot take the version neither keeps a revoked key in use
+/// nor turns what the reload did into a failure.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_version_that_cannot_be_recorded_fails_nothing_else() {
+    let fx = Elsewhere::new("unrecorded").await;
+    fx.lists_held(1);
+    let identity = fx.load().await.unwrap();
+    fx.reload(&identity).await;
+    // A record that cannot be read back stands for a store that fails.
+    let ks = fx.store.keyspace(KS_IDENTITY).unwrap();
+    let key = KEY_SUSPENDED_BY.as_bytes().to_vec();
+    ks.insert_raw(key, b"{".to_vec()).await.unwrap();
+    assert_eq!(fx.reload(&identity).await, ReloadOutcome::Unchanged);
+
+    // An older document, not followed, still revokes.
+    let mut document = fx.document(&fx.signing, "key-0");
+    document["verificationMethod"][1]["revoked"] = "2026-12-27T00:00:00Z".into();
+    fx.serves(document, 0);
+    let outcome = fx.reload(&identity).await;
+    assert!(matches!(outcome, ReloadOutcome::Refused { .. }));
+    assert!(identity.secret(&format!("{}#key-1", fx.did)).is_none());
 }

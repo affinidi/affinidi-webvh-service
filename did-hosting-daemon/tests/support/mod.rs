@@ -31,7 +31,9 @@ use serde_json::Value;
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use did_hosting_common::server::didcomm_profile::build_tdk_profile_for_identity;
+use did_hosting_common::server::didcomm_profile::{
+    build_tdk_profile_for_identity, listener_tdk_config,
+};
 use did_hosting_common::server::identity::{ProtocolSet, ServiceIdentity};
 use did_hosting_common::server::trust_tasks::send::{build_signed_request, post_trust_task_https};
 use did_hosting_common::server::tsp_binding::{self, Carriage};
@@ -257,6 +259,9 @@ pub struct AdminClient {
     listener_id: String,
     pending: Pending,
     did_resolver: DIDCacheClient,
+    /// The resolver the client's own messaging uses, for a test that seeds
+    /// what this client believes another DID's document to be.
+    pub messaging_resolver: DIDCacheClient,
     shutdown: CancellationToken,
 }
 
@@ -291,6 +296,7 @@ impl AdminClient {
             },
             auto_delete: true,
             protocols: Protocols::BOTH,
+            tdk_config: Some(listener_tdk_config(&identity).expect("admin TDK config")),
             ..Default::default()
         };
         let router = Router::new()
@@ -326,6 +332,7 @@ impl AdminClient {
             listener_id,
             pending,
             did_resolver,
+            messaging_resolver: identity.did_resolver.clone(),
             shutdown,
         }
     }

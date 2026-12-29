@@ -311,8 +311,8 @@ fn agent_names_default_on_for_absent_and_empty_config() {
     let cfg: FeaturesConfig = toml::from_str("").unwrap();
     assert!(cfg.agent_names);
     // Sibling flags stay opt-in — this changes one default, not all of them.
-    assert!(!cfg.didcomm);
-    assert!(!cfg.tsp);
+    assert_eq!(cfg.didcomm, None, "the DID document decides");
+    assert_eq!(cfg.tsp, None);
     assert!(!cfg.http_listener);
 }
 
@@ -360,11 +360,23 @@ fn hosting_grace_periods_are_parsed_at_load() {
 /// quietly read as an hour.
 #[test]
 fn rotation_grace_period_is_parsed_at_load() {
+    use crate::server::hold::KeyHold;
+
     let identity: IdentityConfig = toml::from_str("").unwrap();
-    assert_eq!(identity.rotation_grace_secs(), 3600, "default is 1h");
+    assert_eq!(identity.rotation_hold(), KeyHold::Document);
+    assert_eq!(identity.rotation_grace_secs(true), 8 * 86_400);
+    assert_eq!(
+        identity.rotation_grace_secs(false),
+        86_400,
+        "no mediator holds a message, so only the cache time counts"
+    );
+    assert_eq!(
+        toml::from_str::<IdentityConfig>(&toml::to_string(&identity).unwrap()).unwrap(),
+        identity
+    );
 
     let identity: IdentityConfig = toml::from_str("rotation_grace_period = \"30m\"").unwrap();
-    assert_eq!(identity.rotation_grace_secs(), 1800);
+    assert_eq!(identity.rotation_grace_secs(true), 1800);
     let written = toml::to_string(&identity).unwrap();
     assert!(
         written.contains("rotation_grace_period = \"30m\""),
@@ -376,7 +388,20 @@ fn rotation_grace_period_is_parsed_at_load() {
     );
 
     let identity: IdentityConfig = toml::from_str("rotation_grace_period = \"0\"").unwrap();
-    assert_eq!(identity.rotation_grace_secs(), 0, "0 retires immediately");
+    assert_eq!(
+        identity.rotation_grace_secs(true),
+        0,
+        "0 retires immediately"
+    );
+
+    assert!(toml::from_str::<IdentityConfig>("rotation_grace_period = \"90d\"").is_ok());
+    let err = toml::from_str::<IdentityConfig>("rotation_grace_period = \"91d\"")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("[identity] rotation_grace_period: a superseded key is kept 90 days at most"),
+        "{err}"
+    );
 
     for value in ["1 fortnight", "soon", ""] {
         let err = toml::from_str::<IdentityConfig>(&format!("rotation_grace_period = \"{value}\""))
@@ -545,7 +570,7 @@ fn boolean_env_overrides_refuse_unrecognised_values() {
         std::env::set_var("ENVBOOLTEST_FEATURES_HTTP_LISTENER", "off");
     }
     apply(&mut features).unwrap();
-    assert!(features.didcomm);
+    assert_eq!(features.didcomm, Some(true));
     assert!(!features.http_listener, "the current name wins");
 
     unsafe { std::env::set_var("ENVBOOLTEST_FEATURES_DIDCOMM", "maybe") };
