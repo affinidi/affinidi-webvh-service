@@ -35,7 +35,7 @@ use tracing::error;
 use trust_tasks_rs::{RejectReason, TrustTask};
 
 use crate::server::AppState;
-use crate::trust_tasks::{Via, dispatch_inbound_document};
+use crate::trust_tasks::{Via, can_answer, dispatch_inbound_document};
 
 /// Logs, but does not itself refuse, a request reaching this route with no
 /// `ConnectInfo<SocketAddr>` extension. Production always serves this router
@@ -55,7 +55,9 @@ pub async fn log_missing_connect_info(req: Request, next: Next) -> Response {
 /// with its signed reply.
 ///
 /// A document that does not verify gets no signed answer: it is answered `403`
-/// with an unsigned, detail-free error document, which settles nothing.
+/// with an unsigned, detail-free error document, which settles nothing. While
+/// the watcher cannot sign any answer that is `503` and `unavailable`, so a
+/// source sends the document again.
 pub async fn receive(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -102,8 +104,15 @@ pub async fn receive(
             reason: "the document was not accepted".into(),
         },
     );
+    let unavailable = doc.reject_with(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        RejectReason::Unavailable { retry_after: None },
+    );
     match dispatch_inbound_document(&state, Via::Https, None, doc).await {
         Some(reply) => (StatusCode::OK, Json(reply)).into_response(),
+        None if !can_answer(&state) => {
+            (StatusCode::SERVICE_UNAVAILABLE, Json(unavailable)).into_response()
+        }
         None => (StatusCode::FORBIDDEN, Json(refusal)).into_response(),
     }
 }

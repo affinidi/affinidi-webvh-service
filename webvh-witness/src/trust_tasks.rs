@@ -57,7 +57,7 @@ use did_hosting_common::did_ops::{WitnessLogRefusal, verify_log_for_witnessing};
 use did_hosting_common::server::acl::Role;
 use did_hosting_common::server::replay::ReplayError;
 use did_hosting_common::server::trust_tasks::{
-    DispatchOutcome, TransportBoundVerifier, TrustTaskContext, TspTransportHandler,
+    DispatchOutcome, TransportBoundVerifier, TrustTaskContext, TspTransportHandler, can_sign,
     dispatch_inbound, identity_signing_secret, sign_document, verify_sender_bound,
 };
 
@@ -316,13 +316,10 @@ pub async fn dispatch_inbound_document(
 
 /// Whether this witness can sign an answer now.
 pub fn can_answer(state: &AppState) -> bool {
-    match (
+    can_sign(
         state.identity.as_deref(),
         state.config.server_did.as_deref(),
-    ) {
-        (Some(identity), Some(did)) => identity_signing_secret(identity, did).is_ok(),
-        _ => false,
-    }
+    )
 }
 
 /// An error document as the untyped reply shape the transports carry.

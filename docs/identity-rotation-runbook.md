@@ -649,8 +649,9 @@ every path that uses a held key goes through it:
   never loaded, and logged as unverifiable.
 - **The current key.** A revoked current signing or key-agreement key is
   deleted, never kept. The service suspends signing at once: every Trust
-  Task is refused `unavailable`, `/api/health` (`/health` on the daemon)
-  reports `degraded`, and a `security_alert` names the fix. No later document
+  Task is refused `unavailable` (by an edge with a bare `503`; an edge or a
+  watcher still applies a sync of its own DID), `/api/health` (`/health` on
+  the daemon) reports `degraded`, and a `security_alert` names the fix. No later document
   alone resumes signing. It resumes without a restart only when a reload moves
   on to the keys that replace the revoked one and every key the document
   advertises is held, as when a runtime key pull brings them; a suspension for

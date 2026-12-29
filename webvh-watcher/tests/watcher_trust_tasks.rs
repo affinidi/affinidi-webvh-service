@@ -156,7 +156,10 @@ async fn deliver(state: &AppState, via: Via, sender: &str, doc: Value) -> Option
             let status = response.status();
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&bytes).expect("HTTPS reply is JSON");
-            if status == axum::http::StatusCode::FORBIDDEN {
+            if status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+                assert_eq!(body["payload"]["code"], "unavailable", "{body}");
+                None
+            } else if status == axum::http::StatusCode::FORBIDDEN {
                 assert!(body.get("proof").is_none(), "{body}");
                 None
             } else {
@@ -368,6 +371,63 @@ async fn payloads() -> Vec<(&'static str, Value)> {
 
 /// A document that does not verify — unsigned, or signed for the wrong
 /// purpose — gets no reply and applies nothing.
+/// A watcher that cannot sign its answers applies no sync on any transport and
+/// remembers none: the same document is served once it can. A sync of its own
+/// DID is applied, as it may be what lets it sign again.
+#[tokio::test]
+async fn a_watcher_that_cannot_sign_applies_only_its_own_did() {
+    for via in VIAS {
+        let (mut state, _dir) = watcher_state().await;
+        let s = source();
+        let working = state.identity.clone();
+        let (my_did, key) = watcher();
+        let withdrawn = ServiceIdentity::from_signing_secret(&my_did, key)
+            .await
+            .unwrap();
+        withdrawn.withdraw("withdrawn".into()).await;
+        state.identity = Some(withdrawn);
+
+        let (did, log) = did_log("alice", 1).await;
+        let doc = signed(MSG_SYNC_UPDATE, &s, update_body("alice", &did, &log)).await;
+        assert!(deliver(&state, via, &s.0, doc.clone()).await.is_none());
+        assert!(held(&state, "alice").await.is_none(), "{via:?}");
+
+        state.identity = working;
+        let reply = deliver(&state, via, &s.0, doc).await.expect("answered");
+        assert_eq!(answered(&reply, MSG_SYNC_UPDATE)["status"], "applied");
+    }
+
+    // A watcher whose own DID is the log it is sent.
+    let (state, _dir) = watcher_state().await;
+    let s = source();
+    let (own_did, log) = did_log("watcher", 1).await;
+    let mut config = (*state.config).clone();
+    config.server_did = Some(own_did.clone());
+    let mut key = Secret::generate_ed25519(None, Some(&[7u8; 32]));
+    key.id = format!("{own_did}#key-0");
+    let identity = ServiceIdentity::from_signing_secret(&own_did, key)
+        .await
+        .unwrap();
+    identity
+        .suspend_signing("the document lists another key".into(), Some(1))
+        .await;
+    let state = AppState {
+        config: Arc::new(config),
+        identity: Some(identity),
+        ..state
+    };
+    let request = build_request(
+        MSG_SYNC_UPDATE,
+        &s.0,
+        &own_did,
+        update_body("watcher", &own_did, &log),
+    )
+    .unwrap();
+    let doc = serde_json::to_value(sign_document(&request, &s.1).await.unwrap()).unwrap();
+    assert!(deliver(&state, Via::Tsp, &s.0, doc).await.is_none());
+    assert!(held(&state, "watcher").await.is_some());
+}
+
 #[tokio::test]
 async fn unverified_documents_get_no_reply() {
     for via in VIAS {

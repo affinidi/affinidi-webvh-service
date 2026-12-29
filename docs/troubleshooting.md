@@ -82,7 +82,7 @@ reason; the common ones:
 | `trust task refused: replay cache` / `… rejected: replay` | The same `(issuer, id)` was seen before. Every send must be a freshly built document with a new `id`; `send-trust-task` and the services' own clients do this. |
 | `step_up_required` (`required_acr: aal2`) | A destructive task (`did/delete`, `identity/retire`, `registry/purge-domain`) sent with a browser session below `aal2`. Step up in the console (passkey or wallet approval) and retry. A document signed by an admin's key and sent without a session is not affected. |
 | `unsupportedType` | The task, or this version of it, is not served. Only the latest version of each task is; see the [catalogue](trust-tasks.md). |
-| An HTTPS `403` with no body, from an edge | The edge refused a document that failed its control-plane check — it never answers one, signed or unsigned. Check the sender is the edge's `control_did`. A `503` with `Retry-After` is transient (the signer's DID could not be resolved yet). |
+| An HTTPS `403` with no body, from an edge | The edge refused a document that failed its control-plane check — it never answers one, signed or unsigned. Check the sender is the edge's `control_did`. A `503` with `Retry-After` means that nothing was carried out and the document can be sent again: the signer's DID could not be resolved yet, or the edge cannot sign its answers (its log says `this server cannot sign an answer`; see `SIGNING SUSPENDED` in the [rotation runbook](identity-rotation-runbook.md)). |
 
 ## An edge does not register or receive updates
 

@@ -63,8 +63,9 @@ pub async fn log_missing_connect_info(req: Request, next: Next) -> Response {
 /// sent, and an error document is an answer too. It is refused with a bare
 /// `403` and an empty body, as is a document that takes no reply. One that
 /// could not be checked just now (its signer's DID could not be resolved, the
-/// replay cache is full) is answered `503` with `Retry-After` and an empty
-/// body, so the sender keeps it and sends it again.
+/// replay cache is full), or that this edge cannot sign an answer to, is
+/// answered `503` with `Retry-After` and an empty body, so the sender keeps it
+/// and sends it again.
 #[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/api/trust-tasks",
@@ -77,7 +78,7 @@ pub async fn log_missing_connect_info(req: Request, next: Next) -> Response {
         (status = 408, description = "The body did not arrive in time"),
         (status = 413, description = "The body is larger than the listener accepts"),
         (status = 429, description = "This address's request rate exceeds the limit", content_type = "application/json"),
-        (status = 503, description = "The document could not be checked just now; send it again after `Retry-After`. Empty body"),
+        (status = 503, description = "The document could not be checked, or its answer not signed, just now; send it again after `Retry-After`. Empty body"),
     ),
 ))]
 pub async fn receive(
