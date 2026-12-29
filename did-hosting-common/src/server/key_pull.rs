@@ -739,8 +739,8 @@ fn is_error_type(kind: &str) -> bool {
 /// Whether `document` is the VTA's answer to this requester, now: a proof
 /// that verifies over the document as received, by the VTA's DID; no other
 /// `issuer`; the requester as `recipient`; an `issuedAt` within
-/// [`MAX_REPLY_SKEW_SECS`]. That it answers this request, and not another, is checked where the
-/// request is known ([`Fetched::Reply`]).
+/// [`MAX_REPLY_SKEW_SECS`]. That it answers this request, and not another, is
+/// checked where the request is known ([`Fetched::Reply`]).
 async fn check_provenance(
     document: &Value,
     expect: &ReplyExpectation<'_>,
