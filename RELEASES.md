@@ -214,7 +214,9 @@ Actions → **Prepare a release** → choose the release branch as the ref and
 `changelog.d/` fragments become `## 0.9.0 (date)`, replacing `## Unreleased`;
 patch: a new section listing
 the commits since the last tag), bumps every crate for a patch, and opens a
-`chore(release): v…` PR. **Merging it tags the release** (`release-tag.yml`:
+`chore(release): v…` PR. A patch also makes the crates ask for each other at
+the new version or later (`0.9.1`, no longer `0.9`), so an update of one crate
+brings the crates it uses with it. **Merging it tags the release** (`release-tag.yml`:
 the tag and a GitHub Release whose notes are that version's changelog section).
 
 ### Publish

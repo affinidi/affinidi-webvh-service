@@ -45,8 +45,45 @@ def crate_versions(root):
     return out
 
 
+def internal_pin(version):
+    """What the workspace crates ask of each other at `version`.
+
+    `0.9` at `0.9.0` (a cut, and `main`): the two mean the same. The full
+    version from the first patch on (`0.9.1`: that or later): `0.9` would let
+    an update of one crate keep an older sibling, without the functions or the
+    fix it relies on.
+    """
+    m = RELEASE_VERSION.fullmatch(version)
+    if not m:
+        raise SystemExit(f"{version!r} is not major.minor.patch[-rc.N]")
+    major, minor, patch, _ = m.groups()
+    return f"{major}.{minor}" if int(patch) == 0 else version
+
+
+def pin_problems(root):
+    """Each requirement between workspace crates that does not match their version."""
+    versions = crate_versions(root)
+    problems = []
+    for manifest in members(root):
+        data = tomllib.loads(manifest.read_text())
+        for scope in [data, *data.get("target", {}).values()]:
+            for table in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for key, spec in scope.get(table, {}).items():
+                    spec = spec if isinstance(spec, dict) else {"version": spec}
+                    name = spec.get("package", key)
+                    # A path alone (`version` left out) always means the sibling.
+                    if name not in versions or "version" not in spec:
+                        continue
+                    want = internal_pin(versions[name])
+                    if spec["version"] != want:
+                        problems.append(
+                            f"{manifest.relative_to(root)}: [{table}] {key} asks for {spec['version']}, not {want}"
+                        )
+    return problems
+
+
 def set_version(root, version):
-    """Set every workspace crate to `version` and its internal pins to `major.minor`.
+    """Set every workspace crate to `version` and its internal pins to `internal_pin(version)`.
 
     The pins rewritten are those naming a workspace member only: an external
     crate that happens to share the number (`tower-http`, `tokio-util`) is
@@ -58,10 +95,7 @@ def set_version(root, version):
     """
     # Validated before it reaches any file: the replacements below insert it
     # verbatim, but nothing that is not a release version belongs there.
-    m = RELEASE_VERSION.fullmatch(version)
-    if not m:
-        raise SystemExit(f"{version!r} is not major.minor.patch[-rc.N]")
-    pin = f"{m.group(1)}.{m.group(2)}"
+    pin = internal_pin(version)
     names = [tomllib.loads(m.read_text())["package"]["name"] for m in members(root)]
     pin_re = re.compile(
         r'^(\s*(?:' + "|".join(map(re.escape, names)) + r')\s*=\s*\{\s*version\s*=\s*")[^"]*(")',
@@ -79,6 +113,9 @@ def set_version(root, version):
         text = head + sep + rest
         text = pin_re.sub(lambda m: f"{m.group(1)}{pin}{m.group(2)}", text)
         manifest.write_text(text)
+    # A pin written in a way the pattern above misses would stay behind silently.
+    if problems := pin_problems(root):
+        raise SystemExit("internal pins not moved:\n" + "\n".join(problems))
     # The committed OpenAPI snapshot embeds did-hosting-server's version, and
     # `openapi_snapshot_in_sync` fails CI on any drift.
     openapi = root / "docs" / "openapi.json"
