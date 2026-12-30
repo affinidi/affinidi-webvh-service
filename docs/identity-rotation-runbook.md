@@ -419,22 +419,28 @@ document.
 
 ```bash
 # 1. Raise the DID at the VTA. --previous-keys keep leaves the level-1 keys
-#    resolvable to the VTA. The new log comes back for the service to publish
-#    itself (selfPublish).
+#    resolvable to the VTA. The service publishes the new log itself
+#    (selfPublish), in step 3.
 pnm did-mgmt dids upgrade --did <server_did> --previous-keys keep \
   --acknowledge-holder-break [--layout …]
-#    Save the signed log it returns (every entry, from the first) as did.jsonl,
-#    and its witness proofs as did-witness.json if the log names witnesses.
+#    pnm does not print the log. Fetch it (every entry, from the first). If the
+#    log names witnesses, also save its witness proofs as did-witness.json.
+pnm did-mgmt dids get-log <server_did> --out did.jsonl
 
 # Service STOPPED from here. A local store is exclusively locked while the
 # service runs; a remote one (Redis, DynamoDB, Firestore, Cosmos DB) is not,
 # so stop every process using it first.
 
-# 2. Store every key of the raised identity. Either sealed (preferred): with
-#    a request and seed from `pnm bootstrap request` on this host,
+# 2. Store every key of the raised identity. Either sealed (preferred). On
+#    this host, make the request; pnm keeps its seed in
+#    ~/.config/pnm/bootstrap-secrets/<bundle id>.v2.key and prints the bundle id:
+pnm bootstrap request --out bootstrap-request.json
+#    where the VTA's administrator works (the digest is printed on stderr):
 pnm keys bundle <context> --recipient bootstrap-request.json > bundle.armor
+#    and on this host again. Delete the seed once the import has succeeded.
 $BIN --config config.toml import-sealed --bundle bundle.armor \
-  --expect-digest <digest> --seed bootstrap-seed.bin --force
+  --expect-digest <digest> --force \
+  --seed ~/.config/pnm/bootstrap-secrets/<bundle id>.v2.key
 #    or as a base64url secrets bundle (the vta/contexts/secrets task):
 $BIN --config config.toml import-secrets --vta-bundle <bundle> --force
 
@@ -444,6 +450,21 @@ $BIN --config config.toml identity-import-log --did-log did.jsonl \
 
 # 4. Start the service.
 ```
+
+**Do not raise a DID the VTA publishes at this service this way** (one given to
+`pnm did-mgmt dids register`, see [Going hybrid while the service
+runs](#going-hybrid-while-the-service-runs)). The VTA then publishes the raised
+document to the running service before the service holds its new keys, and the
+service stops signing. Raise it before you register it.
+
+**Keep the seal post-quantum.** `pnm bootstrap request` asks for a hybrid seal
+(X-Wing: X25519 with ML-KEM-768) by default. `--classical` asks for X25519
+alone. Whoever keeps a copy of such a bundle can open it once X25519 is broken,
+and has every private key in it, ML-DSA and ML-KEM ones too: their
+post-quantum strength is then only that of the seal. So use `--classical` only
+for a tool that cannot open the default. The name pnm gives the seed file
+(`.v2.key`) records the seal asked for, and `import-sealed` then takes no other;
+under another name it takes a classical bundle with a warning. So keep the name.
 
 Both forms of step 2 list every key they store, by role, type and kid.
 
@@ -853,6 +874,31 @@ Serve a did:web identity only from a host you control, or use did:webvh.
 
 ---
 
+### Going hybrid while the service runs
+
+A service at level 2 that fetches its keys from the VTA
+([§7](#7-fetching-the-keys-from-the-vta-at-runtime)) can take post-quantum keys
+without a stop. The VTA publishes the new document to the service itself, and
+the service then fetches the keys the document lists:
+
+```bash
+# 1. Let the VTA publish this DID at this service: register the service as a
+#    hosting server under its own DID, then hand its DID over to it.
+pnm did-mgmt servers add --id <name> --did <server_did>
+pnm did-mgmt dids register --did <server_did> --server <name> --force
+# 2. Change the posture. The DID stays usable for classical peers.
+pnm did-mgmt dids posture hybrid --did <server_did> --acknowledge-holder-break
+```
+
+Look for `coverage restored` in the log. Between the new document and the fetched
+keys (about 20 seconds) the service may miss messages and `/health` is degraded;
+peers send again. The service's Trust Task proofs stay Ed25519.
+
+From then on the VTA publishes every change to this DID, and you no longer import
+`did.jsonl` by hand.
+
+---
+
 ## 7. Fetching the keys from the VTA at runtime
 
 A control plane, daemon, server, witness or watcher provisioned online holds a VTA credential
@@ -967,7 +1013,23 @@ keys.
 
 The credential is a context-scoped admin with `key-export` over its own context
 (what online setup mints). A VTA that refuses with `permissionDenied` names the
-`pnm acl` command that grants it. **Do not use that credential from another
+`pnm acl` command that grants it.
+
+To rotate the DID's keys without a break, the VTA must hand the new keys over
+before it publishes them. It does so only to a credential that holds
+`context-secrets-release` **and not** `key-export`: a credential with
+`key-export` is answered under that right, and gets no waiting keys.
+
+```bash
+pnm acl update <credential did> \
+  --capabilities sign,sign-trust-task,context-secrets-release
+```
+
+Then let the service fetch once (restart it). It does not act on the VTA's notice
+that keys wait, so set `interval_secs = 60` for the rotation; otherwise it never
+fetches them.
+
+**Do not use that credential from another
 process at the same time** (a `pnm` run with it, or a second node given the
 same secrets): the mediator allows one connection per DID, so the two sessions
 would evict each other. Give each node its own credential.
