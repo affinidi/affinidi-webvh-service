@@ -2804,7 +2804,9 @@ async fn keys_behind(store: &Store, did: &str) -> Vec<MethodRef> {
         })
 }
 
-async fn own_document_as_published(
+/// [`own_document_versioned`] in the order it is published: what others read,
+/// and the messaging client, which picks the key it sends with from it.
+pub(crate) async fn own_document_as_published(
     store: &Store,
     did: &str,
     did_resolver: &DIDCacheClient,

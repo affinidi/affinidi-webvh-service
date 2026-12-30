@@ -2075,6 +2075,7 @@ impl KeyPull {
                 let state = match entry.state {
                     ReleasedKeyState::Active => KeyState::Active,
                     ReleasedKeyState::Staged => KeyState::Staged,
+                    ReleasedKeyState::Retiring { .. } => KeyState::Retiring,
                     _ => KeyState::Other,
                 };
                 (entry.key.kid.clone(), (entry.public, state))

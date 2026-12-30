@@ -801,17 +801,18 @@ async fn only_the_release_the_answer_names_counts() {
     assert!(c.hear(&c.notice("deliver").await).await);
     c.tick(c.now).await;
     let at = c.now + 61;
-    says(json!({ "at": at, "change_id": CHANGE, "loaded": "an earlier release" })).await;
+    says(json!({ "at": at, "change_id": CHANGE, "step": "loaded an earlier release" })).await;
     c.tick(at).await;
     assert!(c.vta.answers().is_empty(), "an earlier release");
     let digest = c.row().await.unwrap()["release"]["digest"].clone();
-    says(json!({ "at": at, "change_id": "urn:another", "loaded": digest })).await;
+    let digest = format!("loaded {}", digest.as_str().unwrap());
+    says(json!({ "at": at, "change_id": "urn:another", "step": digest })).await;
     c.tick(at).await;
     assert!(c.vta.answers().is_empty(), "another change");
     says(json!("no row")).await;
     c.tick(at).await;
     assert!(c.vta.answers().is_empty(), "a running node writes it anew");
-    says(json!({ "at": at, "change_id": CHANGE, "loaded": digest })).await;
+    says(json!({ "at": at, "change_id": CHANGE, "step": digest })).await;
     c.tick(at).await;
     assert_eq!(c.vta.answers().len(), 1);
 
