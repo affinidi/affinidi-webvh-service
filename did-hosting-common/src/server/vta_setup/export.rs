@@ -253,6 +253,29 @@ impl std::fmt::Debug for SealedDidSecretsResult {
     }
 }
 
+/// The suite the name of a seed file `pnm bootstrap request` keeps records:
+/// `<bundle id>.v2.key` for sealed transfer v2. `None` for any other name; a
+/// version this command cannot open is refused by name.
+fn suite_of_seed_name(path: &Path) -> Result<Option<SealedSuite>, String> {
+    let Some(version) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".key"))
+        .and_then(|n| n.rsplit_once(".v"))
+        .and_then(|(_, v)| v.parse::<u8>().ok())
+    else {
+        return Ok(None);
+    };
+    match SealedSuite::from_version(version) {
+        Some(suite) => Ok(Some(suite)),
+        None => Err(format!(
+            "{} is the seed of a request for sealed transfer v{version}, which this command \
+             cannot open; make the request with the default suite",
+            path.display()
+        )),
+    }
+}
+
 /// Open a sealed migration bundle produced by
 /// [`export_sealed_did_secrets`] and surface the private key material
 /// the exporter included.
@@ -291,16 +314,8 @@ pub fn open_sealed_did_secrets(
             seed_path.display()
         )
     })?);
-    // A `vta-request` seed file (seed plus the suite its request asked for)
-    // or a bare 32-byte one (a v1 request). The bundle is opened under the
-    // suite the request asked for, and no other: a v2 request never accepts
-    // these private keys sealed under the classical suite alone.
     let seed = decode_seed_file(&seed_bytes)
         .map_err(|e| format!("ephemeral seed at {}: {e}", seed_path.display()))?;
-    let suite = match seed.suite {
-        Some(SealedSuite::V2XWing) => RequestedSuite::V2,
-        Some(SealedSuite::V1X25519) | None => RequestedSuite::V1,
-    };
 
     let bundles = armor::decode(bundle_armor)?;
     let bundle = match bundles.as_slice() {
@@ -314,6 +329,21 @@ pub fn open_sealed_did_secrets(
         }
     };
 
+    // The bundle is opened under the suite the request asked for, and no
+    // other: a v2 request never accepts these private keys sealed under the
+    // classical suite alone. A `vta-request` seed file records the suite; a
+    // bare 32-byte seed from `pnm bootstrap request` records it in its name
+    // (`<bundle id>.v2.key`). Under any other name nothing is recorded, and the
+    // bundle's own version decides.
+    let recorded = match seed.suite {
+        Some(suite) => Some(suite),
+        None => suite_of_seed_name(seed_path)?,
+    };
+    let suite = match recorded.or_else(|| SealedSuite::from_version(bundle.version)) {
+        Some(SealedSuite::V2XWing) => RequestedSuite::V2,
+        Some(SealedSuite::V1X25519) | None => RequestedSuite::V1,
+    };
+
     let opened = open_requested_bundle(
         &seed.seed,
         suite,
@@ -321,6 +351,14 @@ pub fn open_sealed_did_secrets(
         Some(expect_digest),
         PinnedOnlyPolicy::RequireOobDigest,
     )?;
+    if recorded.is_none() && matches!(suite, RequestedSuite::V1) {
+        eprintln!(
+            "  Warning: this bundle is sealed with X25519 alone, and the seed file does not record \
+             which seal was asked for. If you did not ask for a classical one \
+             (`pnm bootstrap request --classical`), make a new request, check that it reaches \
+             the exporter unchanged, and rotate the keys of this bundle."
+        );
+    }
 
     // If the caller pinned the producer's Ed25519 pubkey, demand a
     // DidSigned assertion and verify the signature, under the suite's domain

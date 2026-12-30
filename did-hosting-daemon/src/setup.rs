@@ -17,7 +17,9 @@ use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, IdentityConfig, IdentityMode, LogConfig, LogFormat, ServerConfig,
     StoreConfig, TransportSelection, VtaConfig,
 };
-use did_hosting_common::server::operator_messages::WebvhDaemonMessages;
+use did_hosting_common::server::operator_messages::{
+    SETUP_WINDOW_NOTE, WebvhDaemonMessages, existing_context_grant, offline_admin_steps,
+};
 use did_hosting_common::server::secret_store::{ServerSecrets, create_secret_store};
 use did_hosting_common::server::setup_prompts;
 use did_hosting_common::server::setup_recipe::split_origin_and_did_path;
@@ -450,13 +452,9 @@ async fn run_online_provision(
             eprintln!("  If the context already exists, `contexts create` fails with a");
             eprintln!("  409 Conflict — grant the setup DID admin access on it instead:");
             eprintln!();
-            eprintln!(
-                "    pnm acl create --did {} --role admin \\\n      --contexts {} --expires 1h",
-                key.did, context_id
-            );
+            eprintln!("    {}", existing_context_grant(&context_id, &key.did));
             eprintln!();
-            eprintln!("  The 1h expiry is a setup window — the entry is promoted to");
-            eprintln!("  permanent on first auth, which this wizard does for you.");
+            eprintln!("{SETUP_WINDOW_NOTE}");
             eprintln!();
 
             let proceed = Confirm::new()
@@ -568,11 +566,14 @@ async fn run_online_provision(
         transport,
         remote,
     };
-    let ask = vta_setup::build_webvh_provision_ask(
+    let mut ask = vta_setup::build_webvh_provision_ask(
         &context_id,
         &shape,
         Some(&format!("did-hosting-daemon setup — {context_id}")),
     );
+    if self_host {
+        ask = vta_setup::serve_own_log(ask);
+    }
 
     eprintln!();
     eprintln!("  Provisioning daemon DID via VTA...");
@@ -1378,27 +1379,7 @@ pub async fn run_setup_offline_prepare(
         "    1. Ferry {} to your VTA admin.",
         info.request_path.display()
     );
-    eprintln!("    2. Ask them to create the VTA context with this DID as admin,");
-    eprintln!("       via either:");
-    eprintln!(
-        "         pnm contexts create --id {} --name \"DID Hosting daemon\" \\\n           --admin-did {} --admin-expires 1h",
-        context_id, info.client_did
-    );
-    eprintln!("       or, on the VTA host directly:");
-    eprintln!(
-        "         vta contexts create --id {} \\\n           --admin-did {} --admin-expires 1h",
-        context_id, info.client_did
-    );
-    eprintln!("       If the context already exists, `contexts create` 409s — grant");
-    eprintln!("       the setup DID admin access on the existing context instead:");
-    eprintln!(
-        "         pnm acl create --did {} --role admin \\\n           --contexts {} --expires 1h",
-        info.client_did, context_id
-    );
-    eprintln!("    3. Ask them to seal the response:");
-    eprintln!(
-        "         vta bootstrap provision-integration --request <request-file> \\\n           --out <bundle-file>"
-    );
+    eprintln!("{}", offline_admin_steps(&context_id));
     eprintln!("    4. They send back an ASCII-armored sealed bundle + SHA-256 digest.");
     eprintln!("    5. Run:");
     eprintln!(

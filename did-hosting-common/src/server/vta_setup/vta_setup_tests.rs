@@ -678,6 +678,39 @@ async fn sealed_did_secrets_carry_post_quantum_keys_only_post_quantum() {
         .collect();
     assert_eq!(opened_kids, kids, "every key round-trips");
 
+    // The same seed without the suite byte: the bundle's version decides, and
+    // the signature is still checked under the v2 domain tag.
+    let recorded = std::fs::read(&seed_path).expect("read seed");
+    assert_eq!(recorded.len(), 33);
+    std::fs::write(&seed_path, &recorded[..32]).expect("write bare seed");
+    let opened = open_sealed_did_secrets(&armor, &export.digest, &seed_path, Some(&signer_pub))
+        .expect("a bare seed opens its v2 bundle");
+    assert!(opened.assertion_verified);
+    assert_eq!(opened.operating_keys.len(), kids.len());
+    // Under the names `pnm bootstrap request` gives it, too; a version this
+    // command cannot open is refused.
+    let named = |v: &str| {
+        let p = tmp
+            .path()
+            .join(format!("00112233445566778899aabbccddeeff.{v}.key"));
+        std::fs::write(&p, &recorded[..32]).expect("write named seed");
+        p
+    };
+    open_sealed_did_secrets(&armor, &export.digest, &named("v2"), None)
+        .expect("a seed named for v2 opens its v2 bundle");
+    let err = open_sealed_did_secrets(&armor, &export.digest, &named("v3"), None)
+        .expect_err("a seed named for v3");
+    assert!(err.to_string().contains("v3"), "{err}");
+
+    // Recorded as v1, it does not: what was asked for is what opens.
+    let v1 = encode_seed_file(&BootstrapSeed::new(
+        recorded[..32].try_into().unwrap(),
+        Some(SealedSuite::V1X25519),
+    ));
+    std::fs::write(&seed_path, v1.as_slice()).expect("write v1 seed");
+    open_sealed_did_secrets(&armor, &export.digest, &seed_path, None)
+        .expect_err("a v1 seed must refuse a v2 bundle");
+
     // A v1 bundle to a seed that asked for v2: refused.
     write_plain_bootstrap_request_for_test(&request_path, &seed_path, None);
     let export = export_sealed_did_secrets(
@@ -699,6 +732,10 @@ async fn sealed_did_secrets_carry_post_quantum_keys_only_post_quantum() {
     std::fs::write(&seed_path, v2.as_slice()).expect("write v2 seed");
     open_sealed_did_secrets(&armor, &export.digest, &seed_path, None)
         .expect_err("a v2 seed must refuse a v1 DID-secrets bundle");
+    let named = tmp.path().join("00112233445566778899aabbccddeeff.v2.key");
+    std::fs::write(&named, seed).expect("write named seed");
+    open_sealed_did_secrets(&armor, &export.digest, &named, None)
+        .expect_err("so must a seed whose name records v2");
 
     let v1 = encode_seed_file(&BootstrapSeed::new(seed, Some(SealedSuite::V1X25519)));
     std::fs::write(&seed_path, v1.as_slice()).expect("write v1 seed");
@@ -884,6 +921,27 @@ fn build_ask_hosted_serverless_folds_path_no_webvh_vars() {
     );
     assert!(!ask.integration_template_vars.contains_key("WEBVH_SERVER"));
     assert_eq!(ask.label.as_deref(), Some("lbl"));
+}
+
+/// A service that serves its own log says so: null, which the SDK never
+/// replaces with the server registered at the VTA.
+#[test]
+fn serving_the_own_log_is_said_in_the_ask() {
+    let ask = serve_own_log(build_webvh_provision_ask(
+        "webvh",
+        &WebvhDidShape::Hosted {
+            origin: "https://did.example.com",
+            did_path: "",
+            mediator_did: None,
+            transport: TransportSelection::Both,
+            remote: None,
+        },
+        None,
+    ));
+    assert_eq!(
+        ask.integration_template_vars.get("WEBVH_SERVER"),
+        Some(&serde_json::Value::Null)
+    );
 }
 
 #[test]

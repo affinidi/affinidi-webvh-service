@@ -118,11 +118,11 @@ pub async fn apply_recipe(
             transport,
             remote: None,
         };
-        vta_setup::build_webvh_provision_ask(
+        vta_setup::serve_own_log(vta_setup::build_webvh_provision_ask(
             &context_id,
             &shape,
             Some(&format!("did-hosting-daemon setup — {context_id}")),
-        )
+        ))
     });
 
     let outcome =

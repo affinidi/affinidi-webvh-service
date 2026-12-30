@@ -95,6 +95,12 @@ pub async fn online_provision_setup(
         setup_key,
     } = inputs;
 
+    // `run_provision` replaces a choice of hosting server, or of none, over
+    // DIDComm; the flight leaves the ask as it is.
+    if ask.integration_template_vars.contains_key("WEBVH_SERVER") {
+        return Box::pin(online_provision_flight(vta_did, setup_key, ask, messages)).await;
+    }
+
     let setup_did = setup_key.did.clone();
     let setup_pk_mb = setup_key.private_key_multibase().to_string();
     let context_id = ask.context.clone();

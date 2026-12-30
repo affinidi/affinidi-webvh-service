@@ -724,21 +724,35 @@ mod tests {
     /// its release answers with, and never taken for an acknowledgement.
     #[test]
     fn a_refusal_of_any_error_version_is_one() {
-        let reply = |type_uri: &str| -> trust_tasks_rs::TrustTask<Value> {
+        let reply = |type_uri: &str, code: &str| -> trust_tasks_rs::TrustTask<Value> {
             serde_json::from_value(serde_json::json!({
                 "id": "r", "type": type_uri,
-                "payload": { "code": "proofInvalid", "retryable": false },
+                "payload": { "code": code, "retryable": false },
             }))
             .unwrap()
         };
-        for version in ["0.5", "0.6", "0.7"] {
-            let reply = reply(&format!(
-                "https://trusttasks.org/spec/trust-task-error/{version}"
-            ));
+        for (version, code) in [
+            ("0.1", "proof_invalid"),
+            ("0.2", "proofInvalid"),
+            ("0.5", "proofInvalid"),
+            ("0.6", "proofInvalid"),
+            ("0.7", "proofInvalid"),
+        ] {
+            let reply = reply(
+                &format!("https://trusttasks.org/spec/trust-task-error/{version}"),
+                code,
+            );
             let refusal = PeerRefused::of(&reply, "did:x", "https://x").expect(version);
             assert!(refusal.proof && !refusal.retryable, "{version}");
         }
-        assert!(PeerRefused::of(&reply(MSG_HEALTH_PONG), "did:x", "https://x").is_none());
+        assert!(
+            PeerRefused::of(
+                &reply(MSG_HEALTH_PONG, "proofInvalid"),
+                "did:x",
+                "https://x"
+            )
+            .is_none()
+        );
     }
 
     /// A refusal read from an unverified reply is sanitised: control
