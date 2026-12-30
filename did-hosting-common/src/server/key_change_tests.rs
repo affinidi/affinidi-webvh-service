@@ -963,3 +963,138 @@ async fn listening_gives_way_to_an_exchange() {
     assert!(given_up.is_err());
     assert_eq!(*link.wanted.borrow(), 0);
 }
+
+impl Change {
+    /// The VTA publishes the new keys behind the ones in use.
+    async fn publish(&self) {
+        let new = [
+            (
+                self.kid("sig-3"),
+                public_of(&self.signing),
+                "authentication",
+            ),
+            (self.kid("ka-3"), public_of(&self.ka), "keyAgreement"),
+        ];
+        self.fx
+            .publish(|doc, did| {
+                let mut add = |list: &str, entry| doc[list].as_array_mut().unwrap().push(entry);
+                for (kid, public, relationship) in new {
+                    add(
+                        "verificationMethod",
+                        json!({ "id": kid, "type": "Multikey", "controller": did,
+                                "publicKeyMultibase": public }),
+                    );
+                    add(relationship, json!(kid));
+                }
+            })
+            .await;
+    }
+
+    /// The VTA gives the new keys for use: the old key-agreement key retires,
+    /// and the old signing key is left out.
+    fn switch(&self, version: u64) {
+        let entries = vec![
+            self.old_retiring(),
+            self.fx.entry("sig-3", &self.signing, "active"),
+            self.fx.entry("ka-3", &self.ka, "active"),
+        ];
+        self.vta.releases(version, entries);
+    }
+
+    fn old_retiring(&self) -> Value {
+        let old = private_of(&self.fx.new_ka);
+        let until = Some(self.now + HOLD_SECS);
+        sealed_entry(&self.kid("key-2"), "x25519", &old, "retiring", until)
+    }
+
+    /// The keys the service signs with and is reached at.
+    fn uses(&self) -> [String; 2] {
+        assert!(self.fx.signs());
+        let current = self.fx.identity.current();
+        [current.signing_kid, current.ka_kid]
+    }
+
+    async fn restart(&mut self) {
+        self.fx.restart().await;
+        self.pull = booting(self.vta.clone());
+        self.fx.identity.attach_key_pull(self.pull.clone());
+        assert!(self.pull.may_listen(&self.fx.ctx(), self.now).await);
+    }
+}
+
+/// How long the VTA has the old key-agreement key held.
+const HOLD_SECS: u64 = 700_000;
+
+/// The document lists the old keys first until they leave it. The service
+/// takes the new ones into use when the VTA gives them for use, not when they
+/// are published, and stays with them across a restart. The old key-agreement
+/// key still decrypts; the old signing key is gone, and not as a revoked one.
+#[tokio::test]
+async fn the_new_keys_are_used_from_the_switch_on() {
+    let mut c = Change::new().await;
+    let old = [c.kid("key-0"), c.kid("key-2")];
+    let new = [c.kid("sig-3"), c.kid("ka-3")];
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    c.publish().await;
+    for restarted in [false, true] {
+        if restarted {
+            c.restart().await;
+        }
+        c.fx.reload().await;
+        assert_eq!(c.uses(), old, "published only; restarted: {restarted}");
+    }
+
+    c.switch(3);
+    assert!(c.hear(&c.notice("switch").await).await);
+    c.tick(c.now).await;
+    for restarted in [false, true] {
+        if restarted {
+            c.restart().await;
+        }
+        c.fx.reload().await;
+        assert_eq!(c.uses(), new, "restarted: {restarted}");
+        assert!(c.fx.decrypts(&old[1]).await, "restarted: {restarted}");
+        assert!(c.fx.decrypts(&new[1]).await);
+        assert_eq!(c.fx.identity.coverage_gaps(), Vec::<String>::new());
+        assert!(!c.fx.remembered().await.contains(&public_of(&c.fx.signing)));
+    }
+    let held = c.fx.secret_store.snapshot();
+    assert_eq!(held.signing_key, private_of(&c.signing));
+    assert!(!held.operating_keys.iter().any(|k| k.kid == old[0]));
+    // A service restored from a backup of this one uses the same keys.
+    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+    let rows = state_rows(&ks).await.unwrap();
+    let elsewhere = fjall_store().await;
+    let there = elsewhere.keyspace(KS_IDENTITY).unwrap();
+    restore_state_rows(&there, &rows).await.unwrap();
+    let row = format!("key-pull:behind:{}", c.fx.did).into_bytes();
+    let (here, there) = (
+        ks.get::<Value>(row.clone()).await.unwrap(),
+        there.get::<Value>(row).await.unwrap(),
+    );
+    assert!(here.is_some_and(|r| r.as_array().unwrap().len() == 2));
+    assert!(there.is_some());
+}
+
+/// A release that leaves out the old key-agreement key, and does not say that
+/// it retires, moves nothing: peers may still use it.
+#[tokio::test]
+async fn a_key_agreement_key_left_out_is_not_replaced() {
+    let c = Change::new().await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    c.publish().await;
+    c.fx.reload().await;
+    let entries = vec![
+        c.fx.entry("sig-3", &c.signing, "active"),
+        c.fx.entry("ka-3", &c.ka, "active"),
+    ];
+    c.vta.releases(3, entries);
+    assert!(c.hear(&c.notice("switch").await).await);
+    let outcome = c.pull.tick_at(&c.fx.ctx(), c.now).await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    c.fx.reload().await;
+    assert_eq!(c.uses(), [c.kid("key-0"), c.kid("key-2")]);
+    assert!(c.fx.holds(&c.fx.new_ka) && c.fx.holds(&c.fx.signing));
+}

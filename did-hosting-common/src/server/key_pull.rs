@@ -231,9 +231,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::config::{KeyPullConfig, VtaConfig};
 use super::error::AppError;
-use super::identity::{ReloadOutcome, ServiceIdentity};
+use super::identity::{MethodRef, ReloadOutcome, ServiceIdentity};
 use super::key_change::{self, KeyState, LoadedRelease};
 use super::key_import::{ImportFlags, InstallTarget};
+use super::key_order::{self, BEHIND_PREFIX};
 use super::revocation::{self, RevokedSet};
 use super::secret_store::{OperatingKey, SecretStore, ServerSecrets};
 use super::store::{KS_IDENTITY, KeyspaceHandle, RawKvPair, Store};
@@ -2452,7 +2453,12 @@ pub async fn state_rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, 
     let mut rows = identity_ks
         .prefix_iter_raw(SEEN_PREFIX.as_bytes().to_vec())
         .await?;
-    for prefix in [SEALED_PREFIX, BUNDLE_VERSION_PREFIX, STAGED_PREFIX] {
+    for prefix in [
+        SEALED_PREFIX,
+        BUNDLE_VERSION_PREFIX,
+        STAGED_PREFIX,
+        BEHIND_PREFIX,
+    ] {
         rows.extend(
             identity_ks
                 .prefix_iter_raw(prefix.as_bytes().to_vec())
@@ -2509,6 +2515,8 @@ pub fn check_state_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
 ///   store has none: it only ever keeps 1.x from being asked.
 /// - A staged row (which held keys are staged) is written where the store has
 ///   none and it parses.
+/// - So is the row of the listed keys that are not to be used
+///   ([`super::key_order`]).
 /// - A `bundleVersion` is written where the store has none or a lower one:
 ///   only ever raised, so a restore never lets an older bundle in.
 /// - A record that does not parse is refused ([`check_state_rows`]).
@@ -2529,6 +2537,9 @@ pub async fn restore_state_rows(
             identity_ks.get_raw(key.clone()).await?.is_none()
         } else if name.starts_with(STAGED_PREFIX) {
             serde_json::from_slice::<Vec<String>>(value).is_ok()
+                && identity_ks.get_raw(key.clone()).await?.is_none()
+        } else if name.starts_with(BEHIND_PREFIX) {
+            serde_json::from_slice::<Vec<MethodRef>>(value).is_ok()
                 && identity_ks.get_raw(key.clone()).await?.is_none()
         } else if name.starts_with(BUNDLE_VERSION_PREFIX) {
             // Only ever raised: a restore never lets an older bundle in.
@@ -3244,6 +3255,22 @@ fn holder_of_record(entries: &[ReleasedEntry]) -> bool {
         .any(|e| !matches!(e.state, ReleasedKeyState::Active))
 }
 
+/// The signing keys the document still lists and the release leaves out, where
+/// it gives another to sign with (`behind`, [`key_order::behind`]). They sign
+/// nothing from here on, so they leave the secret store; they are not revoked,
+/// and what they signed stays good.
+fn replaced_keys(behind: &[MethodRef], entries: &[ReleasedEntry]) -> RevokedSet {
+    let left_out = behind
+        .iter()
+        .filter_map(|m| m.public_multibase.as_deref())
+        .filter(|p| {
+            !entries
+                .iter()
+                .any(|e| revocation::same_multikey(&e.public, p))
+        });
+    RevokedSet::from_keys(left_out)
+}
+
 /// The held keys that are `active` here: the pair in the pair slots and the
 /// operating keys, those the DID document lists. Not a staged key (an
 /// operating key the document does not list yet), not a pair key the document
@@ -3292,14 +3319,19 @@ fn held_active_keys(held: &ServerSecrets, document: &Value, pair_by_document: bo
 /// and that is read from `document`. When the DID's history is not
 /// `validated`, whoever serves the document could have added a held staged key
 /// to it, so such a key is suspended: refused, and kept for an operator.
+///
+/// A signing key another has taken the place of (`replaced`, [`replaced_keys`])
+/// is not withdrawn: it is left out because it is no longer to sign.
 fn omitted_keys(
     held: &ServerSecrets,
     document: &Value,
     entries: &[ReleasedEntry],
     revoked: &RevokedSet,
+    replaced: &RevokedSet,
     validated: bool,
 ) -> RevokedSet {
-    let carried = RevokedSet::from_keys(entries.iter().map(|e| e.public.as_str()));
+    let mut carried = RevokedSet::from_keys(entries.iter().map(|e| e.public.as_str()));
+    carried.union(replaced);
     let omitted = |set: &RevokedSet| -> Vec<String> {
         set.keys()
             .iter()
@@ -3581,6 +3613,11 @@ fn hold_retiring(
 ///    held, to decrypt only, until their `holdUntil` ([`hold_retiring`]);
 ///    a retiring signing key is not kept (it may never sign);
 /// 7. the `bundleVersion` recorded.
+///
+/// Where the document lists several keys of one kind, those the release does
+/// not give as `active` go behind one it does ([`key_order`]), from step 3 on
+/// and in every later reading of the document. That is how the service moves
+/// to a new key while the document still lists the old one first.
 async fn install_release(
     ctx: &PullContext<'_>,
     release: &ContextSecretsRelease,
@@ -3607,7 +3644,7 @@ async fn install_release(
     // Never a cached copy: the document the keys are checked against is the
     // one the service would load them against now.
     identity.did_resolver.remove(&identity.did).await;
-    let Some((document, doc_version)) =
+    let Some((mut document, doc_version)) =
         super::identity::own_document_versioned(ctx.store, &identity.did, &identity.did_resolver)
             .await
     else {
@@ -3647,6 +3684,21 @@ async fn install_release(
         Ok(entries) => entries,
         Err(e) => return refused(e),
     };
+    // Which of the keys the document lists are used from here on, and what the
+    // release is planned against: a key it holds back is no key it lacks where
+    // it gives another in its place.
+    let (active, held_back): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .partition(|e| matches!(e.state, ReleasedKeyState::Active));
+    let publics =
+        |of: &[&ReleasedEntry]| -> Vec<String> { of.iter().map(|e| e.public.clone()).collect() };
+    let (active, held_back) = (publics(&active), publics(&held_back));
+    let behind = key_order::behind(&identity.did, &document, &active, &held_back);
+    let behind_before = match key_order::load(ctx.store, &identity.did).await {
+        Ok(keys) => keys,
+        Err(reason) => return Ok(PullOutcome::Failed { reason }),
+    };
+    key_order::apply(&identity.did, &mut document, &behind);
     let revoked = match RevokedSet::load_for_import(
         ctx.store,
         &identity.did,
@@ -3714,6 +3766,7 @@ async fn install_release(
     // never an earlier release, never a `changed` notice. A higher
     // `bundleVersion` with the same keys is normal for a non-holder (it
     // counts the DID's whole set).
+    let replaced = replaced_keys(&behind, &entries);
     let mut dropped = RevokedSet::default();
     if let (Some(held), Some(installed)) = (&existing, installed)
         && version > installed
@@ -3723,6 +3776,7 @@ async fn install_release(
             &document,
             &entries,
             &revoked,
+            &replaced,
             revocation::history_is_validated(&identity.did),
         );
     }
@@ -3878,6 +3932,7 @@ async fn install_release(
             Ok(mut plan) => {
                 notes.append(&mut plan.notes);
                 hold_retiring(&mut plan.secrets, &retiring, &mut notes);
+                revocation::purge(&mut plan.secrets, &replaced);
                 Some(plan.secrets)
             }
             Err(reason) => return Ok(PullOutcome::Failed { reason }),
@@ -3902,7 +3957,9 @@ async fn install_release(
         });
         let purged = revocation::purge(&mut secrets, &dropped);
         revocation::alert(&purged);
-        (purged.changed() || held_retiring || settled).then_some(secrets)
+        // Last: the pair slots have the key that took its place.
+        let gone = revocation::purge(&mut secrets, &replaced).changed();
+        (purged.changed() || held_retiring || settled || gone).then_some(secrets)
     } else {
         None
     };
@@ -3919,6 +3976,23 @@ async fn install_release(
                 "which keys are staged could not be recorded ({e}); nothing is installed"
             ),
         });
+    }
+    let reordered = behind != behind_before;
+    if reordered {
+        if let Err(e) = key_order::record(ctx.store, &identity.did, &behind).await {
+            return Ok(PullOutcome::Failed {
+                reason: format!(
+                    "which listed keys are used from now on could not be recorded ({e}); nothing \
+                     is installed"
+                ),
+            });
+        }
+        for key in &behind {
+            notes.push(format!(
+                "{} is not used any more, or not yet: the VTA gives another key of its kind for use.",
+                key.kid
+            ));
+        }
     }
     if !dropped.is_empty() {
         let written = async {
@@ -3990,7 +4064,7 @@ async fn install_release(
              next fetch"
         );
     }
-    if wrote || newly_suspended {
+    if wrote || newly_suspended || reordered {
         Ok(PullOutcome::Installed { notes })
     } else {
         Ok(PullOutcome::NothingNew)

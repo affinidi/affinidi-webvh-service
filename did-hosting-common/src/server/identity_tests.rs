@@ -1651,27 +1651,32 @@ async fn boot_refuses_an_unreadable_or_older_hosted_log() {
     stored.doc_version = Some(2);
 
     assert!(matches!(
-        screen_boot_log(&did, &OwnLog::NotHosted, Some(&stored)),
+        screen_boot_log(&did, &OwnLog::NotHosted, Some(&stored), &[]),
         Ok(None)
     ));
-    let err = screen_boot_log(&did, &OwnLog::Unreadable("x".into()), Some(&stored))
+    let err = screen_boot_log(&did, &OwnLog::Unreadable("x".into()), Some(&stored), &[])
         .expect_err("unreadable");
     assert!(err.contains("cannot read"), "{err}");
-    screen_boot_log(&did, &OwnLog::Hosted("not a log".into()), Some(&stored))
-        .expect_err("does not validate");
+    screen_boot_log(
+        &did,
+        &OwnLog::Hosted("not a log".into()),
+        Some(&stored),
+        &[],
+    )
+    .expect_err("does not validate");
 
-    let err = screen_boot_log(&did, &OwnLog::Hosted(v1.clone()), Some(&stored))
+    let err = screen_boot_log(&did, &OwnLog::Hosted(v1.clone()), Some(&stored), &[])
         .expect_err("older than the mark");
     assert!(err.contains("identity-accept-older-log"), "{err}");
 
-    let doc = screen_boot_log(&did, &OwnLog::Hosted(v2), Some(&stored))
+    let doc = screen_boot_log(&did, &OwnLog::Hosted(v2), Some(&stored), &[])
         .unwrap()
         .unwrap();
     assert_eq!(doc.version, Some(2));
 
     let mut other = stored.clone();
     other.did = "did:webvh:example:beta".into();
-    let doc = screen_boot_log(&did, &OwnLog::Hosted(v1), Some(&other))
+    let doc = screen_boot_log(&did, &OwnLog::Hosted(v1), Some(&other), &[])
         .unwrap()
         .unwrap();
     assert_eq!(doc.version, Some(1), "another DID's mark does not apply");
@@ -1700,13 +1705,13 @@ async fn an_older_log_is_accepted_only_deliberately() {
         .unwrap();
 
     let own_log = read_own_log(&store, &did).await;
-    screen_boot_log(&did, &own_log, Some(&stored)).expect_err("refused before");
+    screen_boot_log(&did, &own_log, Some(&stored), &[]).expect_err("refused before");
 
     assert_eq!(accept_older_local_log(&store, &did).await, Ok((2, 1)));
     let current = load_generations(&identity_ks, now_epoch()).await.unwrap();
     assert_eq!(current[0].doc_version, Some(1));
     assert!(
-        screen_boot_log(&did, &own_log, current.first()).is_ok(),
+        screen_boot_log(&did, &own_log, current.first(), &[]).is_ok(),
         "accepted"
     );
     accept_older_local_log(&store, &did)
