@@ -706,6 +706,15 @@ impl ServiceIdentity {
         Ok((identity, document))
     }
 
+    /// Lose the ML-DSA key of [`Self::hybrid_for_tests`], which the document
+    /// still lists.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lose_post_quantum_key_for_tests(&self) {
+        let mut live = self.live.write().expect("identity lock");
+        let lost = std::mem::take(&mut live.signing_extra);
+        live.secrets.retain(|s| !lost.contains(&s.id));
+    }
+
     /// A mark of the suspension state: a counter bumped on every suspend
     /// and resume.
     pub fn signing_state_mark(&self) -> u64 {

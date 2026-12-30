@@ -75,7 +75,8 @@ export interface TrustTaskDocument<P> {
   recipient?: string;
   issuedAt?: string;
   payload: P;
-  proof?: DocumentProof;
+  /** One proof, or a proof set (Trust Tasks SPEC §4.7.4). */
+  proof?: DocumentProof | DocumentProof[];
 }
 
 /** `trust-task-error` payload shape. Mirrors `trust_tasks_rs::ErrorPayload`. */
@@ -273,6 +274,13 @@ export function retryDelayMs(
 /** The proof purpose the control plane signs its replies with. */
 const REPLY_PROOF_PURPOSE = "authentication";
 
+/** The cryptosuites the control plane signs with, and the multibase prefix of
+ *  each one's `proofValue`. */
+const REPLY_CRYPTOSUITES: ReadonlyMap<unknown, string> = new Map([
+  ["eddsa-jcs-2022", "z"],
+  ["mldsa65-jcs-2024", "u"],
+]);
+
 /**
  * Refuse a reply that is not the service's signed answer to `sent`.
  *
@@ -285,9 +293,10 @@ const REPLY_PROOF_PURPOSE = "authentication";
  * 3. `issuer` is `serviceDid`.
  * 4. `recipient`, when the request named an issuer, is that issuer: the
  *    answer is addressed to whoever asked.
- * 5. A `DataIntegrityProof`, `eddsa-jcs-2022`, `proofPurpose: authentication`,
- *    whose `verificationMethod` is a key of `serviceDid`, with a
- *    `proofValue`.
+ * 5. A `DataIntegrityProof`, in a cryptosuite the service signs with,
+ *    `proofPurpose: authentication`, whose `verificationMethod` is a key of
+ *    `serviceDid`, with a `proofValue`. A service that publishes an ML-DSA key
+ *    signs with a proof set; every member is held to this.
  *
  * Throws an {@link ApiError} (status 502: the upstream answered with
  * something the console will not accept) naming the first failure.
@@ -315,25 +324,30 @@ export function checkReply(
   if (sent.issuer !== undefined && reply.recipient !== sent.issuer) {
     refuse(`addressed to ${String(reply.recipient)}, not ${sent.issuer}`);
   }
-  const proof = reply.proof;
-  if (!proof || typeof proof !== "object") {
+  const proofs = Array.isArray(reply.proof) ? reply.proof : [reply.proof];
+  if (proofs.length === 0) {
     refuse("it is unsigned");
   }
-  const p = proof as DocumentProof;
-  if (p.type !== "DataIntegrityProof" || p.cryptosuite !== "eddsa-jcs-2022") {
-    refuse("its proof is not an eddsa-jcs-2022 Data Integrity proof");
-  }
-  if (p.proofPurpose !== REPLY_PROOF_PURPOSE) {
-    refuse(`its proof purpose is ${String(p.proofPurpose)}, not ${REPLY_PROOF_PURPOSE}`);
-  }
-  if (
-    typeof p.verificationMethod !== "string" ||
-    !p.verificationMethod.startsWith(serviceDid + "#")
-  ) {
-    refuse(`signed by ${String(p.verificationMethod)}, not a key of ${serviceDid}`);
-  }
-  if (typeof p.proofValue !== "string" || !p.proofValue.startsWith("z")) {
-    refuse("its proof carries no signature");
+  for (const p of proofs) {
+    if (!p || typeof p !== "object") {
+      return refuse("it is unsigned");
+    }
+    const base = REPLY_CRYPTOSUITES.get(p.cryptosuite);
+    if (p.type !== "DataIntegrityProof" || base === undefined) {
+      return refuse("its proof is not a Data Integrity proof the service makes");
+    }
+    if (p.proofPurpose !== REPLY_PROOF_PURPOSE) {
+      refuse(`its proof purpose is ${String(p.proofPurpose)}, not ${REPLY_PROOF_PURPOSE}`);
+    }
+    if (
+      typeof p.verificationMethod !== "string" ||
+      !p.verificationMethod.startsWith(serviceDid + "#")
+    ) {
+      refuse(`signed by ${String(p.verificationMethod)}, not a key of ${serviceDid}`);
+    }
+    if (typeof p.proofValue !== "string" || !p.proofValue.startsWith(base)) {
+      refuse("its proof carries no signature");
+    }
   }
 }
 

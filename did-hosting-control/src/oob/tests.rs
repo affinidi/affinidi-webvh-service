@@ -1082,14 +1082,13 @@ async fn a_level_read_for_another_key_is_never_believed() {
     assert_eq!(status, 200, "the operational exchange still serves: {body}");
 }
 
-/// The wallet's lock key publishes no posture. A `hybrid` service answers it
-/// with one proof, which every wallet reads; a `pq` one never signs with less
-/// than both its keys.
+/// A service whose document lists an ML-DSA key signs every sign-in step with
+/// both its keys, at `hybrid` as at `pq`, whoever asked.
 ///
 /// On a thread of its own: an unoptimised ML-DSA signature under a dispatch
 /// this deep takes more than the 2 MiB a test thread has.
 #[test]
-fn only_a_pq_service_signs_its_steps_with_a_proof_set() {
+fn a_service_with_an_ml_dsa_key_signs_its_steps_with_a_proof_set() {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(|| {
@@ -1114,12 +1113,16 @@ async fn oob_steps_by_posture() {
     .await
     .unwrap();
     w.state.identity = Some(identity.clone());
-    for (posture, set) in [(CryptoPosture::Hybrid, false), (CryptoPosture::Pq, true)] {
+    for posture in [CryptoPosture::Hybrid, CryptoPosture::Pq] {
         identity.own_posture().note(posture, None);
         let rid = w.request().await;
         let (status, body) = w.claim(Exchange::Operational, &rid).await;
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["proof"].is_array(), set, "{posture} {body}");
+        assert_eq!(
+            body["proof"].as_array().map(Vec::len),
+            Some(2),
+            "{posture} {body}"
+        );
     }
 }
 

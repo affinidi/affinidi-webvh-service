@@ -255,9 +255,7 @@ impl OobHost for DidHostingOob<'_> {
                     .into(),
             );
         }
-        // Addressed to the wallet's lock key, which has no document to read a
-        // posture from: a `pq` service signs with a set, any other with one
-        // proof.
+        // A reply: with both keys where this service's document lists both.
         if proof == StepProof::Authentication {
             let signer = crate::signing::control_document_signer(self.state, did)
                 .map_err(|e| e.to_string())?;

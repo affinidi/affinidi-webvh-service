@@ -64,18 +64,25 @@ pub(crate) async fn dispatch_trust_task_doc(
         .as_deref()
         .ok_or_else(|| "server_did not configured".to_string())
         .and_then(|did| {
-            crate::signing::control_document_signer(state, did).map_err(|e| e.to_string())
+            let signer =
+                crate::signing::control_document_signer(state, did).map_err(|e| e.to_string())?;
+            signer.signs_replies().map_err(|e| e.to_string())?;
+            Ok(signer)
         }) {
         Ok(secret) => secret,
         Err(e) => {
             tracing::error!(error = %e, "refusing trust task: this control plane cannot sign its replies");
             // Suspended (its document no longer lists the key it would sign
-            // with): retryable, `unavailable`, until the key is fixed.
-            let suspended = state
-                .identity
-                .as_deref()
-                .is_some_and(|i| i.signing_suspension().is_some());
-            let reason = if suspended {
+            // with), or without the ML-DSA key its document lists: retryable,
+            // `unavailable`, until the key is fixed.
+            let waits_for_a_key = state.identity.as_deref().is_some_and(|i| {
+                i.signing_suspension().is_some()
+                    || matches!(
+                        i.post_quantum_signing_key(),
+                        did_hosting_common::server::identity::PostQuantumSigningKey::Missing(_)
+                    )
+            });
+            let reason = if waits_for_a_key {
                 trust_tasks_rs::RejectReason::Unavailable { retry_after: None }
             } else {
                 trust_tasks_rs::RejectReason::InternalError {

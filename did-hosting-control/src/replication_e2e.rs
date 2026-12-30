@@ -524,6 +524,13 @@ async fn a_reassign_drops_the_queued_purge() {
     );
 }
 
+/// `node` resolves `did` to `document`.
+#[cfg(test)]
+async fn know(node: &ServiceIdentity, did: &str, document: affinidi_did_common::Document) {
+    let mut cache = node.did_resolver.clone();
+    cache.add_did_document(did, document).await;
+}
+
 /// [`fleet`] with both nodes hybrid: their DID documents list an ML-DSA key
 /// beside the Ed25519 one and declare the posture, and each node verifies as
 /// it does in service.
@@ -539,11 +546,8 @@ async fn hybrid_fleet() -> Fleet {
         .await
         .unwrap();
     for node in [&control, &edge] {
-        let mut cache = node.did_resolver.clone();
-        cache
-            .add_did_document(&f.control_did, control_doc.clone())
-            .await;
-        cache.add_did_document(&f.edge_did, edge_doc.clone()).await;
+        know(node, &f.control_did, control_doc.clone()).await;
+        know(node, &f.edge_did, edge_doc.clone()).await;
     }
 
     control.keep_proof_set_peers(&f.control.store).unwrap();
@@ -722,6 +726,97 @@ async fn a_stripped_proof_set_does_not_settle_its_entry() {
         f.to_control(via, reply).await;
         assert!(f.head().await.is_none(), "{via:?}: settled");
     }
+}
+
+/// A node whose DID document lists an ML-DSA key it does not hold cannot sign
+/// a reply, so it runs no task: the entry stays queued, and a request is
+/// answered `unavailable`.
+#[tokio::test]
+async fn a_node_without_its_listed_ml_dsa_key_runs_no_task() {
+    for via in VIAS {
+        let f = hybrid_fleet().await;
+        crate::server_push::send_domain_assign(&f.control, &f.edge_did, "edge.example.com")
+            .await
+            .unwrap();
+        f.pump(via).await; // each learns of the other
+        let (_, entry) = f.head().await.unwrap();
+        let prepared = crate::outbox::prepare(&f.control, &entry)
+            .await
+            .unwrap()
+            .unwrap();
+        let signer = crate::signing::control_document_signer(&f.control, &f.control_did).unwrap();
+        let doc = crate::outbox::signed_document(&f.control_did, &f.edge_did, &prepared, &signer)
+            .await
+            .unwrap();
+        let lost = f.edge.identity.clone().unwrap();
+        lost.lose_post_quantum_key_for_tests();
+        let sent = serde_json::to_value(&doc).unwrap();
+        assert!(f.to_edge(via, sent).await.is_none(), "{via:?}");
+        let issued_at = doc.issued_at.as_ref().map(|t| t.system_time());
+        assert!(
+            !f.edge
+                .replay_cache
+                .contains(&f.control_did, &doc.id, issued_at),
+            "{via:?}: not remembered, so it can be sent again"
+        );
+
+        let f = hybrid_fleet().await;
+        let request = did_hosting_server::replication::list_request(&f.edge, None)
+            .await
+            .unwrap();
+        let control = f.control.identity.clone().unwrap();
+        control.lose_post_quantum_key_for_tests();
+        let refusal = f.ask_control(via, request).await.unwrap();
+        assert_eq!(refusal.payload["code"], "unavailable", "{via:?}");
+    }
+}
+
+/// A set teaches only of a signer this service deals with: a stranger's leaves
+/// no record.
+#[tokio::test]
+async fn a_strangers_proof_set_leaves_no_record() {
+    use affinidi_did_common::posture::CryptoPosture;
+    const STRANGER: &str = "did:web:stranger.example";
+    let f = hybrid_fleet().await;
+    let (stranger, document) = ServiceIdentity::hybrid_for_tests(STRANGER, 94)
+        .await
+        .unwrap();
+    // It sends a set whoever asks.
+    stranger.own_posture().note(CryptoPosture::Pq, None);
+    let control = f.control.identity.as_ref().unwrap();
+    know(control, STRANGER, document).await;
+    let signed = async |from: &ServiceIdentity, did: &str| {
+        did_hosting_common::server::trust_tasks::send::build_signed_request(
+            // An open read, which a signer without an ACL entry may ask for.
+            <did_hosting_common::tasks::did_management::server::info::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+            did,
+            &f.control_did,
+            json!({}),
+            &did_hosting_common::server::trust_tasks::identity_document_signer(from, did).unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+    let edge = f.edge.identity.as_deref().unwrap();
+    edge.own_posture().note(CryptoPosture::Pq, None);
+    for (from, did) in [(&*stranger, STRANGER), (edge, f.edge_did.as_str())] {
+        let doc = signed(from, did).await;
+        assert!(doc.proof.as_ref().unwrap().is_set());
+        let reply =
+            crate::tsp::run_tsp_trust_task(&f.control, did, &serde_json::to_vec(&doc).unwrap())
+                .await
+                .unwrap()
+                .expect("answered");
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        // Answered, not refused: the set was verified.
+        assert!(
+            reply["type"].as_str().unwrap().ends_with("#response"),
+            "{did}: {reply}"
+        );
+    }
+    let known = control.proof_set_peers().unwrap().list().await.unwrap().0;
+    let known: Vec<&str> = known.iter().map(|p| p.did.as_str()).collect();
+    assert_eq!(known, [f.edge_did.as_str()]);
 }
 
 /// A hybrid node sends a peer that is not hybrid one proof, which a release

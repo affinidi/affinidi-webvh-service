@@ -185,21 +185,22 @@ their proofs are checked under strict resolution and rate bounds.
   reload: at `hybrid`, an issuer that lists a post-quantum key for the purpose
   must include a proof by it; at `pq`, every issuer must. A `classical` node
   verifies what it is given.
-- **When a node signs with a set.** A `pq` node always does. A node that holds
-  the ML-DSA-65 key its document lists sends a set to a `pq` peer always, and
-  to a `hybrid` peer in every reply and refusal. A request goes to a `hybrid`
-  peer as a set only once that peer has sent a verified set of its own, since a
-  posture does not say that its software reads one; until then, and to any
-  `classical` peer, it carries one Ed25519 proof. What was learned is kept per
+- **When a node signs with a set.** A `pq` node always does. A node
+  whose document lists an ML-DSA-65 key signs every reply it signs with a set,
+  whoever asked (`vta/dids/_shared/0.7` §21.5 item 7). A request goes as a set
+  to a `pq` peer always, and to a `hybrid` peer only once that peer has sent a
+  verified set of its own, since a posture does not say that its software reads
+  one; until then, and to any `classical` peer, it carries one Ed25519 proof. What was learned is kept per
   DID log (its SCID) in the `identity` keyspace, until the peer's posture drops
   to `classical` or an operator removes it (`identity-proof-sets --forget`). A
   hybrid peer that refuses one proof says so in a refusal signed with a set,
   which teaches the sender: the outbox entry it refused is sent again as a set,
   never settled by it. A node whose document lists an ML-DSA key it does not
-  hold signs nothing that needs a set. A node that holds an ML-DSA-65 key and
+  hold signs nothing that needs a set, and so refuses a task before it runs
+  rather than leave it unanswered. A node that holds an ML-DSA-65 key and
   has not read its own document yet signs nothing that would go with one proof.
-  A sign-in step (`auth/oob`) is addressed to a wallet's one-off key, which has
-  no posture: only a `pq` service signs it with a set.
+  The console checks every member of a set as it checks one proof: it has no
+  resolver, so neither is a signature check.
 
 ## How nodes reach each other: the DID document is authoritative
 

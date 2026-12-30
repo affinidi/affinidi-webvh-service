@@ -443,6 +443,12 @@ pub fn framework_error_type_uri() -> trust_tasks_rs::TypeUri {
         .expect("framework error Type URI parses")
 }
 
+/// Whether `type_uri` is a `trust-task-error`, of whatever version: a peer on
+/// another release answers with its own.
+pub fn is_framework_error(type_uri: &trust_tasks_rs::TypeUri) -> bool {
+    type_uri.slug() == "trust-task-error"
+}
+
 /// The `did-management/server/metrics/0.1` request Type URI, taken from the
 /// generated spec — the same source the control-task router keys on. Exposed
 /// so a binary whose own `trust-tasks-rs` is only a dev-dependency (the

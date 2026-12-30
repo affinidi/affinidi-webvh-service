@@ -99,8 +99,7 @@ impl RoutedReply {
 /// replies. So each reply is re-stamped `issuer` = this control plane,
 /// `recipient` = the requester (when the request named none), `issuedAt` = now,
 /// and signed with the operational key (`proofPurpose: authentication`), and
-/// with the post-quantum one beside it for a requester whose DID document asks
-/// for both.
+/// with the post-quantum one beside it where this service's document lists one.
 ///
 /// `trust-task-error` documents stay unsigned, as the framework allows, but
 /// for one: [`sign_proof_refusal`]. A

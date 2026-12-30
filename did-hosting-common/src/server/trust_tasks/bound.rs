@@ -564,34 +564,65 @@ pub struct DocumentSigner {
 impl DocumentSigner {
     /// Whether `doc` needs a proof set.
     ///
-    /// Always when this service's own posture is `pq`. (While it is not known,
-    /// a document that needs none is not signed at all.) Otherwise by the
-    /// effective posture its recipient's DID document declares:
+    /// Always when this service's own posture is `pq`, and always for a reply
+    /// or a refusal: a service that lists an ML-DSA key answers with both
+    /// proofs whoever asked (`vta/dids/_shared/0.7` §21.5 item 7), which is
+    /// also what teaches a peer that this one makes sets. A request goes by
+    /// the effective posture its recipient's DID document declares:
     ///
     /// - `pq`: yes. It cannot accept anything less.
-    /// - `hybrid`: yes for a reply or a refusal, which such a service requires
-    ///   to carry both proofs and which teaches it that this one makes sets.
-    ///   For a request, once the recipient is known to accept a set
+    /// - `hybrid`: once the recipient is known to accept a set
     ///   ([`crate::server::proof_set_peers`]). Until then one proof, because
     ///   its software may be from before proof sets and would refuse the array.
     /// - `classical`: no, and what was known of it is removed.
     /// - Unreadable: if it is known to accept one. Otherwise one proof, logged
     ///   at warn, because a hybrid recipient may refuse that.
     pub async fn needs_set(&self, doc: &TrustTask<Value>) -> bool {
-        let answers = doc.type_uri.is_response()
-            || doc.type_uri == crate::server::trust_tasks::framework_error_type_uri();
-        self.set_for(doc.recipient.as_deref(), answers).await
+        doc.type_uri.is_response()
+            || crate::server::trust_tasks::is_framework_error(&doc.type_uri)
+            || self.set_for(doc.recipient.as_deref()).await
+    }
+
+    /// Whether this service can sign a reply now: not while its DID document
+    /// lists an ML-DSA key and it holds none it can sign with.
+    pub fn signs_replies(&self) -> Result<(), SignError> {
+        match self.post_quantum {
+            PostQuantumSigningKey::NotListed if !self.is_pq() => Ok(()),
+            _ => self.post_quantum_key().map(|_| ()),
+        }
+    }
+
+    fn is_pq(&self) -> bool {
+        self.own_posture.state() == PostureState::Known(CryptoPosture::Pq)
+    }
+
+    /// The post-quantum key of a proof set, or why there is none to sign with.
+    fn post_quantum_key(&self) -> Result<&Secret, SignError> {
+        match &self.post_quantum {
+            PostQuantumSigningKey::Held(key) => Ok(key),
+            PostQuantumSigningKey::NotListed => Err(SignError(
+                "this service's posture requires a post-quantum proof, and its DID document \
+                 lists no ML-DSA key"
+                    .into(),
+            )),
+            PostQuantumSigningKey::Missing(kids) => Err(SignError(format!(
+                "this document needs a post-quantum proof, and this service holds no ML-DSA-65 \
+                 key its DID document lists (it lists {})",
+                kids.join(", ")
+            ))),
+        }
     }
 
     /// Whether a request to `recipient` would go with a proof set now. `false`
     /// when this service's DID document lists no ML-DSA key to make one with.
     pub async fn request_needs_set(&self, recipient: &str) -> bool {
         !matches!(self.post_quantum, PostQuantumSigningKey::NotListed)
-            && self.set_for(Some(recipient), false).await
+            && self.set_for(Some(recipient)).await
     }
 
-    async fn set_for(&self, recipient: Option<&str>, answers: bool) -> bool {
-        if self.own_posture.state() == PostureState::Known(CryptoPosture::Pq) {
+    /// Whether a request to `recipient` needs a proof set ([`Self::needs_set`]).
+    async fn set_for(&self, recipient: Option<&str>) -> bool {
+        if self.is_pq() {
             return true;
         }
         let Some(recipient) = recipient else {
@@ -599,9 +630,6 @@ impl DocumentSigner {
         };
         let posture = proof_set_peers::posture_of(&self.resolver, recipient).await;
         if posture == Ok(CryptoPosture::Pq) {
-            return true;
-        }
-        if answers && posture == Ok(CryptoPosture::Hybrid) {
             return true;
         }
         let known = match &self.known {
@@ -638,9 +666,7 @@ impl SignsDocuments for DocumentSigner {
 
     async fn second_key_for(&self, doc: &TrustTask<Value>) -> Result<Option<&Secret>, SignError> {
         // Nothing to add, whatever the recipient asks for.
-        if matches!(self.post_quantum, PostQuantumSigningKey::NotListed)
-            && self.own_posture.state() != PostureState::Known(CryptoPosture::Pq)
-        {
+        if matches!(self.post_quantum, PostQuantumSigningKey::NotListed) && !self.is_pq() {
             return Ok(None);
         }
         if !self.needs_set(doc).await {
@@ -655,19 +681,7 @@ impl SignsDocuments for DocumentSigner {
             }
             return Ok(None);
         }
-        match &self.post_quantum {
-            PostQuantumSigningKey::Held(key) => Ok(Some(key)),
-            PostQuantumSigningKey::NotListed => Err(SignError(
-                "this service's posture requires a post-quantum proof, and its DID document \
-                 lists no ML-DSA key"
-                    .into(),
-            )),
-            PostQuantumSigningKey::Missing(kids) => Err(SignError(format!(
-                "this document needs a post-quantum proof, and this service holds no ML-DSA-65 \
-                 key its DID document lists (it lists {})",
-                kids.join(", ")
-            ))),
-        }
+        self.post_quantum_key().map(Some)
     }
 }
 
@@ -706,15 +720,18 @@ pub fn identity_signing_secret(
     })
 }
 
-/// Whether a service can sign an answer now ([`identity_signing_secret`]). One
-/// that cannot refuses a task before it runs: its peers refuse an unsigned
-/// answer, so nobody would learn what the task did.
+/// Whether a service can sign an answer now ([`identity_signing_secret`], and
+/// [`DocumentSigner::signs_replies`]). One that cannot refuses a task before it
+/// runs: its peers refuse an unsigned answer, so nobody would learn what the
+/// task did.
 pub fn can_sign(
     identity: Option<&crate::server::identity::ServiceIdentity>,
     did: Option<&str>,
 ) -> bool {
     match (identity, did) {
-        (Some(identity), Some(did)) => identity_signing_secret(identity, did).is_ok(),
+        (Some(identity), Some(did)) => {
+            identity_document_signer(identity, did).is_ok_and(|s| s.signs_replies().is_ok())
+        }
         _ => false,
     }
 }
@@ -836,7 +853,8 @@ mod tests {
             got
         };
         assert_eq!(sets(&signer, false).await, [false, false, true, false]);
-        assert_eq!(sets(&signer, true).await, [false, true, true, false]);
+        assert_eq!(sets(&signer, true).await, [true; 4], "a reply always");
+        assert!(signer.signs_replies().is_ok());
 
         // A set the peer made teaches it, for every name of its log; one proof
         // or a classical peer's does not.
@@ -848,6 +866,8 @@ mod tests {
         assert!(!peers.learn(&cache, UNREAD, &set).await);
         assert!(peers.learn(&cache, HYBRID, &set).await);
         assert!(!peers.learn(&cache, HYBRID, &set).await, "written once");
+        // One proof later does not end it.
+        assert!(!peers.learn(&cache, HYBRID, &single).await);
         assert!(peers.is_known("did:scid:vh:1:QmHybrid?src=x.example").await);
         assert_eq!(sets(&signer, false).await, [false, true, true, false]);
 
@@ -886,6 +906,19 @@ mod tests {
         };
         assert!(sign_document(&request(PQ), &missing).await.is_err());
         let doc = sign_document(&request(CLASSICAL), &missing).await.unwrap();
+        assert!(!doc.proof.unwrap().is_set());
+        // No reply can be signed then, so no task is to run.
+        let mut reply = request(CLASSICAL).respond_with("r", json!({}));
+        (reply.issuer, reply.recipient) = (Some(ME.into()), Some(CLASSICAL.into()));
+        assert!(sign_document(&reply, &missing).await.is_err());
+        assert!(missing.signs_replies().is_err());
+        // One that lists no ML-DSA key replies with its one proof.
+        let classical = DocumentSigner {
+            post_quantum: PostQuantumSigningKey::NotListed,
+            ..missing
+        };
+        assert!(classical.signs_replies().is_ok());
+        let doc = sign_document(&reply, &classical).await.unwrap();
         assert!(!doc.proof.unwrap().is_set());
 
         // Before its own document is read its posture may be `pq`: one proof

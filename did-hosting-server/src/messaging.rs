@@ -712,7 +712,7 @@ pub async fn dispatch_inbound_document(
     // it here: the request is made again on its own schedule. Verified for what
     // it teaches: a hybrid control plane that refused one proof signed this
     // with a set, so the next request goes as one.
-    if doc.type_uri == did_hosting_common::server::trust_tasks::framework_error_type_uri() {
+    if did_hosting_common::server::trust_tasks::is_framework_error(&doc.type_uri) {
         if doc.proof.is_some()
             && let Some(verifier) = state_verifier(state)
             && let Ok(control) = verify_control_plane(state, sender, &doc, &verifier).await

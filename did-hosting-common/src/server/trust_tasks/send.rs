@@ -96,7 +96,7 @@ impl PeerRefused {
     /// What `reply` refuses, when it is a `trust-task-error`. `reply` has been
     /// verified as `to`'s.
     fn of(reply: &trust_tasks_rs::TrustTask<Value>, to: &str, url: &str) -> Option<Self> {
-        if reply.type_uri != crate::server::trust_tasks::framework_error_type_uri() {
+        if !crate::server::trust_tasks::is_framework_error(&reply.type_uri) {
             return None;
         }
         let text = |member| {
@@ -719,6 +719,27 @@ mod tests {
             unsigned_error_summary(ordinary.to_string().as_bytes()),
             None
         );
+    }
+
+    /// A peer's refusal is read as one whatever version of `trust-task-error`
+    /// its release answers with, and never taken for an acknowledgement.
+    #[test]
+    fn a_refusal_of_any_error_version_is_one() {
+        let reply = |type_uri: &str| -> trust_tasks_rs::TrustTask<Value> {
+            serde_json::from_value(serde_json::json!({
+                "id": "r", "type": type_uri,
+                "payload": { "code": "proofInvalid", "retryable": false },
+            }))
+            .unwrap()
+        };
+        for version in ["0.5", "0.6", "0.7"] {
+            let reply = reply(&format!(
+                "https://trusttasks.org/spec/trust-task-error/{version}"
+            ));
+            let refusal = PeerRefused::of(&reply, "did:x", "https://x").expect(version);
+            assert!(refusal.proof && !refusal.retryable, "{version}");
+        }
+        assert!(PeerRefused::of(&reply(MSG_HEALTH_PONG), "did:x", "https://x").is_none());
     }
 
     /// A refusal read from an unverified reply is sanitised: control
