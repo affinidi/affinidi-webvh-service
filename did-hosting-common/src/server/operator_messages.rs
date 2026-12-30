@@ -17,11 +17,11 @@ pub const SETUP_WINDOW_NOTE: &str =
   a plain expiry, the VTA refuses the last step.";
 
 /// Two forms of a grant. A setup key is replaced by the administrator the VTA
-/// mints, so its entry needs a claim deadline; the Fig release of the VTA
-/// spells that as an expiry with a hand-off. Continuation lines are indented
-/// for a command printed after four spaces.
-fn both_forms(current: String, fig: String) -> String {
-    format!("{current}\n\n    For a VTA of the Fig release, which lacks that option:\n\n    {fig}")
+/// mints, so its entry needs a claim deadline; the Fig release of the VTA, which
+/// this release ships with, spells that as an expiry with a hand-off.
+/// Continuation lines are indented for a command printed after four spaces.
+fn both_forms(fig: String, newer: String) -> String {
+    format!("{fig}\n\n    For a VTA newer than the Fig release:\n\n    {newer}")
 }
 
 /// Create the context and let `setup_did` provision in it.
@@ -33,8 +33,8 @@ fn new_context_grant(context_id: &str, name: &str, setup_did: &str) -> String {
         )
     };
     both_forms(
-        command(format!("--admin-claim-by {SETUP_WINDOW}")),
         command(format!("--admin-expires {SETUP_WINDOW} --admin-handoff")),
+        command(format!("--admin-claim-by {SETUP_WINDOW}")),
     )
 }
 
@@ -47,8 +47,8 @@ pub fn existing_context_grant(context_id: &str, setup_did: &str) -> String {
         )
     };
     both_forms(
-        command(format!("--claim-by {SETUP_WINDOW}")),
         command(format!("--expires {SETUP_WINDOW} --handoff")),
+        command(format!("--claim-by {SETUP_WINDOW}")),
     )
 }
 
@@ -196,17 +196,16 @@ mod tests {
         ];
         for m in messages {
             let hint = m.pnm_admin_command_hint("ctx", "did:key:z6MkA");
-            let (current, fig) = hint.split_once("Fig release").unwrap();
-            assert!(current.contains("--admin-did did:key:z6MkA --admin-claim-by 1h\n"));
-            assert!(!current.contains("--admin-expires"), "{current}");
-            assert!(fig.ends_with("--admin-did did:key:z6MkA --admin-expires 1h --admin-handoff"));
+            let (fig, newer) = hint.split_once("newer than the Fig release").unwrap();
+            assert!(fig.contains("--admin-did did:key:z6MkA --admin-expires 1h --admin-handoff\n"));
+            assert!(!fig.contains("--admin-claim-by"), "{fig}");
+            assert!(newer.ends_with("--admin-did did:key:z6MkA --admin-claim-by 1h"));
         }
         let hint = existing_context_grant("ctx", "did:key:z6MkA");
-        let (current, fig) = hint.split_once("Fig release").unwrap();
-        assert!(
-            current.contains("--contexts ctx --claim-by 1h\n") && !current.contains("--expires")
-        );
-        assert!(fig.ends_with("--contexts ctx --expires 1h --handoff"));
+        let (fig, newer) = hint.split_once("newer than the Fig release").unwrap();
+        assert!(fig.contains("--contexts ctx --expires 1h --handoff\n"));
+        assert!(!fig.contains("--claim-by"), "{fig}");
+        assert!(newer.ends_with("--contexts ctx --claim-by 1h"));
     }
 
     /// Offline, the administrator provisions: the request's key gets no entry.
