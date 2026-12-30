@@ -14,7 +14,9 @@ use crate::config::{
 use crate::secret_store::{ServerSecrets, create_secret_store};
 use did_hosting_common::server::store::KS_DIDS;
 
-use did_hosting_common::server::operator_messages::WebvhServerMessages;
+use did_hosting_common::server::operator_messages::{
+    SETUP_WINDOW_NOTE, WebvhServerMessages, offline_admin_steps,
+};
 use did_hosting_common::server::setup_prompts;
 use did_hosting_common::server::setup_recipe::split_origin_and_did_path;
 use did_hosting_common::server::vta_setup;
@@ -429,8 +431,7 @@ async fn run_online_provision(
                 messages.pnm_admin_command_hint(&context_id, &key.did)
             );
             eprintln!();
-            eprintln!("  --admin-expires defaults to 1h. The entry is promoted to");
-            eprintln!("  permanent on first auth — this wizard does that for you.");
+            eprintln!("{SETUP_WINDOW_NOTE}");
             eprintln!();
 
             let proceed = Confirm::new()
@@ -726,21 +727,7 @@ pub async fn run_setup_offline_prepare(
         "    1. Ferry {} to your VTA admin.",
         info.request_path.display()
     );
-    eprintln!("    2. Ask them to create the VTA context with this DID as admin");
-    eprintln!("       (skip if the context already exists), via either:");
-    eprintln!(
-        "         pnm contexts create --context {} \\\n           --admin {}",
-        context_id, info.client_did
-    );
-    eprintln!("       or, on the VTA host directly:");
-    eprintln!(
-        "         vta contexts create --id {} \\\n           --admin-did {} --admin-expires 1h",
-        context_id, info.client_did
-    );
-    eprintln!("    3. Ask them to seal the response:");
-    eprintln!(
-        "         vta bootstrap provision-integration --request <request-file> \\\n           --out <bundle-file>"
-    );
+    eprintln!("{}", offline_admin_steps(&context_id));
     eprintln!("    4. They send back an ASCII-armored sealed bundle + SHA-256 digest.");
     eprintln!("    5. Run:");
     eprintln!(
