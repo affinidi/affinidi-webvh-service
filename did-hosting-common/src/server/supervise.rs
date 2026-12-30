@@ -541,15 +541,15 @@ pub(super) fn describe(result: Result<(), JoinError>) -> String {
 }
 
 /// A spawned task, aborted if the future awaiting it is dropped.
-pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);
+pub(super) struct AbortOnDrop<T = ()>(pub(super) tokio::task::JoinHandle<T>);
 
-impl AbortOnDrop {
-    pub(super) async fn join(mut self) -> Result<(), JoinError> {
+impl<T> AbortOnDrop<T> {
+    pub(super) async fn join(mut self) -> Result<T, JoinError> {
         (&mut self.0).await
     }
 }
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }

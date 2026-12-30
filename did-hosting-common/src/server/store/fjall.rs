@@ -185,6 +185,11 @@ impl StorageBackend for FjallBackend {
         })
     }
 
+    /// fjall locks its directory: one process has it open.
+    fn is_shared(&self) -> bool {
+        false
+    }
+
     /// Two checks, neither a write nor a sync. An open database goes on
     /// answering from memory after its directory is deleted or its volume
     /// unmounted, so the version marker must still be there; and once fjall

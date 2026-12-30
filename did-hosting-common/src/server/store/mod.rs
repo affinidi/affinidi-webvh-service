@@ -308,6 +308,11 @@ pub trait StorageBackend: Send + Sync {
     fn max_item_bytes(&self) -> Option<usize> {
         None
     }
+
+    /// See [`Store::is_shared`].
+    fn is_shared(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +474,21 @@ impl Store {
     /// some headroom: a batch carrying the item is bounded too.
     pub fn max_item_bytes(&self) -> Option<usize> {
         self.inner.max_item_bytes()
+    }
+
+    /// Whether other processes may have this store open too: every backend but
+    /// fjall, which locks its directory.
+    pub fn is_shared(&self) -> bool {
+        self.inner.is_shared()
+    }
+
+    /// This store, reported as one that other processes share, for a test of
+    /// what several nodes on one store do.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shared_for_tests(&self) -> Self {
+        Self {
+            inner: Arc::new(SharedForTests(self.inner.clone())),
+        }
     }
 }
 
@@ -1024,6 +1044,26 @@ impl StorageBackend for FailingKeyspaceBackend {
     }
     fn max_item_bytes(&self) -> Option<usize> {
         self.inner.max_item_bytes()
+    }
+    fn is_shared(&self) -> bool {
+        self.inner.is_shared()
+    }
+}
+
+/// [`Store::shared_for_tests`].
+#[cfg(any(test, feature = "test-support"))]
+struct SharedForTests(Arc<dyn StorageBackend>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl StorageBackend for SharedForTests {
+    fn keyspace(&self, name: &str) -> Result<(String, Arc<dyn KeyspaceOps>), AppError> {
+        self.0.keyspace(name)
+    }
+    fn batch(&self) -> Box<dyn BatchOps> {
+        self.0.batch()
+    }
+    fn persist(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        self.0.persist()
     }
 }
 

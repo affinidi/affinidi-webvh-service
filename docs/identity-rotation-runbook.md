@@ -949,6 +949,33 @@ the service reads it. What the service does with the answer:
 | A refusal or response that is not believed (unsigned, signed by another key, addressed elsewhere, stale) | Logged as a security alert and ignored. |
 | No answer, or any other refusal | Retried after the backoff, at most `max_attempts` times for the same missing keys. |
 
+**When the VTA changes the keys itself.** A VTA that supports held key changes
+mints the new keys, tells the service that holds the DID's keys
+(`vta/contexts/secrets/changed/0.2`), and publishes them once the service has
+proved that it holds them. The service follows such a change by itself:
+
+1. It listens to the VTA as its credential, over TSP or DIDComm. It starts to
+   once a key fetch has shown that the VTA takes the answer
+   (`vta/contexts/secrets/adopted/0.2`). After upgrading the VTA, restart the
+   service, or wait for its next fetch. A VTA reached over REST only, or one
+   without this task, is never listened to.
+2. On a notice (`the VTA delivers new keys`) it fetches and installs them, as
+   above. A notice that is not signed by the VTA of the credential, or is about
+   another DID or context, is ignored with a security alert.
+3. It proves each new key and answers (`the VTA recorded that this service holds
+   the new keys`). An answer that doesn't arrive is tried again with a growing
+   wait, for up to 7 days after the time the VTA gave, and across restarts.
+
+An administrator still confirms the later steps, once the service runs on the
+new keys, and any change the service can't answer:
+`pnm did-mgmt key-changes list`, then `advance`. The log says why
+(`cannot prove it`, `a notice of a key change that this release cannot follow`).
+
+Nodes that share one store (Redis, DynamoDB, Cosmos DB, Firestore) share this
+work: one listens and answers, and only once every running node holds the keys.
+A node that stopped is waited for up to 3 minutes. Keep the nodes' clocks
+synchronised.
+
 **At boot**, a service with the pull configured asks once whatever is
 wanted, in the background and under the same backoff and bound. A withdrawal
 the VTA still asserts is learnt again after a restart, even one the service

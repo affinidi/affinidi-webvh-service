@@ -37,6 +37,7 @@ pub mod identity_import_log;
 pub mod identity_rotate;
 pub mod identity_scid_alias;
 pub mod init;
+pub mod key_change;
 pub mod key_import;
 pub mod key_pull;
 pub mod key_pull_loop;

@@ -4540,9 +4540,9 @@ impl KeyFetcher for OverHttp {
                         vta_sdk::client::VtaClient::authenticated(&url, identity, "token".into())
                             .await;
                     exchange(
+                        &Link::default(),
                         &client,
-                        "svc-context",
-                        &did,
+                        ("svc-context", &did),
                         versions,
                         &sealed,
                         Duration::from_secs(10),
@@ -5560,3 +5560,7 @@ async fn a_withdrawal_before_messaging_is_up_still_stops_the_listener_later() {
     assert_eq!(service.reloads.load(Ordering::SeqCst), 0);
     assert!(pull.listener_needs_stopping(&fx.identity));
 }
+
+#[cfg(feature = "store-fjall")]
+#[path = "key_change_tests.rs"]
+mod key_change;
