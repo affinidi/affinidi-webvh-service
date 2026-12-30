@@ -201,6 +201,20 @@ their proofs are checked under strict resolution and rate bounds.
   has not read its own document yet signs nothing that would go with one proof.
   The console checks every member of a set as it checks one proof: it has no
   resolver, so neither is a signature check.
+- **Which errors the control plane signs.** A `trust-task-error` is signed as
+  any reply is when the request's proof verified and its signer is in the ACL
+  (or is a configured watcher). Every other error is unsigned: `vta/dids`
+  §21.5 item 7 asks for a signature on all of them, but an error repeats the
+  request's `id` and parts of its text, so signing one for anybody would put
+  this service's signature on words a stranger chose, and answer a small
+  request with a proof set of about 5 KB. The exception is the refusal for want
+  of a post-quantum proof, whose text is fixed: it teaches a sender whose
+  Ed25519 proof verified to use a set. The replies a wallet sign-in exchange
+  makes keep the form its own specification gives them.
+- **Clients.** `WebVHClient`, `WitnessClient` and `send-trust-task` follow the
+  rule for requests when they hold both keys of their DID, except that they
+  keep no record: a client learns from a service's signed refusal, sends the
+  request once more with both, and remembers it as long as it runs.
 
 ## How nodes reach each other: the DID document is authoritative
 

@@ -580,7 +580,10 @@ key its document lists, it does not sign what needs a set, and so refuses tasks
 until it does (`this service holds no ML-DSA-65 key its DID document lists`):
 import the key.
 At `hybrid` it also requires the post-quantum proof of a peer that publishes the
-key for one. So raise the posture last: first every hosting node, then the
+key for one; at `pq` it requires one of everybody, so a `did:key` can no
+longer use `send-trust-task` or `fetch-metrics`
+([a DID that can](sending-trust-tasks.md#a-did-with-a-post-quantum-key)).
+So raise the posture last: first every hosting node, then the
 VTAs, wallets and other callers, runs a release that sends and accepts proof
 sets. A client that cannot read one loses this service's answers the moment its
 document lists the ML-DSA key. A caller that lists an ML-DSA key and

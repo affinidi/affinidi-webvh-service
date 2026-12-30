@@ -17,7 +17,7 @@ is the [Trust Task catalogue](trust-tasks.md).
 ## From the command line: `send-trust-task`
 
 `did-hosting-control` and `did-hosting-daemon` both have the command. It signs
-one request with a `did:key` you hold, `POST`s it to the running service's
+one request with a `did:key` you hold (or [another DID](#a-did-with-a-post-quantum-key)), `POST`s it to the running service's
 `/api/trust-tasks`, checks that the reply is signed by the service's own DID,
 and prints the response payload as JSON. The full flags are in the
 [CLI reference](cli-reference.md).
@@ -69,6 +69,31 @@ entry (`remove-acl`) when you no longer need it.
 > session *when the request carries a browser session*. A document authorised
 > by its signer's own key, as these are, carries none, so the admin key is
 > enough.
+
+#### A DID with a post-quantum key
+
+A `did:key` has one Ed25519 key. A service whose own DID declares
+`cryptoPosture: pq` refuses it, since it requires a post-quantum proof of
+everyone. For such a service, and for any caller that is to sign with both, use
+a DID whose document lists an Ed25519 and an ML-DSA-65 key under
+`authentication`, such as a `did:webvh` your VTA manages.
+
+`--key` then names the DID's secrets bundle, as the VTA exports it:
+
+```json
+{
+  "did": "did:webvh:…:ops.example.com",
+  "secrets": [
+    { "key_id": "did:webvh:…#key-1", "key_type": "ed25519", "private_key_multibase": "z…" },
+    { "key_id": "did:webvh:…#key-2", "key_type": "mldsa65", "private_key_multibase": "z…" }
+  ]
+}
+```
+
+The command signs with the keys the DID's current document lists and ignores
+the others. It refuses a bundle that lacks one of them. Keep the file `0600`:
+nothing in it is encrypted. A `did:peer` with an ML-DSA key does not work here:
+it is longer than a DID may be in the ACL.
 
 ### 2. Examples
 

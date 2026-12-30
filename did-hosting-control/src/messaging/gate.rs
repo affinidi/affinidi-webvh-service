@@ -96,7 +96,7 @@ pub(crate) async fn dispatch_trust_task_doc(
             )));
         }
     };
-    let reply = route_trust_task_doc(
+    let (reply, requester) = route_trust_task_doc(
         state,
         sender,
         bearer,
@@ -107,7 +107,25 @@ pub(crate) async fn dispatch_trust_task_doc(
         large_doc_charge,
     )
     .await?;
-    Ok(seal_reply(state, &secret, sender, reply).await)
+    Ok(seal_reply(state, &secret, sender, requester, reply).await)
+}
+
+/// Who a reply answers, as far as the gate established it: what decides
+/// whether a `trust-task-error` is signed ([`seal_reply`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Requester {
+    /// The document's proof verified, its signer is listed in the ACL (or is
+    /// a configured watcher acknowledging a sync), and it is new here.
+    Member,
+    /// The document's proofs verified, without the post-quantum one this
+    /// service's posture requires, and it has not been told so before. A
+    /// hybrid requester learns from the set the refusal carries that this
+    /// control plane makes and reads them, and sends its next request as one.
+    AskedForASet,
+    /// Anyone else: no proof was verified, or its signer is not one this
+    /// service deals with. A `did:key` made for the occasion proves nothing
+    /// more than that somebody asked.
+    Unproven,
 }
 
 /// The routing half of [`dispatch_trust_task_doc`]; replies are signed by the
@@ -143,7 +161,7 @@ pub(super) async fn route_trust_task_doc(
     doc: trust_tasks_rs::TrustTask<Value>,
     verifier: &did_hosting_common::server::trust_tasks::TransportBoundVerifier,
     large_doc_charge: Option<did_hosting_common::server::trust_tasks::size::LargeDocumentCharge>,
-) -> Result<RoutedReply, DIDCommServiceError> {
+) -> Result<(RoutedReply, Requester), DIDCommServiceError> {
     let my_vid = state
         .config
         .server_did
@@ -165,7 +183,7 @@ pub(super) async fn route_trust_task_doc(
     // reads one, and a local copy is a second place for it to drift from.
     if type_uri.starts_with(vta_sdk::inbound::TRUST_TASK_ERROR_PREFIX) {
         settle_peer_error(state, sender, my_vid, verifier, &doc).await;
-        return Ok(RoutedReply::Terminal);
+        return Ok((RoutedReply::Terminal, Requester::Unproven));
     }
 
     let gate = Gate {
@@ -179,11 +197,11 @@ pub(super) async fn route_trust_task_doc(
     };
     let admitted = match gate.admit(&doc).await {
         Ok(admitted) => admitted,
-        Err(refused) => return Ok(refused),
+        Err(refused) => return Ok((refused, Requester::Unproven)),
     };
     let listed_signer = match gate.prefilter(&doc, &admitted).await {
         Ok(listed_signer) => listed_signer,
-        Err(refused) => return Ok(refused),
+        Err(refused) => return Ok((refused, Requester::Unproven)),
     };
     let signed = admitted.signed;
     let self_registering = admitted.self_registering;
@@ -194,6 +212,11 @@ pub(super) async fn route_trust_task_doc(
         Ok(verified) => verified,
         Err(refused) => return Ok(refused),
     };
+    let requester = if signed && listed_signer {
+        Requester::Member
+    } else {
+        Requester::Unproven
+    };
     let replay_cache = match gate.check_replay(
         &doc,
         signed,
@@ -202,7 +225,9 @@ pub(super) async fn route_trust_task_doc(
         &verified.principal,
     ) {
         Ok(replay_cache) => replay_cache,
-        Err(refused) => return Ok(refused),
+        // A document already recorded says nothing about who sends it now:
+        // whoever saw it pass can. Its refusal is not signed again each time.
+        Err(refused) => return Ok((refused, Requester::Unproven)),
     };
     let recorded = replay_cache.map(|_| {
         (
@@ -229,7 +254,7 @@ pub(super) async fn route_trust_task_doc(
     {
         replay_cache.release(signer, id, *issued_at);
     }
-    reply
+    Ok((reply?, requester))
 }
 
 /// The refusal of `doc` with `reason`, as the framework answers it.
@@ -403,11 +428,20 @@ impl Gate<'_, '_> {
     /// - A session ceremony is signed by a `did:key` the caller holds: as the
     ///   issuer itself, or — for a session that already exists — as that
     ///   session's delegate key.
+    /// - An open read is counted against its source: anyone may ask, and each
+    ///   answer is signed. Over TSP and DIDComm, where a source is its sender
+    ///   and a sender costs nothing to create, all of those outside the ACL
+    ///   also share one limit.
     async fn admit(
         &self,
         doc: &trust_tasks_rs::TrustTask<Value>,
     ) -> Result<Admission, RoutedReply> {
         let (sender, type_uri, rule) = (self.sender, self.type_uri.as_str(), self.rule);
+        if is_open_read(type_uri)
+            && let Err(e) = self.charge_open_read().await
+        {
+            return Err(rejected(doc, e.failure_reject_reason()));
+        }
         if let ProofRule::BoundKey(_) = rule {
             let Some(https) = self.https else {
                 warn!(sender, %type_uri, "trust task refused: a bound-key exchange is served over HTTPS only");
@@ -587,7 +621,7 @@ impl Gate<'_, '_> {
         large_doc_charge: Option<
             &did_hosting_common::server::trust_tasks::size::LargeDocumentCharge,
         >,
-    ) -> Result<Verified, RoutedReply> {
+    ) -> Result<Verified, (RoutedReply, Requester)> {
         use did_hosting_common::server::trust_tasks::size::settle_large_document_charge;
         use did_hosting_common::server::trust_tasks::{
             verify_bound_key, verify_sender_bound, verify_sender_bound_approval,
@@ -668,9 +702,8 @@ impl Gate<'_, '_> {
                     // Not `sender`: here it is the document's own, unverified
                     // issuer, as long as the caller cares to make it.
                     warn!(%type_uri, error = %e, "trust task refused: not signed by its bound key");
-                    return Err(RoutedReply::Sealed(crate::control_tasks::refuse_bound(
-                        state, doc, &e,
-                    )));
+                    let refused = crate::control_tasks::refuse_bound(state, doc, &e);
+                    return Err((RoutedReply::Sealed(refused), Requester::Unproven));
                 }
             },
             _ => match self_bound {
@@ -698,7 +731,7 @@ impl Gate<'_, '_> {
                             None,
                         );
                         warn!(sender, %type_uri, "trust task deferred: unlisted signer over its verification bounds");
-                        return Err(rejected(doc, reason));
+                        return Err((rejected(doc, reason), Requester::Unproven));
                     }
                 },
             },
@@ -723,8 +756,69 @@ impl Gate<'_, '_> {
             }
             Err(e) => {
                 warn!(sender, %type_uri, error = %e, "trust task refused: not bound to its sender");
-                Err(rejected(doc, e.refusal()))
+                let asked = e.answers_issuer() && self.not_told_before(doc, listed_signer);
+                let requester = if asked {
+                    Requester::AskedForASet
+                } else {
+                    Requester::Unproven
+                };
+                Err((rejected(doc, e.refusal()), requester))
             }
+        }
+    }
+
+    /// Count one open read. The shared limit is not for members, so that no
+    /// one else can use up what they need; a failed ACL lookup counts as an
+    /// unknown sender.
+    async fn charge_open_read(&self) -> Result<(), did_hosting_common::server::error::AppError> {
+        let state = self.state;
+        state.open_read_rate_limiter.try_consume(self.source())?;
+        if self.https.is_some()
+            || matches!(
+                did_hosting_common::server::acl::get_acl_entry(&state.acl_ks, self.sender).await,
+                Ok(Some(_))
+            )
+        {
+            return Ok(());
+        }
+        state
+            .open_read_shared_limiter
+            .try_consume(crate::rate_limit::OPEN_READ_SHARED_KEY.to_string())
+    }
+
+    /// Whether `doc`'s sender has not been told yet that its proofs do not
+    /// suffice; recorded, so that a copy of it gets no signature. Under an id
+    /// of its own, so that a document stripped of a proof on the way cannot
+    /// stop the whole one from being accepted. For a signer the ACL does not
+    /// list only within the bounds of `crate::unlisted_signers`.
+    fn not_told_before(&self, doc: &trust_tasks_rs::TrustTask<Value>, listed_signer: bool) -> bool {
+        let state = self.state;
+        let cache = if listed_signer {
+            &state.replay_cache
+        } else {
+            if !state.unlisted_signers.charge_refusal(self.source()) {
+                return false;
+            }
+            &state.unlisted_signers.refusals
+        };
+        cache
+            .check(
+                self.sender,
+                &format!("{}#refused", doc.id),
+                doc.issued_at.as_ref().map(|t| t.system_time()),
+            )
+            .is_ok()
+    }
+
+    /// Whom the transport vouches for as the source of the document: the
+    /// client address on HTTPS, the authenticated sender otherwise.
+    fn source(&self) -> String {
+        match self.https {
+            Some(h) => h.ip.map_or_else(
+                || "ip:unknown".to_string(),
+                |ip| format!("ip:{}", self.state.client_ips.key_of(ip)),
+            ),
+            None => format!("vid:{}", self.sender),
         }
     }
 
@@ -774,13 +868,7 @@ impl Gate<'_, '_> {
         let refusal = if replayed {
             Some(did_hosting_common::server::replay::ReplayError::Duplicate.reject_reason())
         } else if std::ptr::eq(cache, &state.unlisted_signers.sign_in)
-            && let Err(reason) = state.unlisted_signers.charge_sign_in(match self.https {
-                Some(h) => h.ip.map_or_else(
-                    || "ip:unknown".to_string(),
-                    |ip| format!("ip:{}", state.client_ips.key_of(ip)),
-                ),
-                None => format!("vid:{}", self.sender),
-            })
+            && let Err(reason) = state.unlisted_signers.charge_sign_in(self.source())
         {
             Some(reason)
         } else {
@@ -1148,6 +1236,18 @@ pub(crate) fn proof_rule(type_uri: &str) -> ProofRule {
     ProofRule::Authentication
 }
 
+/// Whether `type_uri` is a read anyone may ask for, with or without a proof:
+/// `server/info` and capability discovery.
+// trust-task-discovery/0.4 is deprecated in trust-tasks-rs 0.45 in favour of
+// 0.5. Moving to 0.5 changes what peers see on the wire, so it is its own
+// change; until then the 0.4 types stay in use on purpose.
+#[allow(deprecated)]
+fn is_open_read(type_uri: &str) -> bool {
+    use trust_tasks_rs::Payload;
+    type_uri == did_hosting_common::tasks::did_management::server::info::v0_2::Payload::TYPE_URI
+        || type_uri == trust_tasks_rs::specs::trust_task_discovery::v0_4::Payload::TYPE_URI
+}
+
 /// Where a signed `type_uri` document's `(signer, id)` record goes (see
 /// [`crate::unlisted_signers`]): nowhere for an open read — `server/info`,
 /// capability discovery, an `auth/oob/*` version this service does not serve
@@ -1155,10 +1255,6 @@ pub(crate) fn proof_rule(type_uri: &str) -> ProofRule {
 /// the ACL lists (or the gate admitted as a configured watcher); otherwise,
 /// for a signer the ACL does not list, the sign-in cache, or the cache for
 /// everything else (a `did:webs` self-registration).
-// trust-task-discovery/0.4 is deprecated in trust-tasks-rs 0.45 in favour of
-// 0.5. Moving to 0.5 changes what peers see on the wire, so it is its own
-// change; until then the 0.4 types stay in use on purpose.
-#[allow(deprecated)]
 pub(crate) fn replay_partition(
     type_uri: &str,
     rule: ProofRule,
@@ -1166,10 +1262,7 @@ pub(crate) fn replay_partition(
     self_registering: bool,
 ) -> crate::unlisted_signers::ReplayPartition {
     use crate::unlisted_signers::ReplayPartition;
-    use trust_tasks_rs::Payload;
-    let open_read = type_uri
-        == did_hosting_common::tasks::did_management::server::info::v0_2::Payload::TYPE_URI
-        || type_uri == trust_tasks_rs::specs::trust_task_discovery::v0_4::Payload::TYPE_URI
+    let open_read = is_open_read(type_uri)
         || (rule == ProofRule::Optional && type_uri.starts_with(OOB_FAMILY_PREFIX));
     if !rule.uses_shared_replay_cache() || open_read {
         ReplayPartition::None

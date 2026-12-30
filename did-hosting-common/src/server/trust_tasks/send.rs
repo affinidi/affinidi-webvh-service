@@ -459,19 +459,18 @@ async fn check_https_reply(
     verifier: &TransportBoundVerifier,
 ) -> Result<trust_tasks_rs::TrustTask<Value>, SendError> {
     if !status.is_success() {
-        // A task-level refusal (`permissionDenied` for an ungranted/revoked
-        // key, say) comes back as an *unsigned* framework `trust-task-error`
-        // with a non-2xx status — the one reply shape the framework leaves
-        // unsigned. Surface its code so the operator sees the ACL refusal
+        // A refusal of a sender the service does not deal with
+        // (`permissionDenied` for an ungranted key, say) comes back as an
+        // *unsigned* `trust-task-error` with a non-2xx status, as does every
+        // refusal of an older release. Surface its code so the operator sees the ACL refusal
         // rather than a bare transport error; we read the code for diagnostics
         // only and trust nothing else in the document.
         if let Some((code, message)) = unsigned_error_summary(body) {
             return Err(refused(to, url, &code, &message).into());
         }
-        // A refusal of the document's proof is signed when it asks for a
-        // post-quantum one: verified as any reply is, it teaches that the peer
-        // makes proof sets (`proof_set_peers`), so the next document goes as
-        // one.
+        // Any other refusal is signed, and verified as any reply is. One that
+        // carries a proof set teaches that the peer makes them
+        // (`proof_set_peers`).
         if let Ok(reply) = serde_json::from_slice::<trust_tasks_rs::TrustTask<Value>>(body)
             && reply.proof.is_some()
             && answers(&reply, doc)
@@ -558,11 +557,11 @@ fn refused(to: &str, url: &str, code: &str, message: &str) -> String {
 /// signed document takes the normal verified path).
 fn unsigned_error_summary(body: &[u8]) -> Option<(String, String)> {
     let v: Value = serde_json::from_slice(body).ok()?;
-    let error_type = crate::server::trust_tasks::framework_error_type_uri().to_string();
     let is_error = v
         .get("type")
         .and_then(Value::as_str)
-        .is_some_and(|t| t == error_type);
+        .and_then(|t| t.parse().ok())
+        .is_some_and(|t| crate::server::trust_tasks::is_framework_error(&t));
     if !is_error || v.get("proof").is_some_and(|p| !p.is_null()) {
         return None;
     }

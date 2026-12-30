@@ -40,7 +40,8 @@ service's own DID, and print the counters as JSON on stdout:
 ```bash
 # 1. Mint a did:key file. `setup --setup-key-out` writes one (and prints a
 #    VTA enrolment command you can ignore here); any Ed25519 did:key in the
-#    same JSON format works.
+#    same JSON format works, as does the secrets bundle of a DID
+#    (sending-trust-tasks.md, "A DID with a post-quantum key").
 did-hosting-daemon setup --setup-key-out metrics-key.json --context metrics
 
 # 2. Grant it the metricsReader role (offline, before or between runs) …

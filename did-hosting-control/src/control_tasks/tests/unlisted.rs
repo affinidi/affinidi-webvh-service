@@ -423,3 +423,78 @@ async fn a_members_delegate_is_not_held_to_the_strangers_slots() {
         "the delegate was resolved"
     );
 }
+
+/// Every answer to an open read is signed, so a source may ask for only so many
+/// a minute, whoever it says it is, and the refusal is not signed.
+#[tokio::test]
+async fn open_reads_are_limited_per_source() {
+    const DISCOVERY: &str = "trust-task-discovery/0.4";
+    let (mut state, _dir) = state().await;
+    // One an hour: nothing refills while the test runs.
+    state.open_read_rate_limiter =
+        Arc::new(did_hosting_common::server::rate_limit::KeyedRateLimiter::new("test", 1, 3600));
+    let caller = stranger(77);
+    let mut unsigned = request(&t(SERVER_INFO), "unused", json!({}));
+    unsigned.as_object_mut().unwrap().remove("issuer");
+    let ask = async |via: Via| match via {
+        Via::Https => https(&state, None, unsigned.clone()).await,
+        _ => send_signed(&state, via, &caller, SERVER_INFO).await,
+    };
+    // The two messaging transports vouch for the same sender.
+    for (via, before) in [(Via::Tsp, 1), (Via::Didcomm, 0), (Via::Https, 1)] {
+        for _ in 0..before {
+            ok(&ask(via).await, &t(SERVER_INFO));
+        }
+        let refused = ask(via).await;
+        assert_eq!(code(&refused), "unavailable", "{via:?} {refused}");
+        assert!(refused["payload"]["retryAfter"].is_string(), "{refused}");
+        assert!(refused.get("proof").is_none(), "{refused}");
+    }
+    // Discovery shares the bound; another sender, and another task, do not.
+    let refused = send_signed(&state, Via::Tsp, &caller, DISCOVERY).await;
+    assert_eq!(code(&refused), "unavailable", "{refused}");
+    let other = stranger(78);
+    ok(
+        &send_signed(&state, Via::Tsp, &other, SERVER_INFO).await,
+        &t(SERVER_INFO),
+    );
+    let challenge = send_signed(&state, Via::Tsp, &caller, CHALLENGE).await;
+    assert_ne!(challenge["payload"]["code"], "unavailable", "{challenge}");
+}
+
+/// Over TSP and DIDComm a sender costs nothing to create, so those outside the
+/// ACL share one limit on open reads. A member and a client over HTTPS are not
+/// counted in it.
+#[tokio::test]
+async fn unknown_senders_share_a_limit_on_open_reads() {
+    let (mut state, _dir) = state().await;
+    state.open_read_shared_limiter =
+        Arc::new(did_hosting_common::server::rate_limit::KeyedRateLimiter::new("test", 2, 3600));
+    let admin = member(&state, 79, Role::Admin).await;
+    for via in [Via::Https, Via::Tsp, Via::Didcomm] {
+        ok(
+            &send_signed(&state, via, &admin, SERVER_INFO).await,
+            &t(SERVER_INFO),
+        );
+    }
+    for (seed, via, served) in [
+        (80, Via::Https, true),
+        (81, Via::Tsp, true),
+        (82, Via::Didcomm, true),
+        (83, Via::Tsp, false),
+        (84, Via::Didcomm, false),
+        (85, Via::Https, true),
+    ] {
+        let reply = send_signed(&state, via, &stranger(seed), SERVER_INFO).await;
+        if served {
+            ok(&reply, &t(SERVER_INFO));
+        } else {
+            assert_eq!(code(&reply), "unavailable", "{via:?} {reply}");
+            assert!(reply.get("proof").is_none(), "{reply}");
+        }
+    }
+    ok(
+        &send_signed(&state, Via::Tsp, &admin, SERVER_INFO).await,
+        &t(SERVER_INFO),
+    );
+}

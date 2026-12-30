@@ -26,6 +26,13 @@
 //! - **Anything else** from an unlisted signer (a `did:webs`
 //!   self-registration) goes into [`UnlistedSigners::other`].
 //!
+//! - **A document refused for want of a proof** is recorded in
+//!   [`UnlistedSigners::refusals`], so that the refusal is signed once: a cache
+//!   of its own, because nothing that is refused may take the room of a
+//!   self-registration. Each source gets at most [`SIGNED_REFUSALS_PER_SOURCE`]
+//!   signed refusals per [`SIGNED_REFUSALS_WINDOW_SECS`]. Past either bound
+//!   the refusal goes out unsigned.
+//!
 //! Every cache refuses rather than forgets at its bounds. A document already
 //! recorded in any of them is refused as a replay whichever one it would go
 //! to now (a signer's ACL entry can change inside the freshness window).
@@ -55,6 +62,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 use trust_tasks_rs::{RejectReason, TrustTask};
 
 use did_hosting_common::server::config::ReplayConfig;
@@ -87,6 +95,22 @@ pub const OTHER_MAX_ENTRIES: usize = 10_000;
 
 /// Records that cache holds for any one signer.
 pub const OTHER_MAX_ENTRIES_PER_SIGNER: usize = 1_000;
+
+/// Signed refusals the service remembers across all unlisted signers.
+pub const REFUSALS_MAX_ENTRIES: usize = 10_000;
+
+/// Signed refusals it remembers for any one signer.
+pub const REFUSALS_MAX_ENTRIES_PER_SIGNER: usize = 1_000;
+
+/// Refusals signed for one source per [`SIGNED_REFUSALS_WINDOW_SECS`]. A client
+/// needs one to learn that it has to send both proofs.
+pub const SIGNED_REFUSALS_PER_SOURCE: u64 = 30;
+
+/// The window [`SIGNED_REFUSALS_PER_SOURCE`] is counted over.
+pub const SIGNED_REFUSALS_WINDOW_SECS: u64 = 60;
+
+/// The limiter that counts them.
+pub const SIGNED_REFUSALS_LIMITER_NAME: &str = "unlisted-signed-refusal-per-source";
 
 /// Network DID resolutions for unlisted signers in flight at once.
 pub const RESOLUTION_CONCURRENCY: usize = 16;
@@ -132,7 +156,11 @@ pub struct UnlistedSigners {
     pub sign_in: ReplayCache,
     /// Records for anything else from unlisted signers.
     pub other: ReplayCache,
+    /// Refusals signed for unlisted signers, by document. Not a replay cache:
+    /// no document it names was accepted.
+    pub refusals: ReplayCache,
     sign_in_sources: KeyedRateLimiter<String>,
+    refusal_sources: KeyedRateLimiter<String>,
     resolutions: Arc<Semaphore>,
     resolution_rate: KeyedRateLimiter<String>,
     timeout: Duration,
@@ -161,10 +189,16 @@ impl UnlistedSigners {
         Self {
             sign_in: cache(SIGN_IN_MAX_ENTRIES, SIGN_IN_MAX_ENTRIES_PER_SIGNER),
             other: cache(OTHER_MAX_ENTRIES, OTHER_MAX_ENTRIES_PER_SIGNER),
+            refusals: cache(REFUSALS_MAX_ENTRIES, REFUSALS_MAX_ENTRIES_PER_SIGNER),
             sign_in_sources: KeyedRateLimiter::new(
                 SIGN_IN_LIMITER_NAME,
                 SIGN_IN_PER_SOURCE,
                 SIGN_IN_WINDOW_SECS,
+            ),
+            refusal_sources: KeyedRateLimiter::new(
+                SIGNED_REFUSALS_LIMITER_NAME,
+                SIGNED_REFUSALS_PER_SOURCE,
+                SIGNED_REFUSALS_WINDOW_SECS,
             ),
             resolutions: Arc::new(Semaphore::new(concurrency)),
             resolution_rate: KeyedRateLimiter::new(
@@ -190,7 +224,7 @@ impl UnlistedSigners {
         }
     }
 
-    /// Every cache, `shared` included.
+    /// Every cache of accepted documents, `shared` included.
     pub fn all<'a>(&'a self, shared: &'a ReplayCache) -> [&'a ReplayCache; 3] {
         [shared, &self.sign_in, &self.other]
     }
@@ -204,6 +238,17 @@ impl UnlistedSigners {
             }) => Err(unavailable_for(retry_after_secs as i64)),
             _ => Ok(()),
         }
+    }
+
+    /// Whether one more refusal may be signed for `source`.
+    pub fn charge_refusal(&self, source: String) -> bool {
+        self.refusal_sources.try_consume(source).is_ok()
+    }
+
+    /// Sweep idle sources out of the limiters until `shutdown` fires.
+    pub fn spawn_rate_limit_gc(&self, shutdown: &CancellationToken) {
+        self.sign_in_sources.spawn_gc(shutdown.clone());
+        self.refusal_sources.spawn_gc(shutdown.clone());
     }
 
     /// The bound on a delegation evidence check
@@ -279,6 +324,13 @@ impl UnlistedSigners {
     pub(crate) fn with_sign_in_window(mut self, window_secs: u64) -> Self {
         self.sign_in_sources =
             KeyedRateLimiter::new(SIGN_IN_LIMITER_NAME, SIGN_IN_PER_SOURCE, window_secs);
+        self
+    }
+
+    /// The same limits, with `max` signed refusals for each source an hour.
+    #[cfg(test)]
+    pub(crate) fn with_refusals_per_hour(mut self, max: u64) -> Self {
+        self.refusal_sources = KeyedRateLimiter::new(SIGNED_REFUSALS_LIMITER_NAME, max, 3600);
         self
     }
 

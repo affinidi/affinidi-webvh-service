@@ -23,15 +23,16 @@ use trust_tasks_rs::Payload;
 
 use crate::did::{build_did_document, create_log_entry, encode_host};
 use crate::error::{Result, WebVHError};
-use crate::server::trust_tasks::TransportBoundVerifier;
-use crate::server::trust_tasks::send::{build_signed_request, post_trust_task_https_verified};
+use crate::server::trust_tasks::requester::{Service, send_request};
+use crate::server::trust_tasks::{RequesterKeys, TransportBoundVerifier};
 use crate::types::*;
 
 /// The requester a [`WebVHClient`] signs as, and the service it addresses.
 struct Requester {
     did: String,
-    signer: Secret,
+    keys: RequesterKeys,
     service_did: String,
+    did_resolver: DIDCacheClient,
     /// Verifies every reply. Built once, at [`WebVHClient::sign_as`], so it
     /// keeps its DID-status verdicts and forced-refresh limit across calls.
     verifier: TransportBoundVerifier,
@@ -88,14 +89,27 @@ impl WebVHClient {
     /// Nothing is sent: each request carries its own proof, and `did` must
     /// hold an ACL entry on the control plane for any of them to succeed.
     pub async fn sign_as(&mut self, did: &str, signer: &Secret, service_did: &str) -> Result<()> {
+        self.sign_with(did, signer.clone(), service_did).await
+    }
+
+    /// [`Self::sign_as`] with both keys of a DID that lists an Ed25519 and an
+    /// ML-DSA-65 key ([`RequesterKeys::with_post_quantum`]): what a service
+    /// whose own DID is `hybrid` or `pq` asks of such a caller.
+    pub async fn sign_with(
+        &mut self,
+        did: &str,
+        keys: impl Into<RequesterKeys>,
+        service_did: &str,
+    ) -> Result<()> {
         let did_resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
             .await
             .map_err(|e| WebVHError::Resolver(e.to_string()))?;
         self.requester = Some(Requester {
             did: did.to_string(),
-            signer: signer.clone(),
+            keys: keys.into(),
             service_did: service_did.to_string(),
-            verifier: TransportBoundVerifier::with_did_cache(did_resolver),
+            verifier: TransportBoundVerifier::with_did_cache(did_resolver.clone()),
+            did_resolver,
         });
         Ok(())
     }
@@ -336,21 +350,17 @@ impl WebVHClient {
             .requester
             .as_ref()
             .ok_or(WebVHError::NotAuthenticated)?;
-        let doc = build_signed_request(
+        let reply = send_request(
             type_uri,
             &requester.did,
-            &requester.service_did,
+            &requester.keys,
+            &Service {
+                did: &requester.service_did,
+                url: &format!("{}/api/trust-tasks", self.server_url),
+                resolver: &requester.did_resolver,
+                verifier: &requester.verifier,
+            },
             payload,
-            &requester.signer,
-        )
-        .await
-        .map_err(|e| WebVHError::Transport(e.to_string()))?;
-        let reply = post_trust_task_https_verified(
-            &requester.did,
-            &requester.service_did,
-            &format!("{}/api/trust-tasks", self.server_url),
-            &doc,
-            &requester.verifier,
         )
         .await
         .map_err(|e| WebVHError::Transport(e.to_string()))?;

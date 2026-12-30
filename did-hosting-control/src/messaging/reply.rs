@@ -101,15 +101,22 @@ impl RoutedReply {
 /// and signed with the operational key (`proofPurpose: authentication`), and
 /// with the post-quantum one beside it where this service's document lists one.
 ///
-/// `trust-task-error` documents stay unsigned, as the framework allows, but
-/// for one: [`sign_proof_refusal`]. A
-/// control plane that cannot sign does not start, and
+/// A `trust-task-error` is signed the same way when it answers a
+/// [`Requester::Member`]. An error repeats text of the document it answers, so
+/// one that answers anybody else stays unsigned: nobody gets this service's
+/// signature over words of their own by sending a document it refuses, nor a
+/// proof set of several kilobytes for a few bytes. The one exception is a
+/// fixed text, once for each document ([`Requester::AskedForASet`]). An error
+/// that cannot be signed goes unsigned.
+///
+/// A control plane that cannot sign does not start, and
 /// [`dispatch_trust_task_doc`] refuses every request up front should the key
 /// ever be missing at request time.
 pub(super) async fn seal_reply(
     state: &AppState,
     secret: &dyn did_hosting_common::server::trust_tasks::SignsDocuments,
     requester: &str,
+    standing: Requester,
     reply: RoutedReply,
 ) -> RoutedReply {
     use did_hosting_common::server::trust_tasks::DispatchOutcome;
@@ -118,9 +125,15 @@ pub(super) async fn seal_reply(
             DispatchOutcome::Handled(doc) => RoutedReply::Framework(Box::new(
                 DispatchOutcome::Handled(sign_reply_doc(state, secret, requester, doc).await),
             )),
-            DispatchOutcome::Rejected(err) => RoutedReply::Framework(Box::new(
-                DispatchOutcome::Rejected(sign_proof_refusal(state, secret, requester, err).await),
-            )),
+            DispatchOutcome::Rejected(err) => {
+                let err = match standing {
+                    Requester::Member | Requester::AskedForASet => {
+                        sign_error(state, secret, requester, err).await
+                    }
+                    Requester::Unproven => err,
+                };
+                RoutedReply::Framework(Box::new(DispatchOutcome::Rejected(err)))
+            }
             other => RoutedReply::Framework(Box::new(other)),
         },
         RoutedReply::Document(value) => {
@@ -129,7 +142,12 @@ pub(super) async fn seal_reply(
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.starts_with(vta_sdk::inbound::TRUST_TASK_ERROR_PREFIX));
             if is_error {
-                return RoutedReply::Document(value);
+                return RoutedReply::Document(match standing {
+                    Requester::Member | Requester::AskedForASet => {
+                        sign_error(state, secret, requester, value).await
+                    }
+                    Requester::Unproven => value,
+                });
             }
             match serde_json::from_value::<trust_tasks_rs::TrustTask<Value>>(value.clone()) {
                 Ok(doc) => RoutedReply::Document(
@@ -144,21 +162,14 @@ pub(super) async fn seal_reply(
     }
 }
 
-/// Sign `err` if it asks its requester for a post-quantum proof. A hybrid
-/// requester that sent one proof learns from the set this carries that this
-/// control plane makes and reads them, and sends its next request as one. The
-/// requester's proofs verified, so this answers no stranger. Any other error,
-/// and this one when it cannot be signed, stays unsigned.
-async fn sign_proof_refusal(
+/// Sign the `trust-task-error` `err`, addressed to `requester`; as it is when
+/// it cannot be signed.
+async fn sign_error<E: serde::Serialize + serde::de::DeserializeOwned>(
     state: &AppState,
     secret: &dyn did_hosting_common::server::trust_tasks::SignsDocuments,
     requester: &str,
-    err: trust_tasks_rs::ErrorResponse,
-) -> trust_tasks_rs::ErrorResponse {
-    use did_hosting_common::server::trust_tasks::bound::POST_QUANTUM_REQUIRED;
-    if err.payload.message.as_deref() != Some(POST_QUANTUM_REQUIRED) {
-        return err;
-    }
+    err: E,
+) -> E {
     let signed = async {
         let mut doc: trust_tasks_rs::TrustTask<Value> =
             serde_json::from_value(serde_json::to_value(&err).ok()?).ok()?;
@@ -167,7 +178,7 @@ async fn sign_proof_refusal(
         doc.issued_at = Some(trust_tasks_rs::issued_at_now());
         let signed = did_hosting_common::server::trust_tasks::sign_document(&doc, secret)
             .await
-            .inspect_err(|e| warn!(error = %e, "a refusal goes unsigned"))
+            .inspect_err(|e| warn!(error = %e, "an error reply goes unsigned"))
             .ok()?;
         serde_json::from_value(serde_json::to_value(&signed).ok()?).ok()
     }

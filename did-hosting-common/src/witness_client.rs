@@ -12,21 +12,20 @@
 
 use crate::tasks::webvh::witness::{key::create::v0_1 as key_create, sign::v0_1 as sign};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use affinidi_tdk::secrets_resolver::secrets::Secret;
 use didwebvh_rs::host_policy::HostPolicy;
 use serde_json::{Value, json};
 use trust_tasks_rs::Payload;
 
 use crate::error::{Result, WebVHError};
-use crate::server::trust_tasks::TransportBoundVerifier;
-use crate::server::trust_tasks::send::{build_signed_request, post_trust_task_https_verified};
+use crate::server::trust_tasks::requester::{Service, send_request};
+use crate::server::trust_tasks::{RequesterKeys, TransportBoundVerifier};
 
 /// A client for one webvh-witness service, acting as one requester.
 pub struct WitnessClient {
     url: String,
     witness_did: String,
     requester_did: String,
-    signer: Secret,
+    keys: RequesterKeys,
     did_resolver: DIDCacheClient,
     /// Verifies every reply. Built once per client, not per call, so it keeps
     /// its DID-status verdicts and forced-refresh limit across calls.
@@ -35,21 +34,22 @@ pub struct WitnessClient {
 
 impl WitnessClient {
     /// A client for the witness at `server_url` whose DID is `witness_did`,
-    /// signing as `requester_did` with `signer` (one of the requester's
-    /// `authentication` keys). `did_resolver` resolves the witness DID to
+    /// signing as `requester_did` with `keys`: one of the requester's
+    /// `authentication` keys (a `Secret`), or two ([`RequesterKeys`]).
+    /// `did_resolver` resolves the witness DID to
     /// verify its replies.
     pub fn new(
         server_url: &str,
         witness_did: &str,
         requester_did: &str,
-        signer: Secret,
+        keys: impl Into<RequesterKeys>,
         did_resolver: DIDCacheClient,
     ) -> Self {
         Self {
             url: format!("{}/api/trust-tasks", server_url.trim_end_matches('/')),
             witness_did: witness_did.to_string(),
             requester_did: requester_did.to_string(),
-            signer,
+            keys: keys.into(),
             verifier: TransportBoundVerifier::with_did_cache(did_resolver.clone()),
             did_resolver,
         }
@@ -110,21 +110,17 @@ impl WitnessClient {
         type_uri: &str,
         payload: Value,
     ) -> Result<R> {
-        let doc = build_signed_request(
+        let reply = send_request(
             type_uri,
             &self.requester_did,
-            &self.witness_did,
+            &self.keys,
+            &Service {
+                did: &self.witness_did,
+                url: &self.url,
+                resolver: &self.did_resolver,
+                verifier: &self.verifier,
+            },
             payload,
-            &self.signer,
-        )
-        .await
-        .map_err(|e| WebVHError::Transport(e.to_string()))?;
-        let reply = post_trust_task_https_verified(
-            &self.requester_did,
-            &self.witness_did,
-            &self.url,
-            &doc,
-            &self.verifier,
         )
         .await
         .map_err(|e| WebVHError::Transport(e.to_string()))?;

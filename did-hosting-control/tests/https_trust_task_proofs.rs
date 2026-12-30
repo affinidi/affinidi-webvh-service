@@ -277,6 +277,130 @@ async fn a_hybrid_vta_manages_a_control_plane_with_proof_sets() {
     }
 }
 
+/// `client`'s keys, as a client of a service holds them.
+fn requester_keys(
+    client: &did_hosting_common::server::identity::ServiceIdentity,
+    did: &str,
+) -> did_hosting_common::server::trust_tasks::RequesterKeys {
+    use did_hosting_common::server::identity::PostQuantumSigningKey;
+    use did_hosting_common::server::trust_tasks::{RequesterKeys, identity_signing_secret};
+    let PostQuantumSigningKey::Held(post_quantum) = client.post_quantum_signing_key() else {
+        panic!("no ML-DSA key");
+    };
+    RequesterKeys::from(identity_signing_secret(client, did).unwrap())
+        .with_post_quantum(*post_quantum)
+        .unwrap()
+}
+
+/// A client that holds both keys of its DID sends one proof until it knows that
+/// the service needs two: from the service's signed refusal, once, or from a
+/// document, its own or the service's, that declares `pq`. A client with one
+/// key is refused, and not asked twice.
+#[tokio::test]
+async fn a_client_signs_with_both_keys_where_the_service_needs_them() {
+    use affinidi_did_common::posture::CryptoPosture;
+    use did_hosting_common::server::identity::ServiceIdentity;
+    use did_hosting_common::server::trust_tasks::requester::{Service, send_request};
+    use did_hosting_common::server::trust_tasks::{RequesterKeys, identity_signing_secret};
+    use did_hosting_control::test_support::TestServerOptions;
+    use std::sync::Mutex;
+
+    const HOST: &str = "did:web:control.example";
+    const CLIENT: &str = "did:web:client.example";
+    let (host, host_doc) = ServiceIdentity::hybrid_for_tests(HOST, 80).await.unwrap();
+    let (client, client_doc) = ServiceIdentity::hybrid_for_tests(CLIENT, 81).await.unwrap();
+    let declares_pq = |doc: &affinidi_did_common::Document| {
+        let mut doc = serde_json::to_value(doc).unwrap();
+        doc["cryptoPosture"] = json!("pq");
+        serde_json::from_value::<affinidi_did_common::Document>(doc).unwrap()
+    };
+    let knows = async |party: &ServiceIdentity, doc: &affinidi_did_common::Document, did: &str| {
+        let mut cache = party.did_resolver.clone();
+        cache.add_did_document(did, doc.clone()).await;
+    };
+    for party in [&host, &client] {
+        knows(party, &host_doc, HOST).await;
+        knows(party, &client_doc, CLIENT).await;
+    }
+
+    let mut h = TestServer::start_with(TestServerOptions {
+        server_did: Some(Some(HOST.into())),
+        ..TestServerOptions::default()
+    })
+    .await;
+    h.state.trust_tasks_verifier = Some(Arc::new(
+        TransportBoundVerifier::with_did_cache(host.did_resolver.clone())
+            .with_own_posture(host.own_posture().clone())
+            .without_forced_refresh(),
+    ));
+    h.state.identity = Some(host.clone());
+    h.add_acl(CLIENT, Role::Admin).await;
+
+    // The number of proofs on each request the service receives.
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let app = {
+        let (router, received) = (h.router(), received.clone());
+        axum::Router::new().fallback(move |request: Request<Body>| async move {
+            let (parts, body) = request.into_parts();
+            let body = body.collect().await.unwrap().to_bytes();
+            let doc: Value = serde_json::from_slice(&body).unwrap();
+            let proofs = doc["proof"].as_array().map_or(1, Vec::len);
+            received.lock().unwrap().push(proofs);
+            router
+                .oneshot(Request::from_parts(parts, Body::from(body)))
+                .await
+                .unwrap()
+        })
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/trust-tasks", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let verifier = TransportBoundVerifier::with_did_cache(client.did_resolver.clone())
+        .without_forced_refresh();
+    let service = Service {
+        did: HOST,
+        url: &url,
+        resolver: &client.did_resolver,
+        verifier: &verifier,
+    };
+    let ask =
+        async |keys: &RequesterKeys| send_request(LIST, CLIENT, keys, &service, json!({})).await;
+    let took = || std::mem::take(&mut *received.lock().unwrap());
+
+    let keys = requester_keys(&client, CLIENT);
+    for expected in [vec![1, 2], vec![2]] {
+        let reply = ask(&keys).await.expect("answered");
+        assert!(reply.type_uri.is_response(), "{reply:?}");
+        assert_eq!(took(), expected);
+    }
+
+    let one_key = RequesterKeys::from(identity_signing_secret(&client, CLIENT).unwrap());
+    let refused = ask(&one_key).await.unwrap_err().to_string();
+    assert!(refused.contains("proofInvalid"), "{refused}");
+    assert_eq!(took(), [1]);
+
+    // Any other refusal is final, and is not taken for one of the proof.
+    let keys = requester_keys(&client, CLIENT);
+    host.own_posture().note(CryptoPosture::Classical, None);
+    let refused = send_request(LIST, CLIENT, &keys, &service, json!({ "nope": 1 }))
+        .await
+        .map(|reply| reply.type_uri.is_response());
+    assert!(!matches!(refused, Ok(true)));
+    assert_eq!(took(), [1]);
+    // A service that asks for no more gets one proof.
+    ask(&keys).await.expect("answered");
+    assert_eq!(took(), [1]);
+
+    knows(&client, &declares_pq(&host_doc), HOST).await;
+    ask(&keys).await.expect("answered");
+    assert_eq!(took(), [2], "the service declares pq");
+    knows(&client, &host_doc, HOST).await;
+    knows(&client, &declares_pq(&client_doc), CLIENT).await;
+    ask(&keys).await.expect("answered");
+    assert_eq!(took(), [2], "the client declares pq");
+}
+
 #[tokio::test]
 async fn passkey_session_key_signing_for_its_subject_is_accepted() {
     let h = harness().await;

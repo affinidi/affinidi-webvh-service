@@ -201,10 +201,10 @@ const EXEMPT: &[Exemption] = &[
         "setup's reprovision scan: whether a blob exists; uses no key",
     ),
     (
-        "did-hosting-common/src/server/cli_trust_task.rs::send_signed_task",
-        "fn send_signed_task(server_did:&str,key_path:&Path",
+        "did-hosting-common/src/server/cli_trust_task.rs::load_signer",
+        "fn load_signer(path:&Path,resolver:&DIDCacheClient",
         1,
-        "signs with the operator's own did:key setup key read from key_path, never a key of \
+        "signs with the operator's own key read from the --key file, never a key of \
          the service's DID",
     ),
     // -- boot: the blob goes to load_identity, which loads no revoked key ------

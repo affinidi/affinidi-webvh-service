@@ -152,6 +152,14 @@ pub struct AppState {
     /// [`crate::rate_limit::login_start_limiter`].
     pub login_start_rate_limiter:
         Arc<did_hosting_common::server::rate_limit::KeyedRateLimiter<String>>,
+    /// Per-source limiter for the reads anyone may ask for (`server/info`,
+    /// capability discovery). See [`crate::rate_limit::open_read_limiter`].
+    pub open_read_rate_limiter:
+        Arc<did_hosting_common::server::rate_limit::KeyedRateLimiter<String>>,
+    /// The limit senders outside the ACL share for those reads over TSP and
+    /// DIDComm. See [`crate::rate_limit::open_read_shared_limiter`].
+    pub open_read_shared_limiter:
+        Arc<did_hosting_common::server::rate_limit::KeyedRateLimiter<String>>,
     /// Per-source limiter for passkey invite redemption
     /// (`auth/passkey/enroll/redeem/start`). See
     /// [`crate::rate_limit::redeem_limiter`].
@@ -215,6 +223,9 @@ impl AppState {
     pub fn spawn_rate_limit_gc(&self, shutdown: &CancellationToken) {
         self.ip_rate_limiter.spawn_gc(shutdown.clone());
         self.login_start_rate_limiter.spawn_gc(shutdown.clone());
+        self.open_read_rate_limiter.spawn_gc(shutdown.clone());
+        self.open_read_shared_limiter.spawn_gc(shutdown.clone());
+        self.unlisted_signers.spawn_rate_limit_gc(shutdown);
         self.redeem_rate_limiter.spawn_gc(shutdown.clone());
         self.webs_self_register_limiter.spawn_gc(shutdown.clone());
         self.webs_self_register_global_limiter
@@ -334,6 +345,7 @@ impl AppState {
         // Advisory: a file that cannot be read is a warning, and sign-in
         // locations show as "unknown".
         let geoip = open_geoip(&config.geoip).await?;
+        crate::rate_limit::warn_without_trusted_proxies(&config.server);
         let pending_challenges =
             crate::pending_challenges::PendingChallengeTracker::for_auth_config(&config.auth);
         let replay_cache =
@@ -365,6 +377,8 @@ impl AppState {
             client_ips,
             ip_rate_limiter: Arc::new(crate::rate_limit::challenge_limiter()),
             login_start_rate_limiter: Arc::new(crate::rate_limit::login_start_limiter()),
+            open_read_rate_limiter: Arc::new(crate::rate_limit::open_read_limiter()),
+            open_read_shared_limiter: Arc::new(crate::rate_limit::open_read_shared_limiter()),
             redeem_rate_limiter: Arc::new(crate::rate_limit::redeem_limiter()),
             webs_self_register_limiter: Arc::new(crate::rate_limit::webs_self_register_limiter()),
             webs_self_register_global_limiter: Arc::new(
