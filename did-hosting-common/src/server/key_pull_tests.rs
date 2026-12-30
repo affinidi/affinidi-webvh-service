@@ -116,6 +116,9 @@ struct MemSecretStore {
     on_set: SetHook,
     /// The next `get` pauses on it: what a test holds a reload mid-way with.
     get_gate: Arc<StdMutex<Option<Arc<Gate>>>>,
+    /// Every `get` fails while it is set.
+    unreadable: Arc<AtomicBool>,
+    gets: Arc<AtomicUsize>,
 }
 
 /// A deterministic barrier: `reached` once the paused call is there,
@@ -135,6 +138,8 @@ impl MemSecretStore {
             failing_sets: Arc::new(AtomicUsize::new(0)),
             on_set: Arc::default(),
             get_gate: Arc::default(),
+            unreadable: Arc::default(),
+            gets: Arc::default(),
         }
     }
     fn snapshot(&self) -> ServerSecrets {
@@ -153,7 +158,12 @@ impl SecretStore for MemSecretStore {
     fn get(&self) -> BoxFuture<'_, Result<Option<ServerSecrets>, AppError>> {
         let v = self.secrets.lock().unwrap().clone();
         let gate = self.get_gate.lock().unwrap().take();
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        let unreadable = self.unreadable.load(Ordering::SeqCst);
         Box::pin(async move {
+            if unreadable {
+                return Err(AppError::Internal("the secret store is unavailable".into()));
+            }
             if let Some(gate) = gate {
                 gate.reached.notify_one();
                 gate.release.notified().await;
@@ -4584,9 +4594,9 @@ impl KeyFetcher for OverHttp {
                         vta_sdk::client::VtaClient::authenticated(&url, identity, "token".into())
                             .await;
                     exchange(
+                        &Link::default(),
                         &client,
-                        "svc-context",
-                        &did,
+                        ("svc-context", &did),
                         versions,
                         &sealed,
                         Duration::from_secs(10),
@@ -5604,3 +5614,7 @@ async fn a_withdrawal_before_messaging_is_up_still_stops_the_listener_later() {
     assert_eq!(service.reloads.load(Ordering::SeqCst), 0);
     assert!(pull.listener_needs_stopping(&fx.identity));
 }
+
+#[cfg(feature = "store-fjall")]
+#[path = "key_change_tests.rs"]
+mod key_change;

@@ -380,6 +380,7 @@ impl ClientIps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::test_log::CapturedLog;
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::{Request, StatusCode};
@@ -732,36 +733,14 @@ mod tests {
         app.clone().oneshot(request).await.unwrap().status()
     }
 
-    /// A log the tests read back.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// Without a limit the operator is told which setting sets one; with one,
     /// not.
     #[test]
     fn a_missing_resolution_limit_is_warned_about() {
         let logged = |max_per_window| {
-            let log = Captured::default();
-            let writer = log.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .finish();
-            tracing::subscriber::with_default(subscriber, || {
-                resolve_limiter(max_per_window, &["10.0.0.0/8"])
-            });
-            let bytes = log.0.lock().unwrap().clone();
-            String::from_utf8(bytes).unwrap()
+            let (log, _guard) = CapturedLog::start(tracing::Level::INFO);
+            resolve_limiter(max_per_window, &["10.0.0.0/8"]);
+            log.text()
         };
         let unset = logged(None);
         assert!(unset.contains("WARN"), "{unset}");

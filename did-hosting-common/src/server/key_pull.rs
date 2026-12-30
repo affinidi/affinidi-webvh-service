@@ -60,7 +60,10 @@
 //! Each fetch opens a session as the credential's DID; the mediator keeps one
 //! websocket per DID, so a second process holding the same credential (a
 //! `pnm` run with it, a second node configured with the same secrets) would
-//! have the two sessions evict each other. Give each node its own credential.
+//! have the two sessions evict each other. Within a process the exchanges
+//! take turns (`Link`). Nodes that share a store share the credential: one
+//! of them listens for key changes ([`super::key_change`]), and two that fetch
+//! at the same moment can still evict each other, which the backoff mends.
 //!
 //! # What is believed
 //!
@@ -209,7 +212,7 @@
 //! only `notFound` and `notReleasable`, so a conformant 1.0 VTA answers a
 //! withdrawn key set with fewer keys, never with this code.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -229,6 +232,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::config::{KeyPullConfig, VtaConfig};
 use super::error::AppError;
 use super::identity::{ReloadOutcome, ServiceIdentity};
+use super::key_change::{self, KeyState, LoadedRelease};
 use super::key_import::{ImportFlags, InstallTarget};
 use super::revocation::{self, RevokedSet};
 use super::secret_store::{OperatingKey, SecretStore, ServerSecrets};
@@ -445,11 +449,161 @@ pub trait KeyFetcher: Send + Sync {
     /// when it has none. Asked after a `failedPrecondition`, which does not
     /// say whether it is about this service's DID at all.
     async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String>;
+
+    /// Whether the VTA's last discovery answer, in a fetch, listed the answer
+    /// to a key change ([`key_change::ADOPTED`]). Until one does the service
+    /// never listens, so a VTA that asks nothing sees nothing new.
+    fn hears(&self) -> bool {
+        false
+    }
+
+    /// Listen for the VTA's notices of key changes and give each to `heard`:
+    /// documents that say they are one, with nothing in them checked yet
+    /// ([`KeyPull::hear`]). It ends after a while, as soon as another exchange
+    /// of this fetcher needs the credential's one connection, and at once with
+    /// a VTA that cannot be listened to.
+    async fn listen(
+        &self,
+        _credential: &CredentialBundle,
+        _heard: tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Send the answer to a key change. The VTA's reply document, a refusal
+    /// as much as a result, verified as the VTA's and bound to the request.
+    async fn answer(&self, _request: &AnswerRequest) -> Result<Value, String> {
+        Err("this fetcher answers no key change".into())
+    }
+}
+
+/// An answer to a key change ([`key_change::ADOPTED`]).
+pub struct AnswerRequest {
+    /// The VTA credential the service holds: the holder of record.
+    pub credential: CredentialBundle,
+    pub payload: Value,
+    pub timeout: Duration,
 }
 
 /// The fetcher that talks to the VTA: `vta-sdk`'s client over the transport
 /// both DID documents advertise, authenticated as the held credential.
-pub struct VtaKeyFetcher;
+#[derive(Default)]
+pub struct VtaKeyFetcher {
+    link: Arc<Link>,
+}
+
+/// How long one [`KeyFetcher::listen`] keeps its connection.
+const LISTEN_FOR: Duration = Duration::from_secs(3600);
+/// How long each wait for a message is, while listening.
+const LISTEN_SLICE_SECS: u64 = 30;
+/// How many notices wait to be read, and how many messages are looked through
+/// for one when a connection is closed.
+pub(super) const MAX_PARKED: usize = 8;
+/// How long closing a connection may take. It is held for that long too.
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+
+/// What the exchanges of one [`VtaKeyFetcher`] share. A mediator holds one
+/// connection for each DID, and all of them are the credential's: they take
+/// turns, and listening gives way.
+struct Link {
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// How many exchanges want the connection.
+    wanted: tokio::sync::watch::Sender<usize>,
+    /// See [`KeyFetcher::hears`].
+    hears: AtomicBool,
+    /// Notices that came during another exchange.
+    parked: Mutex<VecDeque<Value>>,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            turn: Arc::default(),
+            wanted: tokio::sync::watch::Sender::new(0),
+            hears: AtomicBool::new(false),
+            parked: Mutex::default(),
+        }
+    }
+}
+
+/// An exchange's turn. The count goes before the turn does, so a listener
+/// that gets the turn next is not told to give way to an exchange that ended.
+struct Turn<'a> {
+    link: &'a Link,
+    _turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.link.wanted.send_modify(|n| *n -= 1);
+    }
+}
+
+impl Link {
+    /// Have a listener let the connection go, and wait for the turn.
+    async fn turn(&self) -> Turn<'_> {
+        self.wanted.send_modify(|n| *n += 1);
+        let mut turn = Turn {
+            link: self,
+            _turn: None,
+        };
+        turn._turn = Some(self.turn.clone().lock_owned().await);
+        turn
+    }
+
+    fn hears(&self) -> bool {
+        self.hears.load(Ordering::SeqCst)
+    }
+
+    fn parked(&self) -> std::sync::MutexGuard<'_, VecDeque<Value>> {
+        self.parked.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Keep `notice` for the next time somebody listens.
+    fn park(&self, notice: Value) {
+        let mut parked = self.parked();
+        if parked.len() == MAX_PARKED {
+            parked.pop_front();
+        }
+        parked.push_back(notice);
+    }
+
+    /// Keep the notices that came on `client` while it was used for something
+    /// else, then close it. Within [`CLOSE_WITHIN`]: past it, the client is
+    /// dropped.
+    async fn close(&self, client: vta_sdk::client::VtaClient) {
+        let closed = async {
+            if self.hears() {
+                for _ in 0..MAX_PARKED {
+                    let Ok(Some(message)) = client.receive_next(0).await else {
+                        break;
+                    };
+                    if let Some(notice) = notice_in(&message) {
+                        self.park(notice);
+                    }
+                }
+            }
+            client.shutdown().await;
+        };
+        if tokio::time::timeout(CLOSE_WITHIN, closed).await.is_err() {
+            debug!("the connection to the VTA did not close in time; it is dropped");
+        }
+    }
+}
+
+/// The notice of a key change in a received message, if it is one: a TSP
+/// message is the document itself, a DIDComm message has it as its body.
+fn notice_in(message: &str) -> Option<Value> {
+    let mut message: Value = serde_json::from_str(message).ok()?;
+    let is_notice = |v: &Value| v["type"].as_str() == Some(key_change::CHANGED);
+    if is_notice(&message) {
+        return Some(message);
+    }
+    message
+        .get_mut("body")
+        .map(Value::take)
+        .filter(|body| is_notice(body))
+}
 
 /// The key the one session is held under in [`MemorySessions`].
 const SESSION_KEY: &str = "key-pull";
@@ -490,8 +644,10 @@ impl KeyFetcher for VtaKeyFetcher {
         let versions = request.versions;
         let sealed = request.sealed.clone();
         let timeout = request.timeout;
+        let link = self.link.clone();
         on_own_runtime(timeout, async move || {
             fetch_over_sdk(
+                &link,
                 &credential,
                 &context_id,
                 &expected_did,
@@ -507,11 +663,123 @@ impl KeyFetcher for VtaKeyFetcher {
     async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
         let credential = request.credential.clone();
         let context_id = request.context_id.clone();
+        let link = self.link.clone();
         on_own_runtime(request.timeout, async move || {
+            let _turn = link.turn().await;
             context_did(&credential, &context_id).await
         })
         .await
     }
+
+    fn hears(&self) -> bool {
+        self.link.hears()
+    }
+
+    async fn listen(
+        &self,
+        credential: &CredentialBundle,
+        heard: tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<(), String> {
+        let parked = std::mem::take(&mut *self.link.parked());
+        for notice in parked {
+            if heard.send(notice).await.is_err() {
+                return Ok(());
+            }
+        }
+        // The connection is opened and closed on a thread of its own, which
+        // outlives this future: it is told when the future is dropped, and
+        // holds the turn until the connection is closed.
+        let gone = tokio_util::sync::CancellationToken::new();
+        let _gone = gone.clone().drop_guard();
+        let turn = self.link.turn.clone().lock_owned().await;
+        let link = self.link.clone();
+        let credential = credential.clone();
+        on_own_runtime(LISTEN_FOR * 2, async move || {
+            let _turn = turn;
+            listen_over_sdk(&link, &credential, &gone, heard).await
+        })
+        .await
+    }
+
+    async fn answer(&self, request: &AnswerRequest) -> Result<Value, String> {
+        let link = self.link.clone();
+        let credential = request.credential.clone();
+        let payload = request.payload.clone();
+        let timeout = request.timeout;
+        on_own_runtime(timeout, async move || {
+            let _turn = link.turn().await;
+            let client = connect(&credential, true).await?;
+            let reply = client
+                .dispatch_trust_task_document(
+                    key_change::ADOPTED,
+                    payload,
+                    timeout.as_secs().max(1),
+                )
+                .await;
+            link.close(client).await;
+            reply.map_err(|e| e.to_string())
+        })
+        .await
+    }
+}
+
+/// Listen as `credential`, giving each notice to `heard`, until the connection
+/// is wanted for another exchange, or `gone` says nobody waits any more.
+async fn listen_over_sdk(
+    link: &Link,
+    credential: &CredentialBundle,
+    gone: &tokio_util::sync::CancellationToken,
+    heard: tokio::sync::mpsc::Sender<Value>,
+) -> Result<(), String> {
+    let mut wanted = link.wanted.subscribe();
+    let give_way = async {
+        tokio::select! {
+            _ = gone.cancelled() => {}
+            _ = wanted.wait_for(|n| *n > 0) => {}
+            _ = tokio::time::sleep(LISTEN_FOR) => {}
+        }
+    };
+    tokio::pin!(give_way);
+    let client = tokio::select! {
+        biased;
+        _ = &mut give_way => return Ok(()),
+        client = connect(credential, true) => client?,
+    };
+    let ended = loop {
+        let message = tokio::select! {
+            biased;
+            _ = &mut give_way => break Ok(()),
+            message = client.receive_next(LISTEN_SLICE_SECS) => message,
+        };
+        match message {
+            Ok(Some(message)) => {
+                if let Some(notice) = notice_in(&message) {
+                    // Its reader may be in the exchange that wants the
+                    // connection: do not wait for it then.
+                    tokio::select! {
+                        biased;
+                        room = heard.reserve() => match room {
+                            Ok(room) => room.send(notice),
+                            Err(_) => break Ok(()),
+                        },
+                        _ = &mut give_way => {
+                            link.park(notice);
+                            break Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(VtaError::UnsupportedTransport(why)) => {
+                debug!(reason = %why, "the VTA cannot be listened to for key changes");
+                link.hears.store(false, Ordering::SeqCst);
+                break Ok(());
+            }
+            Err(e) => break Err(format!("the connection to the VTA ended: {e}")),
+        }
+    };
+    link.close(client).await;
+    ended
 }
 
 /// Run `exchange` with the VTA for at most `timeout`. The SDK's transport
@@ -546,6 +814,7 @@ where
 /// discovery (`trust-task-discovery`), then the version
 /// [`VersionPolicy::choose`] picks from it.
 async fn fetch_over_sdk(
+    link: &Link,
     credential: &CredentialBundle,
     context_id: &str,
     expected_did: &str,
@@ -553,9 +822,11 @@ async fn fetch_over_sdk(
     sealed: &SealedNotice,
     timeout: Duration,
 ) -> Result<Fetched, String> {
-    let client = connect(credential).await?;
-    let fetched = exchange(&client, context_id, expected_did, versions, sealed, timeout).await;
-    client.shutdown().await;
+    let _turn = link.turn().await;
+    let client = connect(credential, link.hears()).await?;
+    let request = (context_id, expected_did);
+    let fetched = exchange(link, &client, request, versions, sealed, timeout).await;
+    link.close(client).await;
     fetched
 }
 
@@ -566,7 +837,7 @@ pub(super) async fn context_did(
     credential: &CredentialBundle,
     context_id: &str,
 ) -> Result<Option<String>, String> {
-    let client = connect(credential).await?;
+    let client = connect(credential, false).await?;
     let context = client.get_context(context_id).await;
     client.shutdown().await;
     context
@@ -575,9 +846,21 @@ pub(super) async fn context_did(
 }
 
 /// A session with the VTA as `credential`, held in memory only.
-async fn connect(credential: &CredentialBundle) -> Result<vta_sdk::client::VtaClient, String> {
-    use vta_sdk::session::{SessionStore, TransportChoice};
-    let sessions = SessionStore::with_backend(Box::new(MemorySessions::default()));
+///
+/// `follows`: the VTA may send notices on it. Messages that wait at the
+/// mediator are then delivered, not deleted, and the session is on one
+/// transport: over both, the SDK's client shows only what comes by DIDComm,
+/// while the VTA sends by the transport the credential last used.
+async fn connect(
+    credential: &CredentialBundle,
+    follows: bool,
+) -> Result<vta_sdk::client::VtaClient, String> {
+    use vta_sdk::didcomm_session::ConnectOptions;
+    use vta_sdk::session::{SessionStore, TransportChoice, VtaEndpoint, resolve_vta_endpoint};
+    let mut sessions = SessionStore::with_backend(Box::new(MemorySessions::default()));
+    if follows {
+        sessions = sessions.with_connect_options(ConnectOptions::keep_inbox());
+    }
     sessions
         .store_direct(
             SESSION_KEY,
@@ -591,6 +874,25 @@ async fn connect(credential: &CredentialBundle) -> Result<vta_sdk::client::VtaCl
     // client this returns requires signed replies (never
     // `trusting_unsigned_replies` here) and binds their signer to
     // `credential.vta_did`.
+    if follows
+        && let Ok(VtaEndpoint::Tsp {
+            didcomm_mediator_did,
+            ..
+        }) = resolve_vta_endpoint(&credential.vta_did).await
+    {
+        let mut one = vec![TransportChoice::Tsp];
+        one.extend(didcomm_mediator_did.map(|_| TransportChoice::Didcomm));
+        for transport in one {
+            let url = credential.vta_url.as_deref();
+            match sessions
+                .connect_with_transport(SESSION_KEY, url, None, transport)
+                .await
+            {
+                Ok(client) => return Ok(client),
+                Err(e) => debug!("the VTA is not reached over {transport:?}: {e}"),
+            }
+        }
+    }
     sessions
         .connect_with_transport(
             SESSION_KEY,
@@ -604,9 +906,9 @@ async fn connect(credential: &CredentialBundle) -> Result<vta_sdk::client::VtaCl
 
 /// What [`fetch_over_sdk`] does on the connected client.
 async fn exchange(
+    link: &Link,
     client: &vta_sdk::client::VtaClient,
-    context_id: &str,
-    expected_did: &str,
+    (context_id, expected_did): (&str, &str),
     versions: VersionPolicy,
     sealed: &SealedNotice,
     timeout: Duration,
@@ -620,6 +922,12 @@ async fn exchange(
         .await
         .map_err(|e| format!("the VTA's discovery did not answer: {e}"))?
         .supported_types;
+    link.hears.store(
+        [TASK_SEALED, key_change::ADOPTED]
+            .iter()
+            .all(|uri| served.iter().any(|s| s == uri)),
+        Ordering::SeqCst,
+    );
     match versions.choose(&served) {
         Choice::Sealed => {
             sealed.record().await?;
@@ -808,7 +1116,7 @@ async fn check_provenance(
     if document.get("proof").is_none_or(Value::is_null) {
         return Err("it carries no proof".into());
     }
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(document, resolver)
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_signer_only(document, resolver)
         .await
         .map_err(|e| format!("its proof does not verify ({e})"))?;
     if signer != expect.vta_did {
@@ -982,6 +1290,9 @@ struct PullState {
     /// nothing. Also set by an incomplete release ([`missing_listed_keys`])
     /// and by `unavailable`.
     unsettled: bool,
+    /// The VTA sent a notice of a key change ([`KeyPull::hear`]), and the keys
+    /// were not fetched since.
+    prompted: bool,
     /// Whether "attempts exhausted" was already said for `want`.
     exhausted_said: bool,
     /// A withdrawal or halt acted on in memory and not yet written down.
@@ -1036,6 +1347,8 @@ pub struct KeyPull {
     context_id: String,
     fetcher: Arc<dyn KeyFetcher>,
     state: Mutex<PullState>,
+    /// The key changes the VTA announces ([`super::key_change`]).
+    changes: key_change::Changes,
     /// A tick is running (a service runs ticks off its own loop).
     in_flight: AtomicBool,
 }
@@ -1079,13 +1392,39 @@ impl KeyPull {
                 probe_pending: true,
                 ..PullState::default()
             }),
+            changes: key_change::Changes::default(),
             in_flight: AtomicBool::new(false),
         }))
     }
 
     /// [`Self::new`] with the fetcher that talks to the VTA.
     pub fn for_vta(config: &KeyPullConfig, vta: &VtaConfig) -> Option<Arc<Self>> {
-        Self::new(config, vta, Arc::new(VtaKeyFetcher))
+        Self::new(config, vta, Arc::new(VtaKeyFetcher::default()))
+    }
+
+    pub(super) fn fetcher(&self) -> &dyn KeyFetcher {
+        self.fetcher.as_ref()
+    }
+
+    pub(super) fn changes(&self) -> &key_change::Changes {
+        &self.changes
+    }
+
+    pub(super) fn context_id(&self) -> &str {
+        &self.context_id
+    }
+
+    /// How long one exchange with the VTA may take.
+    pub(super) fn timeout(&self) -> Duration {
+        Duration::from_secs(self.config.timeout_secs.max(1))
+    }
+
+    /// Have the next tick fetch the keys, whatever is wanted or was tried.
+    pub(super) fn fetch_soon(&self) {
+        let mut state = self.state();
+        state.prompted = true;
+        state.attempts = 0;
+        state.not_before = 0;
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, PullState> {
@@ -1145,7 +1484,7 @@ impl KeyPull {
         if now < state.not_before {
             return false;
         }
-        if state.unsettled {
+        if state.unsettled || state.prompted {
             return true;
         }
         if state.want.is_some() || state.probe_pending {
@@ -1199,6 +1538,11 @@ impl KeyPull {
         ) {
             state.unsettled = false;
         }
+        // A notice is worth `max_attempts` attempts; the VTA repeats it.
+        let last = state.attempts.saturating_add(1) >= self.config.max_attempts.max(1);
+        if last || !matches!(outcome, PullOutcome::Failed { .. }) {
+            state.prompted = false;
+        }
         if matches!(
             outcome,
             PullOutcome::Idle | PullOutcome::Withdrawn | PullOutcome::Halted { .. }
@@ -1213,7 +1557,7 @@ impl KeyPull {
             state.attempts = 0;
             state.not_before = 0;
         }
-        if state.want.is_none() && !state.probe_pending && !state.unsettled {
+        if state.want.is_none() && !state.probe_pending && !state.unsettled && !state.prompted {
             return;
         }
         state.attempts = state.attempts.saturating_add(1);
@@ -1373,7 +1717,7 @@ impl KeyPull {
             Ok(policy) => policy,
             Err(refused) => return refused,
         };
-        let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
+        let timeout = self.timeout();
         let (sealed, mut asking) = SealedNotice::channel();
         let request = FetchRequest {
             credential,
@@ -1653,7 +1997,16 @@ impl KeyPull {
         // (zeroized) then: installed in the secret store, never kept beside it
         // (2.0 producer item 8).
         match install_release(ctx, &release, now).await {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                if matches!(
+                    outcome,
+                    PullOutcome::Installed { .. } | PullOutcome::NothingNew
+                ) && let Err(e) = self.note_release(ctx, &release).await
+                {
+                    warn!("which bundle is loaded could not be recorded: {e}");
+                }
+                outcome
+            }
             Err(Incomplete(reason)) => {
                 // Asked until a complete one comes: the VTA may be part-way
                 // through a change of this DID's keys.
@@ -1668,6 +2021,31 @@ impl KeyPull {
                 PullOutcome::Failed { reason }
             }
         }
+    }
+
+    /// Note `release` on the key change being followed, if any.
+    async fn note_release(
+        &self,
+        ctx: &PullContext<'_>,
+        release: &ContextSecretsRelease,
+    ) -> Result<(), String> {
+        let keys = released_entries(release)?
+            .into_iter()
+            .map(|entry| {
+                let state = match entry.state {
+                    ReleasedKeyState::Active => KeyState::Active,
+                    ReleasedKeyState::Staged => KeyState::Staged,
+                    _ => KeyState::Other,
+                };
+                (entry.key.kid.clone(), (entry.public, state))
+            })
+            .collect();
+        let loaded = LoadedRelease {
+            digest: release.bundle_digest().to_string(),
+            version: release.bundle_version(),
+            keys,
+        };
+        key_change::note_release(ctx.store, &ctx.identity.did, &loaded).await
     }
 
     /// Whether this context has been seen to return a bundle for the
@@ -2639,7 +3017,7 @@ fn kids_named(did: &str, text: &str) -> BTreeSet<String> {
 
 /// The VTA credential the secret store holds, if any: base64url of a JSON
 /// `CredentialBundle` (online setup's form), or the JSON itself.
-async fn read_credential(
+pub(super) async fn read_credential(
     secret_store: &dyn SecretStore,
 ) -> Result<Option<CredentialBundle>, String> {
     let Some(encoded) = secret_store

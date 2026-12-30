@@ -1,13 +1,21 @@
 //! Running the runtime key pull ([`super::key_pull`]) in a service: one loop
-//! for the control plane, the server, the witness and the watcher.
+//! for the control plane, the server, the witness and the watcher. The same
+//! loop listens for the VTA's key changes ([`super::key_change`]).
+
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tracing::{error, warn};
 
+use super::auth::session::now_epoch;
 use super::config::IdentityConfig;
 use super::error::AppError;
-use super::key_pull::{PullContext, PullOutcome, TICK_INTERVAL};
+use super::identity::ServiceIdentity;
+use super::key_change::Follow;
+use super::key_pull::{KeyPull, MAX_PARKED, PullContext, PullOutcome, TICK_INTERVAL};
 use super::own_mediator::{self, MessagingHost};
 use super::secret_store::SecretStore;
 use super::supervise::{
@@ -49,26 +57,16 @@ pub async fn pull_keys<H: KeyPullHost>(host: &H) {
     let Some(_running) = pull.try_begin() else {
         return;
     };
-    let secret_store = match host.open_secret_store() {
-        Ok(store) => store,
-        Err(e) => {
-            warn!("the runtime key pull cannot open the secret store: {e}");
-            return;
-        }
+    let Some(secret_store) = secret_store_of(host) else {
+        return;
     };
-    let ctx = PullContext {
-        identity,
-        store: host.store(),
-        secret_store: secret_store.as_ref(),
-        server_did: host.server_did(),
-        retain_secs: host
-            .identity_config()
-            .rotation_grace_secs(identity.mediator_did().is_some()),
-    };
-    if let PullOutcome::Installed { .. } = pull.tick(&ctx).await
-        && let Err(e) = host.reload_identity().await
-    {
-        error!("identity reload after the key pull failed: {e}");
+    let ctx = context(host, identity, secret_store.as_ref());
+    if let PullOutcome::Installed { .. } = pull.tick(&ctx).await {
+        reload(host).await;
+    }
+    if pull.follow_change(&ctx, now_epoch()).await == Follow::Reload {
+        reload(host).await;
+        pull.follow_change(&ctx, now_epoch()).await;
     }
     // Whenever the identity has stopped operating (withdrawn, halted, or
     // restored withdrawn at boot), the listener goes, retried until it has.
@@ -81,6 +79,131 @@ pub async fn pull_keys<H: KeyPullHost>(host: &H) {
             Err(e) => error!("stopping the listener of a withdrawn identity failed: {e}"),
         }
     }
+}
+
+fn secret_store_of<H: KeyPullHost>(host: &H) -> Option<Box<dyn SecretStore>> {
+    host.open_secret_store()
+        .inspect_err(|e| warn!("the runtime key pull cannot open the secret store: {e}"))
+        .ok()
+}
+
+fn context<'a, H: KeyPullHost>(
+    host: &'a H,
+    identity: &'a ServiceIdentity,
+    secret_store: &'a dyn SecretStore,
+) -> PullContext<'a> {
+    PullContext {
+        identity,
+        store: host.store(),
+        secret_store,
+        server_did: host.server_did(),
+        retain_secs: host
+            .identity_config()
+            .rotation_grace_secs(identity.mediator_did().is_some()),
+    }
+}
+
+async fn reload<H: KeyPullHost>(host: &H) {
+    if let Err(e) = host.reload_identity().await {
+        error!("identity reload after the key pull failed: {e}");
+    }
+}
+
+/// The first wait after listening failed, and the longest.
+const LISTEN_RETRY_MIN: Duration = Duration::from_secs(30);
+const LISTEN_RETRY_MAX: Duration = Duration::from_secs(900);
+
+/// The task that holds the connection, and what it hears.
+struct Listening {
+    task: AbortOnDrop<Result<(), String>>,
+    notices: mpsc::Receiver<serde_json::Value>,
+}
+
+/// The connection the VTA's key changes come in on. Dropped, it closes.
+struct Listener {
+    listening: Option<Listening>,
+    not_before: Instant,
+    wait: Duration,
+}
+
+impl Listener {
+    fn new() -> Self {
+        Self {
+            listening: None,
+            not_before: Instant::now(),
+            wait: LISTEN_RETRY_MIN,
+        }
+    }
+
+    /// Listen while this node is the one to ([`KeyPull::may_listen`]).
+    async fn keep<H: KeyPullHost>(&mut self, host: &H) {
+        let (Some((identity, pull)), Some(secret_store)) = (pull_of(host), secret_store_of(host))
+        else {
+            return;
+        };
+        let ctx = context(host, identity, secret_store.as_ref());
+        if !pull.may_listen(&ctx, now_epoch()).await {
+            self.listening = None;
+        } else if self.listening.is_none() && Instant::now() >= self.not_before {
+            let host = host.clone();
+            let (heard, notices) = mpsc::channel(MAX_PARKED);
+            let task = AbortOnDrop(tokio::spawn(async move {
+                let (Some((identity, pull)), Some(secret_store)) =
+                    (pull_of(&host), secret_store_of(&host))
+                else {
+                    return Ok(());
+                };
+                pull.listen(&context(&host, identity, secret_store.as_ref()), heard)
+                    .await
+            }));
+            self.listening = Some(Listening { task, notices });
+        }
+    }
+
+    /// The next notice, or `None` when listening ended; neither, while nobody
+    /// listens. A notice does not end it, so one that is not believed costs no
+    /// new connection.
+    async fn heard(&mut self) -> Option<serde_json::Value> {
+        let Some(listening) = &mut self.listening else {
+            return std::future::pending().await;
+        };
+        // Closed once the task is done and what it heard is read.
+        if let Some(notice) = listening.notices.recv().await {
+            return Some(notice);
+        }
+        let ended = (&mut listening.task.0).await;
+        self.listening = None;
+        match ended {
+            Ok(Ok(())) => {
+                self.wait = LISTEN_RETRY_MIN;
+                return None;
+            }
+            Ok(Err(why)) => warn!(
+                reason = %why,
+                again_in = ?self.wait,
+                "listening for the VTA's key changes failed"
+            ),
+            Err(e) => error!("listening for the VTA's key changes stopped: {e}"),
+        }
+        self.not_before = Instant::now() + self.wait;
+        self.wait = (self.wait * 2).min(LISTEN_RETRY_MAX);
+        None
+    }
+}
+
+fn pull_of<H: KeyPullHost>(host: &H) -> Option<(&ServiceIdentity, &Arc<KeyPull>)> {
+    let identity = host.identity()?;
+    Some((identity, identity.key_pull()?))
+}
+
+/// Take a notice; whether to fetch the keys now.
+async fn hear<H: KeyPullHost>(host: &H, notice: serde_json::Value) -> bool {
+    let (Some((identity, pull)), Some(secret_store)) = (pull_of(host), secret_store_of(host))
+    else {
+        return false;
+    };
+    let ctx = context(host, identity, secret_store.as_ref());
+    pull.hear(&ctx, notice, now_epoch()).await
 }
 
 /// [`run`] on a task of its own, for a service with no
@@ -121,22 +244,34 @@ pub fn spawn<H: KeyPullHost>(
     }))
 }
 
-/// [`pull_keys`] at once, then every [`TICK_INTERVAL`], until `shutdown`. A
-/// task of its own, so a fetch waiting on the VTA holds up no expiry, reload
-/// or listener rebuild.
+/// [`pull_keys`] at once, then every [`TICK_INTERVAL`] and whenever the VTA
+/// announces a key change, until `shutdown`. A task of its own, so a fetch
+/// waiting on the VTA holds up no expiry, reload or listener rebuild.
 pub async fn run<H: KeyPullHost>(host: H, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(TICK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                // A fetch in flight is dropped at shutdown, not waited out.
-                tokio::select! {
-                    _ = pull_keys(&host) => {}
-                    _ = shutdown.changed() => break,
+    let mut listener = Listener::new();
+    let work = async {
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    pull_keys(&host).await;
+                    listener.keep(&host).await;
+                }
+                heard = listener.heard() => {
+                    if let Some(notice) = heard {
+                        if hear(&host, notice).await {
+                            pull_keys(&host).await;
+                        }
+                        listener.keep(&host).await;
+                    }
                 }
             }
-            _ = shutdown.changed() => break,
         }
+    };
+    // Whatever is in flight is dropped at shutdown, not waited out.
+    tokio::select! {
+        () = work => {}
+        _ = shutdown.changed() => {}
     }
 }

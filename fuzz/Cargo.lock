@@ -5606,9 +5606,9 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vta-sdk"
-version = "0.120.0"
+version = "0.122.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc9474d88e78f35c10b43aa671d5fbd3a1254e0460c7a16e4e4dbc5d3623caca"
+checksum = "753e5dc3dd1de714489dc39a3d8d32ed7b70192cec9f6c6091ad26db9d5077c7"
 dependencies = [
  "aes-gcm",
  "affinidi-crypto",
@@ -5651,14 +5651,15 @@ dependencies = [
  "uuid",
  "vta-signing",
  "vti-specs",
+ "vti-specs-vta",
  "zeroize",
 ]
 
 [[package]]
 name = "vta-signing"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9e775883e38b0e9a51e803f99fadec1ae476652e06ac0503c9fb8d0242f04f6"
+checksum = "c616e2663722f65fc55ace7538e7cadc5446dddb5d875d4d25e7ce4d7d05ee0f"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -5673,9 +5674,9 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.96.0"
+version = "0.98.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69db51c3c74be8b1711243398aa199d12b9344a7845ea20aaaa212ce933e1b61"
+checksum = "852b0d96e363acbd1b295be61244e708f9462197e7eb7a969732a41efd0b9e8d"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -5718,9 +5719,9 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330ac043cfa3c6cc4170978155d99d4997362bdf7cb3ceb745de93980d98d782"
+checksum = "0a3e12718ef5c89070a82bb874fba46b34157291408a0feb887c68d178e1ff63"
 dependencies = [
  "aes-gcm",
  "argon2 0.6.0",
@@ -5758,9 +5759,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vta"
-version = "0.28.0"
+version = "0.28.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91fb58db5ed1f41a77389bbd37bc307b712027e1ecdd1ad101e77ec9519db654"
+checksum = "bd520471057bd1ed8083ab4a43cfb461636cd321b0e0c16283f81632a85dfd70"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",

@@ -129,6 +129,32 @@ const EXEMPT: &[Exemption] = &[
         "constructs the backend the key pull installs into; reads no key",
     ),
     (
+        "did-hosting-common/src/server/key_pull_loop.rs::secret_store_of",
+        "fn secret_store_of<H:KeyPullHost>(host:&H)",
+        1,
+        "opens the backend through open_secret_store and logs a failure; reads no key",
+    ),
+    (
+        "did-hosting-common/src/server/key_pull_loop.rs::context",
+        "fn context<'a,H:KeyPullHost>(host:&'a H",
+        1,
+        "hands the opened backend on to the key pull; reads no key",
+    ),
+    (
+        "did-hosting-common/src/server/key_change.rs::held_keys",
+        "fn held_keys(change:&OpenChange",
+        1,
+        "looks up the held keys of a key change; answer proves none that is in the \
+         RevokedSet it loads",
+    ),
+    (
+        "did-hosting-common/src/server/key_change.rs::follow",
+        "fn follow(&self,ctx:&PullContext<'_>,now:u64)",
+        1,
+        "asks whether the new keys are held and loaded, and hands them to answer, which \
+         loads the RevokedSet before it uses one",
+    ),
+    (
         "did-hosting-control/src/identity_rotation.rs::open_secret_store",
         "fn open_secret_store(&self)->Result<Box<dyn SecretStore>,AppError>",
         1,

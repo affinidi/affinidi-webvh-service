@@ -37,6 +37,7 @@ pub mod identity_import_log;
 pub mod identity_rotate;
 pub mod identity_scid_alias;
 pub mod init;
+pub mod key_change;
 pub mod key_import;
 pub mod key_pull;
 pub mod key_pull_loop;
@@ -74,6 +75,9 @@ pub mod store;
 // Background work as data, and the supervisor that runs and stops it.
 #[cfg(feature = "server-core")]
 pub mod supervise;
+#[cfg(all(feature = "server-core", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub mod test_log;
 pub mod time;
 // The Trust Tasks framework integration: dispatch, proof verification,
 // the sender-bound gate and outbound sends.
