@@ -1346,6 +1346,77 @@ async fn a_batched_resync_is_not_appended_while_one_is_queued() {
     );
 }
 
+/// A batched resync queues the server's own DID in a row of its own, ahead of
+/// the batch and also while an earlier batch is queued; one the server holds
+/// as it is now is not queued.
+#[tokio::test]
+async fn a_batched_resync_queues_the_servers_own_did_by_itself() {
+    let (state, _dir) = test_state().await;
+    let edge = "did:webvh:QEdge:host:edge";
+    for (m, did_id) in [("a", "did:webvh:Q:host:a"), ("edge", edge)] {
+        state
+            .dids_ks
+            .insert(did_key(m), &record_at(m, did_id, 1))
+            .await
+            .unwrap();
+        state
+            .dids_ks
+            .insert_raw(
+                did_hosting_common::did_ops::content_log_key(m),
+                b"{}".to_vec(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut instance: crate::registry::ServiceInstance = serde_json::from_value(json!({
+        "instanceId": crate::registry::instance_id_for(edge),
+        "serviceType": "server",
+        "url": "https://edge.example",
+        "status": "active",
+        "registeredAt": 1,
+        "metadata": { "did": edge },
+    }))
+    .unwrap();
+    instance.sync_batch_capable = true;
+    crate::registry::register_instance(&state.registry_ks, &instance)
+        .await
+        .unwrap();
+    let subjects = || async {
+        crate::outbox::list_pending_for_target(&state.store, edge)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(key, entry)| (key, entry.subject.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let own = crate::outbox::Subject::Did {
+        mnemonic: "edge".into(),
+    };
+    let batch = crate::outbox::Subject::DidBatch {
+        mnemonics: vec!["a".into()],
+    };
+
+    let holds_own = crate::server_push::parse_reported(&json!({
+        "preloaded_dids": [{ "mnemonic": "edge", "did_id": edge, "version_count": 1 }]
+    }));
+    crate::server_push::sync_all_dids_now(&state, edge, holds_own).await;
+    let queued = subjects().await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].1, batch);
+
+    crate::server_push::sync_all_dids_now(&state, edge, Default::default()).await;
+    let queued = subjects().await;
+    assert_eq!(queued.len(), 2, "the batch is still queued");
+    assert_eq!(queued[1].1, own);
+
+    for (key, _) in queued {
+        crate::outbox::remove(&state.store, key).await.unwrap();
+    }
+    crate::server_push::sync_all_dids_now(&state, edge, Default::default()).await;
+    let queued: Vec<_> = subjects().await.into_iter().map(|(_, s)| s).collect();
+    assert_eq!(queued, [own, batch]);
+}
+
 /// A registration queues the server's domain rows ahead of its DID rows.
 #[tokio::test]
 async fn a_resync_queues_domains_before_dids() {
