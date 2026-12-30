@@ -255,6 +255,17 @@ impl OobHost for DidHostingOob<'_> {
                     .into(),
             );
         }
+        // A reply: with both keys where this service's document lists both.
+        if proof == StepProof::Authentication {
+            let signer = crate::signing::control_document_signer(self.state, did)
+                .map_err(|e| e.to_string())?;
+            let document = parse(response).map_err(|e| e.to_string())?;
+            let signed = did_hosting_common::server::trust_tasks::sign_document(&document, &signer)
+                .await
+                .map_err(|e| e.to_string())?;
+            *response = serde_json::to_value(&signed).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         *response = sign_trust_task(
             response,
             &secret,

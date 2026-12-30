@@ -44,7 +44,7 @@ pub async fn sync_to_control_messaging(
         debug!("stats sync skipped: service identity not loaded, cannot sign");
         return;
     };
-    let signer = match did_hosting_common::server::trust_tasks::identity_signing_secret(
+    let signer = match did_hosting_common::server::trust_tasks::identity_document_signer(
         identity, server_did,
     ) {
         Ok(s) => s,

@@ -288,6 +288,7 @@ impl Candidate {
         doc: &TrustTask<Value>,
         sender: &str,
         my_vid: &str,
+        own_posture: Option<&did_hosting_common::server::own_posture::OwnPosture>,
     ) -> Result<SelfCertifiedWebs, did_hosting_common::server::trust_tasks::BoundError> {
         let proven = crate::self_certify::verify_against_document(
             doc,
@@ -295,6 +296,7 @@ impl Candidate {
             self.document,
             sender,
             my_vid,
+            own_posture,
         )
         .await?;
         if proven != self.did {

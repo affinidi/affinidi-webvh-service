@@ -37,16 +37,22 @@
 
 use std::time::{Duration, SystemTime};
 
+use affinidi_did_common::posture::CryptoPosture;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
 use affinidi_time::Rfc3339Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask, VerificationError};
 
 use super::verifier::{
-    TransportBoundVerifier, VerifyFailure, VerifyFailureKind, controller_did, single_proof,
+    TransportBoundVerifier, VerifyFailure, VerifyFailureKind, checked_proofs, controller_did,
+    single_proof,
 };
 use crate::scid::same_reference;
 use crate::server::didcomm_unpack::{FRESHNESS_WINDOW_SECS, FUTURE_SKEW_SECS};
+use crate::server::identity::PostQuantumSigningKey;
+use crate::server::own_posture::{OwnPosture, PostureState};
+use crate::server::proof_set_peers::{self, ProofSetPeers};
 
 /// Why a document failed [`verify_sender_bound`].
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +81,10 @@ pub enum BoundError {
     /// proof could not be checked. May clear on its own.
     #[error("proof could not be checked: {0}")]
     Unreachable(VerificationError),
+    /// Every proof verified, but none is by a post-quantum key, which this
+    /// service's own cryptographic posture requires of the issuer.
+    #[error("a post-quantum proof is required: {0}")]
+    PostQuantumRequired(VerificationError),
 }
 
 /// A verification failure keeps the kind the verifier decided: an
@@ -84,6 +94,9 @@ impl From<VerifyFailure> for BoundError {
     fn from(failure: VerifyFailure) -> Self {
         match failure.kind {
             VerifyFailureKind::Unreachable => BoundError::Unreachable(failure.error),
+            VerifyFailureKind::PostQuantumRequired => {
+                BoundError::PostQuantumRequired(failure.error)
+            }
             _ => BoundError::Proof(failure.error),
         }
     }
@@ -96,6 +109,15 @@ impl BoundError {
         BoundError::Unreachable(VerificationError::Other(format!(
             "signer DID unreachable: {detail}"
         )))
+    }
+
+    /// Whether the issuer is told of the failure with a signed refusal, where
+    /// an unverified document otherwise gets no answer. Its proofs all
+    /// verified, so the answer goes to who sent it, and it is what teaches a
+    /// hybrid issuer that this service makes and reads proof sets
+    /// ([`crate::server::proof_set_peers`]).
+    pub fn answers_issuer(&self) -> bool {
+        matches!(self, BoundError::PostQuantumRequired(_))
     }
 
     /// Whether the failure may clear on its own — the signer's DID could not be
@@ -140,8 +162,25 @@ impl BoundError {
             BoundError::Proof(e) => RejectReason::ProofInvalid {
                 reason: proof_failure_reason(e).into(),
             },
+            // Its proofs verified, so this answers the issuer itself, and says
+            // only what its own DID document and this service's publish.
+            BoundError::PostQuantumRequired(_) => RejectReason::ProofInvalid {
+                reason: POST_QUANTUM_REQUIRED.into(),
+            },
             BoundError::Unreachable(_) => RejectReason::Unavailable { retry_after: None },
         }
+    }
+
+    /// The payload of the `trust-task-error` this failure is answered with:
+    /// [`Self::reject_reason`], and to an issuer that is told what to change
+    /// ([`Self::answers_issuer`]) in words the framework's own text for the
+    /// code leaves out.
+    pub fn refusal(&self) -> trust_tasks_rs::ErrorPayload {
+        let mut payload: trust_tasks_rs::ErrorPayload = self.reject_reason().into();
+        if self.answers_issuer() {
+            payload.message = Some(POST_QUANTUM_REQUIRED.into());
+        }
+        payload
     }
 }
 
@@ -252,7 +291,13 @@ where
     }
     // The identity, not the reference: a did:scid issuer may carry the `src`
     // its recipient needed to resolve it, which is not part of who it is.
-    Ok(crate::scid::identity(issuer_of(doc)?))
+    let issuer = crate::scid::identity(issuer_of(doc)?);
+    // A peer the caller named is one this service deals with. Any other signer
+    // is learned from once it is authorised ([`TransportBoundVerifier::learn_proof_sets`]).
+    if expected_issuer.is_some() {
+        verifier.learn_proof_sets(&issuer, doc).await;
+    }
+    Ok(issuer)
 }
 
 fn issuer_of<P>(doc: &TrustTask<P>) -> Result<&str, BoundError> {
@@ -272,7 +317,7 @@ pub fn precheck_sender_bound<P>(
     my_vid: &str,
     now: SystemTime,
 ) -> Result<(), BoundError> {
-    if single_proof(doc).map_err(BoundError::Proof)?.is_none() {
+    if checked_proofs(doc).map_err(BoundError::Proof)?.is_empty() {
         return Err(BoundError::MissingProof);
     }
     let issuer = issuer_of(doc)?;
@@ -361,6 +406,22 @@ impl BoundKeyError {
     }
 }
 
+/// What an issuer is told when this service's posture requires a post-quantum
+/// proof of it and the document carries none.
+pub const POST_QUANTUM_REQUIRED: &str = "this service requires a post-quantum proof: sign the \
+     document with a proof set holding one proof by your classical key and one by an ML-DSA key \
+     your DID document lists for the same purpose";
+
+/// Whether `payload`, of a `trust-task-error`, refuses the proof of the
+/// document it answers. Read from its code, which `trust-task-error/0.1`
+/// spells `proof_invalid`.
+pub fn refuses_the_proof(payload: &Value) -> bool {
+    matches!(
+        payload.get("code").and_then(Value::as_str),
+        Some("proofInvalid" | "proof_invalid")
+    )
+}
+
 /// What a sender is told about a proof that did not verify: the kind of
 /// failure, never the verifier's own text. That text can carry a resolver's
 /// or a cryptosuite library's detail about this service's lookups; it is
@@ -436,29 +497,196 @@ where
 
 /// Sign an unsigned document (no `proof`) with `signer`, returning it with the
 /// proof attached. `eddsa-jcs-2022`, `proofPurpose: authentication` — the
-/// operational purpose [`verify_sender_bound`] requires. `signer` must be one
+/// operational purpose [`verify_sender_bound`] requires. The key must be one
 /// of the issuer's `authentication` keys.
+///
+/// A service's own [`DocumentSigner`] signs with its post-quantum key too, as
+/// a proof set, where the document needs one ([`DocumentSigner::needs_set`]).
 ///
 /// The document's `issuer` must be the DID of `signer`'s verification method;
 /// the signing call refuses otherwise, so a document that could never verify
 /// is never produced.
 pub async fn sign_document(
     doc: &TrustTask<Value>,
-    signer: &affinidi_tdk::secrets_resolver::secrets::Secret,
+    signer: &dyn SignsDocuments,
 ) -> Result<TrustTask<Value>, SignError> {
-    use trust_tasks_proof::affinidi::{CryptoSuite, SignOptions, sign_trust_task};
+    use trust_tasks_proof::affinidi::{
+        CryptoSuite, SignOptions, sign_trust_task, sign_trust_task_set,
+    };
 
     let unsigned = serde_json::to_value(doc).map_err(|e| SignError(e.to_string()))?;
-    let signed = sign_trust_task(
-        &unsigned,
-        signer,
-        SignOptions::new()
-            .with_proof_purpose(super::verifier::OPERATIONAL_PROOF_PURPOSE)
-            .with_cryptosuite(CryptoSuite::EddsaJcs2022),
-    )
-    .await
+    let options = SignOptions::new().with_proof_purpose(super::verifier::OPERATIONAL_PROOF_PURPOSE);
+    let signed = match signer.second_key_for(doc).await? {
+        Some(post_quantum) => {
+            sign_trust_task_set(&unsigned, &[signer.classical(), post_quantum], options).await
+        }
+        None => {
+            sign_trust_task(
+                &unsigned,
+                signer.classical(),
+                options.with_cryptosuite(CryptoSuite::EddsaJcs2022),
+            )
+            .await
+        }
+    }
     .map_err(|e| SignError(e.to_string()))?;
     serde_json::from_value(signed).map_err(|e| SignError(e.to_string()))
+}
+
+/// What [`sign_document`] signs with: one key, or a service's own keys.
+#[async_trait::async_trait]
+pub trait SignsDocuments: Send + Sync {
+    /// The Ed25519 key every document is signed with.
+    fn classical(&self) -> &Secret;
+
+    /// The post-quantum key `doc` is signed with as well. An error when it
+    /// needs one that cannot be had: it is not signed at all then.
+    async fn second_key_for(&self, _doc: &TrustTask<Value>) -> Result<Option<&Secret>, SignError> {
+        Ok(None)
+    }
+}
+
+/// One key signs alone.
+impl SignsDocuments for Secret {
+    fn classical(&self) -> &Secret {
+        self
+    }
+}
+
+/// A service's own keys for the documents it sends: its operational Ed25519
+/// key and its operational ML-DSA-65 key, with what decides whether the
+/// second is used.
+#[derive(Clone)]
+pub struct DocumentSigner {
+    classical: Secret,
+    post_quantum: PostQuantumSigningKey,
+    own_posture: OwnPosture,
+    known: Option<ProofSetPeers>,
+    resolver: affinidi_did_resolver_cache_sdk::DIDCacheClient,
+}
+
+impl DocumentSigner {
+    /// Whether `doc` needs a proof set.
+    ///
+    /// Always when this service's own posture is `pq`, and always for a reply
+    /// or a refusal: a service that lists an ML-DSA key answers with both
+    /// proofs whoever asked (`vta/dids/_shared/0.7` §21.5 item 7), which is
+    /// also what teaches a peer that this one makes sets. A request goes by
+    /// the effective posture its recipient's DID document declares:
+    ///
+    /// - `pq`: yes. It cannot accept anything less.
+    /// - `hybrid`: once the recipient is known to accept a set
+    ///   ([`crate::server::proof_set_peers`]). Until then one proof, because
+    ///   its software may be from before proof sets and would refuse the array.
+    /// - `classical`: no, and what was known of it is removed.
+    /// - Unreadable: if it is known to accept one. Otherwise one proof, logged
+    ///   at warn, because a hybrid recipient may refuse that.
+    pub async fn needs_set(&self, doc: &TrustTask<Value>) -> bool {
+        doc.type_uri.is_response()
+            || crate::server::trust_tasks::is_framework_error(&doc.type_uri)
+            || self.set_for(doc.recipient.as_deref()).await
+    }
+
+    /// Whether this service can sign a reply now: not while its DID document
+    /// lists an ML-DSA key and it holds none it can sign with.
+    pub fn signs_replies(&self) -> Result<(), SignError> {
+        match self.post_quantum {
+            PostQuantumSigningKey::NotListed if !self.is_pq() => Ok(()),
+            _ => self.post_quantum_key().map(|_| ()),
+        }
+    }
+
+    fn is_pq(&self) -> bool {
+        self.own_posture.state() == PostureState::Known(CryptoPosture::Pq)
+    }
+
+    /// The post-quantum key of a proof set, or why there is none to sign with.
+    fn post_quantum_key(&self) -> Result<&Secret, SignError> {
+        match &self.post_quantum {
+            PostQuantumSigningKey::Held(key) => Ok(key),
+            PostQuantumSigningKey::NotListed => Err(SignError(
+                "this service's posture requires a post-quantum proof, and its DID document \
+                 lists no ML-DSA key"
+                    .into(),
+            )),
+            PostQuantumSigningKey::Missing(kids) => Err(SignError(format!(
+                "this document needs a post-quantum proof, and this service holds no ML-DSA-65 \
+                 key its DID document lists (it lists {})",
+                kids.join(", ")
+            ))),
+        }
+    }
+
+    /// Whether a request to `recipient` would go with a proof set now. `false`
+    /// when this service's DID document lists no ML-DSA key to make one with.
+    pub async fn request_needs_set(&self, recipient: &str) -> bool {
+        !matches!(self.post_quantum, PostQuantumSigningKey::NotListed)
+            && self.set_for(Some(recipient)).await
+    }
+
+    /// Whether a request to `recipient` needs a proof set ([`Self::needs_set`]).
+    async fn set_for(&self, recipient: Option<&str>) -> bool {
+        if self.is_pq() {
+            return true;
+        }
+        let Some(recipient) = recipient else {
+            return false;
+        };
+        let posture = proof_set_peers::posture_of(&self.resolver, recipient).await;
+        if posture == Ok(CryptoPosture::Pq) {
+            return true;
+        }
+        let known = match &self.known {
+            Some(peers) => peers.is_known(recipient).await,
+            None => false,
+        };
+        match posture {
+            Ok(CryptoPosture::Classical) => {
+                if known && let Some(peers) = &self.known {
+                    peers.drop_classical(recipient).await;
+                }
+                false
+            }
+            Ok(_) => known,
+            Err(_) if known => true,
+            Err(e) => {
+                tracing::warn!(
+                    recipient = %crate::log_safe(recipient),
+                    error = %crate::log_safe(&e),
+                    "the recipient's DID document could not be read, so it is sent one \
+                     classical proof; a hybrid recipient may refuse it"
+                );
+                false
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SignsDocuments for DocumentSigner {
+    fn classical(&self) -> &Secret {
+        &self.classical
+    }
+
+    async fn second_key_for(&self, doc: &TrustTask<Value>) -> Result<Option<&Secret>, SignError> {
+        // Nothing to add, whatever the recipient asks for.
+        if matches!(self.post_quantum, PostQuantumSigningKey::NotListed) && !self.is_pq() {
+            return Ok(None);
+        }
+        if !self.needs_set(doc).await {
+            // Its document lists an ML-DSA key and has not been read since the
+            // service started, so its posture may be `pq`.
+            if self.own_posture.state() == PostureState::Unread {
+                return Err(SignError(
+                    "this service's own DID document has not been read yet, so whether one \
+                     classical proof is enough is not known"
+                        .into(),
+                ));
+            }
+            return Ok(None);
+        }
+        self.post_quantum_key().map(Some)
+    }
 }
 
 /// A document could not be signed.
@@ -475,7 +703,7 @@ pub struct SignError(pub String);
 pub fn identity_signing_secret(
     identity: &crate::server::identity::ServiceIdentity,
     expected_did: &str,
-) -> Result<affinidi_tdk::secrets_resolver::secrets::Secret, SignError> {
+) -> Result<Secret, SignError> {
     // A key the current document no longer lists signs nothing.
     if let Some(reason) = identity.signing_suspension() {
         return Err(SignError(format!("signing is suspended: {reason}")));
@@ -496,17 +724,35 @@ pub fn identity_signing_secret(
     })
 }
 
-/// Whether a service can sign an answer now ([`identity_signing_secret`]). One
-/// that cannot refuses a task before it runs: its peers refuse an unsigned
-/// answer, so nobody would learn what the task did.
+/// Whether a service can sign an answer now ([`identity_signing_secret`], and
+/// [`DocumentSigner::signs_replies`]). One that cannot refuses a task before it
+/// runs: its peers refuse an unsigned answer, so nobody would learn what the
+/// task did.
 pub fn can_sign(
     identity: Option<&crate::server::identity::ServiceIdentity>,
     did: Option<&str>,
 ) -> bool {
     match (identity, did) {
-        (Some(identity), Some(did)) => identity_signing_secret(identity, did).is_ok(),
+        (Some(identity), Some(did)) => {
+            identity_document_signer(identity, did).is_ok_and(|s| s.signs_replies().is_ok())
+        }
         _ => false,
     }
+}
+
+/// This service's keys for signing the documents it sends:
+/// [`identity_signing_secret`], and its post-quantum operational key beside it.
+pub fn identity_document_signer(
+    identity: &crate::server::identity::ServiceIdentity,
+    expected_did: &str,
+) -> Result<DocumentSigner, SignError> {
+    Ok(DocumentSigner {
+        classical: identity_signing_secret(identity, expected_did)?,
+        post_quantum: identity.post_quantum_signing_key(),
+        own_posture: identity.own_posture().clone(),
+        known: identity.proof_set_peers().cloned(),
+        resolver: identity.did_resolver.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -514,7 +760,6 @@ mod tests {
     use std::sync::Arc;
 
     use affinidi_data_integrity::DidKeyResolver;
-    use affinidi_tdk::secrets_resolver::secrets::Secret;
     use serde_json::json;
 
     use super::*;
@@ -540,6 +785,155 @@ mod tests {
         let (did, secret) = signer(seed);
         let doc = build_request(TYPE, &did, to, json!({ "mnemonic": "alice" })).unwrap();
         (did.clone(), sign_document(&doc, &secret).await.unwrap())
+    }
+
+    /// A document for the resolver's cache: an Ed25519 key, and at a declared
+    /// posture an ML-DSA-65 one beside it.
+    fn document(did: &str, posture: Option<&str>) -> affinidi_did_common::Document {
+        let mut keys = vec![Secret::generate_ed25519(None, Some(&[1; 32]))];
+        if posture.is_some() {
+            keys.push(Secret::generate_ml_dsa_65(None, Some(&[1; 32])));
+        }
+        let ids: Vec<String> = (0..keys.len()).map(|i| format!("{did}#k{i}")).collect();
+        let methods: Vec<Value> = keys
+            .iter()
+            .zip(&ids)
+            .map(|(k, id)| {
+                json!({ "id": id, "type": "Multikey", "controller": did,
+                        "publicKeyMultibase": k.get_public_keymultibase().unwrap() })
+            })
+            .collect();
+        let mut doc = json!({ "id": did, "verificationMethod": methods, "authentication": ids });
+        if let Some(posture) = posture {
+            doc["keyRoles"] = json!({ "operational": ids });
+            doc["cryptoPosture"] = json!(posture);
+        }
+        serde_json::from_value(doc).unwrap()
+    }
+
+    /// Which recipients get a proof set, by this service's posture, theirs,
+    /// what is known of them, and whether the document is a request.
+    #[tokio::test]
+    async fn a_set_goes_where_one_proof_is_refused_and_a_set_is_read() {
+        use crate::server::identity::ServiceIdentity;
+        const ME: &str = "did:web:me.example";
+        const HYBRID: &str = "did:webvh:QmHybrid:peer.example:a";
+        const CLASSICAL: &str = "did:web:classical.example";
+        const PQ: &str = "did:web:pq.example";
+        // `.invalid` never resolves.
+        const UNREAD: &str = "did:web:nowhere.invalid";
+        const ALL: [&str; 4] = [CLASSICAL, HYBRID, PQ, UNREAD];
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::server::store::Store::open(&crate::server::config::StoreConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (identity, _) = ServiceIdentity::hybrid_for_tests(ME, 7).await.unwrap();
+        identity.keep_proof_set_peers(&store).unwrap();
+        let mut cache = identity.did_resolver.clone();
+        for (did, posture) in [
+            (CLASSICAL, None),
+            (HYBRID, Some("hybrid")),
+            (PQ, Some("pq")),
+        ] {
+            cache.add_did_document(did, document(did, posture)).await;
+        }
+        let signer = identity_document_signer(&identity, ME).unwrap();
+        let request = |to: &str| build_request(TYPE, ME, to, json!({})).unwrap();
+        let sets = async |signer: &DocumentSigner, answer: bool| {
+            let mut got = Vec::new();
+            for to in ALL {
+                let mut doc = request(to);
+                if answer {
+                    doc = request(to).respond_with("r", json!({}));
+                    (doc.issuer, doc.recipient) = (Some(ME.into()), Some(to.into()));
+                }
+                let signed = sign_document(&doc, signer).await.unwrap();
+                got.push(signed.proof.unwrap().is_set());
+            }
+            got
+        };
+        assert_eq!(sets(&signer, false).await, [false, false, true, false]);
+        assert_eq!(sets(&signer, true).await, [true; 4], "a reply always");
+        assert!(signer.signs_replies().is_ok());
+
+        // A set the peer made teaches it, for every name of its log; one proof
+        // or a classical peer's does not.
+        let peers = identity.proof_set_peers().unwrap();
+        let single = sign_document(&request(CLASSICAL), &signer).await.unwrap();
+        let set = sign_document(&request(PQ), &signer).await.unwrap();
+        assert!(!peers.learn(&cache, HYBRID, &single).await);
+        assert!(!peers.learn(&cache, CLASSICAL, &set).await);
+        assert!(!peers.learn(&cache, UNREAD, &set).await);
+        assert!(peers.learn(&cache, HYBRID, &set).await);
+        assert!(!peers.learn(&cache, HYBRID, &set).await, "written once");
+        // One proof later does not end it.
+        assert!(!peers.learn(&cache, HYBRID, &single).await);
+        assert!(peers.is_known("did:scid:vh:1:QmHybrid?src=x.example").await);
+        assert_eq!(sets(&signer, false).await, [false, true, true, false]);
+
+        // A posture that drops to classical ends it.
+        cache.add_did_document(HYBRID, document(HYBRID, None)).await;
+        assert_eq!(sets(&signer, false).await, [false, false, true, false]);
+        assert!(peers.list().await.unwrap().0.is_empty());
+
+        // A record that cannot be read is named, can be removed, and is
+        // replaced when the peer teaches it again.
+        let rows = store.keyspace(crate::server::store::KS_IDENTITY).unwrap();
+        let damage = async || {
+            let key = format!("proof_set_peer:{PQ}");
+            rows.insert_raw(key, b"{".to_vec()).await.unwrap();
+        };
+        damage().await;
+        let (known, unreadable) = peers.list().await.unwrap();
+        assert!(known.is_empty());
+        assert_eq!(unreadable, [PQ]);
+        assert!(peers.forget(&unreadable[0]).await.unwrap());
+        assert!(!peers.forget(PQ).await.unwrap());
+        damage().await;
+        assert!(peers.learn(&cache, PQ, &set).await);
+        assert!(peers.is_known(PQ).await);
+
+        // A `pq` service never signs with less.
+        identity.own_posture().note(CryptoPosture::Pq, None);
+        assert_eq!(sets(&signer, false).await, [true; 4]);
+
+        // A listed key this service cannot use: where a set is needed, nothing
+        // is signed; elsewhere one proof goes as before.
+        identity.own_posture().note(CryptoPosture::Hybrid, None);
+        let missing = DocumentSigner {
+            post_quantum: PostQuantumSigningKey::Missing(vec![format!("{ME}#key-2")]),
+            ..signer
+        };
+        assert!(sign_document(&request(PQ), &missing).await.is_err());
+        let doc = sign_document(&request(CLASSICAL), &missing).await.unwrap();
+        assert!(!doc.proof.unwrap().is_set());
+        // No reply can be signed then, so no task is to run.
+        let mut reply = request(CLASSICAL).respond_with("r", json!({}));
+        (reply.issuer, reply.recipient) = (Some(ME.into()), Some(CLASSICAL.into()));
+        assert!(sign_document(&reply, &missing).await.is_err());
+        assert!(missing.signs_replies().is_err());
+        // One that lists no ML-DSA key replies with its one proof.
+        let classical = DocumentSigner {
+            post_quantum: PostQuantumSigningKey::NotListed,
+            ..missing
+        };
+        assert!(classical.signs_replies().is_ok());
+        let doc = sign_document(&reply, &classical).await.unwrap();
+        assert!(!doc.proof.unwrap().is_set());
+
+        // Before its own document is read its posture may be `pq`: one proof
+        // is not enough to go by, a set always is.
+        let unread = DocumentSigner {
+            own_posture: OwnPosture::default(),
+            ..identity_document_signer(&identity, ME).unwrap()
+        };
+        assert!(sign_document(&request(CLASSICAL), &unread).await.is_err());
+        let doc = sign_document(&request(PQ), &unread).await.unwrap();
+        assert!(doc.proof.unwrap().is_set());
     }
 
     const PURPOSES: &[&str] = &["authentication", "assertionMethod"];

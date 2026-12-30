@@ -109,7 +109,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use affinidi_messaging_didcomm_service::DIDCommService;
-use affinidi_tdk::secrets_resolver::secrets::Secret;
 use did_hosting_common::did_ops::{self, DidRecord};
 use did_hosting_common::didcomm_types::*;
 use did_hosting_common::server::did_index::record_domain;
@@ -118,7 +117,10 @@ use did_hosting_common::server::error::AppError;
 use did_hosting_common::server::identity::mnemonic_from_did;
 use did_hosting_common::server::path_locks::{PathGuard, PathLocks};
 use did_hosting_common::server::store::{KS_OUTBOUND_QUEUE, KeyspaceHandle, Store, WriteBatch};
-use did_hosting_common::server::trust_tasks::send::{Peers, build_signed_request, send_trust_task};
+use did_hosting_common::server::trust_tasks::send::{
+    PeerRefused, Peers, SendError, build_signed_request, send_trust_task,
+};
+use did_hosting_common::server::trust_tasks::{DocumentSigner, SignsDocuments};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -268,6 +270,9 @@ struct AckRef {
     row: String,
     #[serde(default)]
     fp: Option<String>,
+    /// Whether the document carried a proof set ([`rearm_with_proof_set`]).
+    #[serde(default)]
+    set: bool,
 }
 
 /// What an `outbox-ref:` index holds.
@@ -321,14 +326,15 @@ mod metric {
 }
 
 /// Count and log an enqueue that failed: the change it carried reaches the
-/// target only on its next registration.
+/// target only on its next registration, a watcher only when the DID is
+/// published again.
 pub fn note_enqueue_failure(target_did: &str, what: &str, error: &AppError) {
     metric::enqueue_failure();
     warn!(
         target_did,
         what,
         error = %error,
-        "outbox: enqueue failed; the target converges on its next registration"
+        "outbox: enqueue failed; an edge converges on its next registration, a watcher when the DID is published again"
     );
 }
 
@@ -901,7 +907,7 @@ pub async fn record_sent(
     entry: &OutboxEntry,
     doc_id: &str,
 ) -> Result<Option<OutboxEntry>, AppError> {
-    record_sending(store, &key, entry, doc_id, None).await
+    record_sending(store, &key, entry, doc_id, None, false).await
 }
 
 async fn record_sending(
@@ -910,6 +916,7 @@ async fn record_sending(
     entry: &OutboxEntry,
     doc_id: &str,
     fp: Option<String>,
+    set: bool,
 ) -> Result<Option<OutboxEntry>, AppError> {
     let mut sent_docs = entry.sent_docs.clone();
     // A row from before `sent_docs` existed carries only its last document.
@@ -931,6 +938,7 @@ async fn record_sending(
     let ack = AckRef {
         row: String::from_utf8_lossy(key).into_owned(),
         fp,
+        set,
     };
     Ok(
         rewrite_if_present(store, key, &next, Some((doc_id, ack)), &dropped)
@@ -968,6 +976,7 @@ pub async fn record_prepared_sent(
     key: Vec<u8>,
     prepared: &Prepared,
     doc_id: &str,
+    set: bool,
 ) -> Result<Option<OutboxEntry>, AppError> {
     record_sending(
         store,
@@ -975,8 +984,100 @@ pub async fn record_prepared_sent(
         &prepared.entry,
         doc_id,
         prepared.fingerprint.clone(),
+        set,
     )
     .await
+}
+
+/// What a refusal of a document's proof led to ([`rearm_with_proof_set`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProofRefusal {
+    /// The entry goes again now, with a proof set.
+    Rearmed,
+    /// The document carried a set. A member was lost on the way, or the target
+    /// reads another version of this service's DID document.
+    OfSet,
+    /// Nothing better to send: the entry waits for its next attempt.
+    Waits,
+}
+
+/// Say that `target` refused the proof of `doc_id` and its entry stays queued,
+/// holding up those behind it.
+pub(crate) fn warn_refused_proof(target: &str, doc_id: &str, refusal: ProofRefusal) {
+    match refusal {
+        ProofRefusal::Rearmed => {
+            info!(target_did = %target, doc_id, "outbox: one proof refused; going again with a proof set");
+        }
+        ProofRefusal::OfSet => warn!(
+            target_did = %target,
+            doc_id,
+            "outbox: a target refused the proofs of a document sent with a proof set: one was \
+             removed on the way, or the target reads another version of this service's DID \
+             document. The entry stays queued and is sent again"
+        ),
+        ProofRefusal::Waits => warn!(
+            target_did = %target,
+            doc_id,
+            "outbox: a target refused the proof of a document, which would go the same way again. \
+             The entry stays queued and is sent again"
+        ),
+    }
+}
+
+/// `signer` refused the proof of document `doc_id`: when that went with one
+/// proof and a request to `signer` goes with a set now, make its entry due.
+/// Never settles: the refusal is of the proof, not of
+/// the op, and whoever carries a set can provoke one by stripping a member.
+/// The entry keeps its count of sends, so a peer that refuses every proof is
+/// given up on as one that never answers is.
+pub(crate) async fn rearm_with_proof_set(
+    state: &AppState,
+    signer: &str,
+    doc_id: &str,
+) -> Result<ProofRefusal, AppError> {
+    let ks = outbox_ks(&state.store)?;
+    let Some(ack) = ks.get::<AckRef>(ack_key(signer, doc_id)).await? else {
+        return Ok(ProofRefusal::Waits);
+    };
+    if ack.set {
+        return Ok(ProofRefusal::OfSet);
+    }
+    let Some(control_did) = state.config.server_did.as_deref() else {
+        return Ok(ProofRefusal::Waits);
+    };
+    if !crate::signing::control_document_signer(state, control_did)?
+        .request_needs_set(signer)
+        .await
+    {
+        return Ok(ProofRefusal::Waits);
+    }
+    let key = ack.row.into_bytes();
+    let peek = match ks.get::<OutboxEntry>(key.clone()).await? {
+        Some(e) if e.target_did == signer => e,
+        _ => return Ok(ProofRefusal::Waits),
+    };
+    let _subject = match peek.subject.as_ref() {
+        Some(s) => subject_guard(state, s).await,
+        None => None,
+    };
+    // Only while that document is the one awaited: a later one may be on its
+    // way already.
+    let entry = match ks.get::<OutboxEntry>(key.clone()).await? {
+        Some(e) if e.awaiting_ack.as_deref() == Some(doc_id) => e,
+        _ => return Ok(ProofRefusal::Waits),
+    };
+    let next = OutboxEntry {
+        next_attempt_at: now_epoch(),
+        awaiting_ack: None,
+        ..entry
+    };
+    Ok(
+        if rewrite_if_present(&state.store, &key, &next, None, &[]).await? {
+            ProofRefusal::Rearmed
+        } else {
+            ProofRefusal::Waits
+        },
+    )
 }
 
 /// Drop every literal entry queued for `target_did` under `msg_type` whose
@@ -1236,7 +1337,7 @@ pub async fn signed_document(
     control_did: &str,
     target_did: &str,
     prepared: &Prepared,
-    signer: &Secret,
+    signer: &dyn SignsDocuments,
 ) -> Result<trust_tasks_rs::TrustTask<Value>, Box<dyn std::error::Error + Send + Sync>> {
     build_signed_request(
         &prepared.msg_type,
@@ -1252,7 +1353,7 @@ pub async fn signed_document(
 struct SendCtx {
     svc: DIDCommService,
     control_did: String,
-    signer: Secret,
+    signer: DocumentSigner,
     fallback: TransportFallback,
 }
 
@@ -1308,7 +1409,7 @@ pub async fn run_tick(state: &AppState) -> TickReport {
 
     // Every entry goes out signed; without the key there is nothing an edge
     // would accept, so leave the queue intact for a later tick.
-    let signer = match crate::signing::control_signing_secret(state, &control_did) {
+    let signer = match crate::signing::control_document_signer(state, &control_did) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "outbox tick: cannot sign outbound documents; skipping");
@@ -1408,6 +1509,19 @@ async fn process_target(state: &AppState, ctx: &SendCtx, target: &str) -> TickRe
         break;
     }
     report
+}
+
+fn refusal_of(e: &SendError) -> Option<&PeerRefused> {
+    e.downcast_ref::<PeerRefused>()
+}
+
+/// Whether the target refused the op itself, finally.
+fn refused_for_good(e: &SendError) -> bool {
+    refusal_of(e).is_some_and(|r| !r.retryable && !r.proof)
+}
+
+fn refused_proof(e: &SendError) -> bool {
+    refusal_of(e).is_some_and(|r| r.proof)
 }
 
 /// The queued sync of `target`'s own DID, when it is due and may be sent
@@ -1521,7 +1635,7 @@ async fn service_row(
             unacked = entry.unacked,
             age_secs = now.saturating_sub(entry.enqueued_at),
             last_error = entry.last_error.as_deref().unwrap_or(""),
-            "outbox: dropping entry past its retry budget; the target converges on its next registration"
+            "outbox: dropping entry past its retry budget; an edge converges on its next registration, a watcher when the DID is published again"
         );
         metric::dropped();
         if let Err(e) = retire_locked(state, key, entry).await {
@@ -1592,6 +1706,7 @@ async fn service_row(
         &prepared.entry,
         &doc.id,
         prepared.fingerprint.clone(),
+        doc.proof.as_ref().is_some_and(|p| p.is_set()),
     )
     .await
     {
@@ -1652,7 +1767,29 @@ async fn service_row(
             }
             Serviced::Sent
         }
+        // Delivered over HTTPS, and refused by the target in its reply:
+        // handled as a refusal that arrives as a message is
+        // (`settle_peer_error`), except that one to be sent again backs off.
+        Err(e) if refused_for_good(&e) => {
+            warn!(target_did = %target, doc_id = %doc.id, error = %e, "outbox: refused by the target");
+            if let Err(e) = acknowledge(state, target, &doc.id).await {
+                metric::record_failure();
+                warn!(target_did = %target, doc_id = %doc.id, error = %e, "outbox: failed to settle a refused entry");
+            }
+            Serviced::Sent
+        }
         Err(e) => {
+            if refused_proof(&e) {
+                let refusal = rearm_with_proof_set(state, target, &doc.id)
+                    .await
+                    .unwrap_or(ProofRefusal::Waits);
+                warn_refused_proof(target, &doc.id, refusal);
+                if refusal == ProofRefusal::Rearmed {
+                    state.outbox_notify.notify_one();
+                    report.deferred += 1;
+                    return Serviced::Stopped;
+                }
+            }
             // A refused frame is a hard failure, not an unacknowledged
             // send.
             let undone = OutboxEntry {
@@ -1738,6 +1875,7 @@ pub async fn migrate_legacy_rows(store: &Store) -> Result<usize, AppError> {
                 &AckRef {
                     row: new_key,
                     fp: None,
+                    set: false,
                 },
             )?;
         }

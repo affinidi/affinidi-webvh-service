@@ -32,6 +32,7 @@ Commands:
   identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
   identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
   identity-lift-suspension   List the service's suspended keys, or lift one's suspension
+  identity-proof-sets        List the DIDs known to accept a Trust Task signed with a proof set, or forget one
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -398,6 +399,28 @@ Options:
 
       --offline
           Lift even when the DID's current document cannot be read (no hosted log, no resolution), with a warning. If it still marks the key revoked, the service suspends it again when it reads it
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-server identity-proof-sets`
+
+```text
+List the DIDs known to accept a Trust Task signed with a proof set, or forget one.
+
+A service whose DID lists an ML-DSA key signs its requests to a `hybrid` peer with both keys once that peer has sent it a proof set itself. Forget a DID whose service was moved back to a release from before proof sets, which refuses them; it is learned again from the next set it sends.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-server identity-proof-sets [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --forget <DID>
+          The DID to forget. Any DID of the same log will do
 
   -h, --help
           Print help (see a summary with '-h')
@@ -923,6 +946,7 @@ Commands:
   identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
   identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
   identity-lift-suspension   List the service's suspended keys, or lift one's suspension
+  identity-proof-sets        List the DIDs known to accept a Trust Task signed with a proof set, or forget one
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -1460,6 +1484,28 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+### `did-hosting-control identity-proof-sets`
+
+```text
+List the DIDs known to accept a Trust Task signed with a proof set, or forget one.
+
+A service whose DID lists an ML-DSA key signs its requests to a `hybrid` peer with both keys once that peer has sent it a proof set itself. Forget a DID whose service was moved back to a release from before proof sets, which refuses them; it is learned again from the next set it sends.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-control identity-proof-sets [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --forget <DID>
+          The DID to forget. Any DID of the same log will do
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ### `did-hosting-control identity-retire-now`
 
 ```text
@@ -1809,6 +1855,7 @@ Commands:
   identity-import-log        Store a later version of the service's own DID log that someone else signed — the VTA's answer to a raise to key assurance level 2 (`selfPublish`)
   identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
   identity-lift-suspension   List the service's suspended keys, or lift one's suspension
+  identity-proof-sets        List the DIDs known to accept a Trust Task signed with a proof set, or forget one
   identity-retire-now        Stop honouring a superseded identity generation immediately
   tsp-relationship-list      List this service's established TSP relationships (offline; stop the service first)
   tsp-relationship-reset     Reset our half of a TSP relationship to `None`, so the next send to the peer re-invites (offline). Keeps the cached peer capability
@@ -2399,6 +2446,28 @@ Options:
 
       --offline
           Lift even when the DID's current document cannot be read (no hosted log, no resolution), with a warning. If it still marks the key revoked, the service suspends it again when it reads it
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `did-hosting-daemon identity-proof-sets`
+
+```text
+List the DIDs known to accept a Trust Task signed with a proof set, or forget one.
+
+A service whose DID lists an ML-DSA key signs its requests to a `hybrid` peer with both keys once that peer has sent it a proof set itself. Forget a DID whose service was moved back to a release from before proof sets, which refuses them; it is learned again from the next set it sends.
+
+The service must be STOPPED (the store is exclusively locked).
+
+Usage: did-hosting-daemon identity-proof-sets [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --forget <DID>
+          The DID to forget. Any DID of the same log will do
 
   -h, --help
           Print help (see a summary with '-h')

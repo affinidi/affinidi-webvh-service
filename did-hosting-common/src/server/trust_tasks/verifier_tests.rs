@@ -106,36 +106,340 @@ async fn session_delegate_accepts_its_key_for_its_principal() {
         .expect("delegated proof verifies");
 }
 
-/// GUARD: a proof set is refused whole, by every check, even when each member
-/// would verify alone. Every check here looks at one proof, so a set could
-/// otherwise pass on the strength of the member that was looked at.
+/// A set is accepted where its one signer's proof would be, and refused by a
+/// check for another purpose.
 #[tokio::test]
-async fn a_proof_set_is_refused_by_every_check() {
+async fn a_set_by_the_issuer_is_accepted_for_its_purpose() {
     for purpose in [OPERATIONAL_PROOF_PURPOSE, APPROVAL_PROOF_PURPOSE] {
-        let options = SignOptions::new().with_proof_purpose(purpose);
-        let (first, signer_did) = sign_with(base_body(), options.clone()).await;
-        let mut body = serde_json::to_value(&first).unwrap();
-        body["issuer"] = json!(signer_did);
-        body.as_object_mut().unwrap().remove("proof");
-        let (alone, _) = sign_with(body, options).await;
-        verifier().verify(&alone).await.expect("one proof verifies");
-
+        let alone = self_issued(SignOptions::new().with_proof_purpose(purpose)).await;
         let proof = alone.proof.clone().unwrap().into_vec().remove(0);
         for members in [vec![proof.clone()], vec![proof.clone(), proof]] {
-            let mut set = alone.clone();
-            set.proof = Some(ProofOrSet::Set(members));
-            for refused in [
-                verifier().verify(&set).await,
-                verifier().verify_operational(&set).await,
-                verifier().verify_approval(&set).await,
-            ] {
-                assert!(
-                    matches!(refused, Err(VerificationError::MalformedProof(ref m)) if m.contains("proof set")),
-                    "{refused:?}"
-                );
-            }
+            let set = with_members(&alone, members);
+            verifier().verify(&set).await.expect("a set verifies");
+            let operational = verifier().verify_operational(&set).await;
+            let approval = verifier().verify_approval(&set).await;
+            assert_eq!(operational.is_ok(), purpose == OPERATIONAL_PROOF_PURPOSE);
+            assert_eq!(approval.is_ok(), purpose == APPROVAL_PROOF_PURPOSE);
         }
     }
+}
+
+/// GUARD: a set never passes on the strength of some of its members, in
+/// whatever order they come, and the structural rules of SPEC.md §4.7.4 hold.
+#[tokio::test]
+async fn a_set_with_any_bad_member_is_refused_by_every_check() {
+    let options = SignOptions::new().with_proof_purpose(OPERATIONAL_PROOF_PURPOSE);
+    let alone = self_issued(options).await;
+    let good = alone.proof.clone().unwrap().into_vec().remove(0);
+    let as_approval = self_issued(SignOptions::new().with_proof_purpose(APPROVAL_PROOF_PURPOSE))
+        .await
+        .proof
+        .unwrap()
+        .into_vec()
+        .remove(0);
+    let changed = |change: &dyn Fn(&mut Proof)| {
+        let mut proof = good.clone();
+        change(&mut proof);
+        proof
+    };
+    let extra = |name: &'static str| {
+        changed(&move |p| {
+            p.extra.insert(name.into(), json!("urn:uuid:1"));
+        })
+    };
+    let (_, other) = did_key_signer(9);
+    let by_another = Proof {
+        verification_method: other.id.clone(),
+        ..good.clone()
+    };
+    // The signature is another document's.
+    let mut elsewhere = base_body();
+    elsewhere["id"] = json!("urn:uuid:24f1b27f-36d9-49af-9a20-751def9000ab");
+    let (elsewhere, _) = sign_with(
+        elsewhere,
+        SignOptions::new().with_proof_purpose(OPERATIONAL_PROOF_PURPOSE),
+    )
+    .await;
+    let elsewhere = elsewhere.proof.unwrap().into_vec().remove(0);
+    for (why, bad) in [
+        ("another document's signature", elsewhere),
+        ("another signer", by_another),
+        ("another purpose", as_approval),
+        ("a proof chain", extra("previousProof")),
+        ("an expiry the signature does not cover", extra("expires")),
+        ("a context that is not the document's", extra("@context")),
+        (
+            "an unknown cryptosuite",
+            changed(&|p| p.cryptosuite = "eddsa-rot13-2022".into()),
+        ),
+    ] {
+        for members in [vec![good.clone(), bad.clone()], vec![bad, good.clone()]] {
+            let set = with_members(&alone, members);
+            assert!(verifier().verify(&set).await.is_err(), "{why}");
+            assert!(verifier().verify_operational(&set).await.is_err(), "{why}");
+            assert!(verifier().verify_approval(&set).await.is_err(), "{why}");
+        }
+    }
+    for members in [vec![], vec![good.clone(); MAX_PROOF_SET + 1]] {
+        assert!(checked_proofs(&with_members(&alone, members)).is_err());
+    }
+    verifier()
+        .verify_operational(&with_members(&alone, vec![good; MAX_PROOF_SET]))
+        .await
+        .expect("a set at the limit");
+}
+
+/// GUARD: a session key signs alone. In a set it is refused, on its own or
+/// beside the principal's own key.
+#[tokio::test]
+async fn a_session_delegate_never_signs_in_a_set() {
+    let hybrid = Hybrid::new().await;
+    let (_, session) = did_key_signer(9);
+    let delegated = hybrid
+        .verifier(None)
+        .with_session_delegate(HYBRID, &session.id);
+    let doc = hybrid.signed(&[&session]).await;
+    delegated.verify_operational(&doc).await.expect("alone");
+    let session_proof = doc.proof.clone().unwrap().into_vec().remove(0);
+    let own = hybrid.signed(&[&hybrid.ed25519]).await;
+    let own = own.proof.unwrap().into_vec().remove(0);
+    for members in [
+        vec![session_proof.clone()],
+        vec![session_proof.clone(), own.clone()],
+        vec![own, session_proof],
+    ] {
+        let err = delegated
+            .verify_operational(&with_members(&doc, members))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, VerificationError::IssuerMismatch(_)),
+            "{err:?}"
+        );
+    }
+}
+
+const HYBRID: &str = "did:web:vta.example";
+
+/// An issuer whose DID document lists an Ed25519 and an ML-DSA-65 key under
+/// `authentication`, and only the Ed25519 one under `assertionMethod`.
+struct Hybrid {
+    ed25519: Secret,
+    ml_dsa: Secret,
+    client: DIDCacheClient,
+}
+
+impl Hybrid {
+    async fn new() -> Self {
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+        let mut ed25519 = Secret::generate_ed25519(None, Some(&[31u8; 32]));
+        ed25519.id = format!("{HYBRID}#key-1");
+        let mut ml_dsa = Secret::generate_ml_dsa_65(None, Some(&[32u8; 32]));
+        ml_dsa.id = format!("{HYBRID}#key-2");
+        let method = |key: &Secret| {
+            json!({
+                "id": key.id,
+                "type": "Multikey",
+                "controller": HYBRID,
+                "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+            })
+        };
+        let document = serde_json::from_value(json!({
+            "id": HYBRID,
+            "verificationMethod": [method(&ed25519), method(&ml_dsa)],
+            "authentication": [ed25519.id, ml_dsa.id],
+            "assertionMethod": [ed25519.id],
+        }))
+        .unwrap();
+        let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        client.add_did_document(HYBRID, document).await;
+        Self {
+            ed25519,
+            ml_dsa,
+            client,
+        }
+    }
+
+    fn verifier(&self, own: Option<PostureState>) -> TransportBoundVerifier {
+        let verifier =
+            TransportBoundVerifier::with_did_cache(self.client.clone()).without_forced_refresh();
+        match own {
+            Some(state) => verifier.with_own_posture(OwnPosture::new(state)),
+            None => verifier,
+        }
+    }
+
+    async fn signed(&self, keys: &[&Secret]) -> TrustTask<Value> {
+        signed_by(HYBRID, keys, OPERATIONAL_PROOF_PURPOSE).await
+    }
+}
+
+/// A document from `issuer`, one proof by each of `keys`: a single proof for
+/// one key, a set for more.
+async fn signed_by(issuer: &str, keys: &[&Secret], purpose: &str) -> TrustTask<Value> {
+    use affinidi_data_integrity::signer::Signer;
+    let mut body = base_body();
+    body["issuer"] = json!(issuer);
+    let unsigned: TrustTask<Value> = serde_json::from_value(body).unwrap();
+    let value = serde_json::to_value(&unsigned).unwrap();
+    let mut members = Vec::new();
+    for key in keys {
+        let options = SignOptions::new()
+            .with_cryptosuite(key.cryptosuite())
+            .with_proof_purpose(purpose);
+        let proof = DataIntegrityProof::sign(&value, *key, options)
+            .await
+            .unwrap();
+        members.push(serde_json::from_value(serde_json::to_value(&proof).unwrap()).unwrap());
+    }
+    let mut signed = unsigned;
+    signed.proof = Some(match members.len() {
+        1 => ProofOrSet::Single(members.remove(0)),
+        _ => ProofOrSet::Set(members),
+    });
+    signed
+}
+
+fn with_members(doc: &TrustTask<Value>, members: Vec<Proof>) -> TrustTask<Value> {
+    let mut set = doc.clone();
+    set.proof = Some(ProofOrSet::Set(members));
+    set
+}
+
+fn did_key_signer(seed: u8) -> (String, Secret) {
+    let mut secret = Secret::generate_ed25519(None, Some(&[seed; 32]));
+    let multikey = secret.get_public_keymultibase().unwrap();
+    let did = format!("did:key:{multikey}");
+    secret.id = format!("{did}#{multikey}");
+    (did, secret)
+}
+
+/// [`base_body`] issued and signed by [`sign`]'s own key.
+async fn self_issued(options: SignOptions) -> TrustTask<Value> {
+    let (did, _) = did_key_signer(7);
+    let mut body = base_body();
+    body["issuer"] = json!(did);
+    sign_with(body, options).await.0
+}
+
+const CLASSICAL: Option<PostureState> = Some(PostureState::Known(CryptoPosture::Classical));
+const HYBRID_POSTURE: Option<PostureState> = Some(PostureState::Known(CryptoPosture::Hybrid));
+const PQ: Option<PostureState> = Some(PostureState::Known(CryptoPosture::Pq));
+const UNREAD: Option<PostureState> = Some(PostureState::Unread);
+
+/// The published-algorithm rule follows the service's own posture: a
+/// post-quantum member an intermediary stripped is missed from `hybrid` up.
+#[tokio::test]
+async fn the_published_algorithm_rule_follows_the_services_own_posture() {
+    use VerifyFailureKind::{PostQuantumRequired, Unreachable};
+    let issuer = Hybrid::new().await;
+    let both = issuer.signed(&[&issuer.ed25519, &issuer.ml_dsa]).await;
+    let reversed = issuer.signed(&[&issuer.ml_dsa, &issuer.ed25519]).await;
+    let post_quantum = issuer.signed(&[&issuer.ml_dsa]).await;
+    let classical = issuer.signed(&[&issuer.ed25519]).await;
+    let stripped = with_members(
+        &both,
+        vec![both.proof.clone().unwrap().into_vec().remove(0)],
+    );
+    for own in [None, CLASSICAL, HYBRID_POSTURE, PQ, UNREAD] {
+        let verifier = issuer.verifier(own);
+        for doc in [&both, &reversed, &post_quantum] {
+            verifier
+                .check_operational(doc)
+                .await
+                .unwrap_or_else(|e| panic!("{own:?}: {e:?}"));
+        }
+        let refused_as = match own {
+            None | CLASSICAL => None,
+            UNREAD => Some(Unreachable),
+            _ => Some(PostQuantumRequired),
+        };
+        for doc in [&classical, &stripped] {
+            let refused = verifier.check_operational(doc).await.err();
+            assert_eq!(refused.map(|f| f.kind), refused_as, "{own:?}");
+        }
+    }
+
+    // Only the relationship the proof uses counts: no post-quantum key is
+    // listed under `assertionMethod`, so a decision needs none, except of a
+    // post-quantum service.
+    let decision = signed_by(HYBRID, &[&issuer.ed25519], APPROVAL_PROOF_PURPOSE).await;
+    issuer
+        .verifier(HYBRID_POSTURE)
+        .check_approval(&decision)
+        .await
+        .expect("no post-quantum attestation key to sign with");
+    let refused = issuer.verifier(PQ).check_approval(&decision).await;
+    assert_eq!(refused.unwrap_err().kind, PostQuantumRequired);
+}
+
+/// A forged or altered member is reported as that, never as a missing
+/// post-quantum proof, whatever the posture.
+#[tokio::test]
+async fn a_bad_member_is_not_reported_as_a_missing_post_quantum_proof() {
+    let issuer = Hybrid::new().await;
+    let mut altered = issuer.signed(&[&issuer.ed25519, &issuer.ml_dsa]).await;
+    altered.payload = json!({ "entry": { "subject": "did:web:mallory.example" } });
+    let mut one_altered = issuer.signed(&[&issuer.ed25519, &issuer.ml_dsa]).await;
+    let ProofOrSet::Set(members) = one_altered.proof.as_mut().unwrap() else {
+        panic!("a set");
+    };
+    members[1].proof_value = altered.proof.clone().unwrap().into_vec()[1]
+        .proof_value
+        .replacen(|c: char| c.is_ascii_lowercase() && c != 'u', "A", 1);
+    for own in [CLASSICAL, HYBRID_POSTURE, PQ, UNREAD] {
+        for doc in [&altered, &one_altered] {
+            let failure = issuer
+                .verifier(own)
+                .check_operational(doc)
+                .await
+                .unwrap_err();
+            assert_eq!(failure.kind, VerifyFailureKind::Invalid, "{own:?}");
+        }
+    }
+}
+
+/// Signers with no post-quantum key keep working with a hybrid service, and
+/// so does a session: its key stands in for its subject by the login that
+/// bound it. A post-quantum service accepts a session, not such a signer.
+#[tokio::test]
+async fn classical_signers_and_sessions_under_the_rule() {
+    let hybrid = Hybrid::new().await;
+    let (alice, key) = did_key_signer(9);
+    let by_alice = signed_by(&alice, &[&key], OPERATIONAL_PROOF_PURPOSE).await;
+    let by_session = hybrid.signed(&[&key]).await;
+    for (own, accepts_alice) in [(HYBRID_POSTURE, true), (UNREAD, true), (PQ, false)] {
+        let verifier = hybrid.verifier(own);
+        let accepted = verifier.check_operational(&by_alice).await;
+        assert_eq!(accepted.is_ok(), accepts_alice, "{own:?}: {accepted:?}");
+        verifier
+            .for_session_ceremony()
+            .check_operational(&by_alice)
+            .await
+            .expect("a session ceremony's key");
+        verifier
+            .with_session_delegate(HYBRID, &key.id)
+            .check_operational(&by_session)
+            .await
+            .expect("a session acting for a hybrid subject");
+    }
+}
+
+/// A verifier follows its service's document without being rebuilt.
+#[tokio::test]
+async fn a_posture_change_applies_to_the_next_proof() {
+    let issuer = Hybrid::new().await;
+    let own = OwnPosture::classical();
+    let verifier = issuer.verifier(None).with_own_posture(own.clone());
+    let classical = issuer.signed(&[&issuer.ed25519]).await;
+    verifier
+        .check_operational(&classical)
+        .await
+        .expect("classical");
+    own.note(CryptoPosture::Hybrid, None);
+    verifier.check_operational(&classical).await.unwrap_err();
 }
 
 /// GUARD: a delegate is scoped to one principal — the same key acting for a
@@ -530,6 +834,17 @@ impl SignerResolve for Failing {
         _vm: &str,
         _purpose: ProofPurpose,
     ) -> Result<ResolvedKey, ResolveFailure> {
+        Err(ResolveFailure::new(
+            self.kind,
+            DataIntegrityError::Resolver(self.message.clone()),
+        ))
+    }
+
+    async fn post_quantum_methods(
+        &self,
+        _issuer: &str,
+        _purpose: ProofPurpose,
+    ) -> Result<Vec<String>, ResolveFailure> {
         Err(ResolveFailure::new(
             self.kind,
             DataIntegrityError::Resolver(self.message.clone()),
@@ -1061,22 +1376,10 @@ async fn wallet_signed_step_up_tampered_decision_rejected() {
     );
 }
 
-/// Known limit, pinned: ML-DSA in a Data Integrity proof fails closed, for
-/// every parameter set, though affinidi-data-integrity 0.10.1 signs each under
-/// its own suite (`mldsa44-jcs-2024`, `mldsa65-jcs-2024`, the TDK-defined
-/// `mldsa87-jcs-2024`).
-///
-/// Every client-auth path checks a signer's key through `trust-tasks-proof`
-/// (0.44 – 0.46), and it refuses ML-DSA twice over: its `CachedDidResolver`
-/// maps no ML-DSA multicodec (`0x1210` – `0x1212`) to a key type, so an
-/// ML-DSA key a signer's document lists under `authentication` resolves to no
-/// key at all; and `check_proof_bounds` admits only a base58btc (`z`)
-/// `proofValue` for an `mldsa*` suite, where `mldsa65-jcs-2024`'s is base64url
-/// (`u`). Both lift with the trust-tasks-proof release that maps the codecs
-/// and bounds each suite by its own encoding; this is the test that has to
-/// change then, deliberately.
+/// Each ML-DSA key a signer's document lists under `authentication` signs, and
+/// only under its own cryptosuite.
 #[tokio::test]
-async fn an_ml_dsa_data_integrity_signer_is_refused() {
+async fn an_ml_dsa_data_integrity_signer_is_accepted() {
     use affinidi_data_integrity::crypto_suites::CryptoSuite;
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
 
@@ -1112,27 +1415,6 @@ async fn an_ml_dsa_data_integrity_signer_is_refused() {
         client.add_did_document(did, doc).await;
     }
 
-    let signers = SignerKeyResolver {
-        client: client.clone(),
-        decode: CachedDidResolver::new(Arc::new(client.clone())),
-        deactivation: None,
-    };
-    let recording = Recording::new(&signers);
-    let resolver = PurposeBound::new(&recording, ProofPurpose::Authentication);
-    for (did, _) in &keys {
-        let err = resolver
-            .resolve_vm(&format!("{did}#key-1"))
-            .await
-            .expect_err("an ML-DSA key resolves to no key");
-        assert!(
-            err.to_string().contains("unsupported multicodec"),
-            "{did}: {err}"
-        );
-    }
-
-    // A whole document, signed by each key under its own suite, is refused
-    // on the operational path. No forced refresh: the signer's document is
-    // the one placed in the cache.
     let verifier = TransportBoundVerifier::with_did_cache(client).without_forced_refresh();
     let suites = [
         CryptoSuite::MlDsa44Jcs2024,
@@ -1142,15 +1424,22 @@ async fn an_ml_dsa_data_integrity_signer_is_refused() {
     for ((did, secret), suite) in keys.iter().zip(suites) {
         let mut signer = secret.clone();
         signer.id = format!("{did}#key-1");
-        let doc = ml_dsa_signed(did, &signer, suite).await;
-        let err = verifier
+        let mut doc = ml_dsa_signed(did, &signer, suite).await;
+        verifier
             .check_operational(&doc)
             .await
-            .expect_err("an ML-DSA proof is refused");
-        // trust-tasks-proof 0.46 accepts `mldsa65-jcs-2024` proofs in
-        // base58btc, so all three now reach key lookup and are refused there.
-        let err = format!("{err:?}");
-        assert!(err.contains("unsupported multicodec"), "{suite:?}: {err}");
+            .unwrap_or_else(|e| panic!("{suite:?}: {e:?}"));
+        for proof in doc.proof.as_mut().unwrap().iter_mut() {
+            proof.cryptosuite = match suite {
+                CryptoSuite::MlDsa44Jcs2024 => "mldsa65-jcs-2024",
+                _ => "mldsa44-jcs-2024",
+            }
+            .into();
+        }
+        verifier
+            .check_operational(&doc)
+            .await
+            .expect_err("a proof under another key's suite");
     }
 }
 
@@ -1178,19 +1467,11 @@ async fn ml_dsa_signed(
     serde_json::from_value(full).unwrap()
 }
 
-/// ML-DSA `did:key` signers, under each key's own suite.
-///
-/// - The client-auth verifier (`with_did_cache`, which resolves through the
-///   DID cache and `trust-tasks-proof`'s resolver) refuses all three: the
-///   cache cannot resolve an ML-DSA `did:key` (affinidi-did-common 0.6.2's
-///   `did:key` resolution refuses the ML-DSA multicodecs). Pinned until the
-///   resolver lifts it. (`mldsa65-jcs-2024` was also refused by its encoding
-///   until trust-tasks-proof 0.46 accepted base58btc for it.)
-/// - The `did:key`-only verifier (`with_resolver(DidKeyResolver)`, which
-///   reaches no `trust-tasks-proof` resolver) verifies all three
-///   signature-only. In service it checks only a session-bound proof,
-///   and only after the proof is bound to the session's key, which is always
-///   Ed25519 (C5), so no ML-DSA proof reaches it there.
+/// ML-DSA `did:key` signers, under each key's own suite, are accepted by the
+/// client-auth verifier (`with_did_cache`) and by the `did:key`-only one. The
+/// latter checks only session-bound proofs in service, after the proof is
+/// bound to the session's key, which is always Ed25519 (C5), so no ML-DSA
+/// proof reaches it there.
 #[tokio::test]
 async fn ml_dsa_did_key_data_integrity_signers() {
     use affinidi_data_integrity::DidKeyResolver;
@@ -1224,10 +1505,10 @@ async fn ml_dsa_did_key_data_integrity_signers() {
         signer.id = format!("{did}#vm");
         let doc = ml_dsa_signed(&did, &signer, suite).await;
 
-        assert!(
-            client_auth.check_operational(&doc).await.is_err(),
-            "{suite:?}: the client-auth verifier must refuse an ML-DSA did:key"
-        );
+        client_auth
+            .check_operational(&doc)
+            .await
+            .unwrap_or_else(|e| panic!("{suite:?} client-auth: {e:?}"));
 
         did_key_only
             .verify(&doc)

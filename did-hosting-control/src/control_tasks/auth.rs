@@ -330,7 +330,7 @@ pub(crate) async fn step_up_start(
         .server_did
         .clone()
         .ok_or_else(|| AppError::Config("server_did not configured".into()))?;
-    let secret = crate::signing::control_signing_secret(state, &my_vid)?;
+    let signer = crate::signing::control_document_signer(state, &my_vid)?;
     let mut payload = json!({
         "subject": session.did,
         "sessionId": session_id,
@@ -357,7 +357,7 @@ pub(crate) async fn step_up_start(
         request.payload.clone(),
         "approve-request payload",
     )?;
-    let signed = did_hosting_common::server::trust_tasks::sign_document(&request, &secret)
+    let signed = did_hosting_common::server::trust_tasks::sign_document(&request, &signer)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
 

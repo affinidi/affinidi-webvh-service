@@ -192,11 +192,13 @@ toml = { workspace = true }
 trust-tasks-rs = { workspace = true, optional = true }
 trust-tasks-https = { workspace = true, optional = true }
 trust-tasks-didcomm = { workspace = true, optional = true }
-trust-tasks-proof = { workspace = true, optional = true }
+trust-tasks-proof = { workspace = true, optional = true, features = ["ml-dsa"] }
 # Direct use by `server::trust_tasks::verifier::TransportBoundVerifier`
 # (DataIntegrityProof / VerifyOptions / resolver trait). Same major.minor as
 # `trust-tasks-proof`'s `affinidi` feature → single copy in the lock.
-affinidi-data-integrity = { workspace = true, optional = true }
+# `ml-dsa`: a hybrid issuer signs with a proof set, one member ML-DSA, and so does
+# this service to a hybrid peer.
+affinidi-data-integrity = { workspace = true, optional = true, features = ["ml-dsa"] }
 # ML-DSA-44/65/87 verification of a SIOPv2 `id_token` signed by an ML-DSA key
 # its issuer's DID document publishes (`server::didcomm_unpack`).
 affinidi-crypto = { workspace = true, optional = true }

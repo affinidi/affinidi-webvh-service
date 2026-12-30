@@ -1076,15 +1076,16 @@ async fn build_watcher(
 
 /// The control plane's Trust Task proof verifier, built exactly as the
 /// standalone control plane builds it (the shared
-/// [`did_hosting_common::server::trust_tasks::build_verifier`], called by
-/// `AppState::build`): a deactivated `did:webvh` signer is refused, an
-/// unreachable signer is retryable, and a proof failing against a cached DID
-/// document is retried once, rate-limited, against a fresh one.
+/// [`did_hosting_common::server::trust_tasks::build_service_verifier`], called
+/// by `AppState::build`): a deactivated `did:webvh` signer is refused, an
+/// unreachable signer is retryable, a proof failing against a cached DID
+/// document is retried once, rate-limited, against a fresh one, and proofs are
+/// held to what the daemon's own cryptographic posture requires.
 #[cfg(test)]
 fn control_verifier(
-    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    identity: Option<&ServiceIdentity>,
 ) -> Option<Arc<did_hosting_common::server::trust_tasks::TransportBoundVerifier>> {
-    did_hosting_common::server::trust_tasks::build_verifier(did_resolver)
+    did_hosting_common::server::trust_tasks::build_service_verifier(identity)
 }
 
 /// The control plane's cache hook in the daemon: each change it commits
@@ -1497,6 +1498,7 @@ mod verifier_tests {
     };
     use affinidi_tdk::did_common::{DID, Document};
     use affinidi_tdk::secrets_resolver::secrets::Secret;
+    use did_hosting_common::server::identity::ServiceIdentity;
     use did_hosting_common::server::trust_tasks::{
         BoundError, TransportBoundVerifier, send::build_request, sign_document, verify_sender_bound,
     };
@@ -1514,8 +1516,19 @@ mod verifier_tests {
             .unwrap()
     }
 
-    fn verifier(client: &DIDCacheClient) -> Arc<TransportBoundVerifier> {
-        control_verifier(Some(client)).expect("a resolver is configured")
+    /// The daemon's identity, resolving through `client`.
+    async fn identity(client: &DIDCacheClient) -> Arc<ServiceIdentity> {
+        let mut identity = ServiceIdentity::from_signing_secret(ME, key(9, ME))
+            .await
+            .unwrap();
+        Arc::get_mut(&mut identity)
+            .expect("nothing else holds it yet")
+            .did_resolver = client.clone();
+        identity
+    }
+
+    async fn verifier(client: &DIDCacheClient) -> Arc<TransportBoundVerifier> {
+        control_verifier(Some(&*identity(client).await)).expect("an identity is configured")
     }
 
     fn key(seed: u8, did: &str) -> Secret {
@@ -1568,7 +1581,7 @@ mod verifier_tests {
         client
             .add_did_document(dead, document(dead, &dead_key))
             .await;
-        let v = verifier(&client);
+        let v = verifier(&client).await;
         v.record_deactivation_verdict(live, false);
         v.record_deactivation_verdict(dead, true);
 
@@ -1584,6 +1597,26 @@ mod verifier_tests {
             matches!(err.reject_reason(), RejectReason::ProofInvalid { .. }),
             "{err:?}"
         );
+    }
+
+    /// The posture the daemon's own document declares binds a control-plane
+    /// document too, from the moment it is read.
+    #[tokio::test]
+    async fn the_daemons_posture_requires_a_post_quantum_proof() {
+        use affinidi_tdk::did_common::posture::CryptoPosture;
+        let did = "did:web:caller.example";
+        let signer = key(7, did);
+        let mut client = cache().await;
+        client.add_did_document(did, document(did, &signer)).await;
+        let me = identity(&client).await;
+        let v = control_verifier(Some(&*me))
+            .unwrap()
+            .without_forced_refresh();
+        let doc = signed(did, &signer).await;
+        check(&doc, did, &v).await.expect("no posture declared");
+        me.own_posture().note(CryptoPosture::Pq, None);
+        let err = check(&doc, did, &v).await.unwrap_err();
+        assert!(matches!(err, BoundError::PostQuantumRequired(_)), "{err:?}");
     }
 
     /// Serves `did:web` documents listing whichever key `keys` holds, and
@@ -1628,7 +1661,7 @@ mod verifier_tests {
         // The pre-rotation document is cached.
         client.resolve(did).await.unwrap();
         assert_eq!(resolutions.load(Ordering::SeqCst), 1);
-        let v = verifier(&client);
+        let v = verifier(&client).await;
 
         *keys.lock().unwrap() = new_key.clone();
         let proven = check(&signed(did, &new_key).await, did, &v)
@@ -1664,7 +1697,7 @@ mod verifier_tests {
         let signer = key(5, did);
         let mut client = cache().await;
         client.set_resolver(MethodName::Web, Box::new(Unreachable));
-        let err = check(&signed(did, &signer).await, did, &verifier(&client))
+        let err = check(&signed(did, &signer).await, did, &*verifier(&client).await)
             .await
             .unwrap_err();
         assert!(err.is_transient(), "{err:?}");
@@ -1683,7 +1716,7 @@ mod verifier_tests {
         let signer = key(6, did);
         let mut client = cache().await;
         client.add_did_document(did, document(did, &signer)).await;
-        let err = check(&signed(did, &signer).await, did, &verifier(&client))
+        let err = check(&signed(did, &signer).await, did, &*verifier(&client).await)
             .await
             .unwrap_err();
         assert!(err.is_transient(), "{err:?}");

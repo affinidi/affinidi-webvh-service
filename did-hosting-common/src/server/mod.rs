@@ -50,12 +50,14 @@ pub mod operator_messages;
 pub mod own_did_entry;
 pub mod own_mediator;
 pub mod own_messaging;
+pub mod own_posture;
 #[cfg(feature = "passkey")]
 pub mod passkey;
 pub mod path_locks;
 pub mod pending_purge;
 pub mod probes;
 pub mod problem_report;
+pub mod proof_set_peers;
 pub mod proven_document;
 pub(crate) mod published_key;
 pub mod rate_limit;

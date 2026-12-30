@@ -56,6 +56,19 @@ pub fn control_signing_secret(state: &AppState, control_did: &str) -> Result<Sec
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 
+/// [`control_signing_secret`] with the control plane's post-quantum key beside
+/// it, for a document sent to a peer or answering one.
+pub fn control_document_signer(
+    state: &AppState,
+    control_did: &str,
+) -> Result<did_hosting_common::server::trust_tasks::DocumentSigner, AppError> {
+    let identity = state.identity.as_deref().ok_or_else(|| {
+        AppError::Internal("service identity not loaded; cannot sign the document".into())
+    })?;
+    did_hosting_common::server::trust_tasks::identity_document_signer(identity, control_did)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
 /// Refuse to start a control plane that could not sign its replies.
 ///
 /// Every non-error trust-task reply and every outbound privileged document is

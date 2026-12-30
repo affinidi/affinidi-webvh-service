@@ -571,8 +571,25 @@ Who serves the new version:
 - A wallet that still asks for the attested versions (`claim/0.2`, `prove/0.3`)
   is answered `unsupportedVersion`. That is expected at level 2, not a failure.
 
-Trust Task proofs stay `eddsa-jcs-2022`. When the document lists both an
-ML-DSA and an Ed25519 operational key, the service signs with the Ed25519 one.
+When the document lists both an ML-DSA-65 and an Ed25519 operational key, the
+service signs Trust Tasks with both (a proof set) in every reply, a sign-in
+step included, whoever asked. A request carries both always at `pq`, always to a
+`pq` peer, and to a `hybrid` one once that peer has sent a set itself; any other
+request carries one Ed25519 proof. If the service does not hold the ML-DSA-65
+key its document lists, it does not sign what needs a set, and so refuses tasks
+until it does (`this service holds no ML-DSA-65 key its DID document lists`):
+import the key.
+At `hybrid` it also requires the post-quantum proof of a peer that publishes the
+key for one. So raise the posture last: first every hosting node, then the
+VTAs, wallets and other callers, runs a release that sends and accepts proof
+sets. A client that cannot read one loses this service's answers the moment its
+document lists the ML-DSA key. A caller that lists an ML-DSA key and
+still sends one Ed25519 proof is refused with `proofInvalid`; `dids posture
+classical` undoes it without a restart. If a peer goes back to a release that
+cannot read a set, stop this service and run `identity-proof-sets --forget
+<its DID>`. The VTAs and the browser plugin at `VTI-Fig` do not read proof sets:
+do not raise a service they use.
+
 It loads every messaging key for decryption: X25519, ML-KEM-1024 (DIDComm
 `env=pq-hybrid`) and `MLKEM768-X25519` (X-Wing, TSP). The ML-DSA-65
 operational key the document lists under `authentication` (and

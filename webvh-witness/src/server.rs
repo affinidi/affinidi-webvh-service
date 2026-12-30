@@ -105,7 +105,7 @@ impl AppState {
             witnesses_ks: store.keyspace(KS_WITNESSES)?,
             store,
             config: Arc::new(config),
-            trust_tasks_verifier: crate::trust_tasks::build_verifier(did_resolver.as_ref()),
+            trust_tasks_verifier: crate::trust_tasks::build_verifier(identity.as_deref()),
             did_resolver,
             secrets_resolver,
             identity,

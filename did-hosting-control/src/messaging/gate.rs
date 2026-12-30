@@ -64,18 +64,25 @@ pub(crate) async fn dispatch_trust_task_doc(
         .as_deref()
         .ok_or_else(|| "server_did not configured".to_string())
         .and_then(|did| {
-            crate::signing::control_signing_secret(state, did).map_err(|e| e.to_string())
+            let signer =
+                crate::signing::control_document_signer(state, did).map_err(|e| e.to_string())?;
+            signer.signs_replies().map_err(|e| e.to_string())?;
+            Ok(signer)
         }) {
         Ok(secret) => secret,
         Err(e) => {
             tracing::error!(error = %e, "refusing trust task: this control plane cannot sign its replies");
             // Suspended (its document no longer lists the key it would sign
-            // with): retryable, `unavailable`, until the key is fixed.
-            let suspended = state
-                .identity
-                .as_deref()
-                .is_some_and(|i| i.signing_suspension().is_some());
-            let reason = if suspended {
+            // with), or without the ML-DSA key its document lists: retryable,
+            // `unavailable`, until the key is fixed.
+            let waits_for_a_key = state.identity.as_deref().is_some_and(|i| {
+                i.signing_suspension().is_some()
+                    || matches!(
+                        i.post_quantum_signing_key(),
+                        did_hosting_common::server::identity::PostQuantumSigningKey::Missing(_)
+                    )
+            });
+            let reason = if waits_for_a_key {
                 trust_tasks_rs::RejectReason::Unavailable { retry_after: None }
             } else {
                 trust_tasks_rs::RejectReason::InternalError {
@@ -245,7 +252,8 @@ fn rejected(
 /// A server's *signed*, non-retryable refusal of an op this control plane sent
 /// settles that outbox entry: the target has said it will not apply it, so
 /// re-sending would only stall its queue. An unsigned error settles nothing —
-/// anyone could send one.
+/// anyone could send one. Nor does a refusal of the document's proof, signed or
+/// not: whoever carries a proof set can strip a member and so provoke one.
 async fn settle_peer_error(
     state: &AppState,
     sender: &str,
@@ -280,7 +288,6 @@ async fn settle_peer_error(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if doc.proof.is_some()
-        && !retryable
         && (crate::server_push::is_configured_watcher(state, sender)
             || matches!(
                 did_hosting_common::server::acl::get_acl_entry(&state.acl_ks, sender).await,
@@ -288,7 +295,14 @@ async fn settle_peer_error(
             ))
         && let Ok(signer) = verify_sender_bound(doc, None, Some(sender), my_vid, verifier).await
     {
-        crate::messaging::infra::acknowledge_outbox(state, &signer, doc).await;
+        verifier.learn_proof_sets(&signer, doc).await;
+        // A refusal of the proof is not one of the op: the entry stays, and
+        // goes again at once if it can go with a proof set now.
+        if did_hosting_common::server::trust_tasks::refuses_the_proof(&doc.payload) {
+            crate::messaging::infra::resend_refused_proof(state, &signer, doc).await;
+        } else if !retryable {
+            crate::messaging::infra::acknowledge_outbox(state, &signer, doc).await;
+        }
     }
 }
 
@@ -579,13 +593,24 @@ impl Gate<'_, '_> {
             verify_bound_key, verify_sender_bound, verify_sender_bound_approval,
         };
 
-        let (state, sender, my_vid, verifier) =
-            (self.state, self.sender, self.my_vid, self.verifier);
+        let (state, sender, my_vid) = (self.state, self.sender, self.my_vid);
+        // A session ceremony's signer is a key generated for it, not an
+        // identity that could publish a post-quantum one.
+        let ceremony;
+        let verifier = if self.rule == ProofRule::SessionKey {
+            ceremony = self.verifier.for_session_ceremony();
+            &ceremony
+        } else {
+            self.verifier
+        };
         let type_uri = self.type_uri.as_str();
 
         #[cfg(feature = "method-webs")]
         let (self_certified, self_bound) = match admitted.webs_candidate {
-            Some(candidate) => match candidate.verify(doc, sender, my_vid).await {
+            Some(candidate) => match candidate
+                .verify(doc, sender, my_vid, verifier.own_posture())
+                .await
+            {
                 Ok(webs) => {
                     let did = webs.did().to_string();
                     (Some(webs), Some(Ok(did)))
@@ -601,17 +626,22 @@ impl Gate<'_, '_> {
         ) = (None, None);
 
         let (self_registered, account_bound) = match admitted.account_candidate {
-            Some(candidate) => match Box::pin(candidate.verify(doc, sender, my_vid)).await {
-                Ok(account) => {
-                    let subject = account.subject.clone();
-                    (Some(account), Some(Ok(subject)))
+            Some(candidate) => {
+                match Box::pin(candidate.verify(doc, sender, my_vid, verifier.own_posture())).await
+                {
+                    Ok(account) => {
+                        let subject = account.subject.clone();
+                        (Some(account), Some(Ok(subject)))
+                    }
+                    Err(e) => (None, Some(Err(e))),
                 }
-                Err(e) => (None, Some(Err(e))),
-            },
+            }
             None => (None, None),
         };
         let local_bound = match admitted.local_signer {
-            Some(local) => Some(Box::pin(local.verify(doc, sender, my_vid)).await),
+            Some(local) => {
+                Some(Box::pin(local.verify(doc, sender, my_vid, verifier.own_posture())).await)
+            }
             None => None,
         };
         let self_bound = self_bound.or(account_bound).or(local_bound);
@@ -679,14 +709,21 @@ impl Gate<'_, '_> {
             bound.as_ref().ok().map(String::as_str),
         );
         match bound {
-            Ok(principal) => Ok(Verified {
-                principal,
-                self_certified,
-                self_registered,
-            }),
+            Ok(principal) => {
+                // Only of a signer this service has a standing relationship
+                // with: a stranger does not make it keep a record.
+                if listed_signer {
+                    verifier.learn_proof_sets(&principal, doc).await;
+                }
+                Ok(Verified {
+                    principal,
+                    self_certified,
+                    self_registered,
+                })
+            }
             Err(e) => {
                 warn!(sender, %type_uri, error = %e, "trust task refused: not bound to its sender");
-                Err(rejected(doc, e.reject_reason()))
+                Err(rejected(doc, e.refusal()))
             }
         }
     }

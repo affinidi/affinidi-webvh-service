@@ -515,13 +515,9 @@ async fn verify_delegation_evidence(
             if mandate_payload.delegate != delegate {
                 return Err("credential does not name this delegate".into());
             }
-            if mandate
-                .proof
-                .as_ref()
-                .and_then(trust_tasks_rs::ProofOrSet::as_single)
-                .map(|p| p.proof_purpose.as_str())
-                != Some("assertionMethod")
-            {
+            if !mandate.proof.as_ref().is_some_and(|proof| {
+                !proof.is_empty() && proof.iter().all(|p| p.proof_purpose == "assertionMethod")
+            }) {
                 return Err("credential proof must be an assertionMethod attestation".into());
             }
             let verifier = state

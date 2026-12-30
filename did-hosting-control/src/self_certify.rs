@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 
+use did_hosting_common::server::own_posture::OwnPosture;
 use did_hosting_common::server::trust_tasks::{
     BoundError, TransportBoundVerifier, verify_sender_bound,
 };
@@ -28,12 +29,15 @@ use did_hosting_common::server::trust_tasks::{
 ///
 /// `did` is an identity: a `did:scid` without its `src`. A proof whose
 /// `verificationMethod` carries the `src` locator is resolved by identity.
+/// `own_posture` is this service's: what it asks of any other signer's proof
+/// ([`TransportBoundVerifier::with_own_posture`]) it asks of this one's.
 pub(crate) async fn verify_against_document(
     doc: &TrustTask<Value>,
     did: &str,
     document: affinidi_did_common::Document,
     sender: &str,
     my_vid: &str,
+    own_posture: Option<&OwnPosture>,
 ) -> Result<String, BoundError> {
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
     use trust_tasks_rs::VerificationError;
@@ -50,10 +54,13 @@ pub(crate) async fn verify_against_document(
             )))
         })?;
     client.add_did_document(did, document).await;
-    let verifier = TransportBoundVerifier::with_resolver(Arc::new(OneDocument {
+    let mut verifier = TransportBoundVerifier::with_resolver(Arc::new(OneDocument {
         did: did.to_string(),
         decode: trust_tasks_proof::affinidi::CachedDidResolver::new(Arc::new(client)),
     }));
+    if let Some(own) = own_posture {
+        verifier = verifier.with_own_posture(own.clone());
+    }
     let proven = verify_sender_bound(doc, Some(did), Some(sender), my_vid, &verifier).await?;
     if !did_hosting_common::scid::same_reference(&proven, did) {
         return Err(BoundError::UnexpectedIssuer {
@@ -88,6 +95,21 @@ impl trust_tasks_proof::affinidi::ProofPurposeResolver for OneDocument {
         }
         self.decode
             .resolve_vm_for_purpose(&did_hosting_common::scid::strip_scid_src(vm), purpose)
+            .await
+    }
+
+    async fn quantum_resistant_methods(
+        &self,
+        issuer: &str,
+        purpose: trust_tasks_proof::affinidi::ProofPurpose,
+    ) -> Result<Vec<String>, affinidi_data_integrity::DataIntegrityError> {
+        if !did_hosting_common::scid::same_reference(issuer, &self.did) {
+            return Err(affinidi_data_integrity::DataIntegrityError::Resolver(
+                "the issuer is not the DID being registered".into(),
+            ));
+        }
+        self.decode
+            .quantum_resistant_methods(&did_hosting_common::scid::strip_scid_src(issuer), purpose)
             .await
     }
 }

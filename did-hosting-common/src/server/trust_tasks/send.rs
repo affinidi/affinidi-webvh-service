@@ -78,6 +78,46 @@ use crate::server::trust_tasks::{TransportBoundVerifier, build_verifier, verify_
 /// eventually be rewritten on top of this without changing its signature.
 pub type SendError = Box<dyn std::error::Error + Send + Sync>;
 
+/// The peer answered a document with a signed `trust-task-error`: it was
+/// delivered, and refused. Told apart from a send that failed by downcasting
+/// the [`SendError`].
+#[derive(Debug, thiserror::Error)]
+#[error("{summary}")]
+pub struct PeerRefused {
+    /// Whether the peer says the same document may be sent again.
+    pub retryable: bool,
+    /// Whether it refused the document's proof
+    /// ([`super::bound::refuses_the_proof`]).
+    pub proof: bool,
+    summary: String,
+}
+
+impl PeerRefused {
+    /// What `reply` refuses, when it is a `trust-task-error`. `reply` has been
+    /// verified as `to`'s.
+    fn of(reply: &trust_tasks_rs::TrustTask<Value>, to: &str, url: &str) -> Option<Self> {
+        if !crate::server::trust_tasks::is_framework_error(&reply.type_uri) {
+            return None;
+        }
+        let text = |member| {
+            reply
+                .payload
+                .get(member)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
+        Some(Self {
+            retryable: reply
+                .payload
+                .get("retryable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            proof: super::bound::refuses_the_proof(&reply.payload),
+            summary: refused(to, url, text("code"), text("message")),
+        })
+    }
+}
+
 /// What a send needs from the sending service besides the document: the DID
 /// cache it resolves the peer's document with (to choose the binding), and the
 /// verifier it checks an HTTPS reply with.
@@ -239,6 +279,13 @@ pub async fn send_trust_task_with_retry(
     for attempt in 1..=attempts {
         match send_trust_task(didcomm, listener_id, from, to, doc, fallback, peers).await {
             Ok(t) => return Ok(t),
+            // Refused for good: the same document fares no better.
+            Err(e)
+                if e.downcast_ref::<PeerRefused>()
+                    .is_some_and(|refusal| !refusal.retryable) =>
+            {
+                return Err(e);
+            }
             Err(e) => {
                 debug!(
                     to,
@@ -340,9 +387,11 @@ async fn send_over_https(
     let resp = client.post(&vetted)?.json(doc).send().await?;
     let status = resp.status();
     let body = client.read_body_capped(resp).await?;
-    check_https_reply(from, to, &url, doc, status, &body, verifier)
-        .await
-        .map(|_| ())
+    let reply = check_https_reply(from, to, &url, doc, status, &body, verifier).await?;
+    match PeerRefused::of(&reply, to, &url) {
+        Some(refusal) => Err(refusal.into()),
+        None => Ok(()),
+    }
 }
 
 /// `POST doc` to `url` — a peer's `POST /trust-tasks` route — and return the
@@ -419,6 +468,20 @@ async fn check_https_reply(
         if let Some((code, message)) = unsigned_error_summary(body) {
             return Err(refused(to, url, &code, &message).into());
         }
+        // A refusal of the document's proof is signed when it asks for a
+        // post-quantum one: verified as any reply is, it teaches that the peer
+        // makes proof sets (`proof_set_peers`), so the next document goes as
+        // one.
+        if let Ok(reply) = serde_json::from_slice::<trust_tasks_rs::TrustTask<Value>>(body)
+            && reply.proof.is_some()
+            && answers(&reply, doc)
+            && verify_sender_bound(&reply, Some(to), None, from, &verifier.for_replies())
+                .await
+                .is_ok()
+            && let Some(refusal) = PeerRefused::of(&reply, to, url)
+        {
+            return Err(refusal.into());
+        }
         // Whatever else the peer answered is sanitised and bounded before it
         // reaches a log line or an outbox error.
         return Err(format!(
@@ -435,8 +498,8 @@ async fn check_https_reply(
     // Threaded — the reply must correlate to this exact request, the same
     // check `trust_tasks_https::HttpsClient::send` applies on the generic
     // client path.
-    let expected_thread = doc.thread_id.clone().unwrap_or_else(|| doc.id.clone());
-    if reply.thread_id.as_deref() != Some(expected_thread.as_str()) {
+    if !answers(&reply, doc) {
+        let expected_thread = doc.thread_id.as_deref().unwrap_or(&doc.id);
         return Err(format!(
             "trust task HTTPS reply from {to} is not threaded to the request: expected \
              threadId {expected_thread}, got {:?}",
@@ -461,6 +524,14 @@ async fn check_https_reply(
     }
 
     Ok(reply)
+}
+
+/// Whether `reply` is threaded to `doc`.
+fn answers(
+    reply: &trust_tasks_rs::TrustTask<Value>,
+    doc: &trust_tasks_rs::TrustTask<Value>,
+) -> bool {
+    reply.thread_id.as_deref() == Some(doc.thread_id.as_deref().unwrap_or(&doc.id))
 }
 
 /// The diagnostic for a refusal read from an unsigned (so unverified) error.
@@ -559,7 +630,7 @@ pub async fn build_signed_request(
     from: &str,
     to: &str,
     payload: Value,
-    signer: &affinidi_tdk::secrets_resolver::secrets::Secret,
+    signer: &dyn super::bound::SignsDocuments,
 ) -> Result<trust_tasks_rs::TrustTask<Value>, SendError> {
     let doc = build_request(type_uri, from, to, payload)?;
     Ok(super::bound::sign_document(&doc, signer).await?)
@@ -647,6 +718,41 @@ mod tests {
         assert_eq!(
             unsigned_error_summary(ordinary.to_string().as_bytes()),
             None
+        );
+    }
+
+    /// A peer's refusal is read as one whatever version of `trust-task-error`
+    /// its release answers with, and never taken for an acknowledgement.
+    #[test]
+    fn a_refusal_of_any_error_version_is_one() {
+        let reply = |type_uri: &str, code: &str| -> trust_tasks_rs::TrustTask<Value> {
+            serde_json::from_value(serde_json::json!({
+                "id": "r", "type": type_uri,
+                "payload": { "code": code, "retryable": false },
+            }))
+            .unwrap()
+        };
+        for (version, code) in [
+            ("0.1", "proof_invalid"),
+            ("0.2", "proofInvalid"),
+            ("0.5", "proofInvalid"),
+            ("0.6", "proofInvalid"),
+            ("0.7", "proofInvalid"),
+        ] {
+            let reply = reply(
+                &format!("https://trusttasks.org/spec/trust-task-error/{version}"),
+                code,
+            );
+            let refusal = PeerRefused::of(&reply, "did:x", "https://x").expect(version);
+            assert!(refusal.proof && !refusal.retryable, "{version}");
+        }
+        assert!(
+            PeerRefused::of(
+                &reply(MSG_HEALTH_PONG, "proofInvalid"),
+                "did:x",
+                "https://x"
+            )
+            .is_none()
         );
     }
 

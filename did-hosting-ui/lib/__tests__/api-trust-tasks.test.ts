@@ -130,12 +130,32 @@ describe("checkReply", () => {
   it.each([
     ["an assertionMethod proof", { proofPurpose: "assertionMethod" }, /proof purpose/],
     ["a key of another DID", { verificationMethod: "did:web:other.example#k" }, /not a key of/],
-    ["another cryptosuite", { cryptosuite: "ecdsa-rdfc-2019" }, /eddsa-jcs-2022/],
+    ["another cryptosuite", { cryptosuite: "ecdsa-rdfc-2019" }, /not a Data Integrity proof/],
     ["no signature", { proofValue: undefined }, /no signature/],
   ])("refuses %s", (_what, proofOverrides, why) => {
     const reply = good();
-    reply.proof = { ...reply.proof, ...proofOverrides };
-    expect(() => checkReply(sent, reply as never, SERVICE_DID)).toThrow(why);
+    const refused = { ...reply.proof, ...proofOverrides };
+    // Alone, or as any member of a proof set.
+    for (const proof of [refused, [reply.proof, refused], [refused, reply.proof]]) {
+      expect(() => checkReply(sent, { ...reply, proof } as never, SERVICE_DID)).toThrow(why);
+    }
+  });
+
+  it("accepts a proof set by the service's Ed25519 and ML-DSA keys", () => {
+    const reply = good();
+    const mlDsa = {
+      ...reply.proof,
+      cryptosuite: "mldsa65-jcs-2024",
+      verificationMethod: `${SERVICE_DID}#key-2`,
+      proofValue: "uSig",
+    };
+    const proof = [reply.proof, mlDsa];
+    expect(() => checkReply(sent, { ...reply, proof } as never, SERVICE_DID)).not.toThrow();
+  });
+
+  it("refuses an empty proof set", () => {
+    const reply = { ...good(), proof: [] };
+    expect(() => checkReply(sent, reply as never, SERVICE_DID)).toThrow(/unsigned/);
   });
 
   it("is a 502, so it reads as the upstream's fault", () => {

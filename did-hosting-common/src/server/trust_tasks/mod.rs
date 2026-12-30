@@ -61,8 +61,9 @@ pub mod transport;
 pub mod verifier;
 
 pub use bound::{
-    BoundError, BoundKeyError, can_sign, identity_signing_secret, precheck_sender_bound,
-    sign_document, verify_bound_key, verify_sender_bound, verify_sender_bound_approval,
+    BoundError, BoundKeyError, DocumentSigner, SignsDocuments, can_sign, identity_document_signer,
+    identity_signing_secret, precheck_sender_bound, refuses_the_proof, sign_document,
+    verify_bound_key, verify_sender_bound, verify_sender_bound_approval,
 };
 /// The `did:webvh` log host policy a [`TransportBoundVerifier`] reads a signer's
 /// log under. Re-exported so a caller can build a verifier that trusts a
@@ -70,7 +71,10 @@ pub use bound::{
 /// a direct dependency on `didwebvh-rs`.
 pub use didwebvh_rs::host_policy::HostPolicy;
 pub use transport::{TSP_BINDING_URI, TspTransportHandler};
-pub use verifier::{TransportBoundVerifier, VerifyFailure, VerifyFailureKind, build_verifier};
+pub use verifier::{
+    TransportBoundVerifier, VerifyFailure, VerifyFailureKind, build_service_verifier,
+    build_verifier,
+};
 
 use crate::tasks::acl::{change_role, grant, list, revoke, show};
 
@@ -437,6 +441,12 @@ pub fn framework_error_type_uri() -> trust_tasks_rs::TypeUri {
     "https://trusttasks.org/spec/trust-task-error/0.6"
         .parse()
         .expect("framework error Type URI parses")
+}
+
+/// Whether `type_uri` is a `trust-task-error`, of whatever version: a peer on
+/// another release answers with its own.
+pub fn is_framework_error(type_uri: &trust_tasks_rs::TypeUri) -> bool {
+    type_uri.slug() == "trust-task-error"
 }
 
 /// The `did-management/server/metrics/0.1` request Type URI, taken from the

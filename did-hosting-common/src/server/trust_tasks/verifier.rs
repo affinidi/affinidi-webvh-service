@@ -15,6 +15,36 @@
 //!    principal; and
 //! 3. the signature verifies over the document.
 //!
+//! ## Proof sets
+//!
+//! A `proof` that is an array is a **proof set** (SPEC.md §4.7.4): typically
+//! an Ed25519 proof beside an ML-DSA one. The set verifies only when every
+//! member does. Each is held to every rule on this page, over the document
+//! with the whole `proof` removed: signed by one of the issuer's own keys, all
+//! for the same purpose, and none chained to another (`previousProof`). A set
+//! holds at most [`MAX_PROOF_SET`] members. A session delegate signs alone: a
+//! set with a member by a session key is refused.
+//!
+//! ## The published-algorithm rule
+//!
+//! Members of a set do not sign one another, so whoever handles a document can
+//! strip the ML-DSA member and leave a classical proof that still verifies.
+//! What a service does about it follows the posture its own DID document
+//! declares ([`TransportBoundVerifier::with_own_posture`]), read for every
+//! proof so that a change to the document takes effect without a restart:
+//!
+//! | The service's effective posture | An issuer's proof |
+//! |---|---|
+//! | `classical` | verified as it is |
+//! | `hybrid` | must include one by a post-quantum key where the issuer lists one for the proof's purpose |
+//! | `pq` | the same, and the issuer must list one |
+//!
+//! While the service's own document has not been read, the `hybrid` row
+//! applies, and a proof it refuses is reported as retryable: the posture may
+//! turn out to be `classical`. A session delegate's proof is not the issuer's
+//! and is bound by the login that delegated it, so the rule does not apply to
+//! it.
+//!
 //! The issuer is therefore always something the proof establishes, never
 //! something the transport asserted. Callers authorise on
 //! `ResolvedParties::issuer`, and with this verifier in front of them that value
@@ -95,6 +125,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use affinidi_data_integrity::{DataIntegrityError, ResolvedKey, SignatureFailure, VerifyOptions};
+use affinidi_did_common::posture::CryptoPosture;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use async_trait::async_trait;
 use didwebvh_rs::host_policy::HostPolicy;
@@ -104,6 +135,8 @@ use trust_tasks_proof::affinidi::{
     CachedDidResolver, ProofPurpose, ProofPurposeResolver, PurposeBound,
 };
 use trust_tasks_rs::{Proof, ProofOrSet, ProofVerifier, TrustTask, VerificationError};
+
+use crate::server::own_posture::{OwnPosture, PostureState};
 
 /// The only `proofPurpose` an operational (sender-bound) proof may carry.
 pub const OPERATIONAL_PROOF_PURPOSE: &str = "authentication";
@@ -121,6 +154,22 @@ const UNREACHABLE: &str = "signer DID unreachable";
 /// used to decide it.
 const DEACTIVATED: &str = "is deactivated; its keys are no longer valid";
 
+/// Most members a proof set may hold. One proof for each kind of key a posture
+/// asks for is two; every member costs a signature check, and a document's
+/// sender chooses how many there are.
+pub const MAX_PROOF_SET: usize = 4;
+
+/// Logged for an issuer that publishes a post-quantum key and did not sign
+/// with it.
+const POST_QUANTUM_PROOF_REQUIRED: &str = "the issuer's DID document lists a post-quantum key for \
+     this proof purpose, and the document carries no proof made with one, which this service's \
+     cryptographic posture requires";
+
+/// Logged by a post-quantum (`pq`) service for an issuer that publishes no
+/// post-quantum key.
+const POST_QUANTUM_KEY_REQUIRED: &str = "the issuer's DID document lists no post-quantum key for \
+     this proof purpose, and this service accepts only issuers that sign with one";
+
 /// Most DIDs whose deactivation verdict is remembered at once.
 const DEACTIVATION_CACHE_CAPACITY: usize = 4096;
 
@@ -135,6 +184,10 @@ pub enum VerifyFailureKind {
     /// The signer has deactivated its DID. Final; no fresh resolution is
     /// tried, since a `did:webvh` deactivation cannot be undone.
     Deactivated,
+    /// Every proof verified, but none is by a post-quantum key, which this
+    /// service's own posture requires of this issuer. Final until the issuer
+    /// signs with one.
+    PostQuantumRequired,
     /// Anything else: the proof itself is wrong for this signer. Final.
     Invalid,
 }
@@ -194,6 +247,30 @@ trait SignerResolve: Send + Sync {
         vm: &str,
         purpose: ProofPurpose,
     ) -> Result<ResolvedKey, ResolveFailure>;
+
+    /// The verification methods `issuer` lists for `purpose` whose key is
+    /// post-quantum ([`ProofPurposeResolver::quantum_resistant_methods`]).
+    /// Asked only once the issuer's proofs have verified.
+    async fn post_quantum_methods(
+        &self,
+        issuer: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<String>, ResolveFailure>;
+}
+
+/// `resolver`'s answer to [`SignerResolve::post_quantum_methods`], a refusal
+/// of `kind`. Asked by identity: a `did:scid` issuer may carry the `src` its
+/// recipient needed to resolve it, and by now it is resolved.
+async fn post_quantum_methods_of(
+    resolver: &dyn ProofPurposeResolver,
+    issuer: &str,
+    purpose: ProofPurpose,
+    kind: VerifyFailureKind,
+) -> Result<Vec<String>, ResolveFailure> {
+    resolver
+        .quantum_resistant_methods(&crate::scid::strip_scid_src(issuer), purpose)
+        .await
+        .map_err(|e| ResolveFailure::new(kind, e))
 }
 
 /// A caller-supplied resolver, which cannot say what kind a failure is: every
@@ -211,6 +288,14 @@ impl<R: ProofPurposeResolver> SignerResolve for Unclassified<R> {
             .resolve_vm_for_purpose(vm, purpose)
             .await
             .map_err(|e| ResolveFailure::new(VerifyFailureKind::Invalid, e))
+    }
+
+    async fn post_quantum_methods(
+        &self,
+        issuer: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<String>, ResolveFailure> {
+        post_quantum_methods_of(&self.0, issuer, purpose, VerifyFailureKind::Invalid).await
     }
 }
 
@@ -231,6 +316,14 @@ impl<R: ProofPurposeResolver> SignerResolve for AllUnreachable<R> {
             .resolve_vm_for_purpose(vm, purpose)
             .await
             .map_err(|e| ResolveFailure::new(VerifyFailureKind::Unreachable, e))
+    }
+
+    async fn post_quantum_methods(
+        &self,
+        issuer: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<String>, ResolveFailure> {
+        post_quantum_methods_of(&self.0, issuer, purpose, VerifyFailureKind::Unreachable).await
     }
 }
 
@@ -545,6 +638,22 @@ impl SignerResolve for SignerKeyResolver {
         }
         Ok(key)
     }
+
+    async fn post_quantum_methods(
+        &self,
+        issuer: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<String>, ResolveFailure> {
+        // The issuer's document was resolved to check its proofs; a failure to
+        // read it again may clear.
+        post_quantum_methods_of(
+            &self.decode,
+            issuer,
+            purpose,
+            VerifyFailureKind::Unreachable,
+        )
+        .await
+    }
 }
 
 /// A [`ProofVerifier`] that requires an in-band `issuer` and binds the proof's
@@ -571,6 +680,13 @@ pub struct TransportBoundVerifier {
     /// The DID cache, for [`Self::require_not_deactivated`] to find the log
     /// of a bare `did:scid`. `None` for a caller-supplied resolver.
     did_cache: Option<DIDCacheClient>,
+    /// This service's own posture, which the published-algorithm rule
+    /// follows; `None` for a verifier that applies no such rule.
+    own_posture: Option<OwnPosture>,
+    /// Where [`Self::learn_proof_sets`] records; `None` keeps nothing.
+    proof_set_peers: Option<crate::server::proof_set_peers::ProofSetPeers>,
+    /// Set by [`Self::for_session_ceremony`].
+    session_ceremony: bool,
 }
 
 /// Build the proof verifier a service checks inbound Trust Task documents with,
@@ -586,12 +702,32 @@ pub struct TransportBoundVerifier {
 /// TTL and rate-limits forced re-resolutions, and a verifier built per message
 /// would remember nothing and limit nothing. `None` when no resolver is
 /// configured, in which case no signed document can be accepted.
+///
+/// This one asks nothing of the caller's own posture: for a caller with no
+/// service identity (a CLI command). A service uses
+/// [`build_service_verifier`].
 pub fn build_verifier(
     did_resolver: Option<&DIDCacheClient>,
 ) -> Option<Arc<TransportBoundVerifier>> {
     did_resolver
         .cloned()
         .map(|client| Arc::new(TransportBoundVerifier::with_did_cache(client)))
+}
+
+/// [`build_verifier`] over `identity`'s DID cache, holding proofs to what the
+/// identity's own cryptographic posture requires
+/// ([`TransportBoundVerifier::with_own_posture`]).
+pub fn build_service_verifier(
+    identity: Option<&crate::server::identity::ServiceIdentity>,
+) -> Option<Arc<TransportBoundVerifier>> {
+    identity.map(|identity| {
+        let verifier = TransportBoundVerifier::with_did_cache(identity.did_resolver.clone())
+            .with_own_posture(identity.own_posture().clone());
+        Arc::new(match identity.proof_set_peers() {
+            Some(peers) => verifier.with_proof_set_peers(peers.clone()),
+            None => verifier,
+        })
+    })
 }
 
 impl TransportBoundVerifier {
@@ -610,6 +746,9 @@ impl TransportBoundVerifier {
             deactivation: None,
             reply_refresher: None,
             did_cache: None,
+            own_posture: None,
+            proof_set_peers: None,
+            session_ceremony: false,
         }
     }
 
@@ -669,6 +808,9 @@ impl TransportBoundVerifier {
                 deactivation: deactivation.clone(),
             })),
             did_cache: Some(client),
+            own_posture: None,
+            proof_set_peers: None,
+            session_ceremony: false,
             options: VerifyOptions::default(),
             delegate: None,
             deactivation: Some(deactivation),
@@ -775,6 +917,52 @@ impl TransportBoundVerifier {
         }
     }
 
+    /// Keep in `peers` which signers are known to accept a proof set
+    /// ([`Self::learn_proof_sets`]).
+    pub fn with_proof_set_peers(
+        mut self,
+        peers: crate::server::proof_set_peers::ProofSetPeers,
+    ) -> Self {
+        self.proof_set_peers = Some(peers);
+        self
+    }
+
+    /// Learn from `doc`, which this verifier verified as signed by `did`, that
+    /// `did` accepts a proof set
+    /// ([`crate::server::proof_set_peers::ProofSetPeers::learn`]). Whether
+    /// this is news. `did` must be one this service deals with, never a
+    /// stranger.
+    pub async fn learn_proof_sets<P>(&self, did: &str, doc: &TrustTask<P>) -> bool {
+        match (&self.proof_set_peers, &self.did_cache) {
+            (Some(peers), Some(cache)) => peers.learn(cache, did, doc).await,
+            _ => false,
+        }
+    }
+
+    /// Hold proofs to what `own`, this service's posture, requires (the
+    /// published-algorithm rule; see the module docs). Read for every proof.
+    pub fn with_own_posture(mut self, own: OwnPosture) -> Self {
+        self.own_posture = Some(own);
+        self
+    }
+
+    /// The posture given to [`Self::with_own_posture`], for a verifier over
+    /// other keys that must ask the same of a proof.
+    pub fn own_posture(&self) -> Option<&OwnPosture> {
+        self.own_posture.as_ref()
+    }
+
+    /// This verifier, for a ceremony signed by a session key its caller has
+    /// just generated (an Ed25519 `did:key`), which names its subject
+    /// separately: a `pq` service does not ask such a key's identifier to
+    /// list a post-quantum one, which it cannot.
+    pub fn for_session_ceremony(&self) -> Self {
+        Self {
+            session_ceremony: true,
+            ..self.clone()
+        }
+    }
+
     /// Override the [`VerifyOptions`] (expected proof purpose, domain /
     /// challenge, …). Defaults match `VerifyOptions::default()`.
     pub fn with_options(mut self, options: VerifyOptions) -> Self {
@@ -832,12 +1020,12 @@ impl TransportBoundVerifier {
     where
         P: Serialize + Send + Sync,
     {
-        if let Some(proof) = single_proof(doc)?
-            && proof.proof_purpose != OPERATIONAL_PROOF_PURPOSE
+        if let Some(purpose) = declared_purpose(doc)?
+            && purpose != OPERATIONAL_PROOF_PURPOSE
         {
             return Err(VerificationError::MalformedProof(format!(
-                "proofPurpose must be `{OPERATIONAL_PROOF_PURPOSE}` for this message, not `{}`",
-                proof.proof_purpose
+                "proofPurpose must be `{OPERATIONAL_PROOF_PURPOSE}` for this message, not \
+                 `{purpose}`"
             ))
             .into());
         }
@@ -875,12 +1063,12 @@ impl TransportBoundVerifier {
     where
         P: Serialize + Send + Sync,
     {
-        if let Some(proof) = single_proof(doc)?
-            && proof.proof_purpose != APPROVAL_PROOF_PURPOSE
+        if let Some(purpose) = declared_purpose(doc)?
+            && purpose != APPROVAL_PROOF_PURPOSE
         {
             return Err(VerificationError::MalformedProof(format!(
-                "proofPurpose must be `{APPROVAL_PROOF_PURPOSE}` for an approver's decision, not `{}`",
-                proof.proof_purpose
+                "proofPurpose must be `{APPROVAL_PROOF_PURPOSE}` for an approver's decision, not \
+                 `{purpose}`"
             ))
             .into());
         }
@@ -905,140 +1093,308 @@ impl TransportBoundVerifier {
     where
         P: Serialize + Send + Sync,
     {
-        let (parsed_proof, doc_value) = self.prepare(doc, delegation)?;
-        let recording = Recording::new(resolver);
-        let attempt = parsed_proof
-            .verify(
-                &doc_value,
-                &PurposeBound::new(&recording, purpose),
-                self.options.clone(),
-            )
-            .await;
-        let err = match attempt {
-            Ok(_) => return Ok(()),
-            Err(e) => e,
+        let prepared = self.prepare(doc, delegation)?;
+        let refused = match self.attempt(&prepared, resolver, purpose).await {
+            Ok(()) => return Ok(()),
+            Err(refused) => refused,
         };
-        let kind = recording.failure_kind();
-        // Only a failure that a different document could cure is worth a fresh
-        // resolution: the key was not found, or the key found did not match.
-        // A deactivated signer is final — deactivation cannot be undone. A
-        // DID that could not be resolved at all had no cached document to
-        // replace, and is already reported as retryable to the caller, so it
-        // is not resolved a second time here. Decided on the kind the
-        // resolver reported, never on the message, which names the signer.
-        let retryable = match kind {
-            Some(VerifyFailureKind::Deactivated | VerifyFailureKind::Unreachable) => false,
-            _ => matches!(
-                err,
-                DataIntegrityError::Resolver(_) | DataIntegrityError::InvalidSignature { .. }
-            ),
-        };
-        let vm = doc
-            .proof
-            .as_ref()
-            .and_then(ProofOrSet::as_single)
-            .map(|p| p.verification_method.clone())
-            .unwrap_or_default();
-        if retryable
+        // Every member of a set is by the same issuer, so one fresh
+        // resolution serves them all; they are all verified again.
+        if refused.refreshable
             && let Some(refresher) = &self.refresher
-            && refresher.refresh(controller_did(&vm)).await
+            && refresher.refresh(controller_did(&refused.vm)).await
         {
-            tracing::debug!(vm, error = %err, "proof failed against cached DID document; retrying fresh");
+            tracing::debug!(
+                vm = refused.vm,
+                error = %refused.failure,
+                "proof failed against cached DID document; retrying fresh"
+            );
+            return self
+                .attempt(&prepared, resolver, purpose)
+                .await
+                .map_err(|refused| refused.failure);
+        }
+        Err(refused.failure)
+    }
+
+    /// Verify every proof of `prepared`, then the published-algorithm rule.
+    ///
+    /// Every member is checked even after one could not be, so a proof that is
+    /// wrong is reported in preference to a signer that could not be reached:
+    /// sending the same document again would not help.
+    async fn attempt(
+        &self,
+        prepared: &Prepared,
+        resolver: &dyn SignerResolve,
+        purpose: ProofPurpose,
+    ) -> Result<(), Refused> {
+        let mut unreachable = None;
+        for proof in &prepared.proofs {
             let recording = Recording::new(resolver);
-            return parsed_proof
+            let Err(err) = proof
                 .verify(
-                    &doc_value,
+                    &prepared.document,
                     &PurposeBound::new(&recording, purpose),
                     self.options.clone(),
                 )
                 .await
-                .map(|_| ())
-                .map_err(|err| classified(err, recording.failure_kind()));
+            else {
+                continue;
+            };
+            let kind = recording.failure_kind();
+            // Only a failure that a different document could cure is worth a fresh
+            // resolution: the key was not found, or the key found did not match.
+            // A deactivated signer is final — deactivation cannot be undone. A
+            // DID that could not be resolved at all had no cached document to
+            // replace, and is already reported as retryable to the caller, so it
+            // is not resolved a second time here. Decided on the kind the
+            // resolver reported, never on the message, which names the signer.
+            let refreshable = match kind {
+                Some(VerifyFailureKind::Deactivated | VerifyFailureKind::Unreachable) => false,
+                _ => matches!(
+                    err,
+                    DataIntegrityError::Resolver(_) | DataIntegrityError::InvalidSignature { .. }
+                ),
+            };
+            let refused = Refused {
+                failure: classified(err, kind),
+                refreshable,
+                vm: proof.verification_method.clone(),
+            };
+            if !refused.failure.is_unreachable() {
+                return Err(refused);
+            }
+            unreachable.get_or_insert(refused);
         }
-        Err(classified(err, kind))
+        if let Some(refused) = unreachable {
+            return Err(refused);
+        }
+        self.check_published_algorithms(prepared, resolver, purpose)
+            .await
     }
 
-    /// Steps shared by every verification: parse the proof, strip it from the
-    /// document, and enforce the issuer binding.
+    /// The published-algorithm rule (SPEC.md §4.7.4) over verified proofs, as
+    /// this service's own posture asks for it. See the module docs.
+    async fn check_published_algorithms(
+        &self,
+        prepared: &Prepared,
+        resolver: &dyn SignerResolve,
+        purpose: ProofPurpose,
+    ) -> Result<(), Refused> {
+        let Some(own) = &self.own_posture else {
+            return Ok(());
+        };
+        let state = own.state();
+        if prepared.delegated || state == PostureState::Known(CryptoPosture::Classical) {
+            return Ok(());
+        }
+        let refused = |failure: VerifyFailure, refreshable: bool| Refused {
+            failure,
+            refreshable,
+            vm: prepared.issuer.clone(),
+        };
+        let listed = resolver
+            .post_quantum_methods(&prepared.issuer, purpose)
+            .await
+            .map_err(|f| refused(classified(f.error, Some(f.kind)), false))?;
+        let reason = if listed.is_empty() {
+            if state != PostureState::Known(CryptoPosture::Pq) || self.session_ceremony {
+                return Ok(());
+            }
+            POST_QUANTUM_KEY_REQUIRED
+        } else {
+            let made_by_one = prepared.proofs.iter().any(|p| {
+                listed.iter().any(|vm| {
+                    crate::scid::strip_scid_src(vm)
+                        == crate::scid::strip_scid_src(&p.verification_method)
+                })
+            });
+            if made_by_one {
+                return Ok(());
+            }
+            POST_QUANTUM_PROOF_REQUIRED
+        };
+        // A cached document may list keys the issuer has since changed.
+        Err(refused(
+            VerifyFailure {
+                kind: match state {
+                    PostureState::Unread => VerifyFailureKind::Unreachable,
+                    PostureState::Known(_) => VerifyFailureKind::PostQuantumRequired,
+                },
+                error: VerificationError::MalformedProof(reason.to_string()),
+            },
+            true,
+        ))
+    }
+
+    /// Steps shared by every verification: parse each proof, strip them from
+    /// the document, and enforce the issuer binding on each.
     fn prepare<P>(
         &self,
         doc: &TrustTask<P>,
         delegation: Delegation,
-    ) -> Result<
-        (
-            affinidi_data_integrity::DataIntegrityProof,
-            serde_json::Value,
-        ),
-        VerificationError,
-    >
+    ) -> Result<Prepared, VerificationError>
     where
         P: Serialize + Send + Sync,
     {
-        // ─── 1. Extract the proof.
-        let Some(proof) = single_proof(doc)? else {
+        // ─── 1. The proofs.
+        let members = checked_proofs(doc)?;
+        if members.is_empty() {
             return Err(VerificationError::MalformedProof(
                 "document carries no proof member".to_string(),
             ));
-        };
+        }
+        let is_set = doc.proof.as_ref().is_some_and(ProofOrSet::is_set);
 
-        // ─── 2. Parse our typed Proof into the Affinidi DataIntegrityProof
+        // ─── 2. Parse each typed Proof into the Affinidi DataIntegrityProof
         //        via the crate's public helper (members-equivalent, just
         //        different serde casing).
-        let proof_value = serde_json::to_value(proof)
-            .map_err(|e| VerificationError::MalformedProof(format!("serialise proof: {e}")))?;
-        let parsed_proof = trust_tasks_proof::affinidi::parse_data_integrity_proof(&proof_value)?;
-        // `proofValue` and a `did:key` verificationMethod are base58, which
-        // costs the square of its length to decode, and both arrive before
-        // any signature is checked. Each is held to the largest its
-        // cryptosuite reads (an Ed25519 signature, or an ML-DSA-87 one and
-        // key: the post-quantum suites are compiled into the library this
-        // service links) before the library decodes it.
-        trust_tasks_proof::affinidi::check_proof_bounds(&parsed_proof)?;
+        let mut proofs = Vec::with_capacity(members.len());
+        for proof in members {
+            let proof_value = serde_json::to_value(proof)
+                .map_err(|e| VerificationError::MalformedProof(format!("serialise proof: {e}")))?;
+            let parsed = trust_tasks_proof::affinidi::parse_data_integrity_proof(&proof_value)?;
+            // `proofValue` and a `did:key` verificationMethod are base58, which
+            // costs the square of its length to decode, and both arrive before
+            // any signature is checked. Each is held to the largest its
+            // cryptosuite reads (an Ed25519 signature, or an ML-DSA-87 one and
+            // key: the post-quantum suites are compiled into the library this
+            // service links) before the library decodes it.
+            trust_tasks_proof::affinidi::check_proof_bounds(&parsed)?;
+            proofs.push(parsed);
+        }
 
         // ─── 3. Serialise the document minus the proof member (W3C Data
         //        Integrity canonicalises over the doc + proof config, not
-        //        the embedded proof object).
-        let mut doc_value = serde_json::to_value(doc).map_err(|e| {
+        //        the embedded proof object). For a set, minus the whole set.
+        let mut document = serde_json::to_value(doc).map_err(|e| {
             VerificationError::Other(format!("serialise TrustTask for verification: {e}"))
         })?;
-        if let Some(obj) = doc_value.as_object_mut() {
+        if let Some(obj) = document.as_object_mut() {
             obj.remove("proof");
         }
 
-        // ─── 3b. issuer↔verificationMethod binding — unconditional.
-        let Some(issuer) = doc_value.get("issuer").and_then(|v| v.as_str()) else {
+        // ─── 3b. issuer↔verificationMethod binding — unconditional, and for
+        //         every member: a set binds no signer but the issuer.
+        let Some(issuer) = document
+            .get("issuer")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
             return Err(VerificationError::IssuerMismatch(
                 "document carries a proof but no in-band issuer to bind it to".to_string(),
             ));
         };
-        let vm = proof.verification_method.as_str();
-        // By identity: a did:scid issuer or key reference may carry `src`.
-        let self_signed = crate::scid::same_reference(controller_did(vm), issuer);
-        let delegated = delegation == Delegation::Allowed
-            && self
-                .delegate
-                .as_ref()
-                .is_some_and(|d| d.verification_method == vm && d.principal == issuer);
-        if !self_signed && !delegated {
-            return Err(VerificationError::IssuerMismatch(format!(
-                "verificationMethod is controlled by {}, not the document issuer {issuer}",
-                controller_did(vm)
-            )));
+        let mut delegated = false;
+        for proof in &proofs {
+            let vm = proof.verification_method.as_str();
+            // By identity: a did:scid issuer or key reference may carry `src`.
+            if crate::scid::same_reference(controller_did(vm), &issuer) {
+                continue;
+            }
+            delegated = !is_set
+                && delegation == Delegation::Allowed
+                && self
+                    .delegate
+                    .as_ref()
+                    .is_some_and(|d| d.verification_method == vm && d.principal == issuer);
+            if !delegated {
+                return Err(VerificationError::IssuerMismatch(format!(
+                    "verificationMethod is controlled by {}, not the document issuer {issuer}",
+                    controller_did(vm)
+                )));
+            }
         }
-        Ok((parsed_proof, doc_value))
+        Ok(Prepared {
+            proofs,
+            document,
+            issuer,
+            delegated,
+        })
     }
 }
 
-/// `doc`'s proof, `None` when it carries none. A proof set (SPEC §4.7.4) is
-/// refused: every member of one has to verify, and each check here — the
-/// purpose, the issuer binding, the session delegate — looks at one proof. A
-/// set must never pass on the strength of a member somebody checked.
+/// A document ready for its signatures to be checked.
+struct Prepared {
+    /// Its proof, or each member of its proof set.
+    proofs: Vec<affinidi_data_integrity::DataIntegrityProof>,
+    /// The document without its `proof`.
+    document: serde_json::Value,
+    issuer: String,
+    /// Signed by the session delegate rather than the issuer's own key.
+    delegated: bool,
+}
+
+/// One refused attempt at verifying a [`Prepared`] document.
+struct Refused {
+    failure: VerifyFailure,
+    /// Whether a freshly resolved DID document could change the answer.
+    refreshable: bool,
+    /// The verification method (or the DID) whose document that would be.
+    vm: String,
+}
+
+/// `doc`'s proofs, held to the structural rules of a proof set when it carries
+/// one (SPEC.md §4.7.4 items 1 to 3): at least one member and at most
+/// [`MAX_PROOF_SET`], none carrying `previousProof`, all of one
+/// `proofPurpose`. Empty when the document carries no proof.
+///
+/// A member's `expires` is refused, and so is an `@context` that is not the
+/// document's: the signature check would not cover the first, and the
+/// cryptosuite requires the second.
+pub(crate) fn checked_proofs<P>(doc: &TrustTask<P>) -> Result<&[Proof], VerificationError> {
+    let malformed = |why: String| Err(VerificationError::MalformedProof(why));
+    let members = match &doc.proof {
+        None => return Ok(&[]),
+        Some(ProofOrSet::Single(proof)) => return Ok(std::slice::from_ref(proof)),
+        Some(ProofOrSet::Set(members)) => members.as_slice(),
+    };
+    let Some(first) = members.first() else {
+        return malformed("the proof set is empty".into());
+    };
+    if members.len() > MAX_PROOF_SET {
+        return malformed(format!(
+            "the proof set holds {} members, more than the {MAX_PROOF_SET} accepted",
+            members.len()
+        ));
+    }
+    for member in members {
+        if member.proof_purpose != first.proof_purpose {
+            return malformed(
+                "the members of the proof set carry different proofPurpose values".into(),
+            );
+        }
+        for refused in ["previousProof", "expires"] {
+            if member.extra.contains_key(refused) {
+                return malformed(format!("a proof set member carries `{refused}`"));
+            }
+        }
+        if let Some(context) = member.extra.get("@context")
+            && serde_json::to_value(&doc.context).ok().as_ref() != Some(context)
+        {
+            return malformed("a proof set member's `@context` is not the document's".into());
+        }
+    }
+    Ok(members)
+}
+
+/// The `proofPurpose` `doc`'s proof, or every member of its proof set,
+/// declares. `None` when it carries no proof.
+fn declared_purpose<P>(doc: &TrustTask<P>) -> Result<Option<&str>, VerificationError> {
+    Ok(checked_proofs(doc)?
+        .first()
+        .map(|p| p.proof_purpose.as_str()))
+}
+
+/// `doc`'s one proof, `None` when it carries none; a proof set is refused. For
+/// a key that signs alone: an exchange's bound key
+/// ([`super::verify_bound_key`]).
 pub(crate) fn single_proof<P>(doc: &TrustTask<P>) -> Result<Option<&Proof>, VerificationError> {
     match &doc.proof {
         None => Ok(None),
         Some(ProofOrSet::Single(proof)) => Ok(Some(proof)),
         Some(ProofOrSet::Set(_)) => Err(VerificationError::MalformedProof(
-            "a proof set is not accepted: sign the document with one proof".to_string(),
+            "a proof set is not accepted here: sign the document with one proof".to_string(),
         )),
     }
 }
@@ -1070,8 +1426,8 @@ impl ProofVerifier for TransportBoundVerifier {
         P: Serialize + Send + Sync,
     {
         // The key must be authorised for the purpose the proof declares.
-        let purpose = single_proof(doc)?
-            .map(|p| ProofPurpose::parse(&p.proof_purpose))
+        let purpose = declared_purpose(doc)?
+            .map(ProofPurpose::parse)
             .transpose()
             .map_err(map_error)?
             .unwrap_or(ProofPurpose::Authentication);

@@ -175,11 +175,32 @@ their proofs are checked under strict resolution and rate bounds.
   `did:key`, whose key is read from the identifier. The key fixes the
   algorithm: the header's `alg` must name exactly the key's algorithm and
   parameter set, and an unknown one is refused. Session keys and the
-  wallet sign-in (`auth/oob`) bound key stay Ed25519. Data Integrity proofs
-  on Trust Tasks stay Ed25519 for now: the key resolution they go through
-  (trust-tasks-proof's) decodes no ML-DSA key yet, and it admits no
-  base64url `proofValue`, which `mldsa65-jcs-2024` uses, so an ML-DSA proof
-  there is refused until a trust-tasks-proof release lifts both.
+  wallet sign-in (`auth/oob`) bound key stay Ed25519.
+- **Trust Task proofs may be ML-DSA, and may be a set.** A `proof` that is an
+  array (Trust Tasks SPEC §4.7.4) is accepted when every member verifies and
+  all are by the document's issuer, for one purpose, none chained to another;
+  at most four. A session key signs alone. Someone who handles a document on
+  the way could remove the ML-DSA member of a set, so what a node requires
+  follows the `cryptoPosture` of its **own** DID document, read again at every
+  reload: at `hybrid`, an issuer that lists a post-quantum key for the purpose
+  must include a proof by it; at `pq`, every issuer must. A `classical` node
+  verifies what it is given.
+- **When a node signs with a set.** A `pq` node always does. A node
+  whose document lists an ML-DSA-65 key signs every reply it signs with a set,
+  whoever asked (`vta/dids/_shared/0.7` §21.5 item 7). A request goes as a set
+  to a `pq` peer always, and to a `hybrid` peer only once that peer has sent a
+  verified set of its own, since a posture does not say that its software reads
+  one; until then, and to any `classical` peer, it carries one Ed25519 proof. What was learned is kept per
+  DID log (its SCID) in the `identity` keyspace, until the peer's posture drops
+  to `classical` or an operator removes it (`identity-proof-sets --forget`). A
+  hybrid peer that refuses one proof says so in a refusal signed with a set,
+  which teaches the sender: the outbox entry it refused is sent again as a set,
+  never settled by it. A node whose document lists an ML-DSA key it does not
+  hold signs nothing that needs a set, and so refuses a task before it runs
+  rather than leave it unanswered. A node that holds an ML-DSA-65 key and
+  has not read its own document yet signs nothing that would go with one proof.
+  The console checks every member of a set as it checks one proof: it has no
+  resolver, so neither is a signature check.
 
 ## How nodes reach each other: the DID document is authoritative
 

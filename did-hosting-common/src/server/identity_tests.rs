@@ -100,6 +100,8 @@ async fn identity_with(
     }
     Arc::new(ServiceIdentity {
         own_messaging: Default::default(),
+        proof_set_peers: Default::default(),
+        own_posture: Default::default(),
         did: DID.to_string(),
         did_resolver,
         secrets_resolver: Arc::new(secrets_resolver),
@@ -1363,6 +1365,7 @@ async fn an_unchanged_reload_rechecks_the_signing_key_and_suspends_an_unlisted_o
         key_agreement_set: Vec::new(),
         pq_signing_set: Vec::new(),
         required: Vec::new(),
+        posture: None,
         revoked: RevokedSet::default(),
     };
     let reload = async |doc: &ResolvedIdentityDoc| {
@@ -3401,6 +3404,7 @@ async fn a_revoked_outgoing_key_gets_no_grace_period() {
             key_agreement_set: Vec::new(),
             pq_signing_set: Vec::new(),
             required: Vec::new(),
+            posture: None,
             revoked: if revoke {
                 RevokedSet::from_keys([old_ka.get_public_keymultibase().unwrap()])
             } else {
@@ -3684,6 +3688,7 @@ async fn a_revoked_retired_key_is_deleted_by_an_unchanged_reload() {
         key_agreement_set: Vec::new(),
         pq_signing_set: Vec::new(),
         required: Vec::new(),
+        posture: None,
         revoked: RevokedSet::from_keys(revoked),
     };
     let reload = async |doc: &ResolvedIdentityDoc| {
@@ -3772,6 +3777,7 @@ async fn a_revoked_signing_key_does_not_cost_the_key_agreement_key_its_grace() {
         key_agreement_set: Vec::new(),
         pq_signing_set: Vec::new(),
         required: Vec::new(),
+        posture: None,
         revoked: RevokedSet::from_keys([signing.get_public_keymultibase().unwrap()]),
     };
     let outcome = reload_against(
@@ -3925,6 +3931,7 @@ impl RevokedFixture {
             key_agreement_set: Vec::new(),
             pq_signing_set: Vec::new(),
             required: Vec::new(),
+            posture: None,
             revoked: RevokedSet::from_keys(revoked),
         }
     }
@@ -5238,6 +5245,7 @@ impl PqFixture {
             key_agreement_set: sorted(key_agreement_set),
             pq_signing_set: self.current.pq_signing_set.clone(),
             required: Vec::new(),
+            posture: None,
             revoked: RevokedSet::from_keys(revoked),
         }
     }
@@ -5312,6 +5320,28 @@ async fn a_suspended_extra_key_is_held_over_and_never_loaded() {
             .any(|r| r.operating_keys.iter().any(|k| k.kid == fx.kem.id)),
         "kept"
     );
+}
+
+/// A change of the document's posture reaches the proof verifier at the next
+/// reload, whose keys did not change. Loaded from the store alone, the posture
+/// is not known yet.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_reload_takes_the_posture_of_the_document() {
+    use crate::server::own_posture::PostureState;
+    use affinidi_did_common::posture::CryptoPosture;
+    let fx = PqFixture::new().await;
+    assert_eq!(fx.identity.own_posture().state(), PostureState::Unread);
+    for (version, posture) in [(2, CryptoPosture::Hybrid), (3, CryptoPosture::Classical)] {
+        let mut doc = fx.doc(fx.current.key_agreement_set.clone(), Vec::new());
+        doc.version = Some(version);
+        doc.posture = Some(posture);
+        fx.reload(&doc).await;
+        assert_eq!(
+            fx.identity.own_posture().state(),
+            PostureState::Known(posture)
+        );
+    }
 }
 
 /// W1: a rotation of only the post-quantum key-agreement keys is detected

@@ -168,7 +168,7 @@ pub async fn register_via_didcomm(state: &AppState, didcomm_svc: &DIDCommService
     );
     let signer = match state.identity.as_deref() {
         Some(identity) => {
-            match did_hosting_common::server::trust_tasks::identity_signing_secret(
+            match did_hosting_common::server::trust_tasks::identity_document_signer(
                 identity,
                 &server_did,
             ) {

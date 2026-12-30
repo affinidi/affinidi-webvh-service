@@ -360,7 +360,7 @@ async fn an_ack_of_a_superseded_state_re_arms_the_row() {
     enqueue_ref(&state, edge, did("alice")).await.unwrap();
     let (key, entry) = head(&state.store, edge).await.unwrap().unwrap();
     let p = prepare(&state, &entry).await.unwrap().unwrap();
-    record_prepared_sent(&state.store, key.clone(), &p, "urn:uuid:v1")
+    record_prepared_sent(&state.store, key.clone(), &p, "urn:uuid:v1", false)
         .await
         .unwrap()
         .unwrap();
@@ -380,7 +380,7 @@ async fn an_ack_of_a_superseded_state_re_arms_the_row() {
     assert_eq!(p.body["versionCount"], 2);
 
     // The ack of the current state settles it, index and all.
-    record_prepared_sent(&state.store, key, &p, "urn:uuid:v2")
+    record_prepared_sent(&state.store, key, &p, "urn:uuid:v2", false)
         .await
         .unwrap()
         .unwrap();

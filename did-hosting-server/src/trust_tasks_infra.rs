@@ -60,6 +60,12 @@ pub async fn dispatch(
             if let Err(refusal) =
                 crate::messaging::verify_control_plane(state, sender, &doc, &verifier).await
             {
+                if let crate::messaging::Refusal::PostQuantumRequired(reason) = refusal {
+                    let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+                    return Ok(Some(crate::messaging::error_value(
+                        doc.reject_with(id, reason),
+                    )));
+                }
                 return match refusal.deferred() {
                     Some(deferred) => Err(deferred),
                     None => Ok(None),
