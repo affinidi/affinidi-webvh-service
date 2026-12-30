@@ -114,6 +114,44 @@ pub fn open_read_limiter() -> KeyedRateLimiter<String> {
     )
 }
 
+/// Open reads all senders outside the ACL may ask for together per
+/// [`WINDOW_SECS`] over TSP and DIDComm. There a source is its sender, and a
+/// sender can mint a new `did:key` for each request, so
+/// [`OPEN_READ_MAX_PER_WINDOW`] does not bound the whole.
+pub const OPEN_READ_SHARED_MAX_PER_WINDOW: u64 = 600;
+
+/// The `limiter` an open read refused by the shared limit names.
+pub const OPEN_READ_SHARED_LIMITER_NAME: &str = "open-read-shared";
+
+/// The one key of [`open_read_shared_limiter`].
+pub const OPEN_READ_SHARED_KEY: &str = "all";
+
+/// The limiter open reads from senders outside the ACL share over TSP and
+/// DIDComm, keyed on [`OPEN_READ_SHARED_KEY`]. Members are not counted, so
+/// nobody else can use up what they need. Per-process, for the reason
+/// [`redeem_limiter`] gives.
+pub fn open_read_shared_limiter() -> KeyedRateLimiter<String> {
+    KeyedRateLimiter::new(
+        OPEN_READ_SHARED_LIMITER_NAME,
+        OPEN_READ_SHARED_MAX_PER_WINDOW,
+        WINDOW_SECS,
+    )
+}
+
+/// Tell the operator that this service's limits for each client address count
+/// the TCP peer: behind a reverse proxy every client would share one allowance,
+/// and one of them could use it up for all.
+pub fn warn_without_trusted_proxies(server: &did_hosting_common::server::config::ServerConfig) {
+    if server.trusted_proxies.is_empty() {
+        tracing::warn!(
+            "server.trusted_proxies is not set, so the limits for each client address count the \
+             TCP peer. Behind a reverse proxy or load balancer every client then shares one \
+             allowance for sign-in, server/info and capability discovery, and one client can use \
+             it up for all: set server.trusted_proxies there"
+        );
+    }
+}
+
 /// Self-registration attempts one source may make per [`WINDOW_SECS`].
 ///
 /// A `did:webs` outside the ACL that registers itself makes the service
@@ -191,6 +229,20 @@ mod tests {
             })
         ));
         limiter.try_consume(ip("203.0.113.2")).unwrap();
+    }
+
+    /// The operator is told when the limits cannot tell clients behind a proxy
+    /// apart, and not once they can.
+    #[test]
+    fn unset_trusted_proxies_are_warned_about() {
+        let mut server = did_hosting_common::server::config::ServerConfig::default();
+        let logged = |server: &_| {
+            crate::geoip::tests::capture_warnings(|| warn_without_trusted_proxies(server)).1
+        };
+        let unset = logged(&server);
+        assert!(unset.contains("set server.trusted_proxies"), "{unset}");
+        server.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+        assert_eq!(logged(&server), "");
     }
 
     /// Self-registration shares one bucket across every source, so senders

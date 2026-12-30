@@ -326,7 +326,7 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write as _;
 
@@ -514,7 +514,7 @@ mod tests {
     }
 
     /// Run `f` with a subscriber capturing WARN and above, and return them.
-    fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
+    pub(crate) fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
         #[derive(Clone, Default)]
         struct Buf(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Buf {
