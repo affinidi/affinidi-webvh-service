@@ -19,8 +19,8 @@
 //!    the notice challenges, and answers.
 //!
 //! **The other phases** go the same way: the keys are fetched, their states
-//! say what to do with each ([`super::key_order`]), and the answer is sent
-//! once it is done and only if it is true ([`KeyPull::done`]).
+//! say what to do with each (`key_order`), and the answer is sent
+//! once it is done and only if it is true (`KeyPull::done`).
 //!
 //! - `switch`, answered `switched`: the service signs and sends with the new
 //!   keys. The messaging client sends with the first X25519 key of the

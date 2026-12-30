@@ -2781,7 +2781,7 @@ pub async fn own_document(
 /// a document served in place of a local log that cannot be read.
 ///
 /// During a change of the service's keys, those not to be used are behind the
-/// others it lists ([`super::key_order`]).
+/// others it lists (`key_order`).
 pub async fn own_document_versioned(
     store: &Store,
     did: &str,

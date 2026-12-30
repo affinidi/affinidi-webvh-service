@@ -2517,7 +2517,7 @@ pub fn check_state_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
 /// - A staged row (which held keys are staged) is written where the store has
 ///   none and it parses.
 /// - So is the row of the listed keys that are not to be used
-///   ([`super::key_order`]).
+///   (`key_order`).
 /// - A `bundleVersion` is written where the store has none or a lower one:
 ///   only ever raised, so a restore never lets an older bundle in.
 /// - A record that does not parse is refused ([`check_state_rows`]).
