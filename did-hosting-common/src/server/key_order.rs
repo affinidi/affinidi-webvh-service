@@ -16,7 +16,7 @@
 use serde_json::Value;
 
 use super::identity::{MethodRef, listed_in_order};
-use super::revocation::same_multikey;
+use super::revocation::{RevokedSet, same_multikey};
 use super::store::{KS_IDENTITY, Store};
 
 /// The identity-keyspace row of the listed keys that others go before
@@ -88,6 +88,38 @@ pub(super) fn behind(
         }
     }
     out
+}
+
+/// Those of `behind` that go behind a key the service holds, among `held`. The
+/// order is recorded before the keys it goes by are stored, and nodes can share
+/// the record and not the secret store. In between, a service goes on with the
+/// listed key it has.
+pub(super) fn behind_held(
+    did: &str,
+    document: &Value,
+    behind: &[MethodRef],
+    held: &RevokedSet,
+) -> Vec<MethodRef> {
+    use vta_sdk::keys::KeyType;
+    let kind = |m: &MethodRef| {
+        let public = m.public_multibase.as_deref();
+        public.and_then(KeyType::from_public_multibase)
+    };
+    let mut kept = behind.to_vec();
+    for relationship in ["authentication", "keyAgreement"] {
+        let listed = listed_in_order(did, document, relationship);
+        let first = |of: &MethodRef| {
+            listed.iter().any(|m| {
+                kind(m) == kind(of)
+                    && !behind.contains(m)
+                    && m.public_multibase
+                        .as_deref()
+                        .is_some_and(|p| held.contains(p))
+            })
+        };
+        kept.retain(|m| !listed.contains(m) || first(m));
+    }
+    kept
 }
 
 /// Put `behind` last in every relationship and key role of `document`, the

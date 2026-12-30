@@ -3833,13 +3833,21 @@ pub async fn load_identity(
     // copy is right here.
     let own_log = read_own_log(store, did).await;
     let behind = keys_behind(store, did).await;
+    let held = super::revocation::held_keys(secrets);
+    let behind_held =
+        |document: &serde_json::Value| super::key_order::behind_held(did, document, &behind, &held);
     let mut recorded = true;
     if let OwnLog::Hosted(log) = &own_log
         && let Some((_, version)) = log_document(log)
     {
         recorded = raise_version_mark(store, &identity_ks, did, &mut stored, version).await;
     }
-    let from_log = match screen_boot_log(did, &own_log, stored.first(), &behind) {
+    let in_log = match &own_log {
+        OwnLog::Hosted(log) => log_document(log).map(|(document, _)| behind_held(&document)),
+        _ => None,
+    };
+    let in_log = in_log.unwrap_or_default();
+    let from_log = match screen_boot_log(did, &own_log, stored.first(), &in_log) {
         Ok(from_log) => from_log,
         Err(reason) => {
             error!(did = did, security_alert = true, "{reason}");
@@ -3876,7 +3884,8 @@ pub async fn load_identity(
             let mark = version_mark(did, stored.first(), suspended_by.as_ref());
             match network_document(did, &did_resolver, mark).await {
                 Some((mut document, version)) => {
-                    super::key_order::apply(did, &mut document, &behind);
+                    let last = behind_held(&document);
+                    super::key_order::apply(did, &mut document, &last);
                     recorded =
                         raise_version_mark(store, &identity_ks, did, &mut stored, version).await;
                     let (screened, stated) = screen_boot_document(did, &document, version, mark);
@@ -4689,7 +4698,17 @@ async fn reload_service_identity_locked(
 
     // The local log first, as boot reads it: an edge or cache serving an
     // older version must not decide what this service signs with.
-    let read = own_document_versioned(store, &identity.did, &identity.did_resolver).await;
+    let mut read = own_document_as_published(store, &identity.did, &identity.did_resolver).await;
+    if let Some((document, _)) = &mut read {
+        let mut behind = keys_behind(store, &identity.did).await;
+        if !behind.is_empty()
+            && let Ok(Some(secrets)) = secret_store.get().await
+        {
+            let held = super::revocation::held_keys(&secrets);
+            behind = super::key_order::behind_held(&identity.did, document, &behind, &held);
+        }
+        super::key_order::apply(&identity.did, document, &behind);
+    }
     identity.own_messaging.note_document_unread(read.is_none());
     let Some((document, version)) = read else {
         // Nothing read: still enforce what the hosted log and the remembered
