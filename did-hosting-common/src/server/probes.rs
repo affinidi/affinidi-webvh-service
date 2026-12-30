@@ -16,6 +16,16 @@
 //!   its own ([`ReadinessProbe::with_serving_check`]): the edge's is the same
 //!   own-DID and replication condition its `/api/health` reports.
 //!
+//! A service whose identity is out of order (signing suspended, or a key its
+//! DID document lists not held) never answers `ready`
+//! ([`ReadinessProbe::with_identity`]). A binary that serves DIDs answers
+//! `200 {"status":"degraded"}`: resolution needs none of those keys, and
+//! draining the instance would take down every DID it serves, its own
+//! included, which its VTA has to read to put the keys right. A binary that
+//! serves none (a standalone control plane or witness) answers `503` while it
+//! can sign nothing, since it then refuses every Trust Task, and `degraded`
+//! otherwise.
+//!
 //! Readiness deliberately does not cover the mediator. Messaging has its own
 //! reconnect supervisor, and resolution and the HTTPS Trust Task binding are
 //! served without it, so draining the instance would turn a degraded
@@ -66,6 +76,20 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 pub type ServingCheck =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
+/// Whether the service can operate as its DID
+/// (`ServiceIdentity::operating`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operating {
+    Normally,
+    /// It can sign, but a key its DID document lists is not held.
+    Degraded,
+    /// It can sign nothing: signing is suspended, or it has no identity.
+    CannotSign,
+}
+
+/// A binary's identity condition, read from memory on every round.
+pub type IdentityCheck = Arc<dyn Fn() -> Operating + Send + Sync>;
+
 /// What a caller gets while the first round is still running: not ready,
 /// with nothing checked yet.
 const NOT_READY_YET: ReadyResponse = ReadyResponse {
@@ -98,7 +122,7 @@ pub enum CheckState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadyResponse {
-    /// `ready` or `notReady`.
+    /// `ready`, `degraded` or `notReady`.
     pub status: &'static str,
     /// Every store the binary needs.
     #[serde(skip)]
@@ -110,17 +134,22 @@ pub struct ReadyResponse {
 }
 
 impl ReadyResponse {
-    fn new(storage: CheckState, serving: Option<CheckState>) -> Self {
+    fn new(storage: CheckState, serving: Option<CheckState>, degraded: bool) -> Self {
         let ready = storage == CheckState::Ok && serving != Some(CheckState::Unavailable);
         Self {
-            status: if ready { "ready" } else { "notReady" },
+            status: match (ready, degraded) {
+                (false, _) => "notReady",
+                (true, true) => "degraded",
+                (true, false) => "ready",
+            },
             storage,
             serving,
         }
     }
 
+    /// Whether the instance takes traffic: `ready`, or `degraded`.
     pub fn is_ready(&self) -> bool {
-        self.status == "ready"
+        self.status != "notReady"
     }
 }
 
@@ -141,6 +170,8 @@ impl IntoResponse for ReadyResponse {
 pub struct ReadinessProbe {
     stores: Arc<[KeyspaceHandle]>,
     serving: Option<ServingCheck>,
+    /// The identity condition, and whether the binary serves DIDs.
+    identity: Option<(IdentityCheck, bool)>,
     /// The last round's answer and when it finished. Held only to read or
     /// replace it, never across an `.await`.
     last: Arc<StdMutex<Option<(Instant, ReadyResponse)>>>,
@@ -163,6 +194,7 @@ impl ReadinessProbe {
         Self {
             stores: stores.into(),
             serving: None,
+            identity: None,
             last: Arc::new(StdMutex::new(None)),
             round: Arc::new(Mutex::new(())),
         }
@@ -173,6 +205,14 @@ impl ReadinessProbe {
     /// body's `serving` field.
     pub fn with_serving_check(mut self, check: ServingCheck) -> Self {
         self.serving = Some(check);
+        self
+    }
+
+    /// Add the service's identity condition: while it does not operate
+    /// normally the answer is `degraded`, or `notReady` when it can sign
+    /// nothing and `serves_dids` is false (see the module docs).
+    pub fn with_identity(mut self, check: IdentityCheck, serves_dids: bool) -> Self {
+        self.identity = Some((check, serves_dids));
         self
     }
 
@@ -193,8 +233,9 @@ impl ReadinessProbe {
             return answer;
         }
         let answer = self.run_round().await;
-        if !answer.is_ready() {
+        if answer.status != "ready" {
             warn!(
+                status = answer.status,
                 storage = ?answer.storage,
                 serving = ?answer.serving,
                 "readiness: not ready"
@@ -235,7 +276,17 @@ impl ReadinessProbe {
                 }
             }),
         };
-        ReadyResponse::new(storage, serving)
+        let operating = self
+            .identity
+            .as_ref()
+            .map_or(Operating::Normally, |(check, _)| check());
+        let serves_dids = self.identity.as_ref().is_some_and(|(_, serves)| *serves);
+        let serving = if operating == Operating::CannotSign && !serves_dids {
+            Some(CheckState::Unavailable)
+        } else {
+            serving
+        };
+        ReadyResponse::new(storage, serving, operating != Operating::Normally)
     }
 
     async fn check_stores(&self, deadline: Instant) -> CheckState {
@@ -294,10 +345,10 @@ mod body_tests {
             (CheckState::Ok, None, "ready"),
             (CheckState::Ok, Some(CheckState::Ok), "ready"),
         ] {
-            let body = serde_json::to_value(ReadyResponse::new(storage, serving)).unwrap();
+            let body = serde_json::to_value(ReadyResponse::new(storage, serving, false)).unwrap();
             assert_eq!(body, serde_json::json!({ "status": status }));
         }
-        assert!(ReadyResponse::new(CheckState::Ok, Some(CheckState::Ok)).is_ready());
+        assert!(ReadyResponse::new(CheckState::Ok, Some(CheckState::Ok), false).is_ready());
         assert!(!NOT_READY_YET.is_ready());
     }
 }
@@ -417,6 +468,38 @@ mod tests {
         assert!(!answer.is_ready());
         assert_eq!(answer.storage, CheckState::Ok);
         assert_eq!(answer.serving, Some(CheckState::Unavailable));
+    }
+
+    /// An identity out of order is never `ready`. A binary that serves DIDs
+    /// keeps its traffic (`200 degraded`); one that serves none is drained
+    /// once it can sign nothing. A lost store is `notReady` all the same.
+    #[tokio::test]
+    async fn an_identity_out_of_order_is_never_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir.path().join("data")).await;
+        for (operating, serves_dids, status, code) in [
+            (Operating::Normally, true, "ready", StatusCode::OK),
+            (Operating::Normally, false, "ready", StatusCode::OK),
+            (Operating::Degraded, true, "degraded", StatusCode::OK),
+            (Operating::Degraded, false, "degraded", StatusCode::OK),
+            (Operating::CannotSign, true, "degraded", StatusCode::OK),
+            (
+                Operating::CannotSign,
+                false,
+                "notReady",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let probe = ReadinessProbe::new(store.clone())
+                .with_identity(Arc::new(move || operating), serves_dids);
+            let (got, body) = get(router::<()>(probe), "/readyz").await;
+            assert_eq!(got, code, "{operating:?}, serves DIDs: {serves_dids}");
+            assert_eq!(body, serde_json::json!({ "status": status }));
+        }
+        std::fs::remove_dir_all(dir.path().join("data")).unwrap();
+        let probe =
+            ReadinessProbe::new(store).with_identity(Arc::new(|| Operating::CannotSign), true);
+        assert_eq!(probe.check().await.status, "notReady");
     }
 
     /// A check that hangs counts as a failure once [`PROBE_TIMEOUT`] passes,

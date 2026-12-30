@@ -659,7 +659,13 @@ async fn run_daemon(config_path: Option<PathBuf>) -> Result<(), AppError> {
     };
 
     // Apply tracing layer, then add health route *after* so it's not traced
-    let probe = daemon_readiness_probe(&config, &main_store, &witness_store, &dids_ks)?;
+    let probe = daemon_readiness_probe(
+        &config,
+        &main_store,
+        &witness_store,
+        &dids_ks,
+        identity.clone(),
+    )?;
     let health_ks = dids_ks.clone();
     let health_did = config.server_did.clone();
     let health_identity = identity.clone();
@@ -1420,20 +1426,25 @@ async fn daemon_health(
 /// and the witness store when the witness is on) and, when it serves DIDs
 /// (the server is on), the same own-DID check as `/health`, as `serving`. An
 /// instance serving the wrong identity at its root should not receive
-/// resolution traffic. There is no replication bound to check: the embedded
+/// resolution traffic. An identity out of order is `degraded`, and
+/// `notReady` only when the daemon serves no DID. There is no replication bound to check: the embedded
 /// server reads the store its in-process control plane writes.
 fn daemon_readiness_probe(
     config: &DaemonConfig,
     main_store: &Store,
     witness_store: &Store,
     dids_ks: &KeyspaceHandle,
+    identity: Option<Arc<ServiceIdentity>>,
 ) -> Result<did_hosting_common::server::probes::ReadinessProbe, AppError> {
     use did_hosting_common::server::probes::ReadinessProbe;
     let mut stores = vec![main_store.keyspace(KS_DIDS)?];
     if config.enable.witness {
         stores.push(witness_store.keyspace(did_hosting_common::server::store::KS_WITNESSES)?);
     }
-    let probe = ReadinessProbe::over(stores);
+    let probe = ReadinessProbe::over(stores).with_identity(
+        ServiceIdentity::operating_check(identity, config.server_did.is_some()),
+        config.enable.server || config.enable.watcher,
+    );
     if !config.enable.server {
         return Ok(probe);
     }

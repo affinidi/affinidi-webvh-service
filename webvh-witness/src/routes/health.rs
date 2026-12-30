@@ -48,6 +48,13 @@ pub async fn health(
 /// from. Merged beside `/api/health`, after the router's layers.
 pub fn probe_routes(state: &crate::server::AppState) -> axum::Router {
     did_hosting_common::server::probes::router(
-        did_hosting_common::server::probes::ReadinessProbe::new(state.witnesses_ks.clone()),
+        did_hosting_common::server::probes::ReadinessProbe::new(state.witnesses_ks.clone())
+            .with_identity(
+                ServiceIdentity::operating_check(
+                    state.identity.clone(),
+                    state.config.server_did.is_some(),
+                ),
+                false,
+            ),
     )
 }

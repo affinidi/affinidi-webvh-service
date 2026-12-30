@@ -13,6 +13,7 @@ use super::{Cx, TaskError, at, typed};
 use crate::did_ops;
 use crate::server::AppState;
 use did_hosting_common::server::error::AppError;
+use did_hosting_common::server::trust_tasks::ext::WEBVH_EXT_KEY;
 
 /// `server/info/0.2`: the one public read. Accepted with no proof; answers
 /// only what the service already publishes, and the reply — signed by the DID
@@ -622,15 +623,24 @@ pub(crate) async fn identity_list(
                 .collect()
         }
     };
-    typed(
-        json!({
-            "generations": generations,
-            "rotationGraceSeconds": state.config.identity.rotation_grace_secs(
-                state.identity.as_ref().is_some_and(|i| i.mediator_did().is_some()),
-            ),
-        }),
-        "identity/list response",
-    )
+    let mut body = json!({
+        "generations": generations,
+        "rotationGraceSeconds": state.config.identity.rotation_grace_secs(
+            state.identity.as_ref().is_some_and(|i| i.mediator_did().is_some()),
+        ),
+    });
+    // The generations alone would read as an identity in order. (While
+    // signing is suspended this task, as every other, is refused
+    // `unavailable`: there is no key to sign an answer with.)
+    let out_of_order = state
+        .identity
+        .as_ref()
+        .map(|i| i.out_of_order())
+        .unwrap_or_default();
+    if !out_of_order.is_empty() {
+        body["ext"] = json!({ WEBVH_EXT_KEY: { "outOfOrder": out_of_order } });
+    }
+    typed(body, "identity/list response")
 }
 
 /// `identity/retire/0.1`: the kill switch — drop a superseded generation's

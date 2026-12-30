@@ -131,6 +131,14 @@
 //!   `holdUntil`. Only the release in hand shows holder status, and a higher
 //!   `bundleVersion` with the same keys is normal for a non-holder. The
 //!   first 2.0 release has nothing to compare with and destroys nothing;
+//! - never leaving the service without a key its DID document lists for it
+//!   (its signing and key-agreement key, and a held post-quantum key peers
+//!   rely on): a release that does (an empty one, or one with a key missing)
+//!   is **incomplete**. It is an error, not a withdrawal:
+//!   nothing is installed, every held key stays, and the VTA is asked again
+//!   at the backoff, however many attempts that takes. A key the DID log
+//!   revokes is refused and destroyed all the same, and a VTA withdraws a
+//!   DID's whole key set with `failedPrecondition` (below);
 //! - `active` keys installed; `staged` keys the document does not list yet
 //!   installed to decrypt only (only keys the document lists ever sign), and
 //!   a staged key the document already lists not loaded until it is released
@@ -970,7 +978,7 @@ struct PullState {
     /// The VTA refused the keys, and whether that is a withdrawal is not
     /// settled ([`KeyPull::precondition_failed`]): asked until it is, however
     /// many attempts that takes. An answer that is not believed settles
-    /// nothing.
+    /// nothing. Also set by an incomplete release ([`missing_listed_keys`]).
     unsettled: bool,
     /// Whether "attempts exhausted" was already said for `want`.
     exhausted_said: bool,
@@ -1628,7 +1636,22 @@ impl KeyPull {
         // The cleartext lives in `release` until this returns, and is dropped
         // (zeroized) then: installed in the secret store, never kept beside it
         // (2.0 producer item 8).
-        install_release(ctx, &release, now).await
+        match install_release(ctx, &release, now).await {
+            Ok(outcome) => outcome,
+            Err(Incomplete(reason)) => {
+                // Asked until a complete one comes: the VTA may be part-way
+                // through a change of this DID's keys.
+                self.state().unsettled = true;
+                error!(
+                    did = %ctx.identity.did,
+                    security_alert = true,
+                    reason = %reason,
+                    "the VTA's sealed release is incomplete: nothing is installed, every held \
+                     key is kept, and the VTA is asked again"
+                );
+                PullOutcome::Failed { reason }
+            }
+        }
     }
 
     /// Whether this context has been seen to return a bundle for the
@@ -2870,6 +2893,62 @@ fn omitted_keys(
     dropped
 }
 
+/// A release that would leave the service without a key its DID document
+/// lists for it, and why ([`missing_listed_keys`]).
+struct Incomplete(String);
+
+/// The keys `document` lists for this service that it would not hold once
+/// `entries` are installed and `dropped` withdrawn, neither released `active`
+/// nor held and kept: its signing and key-agreement key always, and a
+/// post-quantum key peers rely on (`required_keys`) when it is held now. One
+/// never held is a coverage gap instead, and does not hold up the keys that
+/// did come. A key the service refuses
+/// (`revoked`: revoked in the DID log, or refused by a halt) is not missing;
+/// it is meant to be gone.
+fn missing_listed_keys(
+    did: &str,
+    held: Option<&ServerSecrets>,
+    document: &Value,
+    entries: &[ReleasedEntry],
+    revoked: &RevokedSet,
+    dropped: &RevokedSet,
+) -> Vec<String> {
+    let Some(listed) = super::identity::kids_from_document(did, document) else {
+        return Vec::new();
+    };
+    let active = RevokedSet::from_keys(
+        entries
+            .iter()
+            .filter(|e| matches!(e.state, ReleasedKeyState::Active))
+            .map(|e| e.public.as_str()),
+    );
+    let held = held.map(revocation::held_keys).unwrap_or_default();
+    [
+        (listed.signing_kid, listed.signing_public_multibase),
+        (listed.ka_kid, listed.ka_public_multibase),
+    ]
+    .into_iter()
+    .chain(
+        listed
+            .required
+            .into_iter()
+            .filter(|r| {
+                r.public_multibase
+                    .as_deref()
+                    .is_some_and(|p| held.contains(p))
+            })
+            .map(|r| (r.kid, r.public_multibase)),
+    )
+    .filter_map(|(kid, public)| Some((kid, public?)))
+    .filter(|(_, public)| {
+        !revoked.contains(public)
+            && !active.contains(public)
+            && (!held.contains(public) || dropped.contains(public))
+    })
+    .map(|(kid, _)| kid)
+    .collect()
+}
+
 /// The highest `bundleVersion` installed for `did`, if any.
 async fn stored_bundle_version(store: &Store, did: &str) -> Result<Option<u64>, String> {
     let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
@@ -3058,7 +3137,9 @@ fn hold_retiring(
 ///    the held *active* keys it omits ([`held_active_keys`]), never a held
 ///    staged key or a key held to decrypt, whose hold runs to its end. A key
 ///    only an unverified document shows to be active is suspended, not
-///    destroyed ([`omitted_keys`]);
+///    destroyed ([`omitted_keys`]). A release that would leave the service
+///    without a key the document lists for it ([`missing_listed_keys`]) is
+///    [`Incomplete`]: nothing is installed, withdrawn or recorded;
 /// 6. the `active` keys, and the `staged` keys the document does not list
 ///    yet, through the one install path ([`super::key_import::install_bundle_with`]);
 ///    a `staged` key loads to decrypt only and never signs, because only the
@@ -3071,7 +3152,7 @@ async fn install_release(
     ctx: &PullContext<'_>,
     release: &ContextSecretsRelease,
     now: u64,
-) -> PullOutcome {
+) -> Result<PullOutcome, Incomplete> {
     let refused = |reason: String| {
         error!(
             did = %ctx.identity.did,
@@ -3079,7 +3160,7 @@ async fn install_release(
             reason = %reason,
             "the VTA's sealed release was refused whole; nothing from it is installed"
         );
-        PullOutcome::Refused { reason }
+        Ok(PullOutcome::Refused { reason })
     };
     if release.did() != ctx.identity.did {
         return refused(format!(
@@ -3097,19 +3178,19 @@ async fn install_release(
         super::identity::own_document_versioned(ctx.store, &identity.did, &identity.did_resolver)
             .await
     else {
-        return PullOutcome::Failed {
+        return Ok(PullOutcome::Failed {
             reason: "the service's own DID document cannot be read; nothing is installed".into(),
-        };
+        });
     };
     if let (Some(v), Some(mark)) = (doc_version, identity.seen_version())
         && v < mark
     {
-        return PullOutcome::Failed {
+        return Ok(PullOutcome::Failed {
             reason: format!(
                 "the DID document read is version {v}, older than the version {mark} this \
                  service has followed; nothing is installed against it"
             ),
-        };
+        });
     }
     if let Err(e) = release.check_against(&document) {
         return refused(format!(
@@ -3119,7 +3200,7 @@ async fn install_release(
     let version = release.bundle_version();
     let installed = match stored_bundle_version(ctx.store, &identity.did).await {
         Ok(v) => v,
-        Err(reason) => return PullOutcome::Failed { reason },
+        Err(reason) => return Ok(PullOutcome::Failed { reason }),
     };
     if let Some(held) = installed
         && version < held
@@ -3144,12 +3225,12 @@ async fn install_release(
     {
         Ok(set) => set,
         Err(e) => {
-            return PullOutcome::Failed {
+            return Ok(PullOutcome::Failed {
                 reason: format!(
                     "the revoked keys this service has seen cannot be read ({e}); nothing is \
                      installed"
                 ),
-            };
+            });
         }
     };
     // As an import: a key that is only uncleared (a staged or retiring key
@@ -3186,9 +3267,9 @@ async fn install_release(
     let existing = match ctx.secret_store.get().await {
         Ok(existing) => existing,
         Err(e) => {
-            return PullOutcome::Failed {
+            return Ok(PullOutcome::Failed {
                 reason: format!("the held secrets cannot be read: {e}"),
-            };
+            });
         }
     };
 
@@ -3212,12 +3293,30 @@ async fn install_release(
             revocation::history_is_validated(&identity.did),
         );
     }
+    let missing = missing_listed_keys(
+        &identity.did,
+        existing.as_ref(),
+        &document,
+        &entries,
+        &revoked,
+        &dropped,
+    );
+    if !missing.is_empty() {
+        return Err(Incomplete(format!(
+            "the VTA's release (bundleVersion {version}, {} key(s)) is incomplete: it does not \
+             give {}, which the DID document lists for this service. Nothing is installed and no \
+             key is withdrawn. If the VTA is part-way through changing this DID's keys, finish \
+             that change; if a key must go, revoke it in the DID document",
+            entries.len(),
+            missing.join(" or ")
+        )));
+    }
     let newly_suspended = dropped.suspended().iter().any(|k| !revoked.contains(k));
     let mut notes = Vec::new();
 
     let staged_before = match staged_keys(ctx.store, &identity.did).await {
         Ok(keys) => keys,
-        Err(reason) => return PullOutcome::Failed { reason },
+        Err(reason) => return Ok(PullOutcome::Failed { reason }),
     };
     let mut refused_now = revoked.clone();
     refused_now.union(&dropped);
@@ -3348,7 +3447,7 @@ async fn install_release(
                 hold_retiring(&mut plan.secrets, &retiring, &mut notes);
                 Some(plan.secrets)
             }
-            Err(reason) => return PullOutcome::Failed { reason },
+            Err(reason) => return Ok(PullOutcome::Failed { reason }),
         }
     } else if let Some(held) = &existing {
         // Nothing new to install, but keys may have to go (item 7) or be held
@@ -3382,11 +3481,11 @@ async fn install_release(
     if !same(&staged, &staged_before)
         && let Err(e) = record_staged_keys(ctx.store, &identity.did, &staged).await
     {
-        return PullOutcome::Failed {
+        return Ok(PullOutcome::Failed {
             reason: format!(
                 "which keys are staged could not be recorded ({e}); nothing is installed"
             ),
-        };
+        });
     }
     if !dropped.is_empty() {
         let written = async {
@@ -3397,12 +3496,12 @@ async fn install_release(
             ctx.store.persist().await.map_err(|e| e.to_string())
         };
         if let Err(e) = written.await {
-            return PullOutcome::Failed {
+            return Ok(PullOutcome::Failed {
                 reason: format!(
                     "the keys bundleVersion {version} no longer carries could not be remembered \
                      as withdrawn ({e}); nothing is installed"
                 ),
-            };
+            });
         }
         let withdrawn = dropped.keys().len();
         if withdrawn > 0 {
@@ -3446,9 +3545,9 @@ async fn install_release(
         {
             warn!("the withdrawn keys left memory but not the secret store yet: {e}");
         }
-        return PullOutcome::Failed {
+        return Ok(PullOutcome::Failed {
             reason: format!("the secret store could not be written: {e}"),
-        };
+        });
     }
     if let Err(e) = record_bundle_version(ctx.store, &identity.did, version).await {
         // Not fatal: the next fetch of the same bundle installs nothing new
@@ -3459,9 +3558,9 @@ async fn install_release(
         );
     }
     if wrote || newly_suspended {
-        PullOutcome::Installed { notes }
+        Ok(PullOutcome::Installed { notes })
     } else {
-        PullOutcome::NothingNew
+        Ok(PullOutcome::NothingNew)
     }
 }
 

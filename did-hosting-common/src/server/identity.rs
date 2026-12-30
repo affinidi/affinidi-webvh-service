@@ -780,7 +780,8 @@ impl ServiceIdentity {
     }
 
     /// Whether a health probe may report this service healthy. Not while
-    /// signing is suspended because a current key is revoked, nor while the
+    /// signing is suspended, whatever suspended it (a revoked key, or a DID
+    /// document that lists another signing key), nor while the
     /// current key-agreement key is missing ([`Self::key_agreement_missing`]),
     /// nor while the DID document advertises a key the service does not hold
     /// ([`Self::coverage_gaps`]),
@@ -790,7 +791,7 @@ impl ServiceIdentity {
     pub fn healthy(identity: Option<&Self>, did_configured: bool) -> bool {
         match identity {
             Some(i) => {
-                !i.suspended_for_revocation()
+                i.signing_suspension().is_none()
                     && !i.key_agreement_missing()
                     && i.coverage_gaps().is_empty()
             }
@@ -798,13 +799,57 @@ impl ServiceIdentity {
         }
     }
 
+    /// What a readiness probe is told ([`super::probes::Operating`]): the
+    /// condition of [`Self::healthy`], with the case in which the service can
+    /// sign nothing at all kept apart from the others.
+    pub fn operating(identity: Option<&Self>, did_configured: bool) -> super::probes::Operating {
+        use super::probes::Operating;
+        if Self::healthy(identity, did_configured) {
+            Operating::Normally
+        } else if identity.is_some_and(|i| !i.withdrawn() && i.signing_suspension().is_none()) {
+            Operating::Degraded
+        } else {
+            Operating::CannotSign
+        }
+    }
+
+    /// [`Self::operating`] as a readiness probe's check
+    /// ([`super::probes::ReadinessProbe::with_identity`]).
+    pub fn operating_check(
+        identity: Option<Arc<Self>>,
+        did_configured: bool,
+    ) -> super::probes::IdentityCheck {
+        Arc::new(move || Self::operating(identity.as_deref(), did_configured))
+    }
+
+    /// What is out of order with this identity, in words for an
+    /// administrator: why signing is suspended, and each key the DID document
+    /// lists that is not held. Empty when nothing is. Key ids only.
+    pub fn out_of_order(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.signing_suspension().into_iter().collect();
+        if self.key_agreement_missing() {
+            out.push(format!(
+                "no key is held for the current key-agreement key {}",
+                self.current().ka_kid
+            ));
+        }
+        out.extend(self.coverage_gaps());
+        out
+    }
+
     /// Whether no secret was loaded for the current key-agreement kid at
     /// load, and none has been since: nothing addressed to this service can
-    /// be decrypted.
+    /// be decrypted. Also when the key loaded under that kid is not the one
+    /// the DID document gives for it, as after a restart onto a document
+    /// changed before its keys arrived.
     pub fn key_agreement_missing(&self) -> bool {
-        (self.ka_missing.load(std::sync::atomic::Ordering::SeqCst)
-            && self.secret(&self.current().ka_kid).is_none())
+        let current = self.current();
+        let held = self.secret(&current.ka_kid);
+        (self.ka_missing.load(std::sync::atomic::Ordering::SeqCst) && held.is_none())
             || self.ka_uncleared.load(std::sync::atomic::Ordering::SeqCst)
+            || held.is_some_and(|ka| {
+                !secret_matches_document(&ka, current.ka_public_multibase.as_deref())
+            })
     }
 
     /// The newest version of its DID document this service has seen: the one it

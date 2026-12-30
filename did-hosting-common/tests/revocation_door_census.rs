@@ -488,6 +488,13 @@ const EXEMPT: &[Exemption] = &[
          for it to withdraw or suspend; uses no key",
     ),
     (
+        "did-hosting-common/src/server/key_pull.rs::missing_listed_keys",
+        "fn missing_listed_keys(did:&str",
+        1,
+        "names the listed keys a release would leave the service without, given the \
+         RevokedSet install_release loaded, for it to refuse the release; uses no key",
+    ),
+    (
         "did-hosting-common/src/server/key_pull.rs::hold_retiring",
         "fn hold_retiring(secrets:&mut ServerSecrets",
         1,
