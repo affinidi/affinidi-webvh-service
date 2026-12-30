@@ -240,12 +240,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     });
     // The runtime key pull, its first tick at once; apart from the sweep, so
     // a fetch waiting on the VTA holds up no expiry or reload.
-    let key_pull_handle = key_pull_loop::enabled(&state).then(|| {
-        tokio::spawn(key_pull_loop::run(
-            state.clone(),
-            identity_shutdown_tx.subscribe(),
-        ))
-    });
+    let key_pull_handle = key_pull_loop::spawn(&state, identity_shutdown_tx.subscribe());
 
     // TSP and DIDComm on the mediator connection. A shutdown requested
     // meanwhile is taken at once.

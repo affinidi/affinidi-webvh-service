@@ -10,6 +10,9 @@ use super::error::AppError;
 use super::key_pull::{PullContext, PullOutcome, TICK_INTERVAL};
 use super::own_mediator::{self, MessagingHost};
 use super::secret_store::SecretStore;
+use super::supervise::{
+    AbortOnDrop, RESTART_BACKOFF_MAX, RESTART_BACKOFF_MIN, RESTART_BACKOFF_RESET, describe,
+};
 
 /// What the key pull needs of a service beyond its messaging.
 #[async_trait]
@@ -78,6 +81,44 @@ pub async fn pull_keys<H: KeyPullHost>(host: &H) {
             Err(e) => error!("stopping the listener of a withdrawn identity failed: {e}"),
         }
     }
+}
+
+/// [`run`] on a task of its own, for a service with no
+/// [`super::supervise::Supervisor`]: when it panics, that is logged and it
+/// starts again after a backoff, since stopping would leave a withdrawal
+/// unnoticed. `None` when there is no key pull to run.
+pub fn spawn<H: KeyPullHost>(
+    host: &H,
+    mut shutdown: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !enabled(host) {
+        return None;
+    }
+    let host = host.clone();
+    Some(tokio::spawn(async move {
+        let mut backoff = RESTART_BACKOFF_MIN;
+        loop {
+            let started = tokio::time::Instant::now();
+            let run = AbortOnDrop(tokio::spawn(run(host.clone(), shutdown.clone())));
+            let result = run.join().await;
+            if result.is_ok() {
+                return; // Asked to stop.
+            }
+            if started.elapsed() >= RESTART_BACKOFF_RESET {
+                backoff = RESTART_BACKOFF_MIN;
+            }
+            error!(
+                reason = describe(result),
+                restart_in = ?backoff,
+                "the runtime key pull stopped; restarting"
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = shutdown.changed() => return,
+            }
+            backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
+        }
+    }))
 }
 
 /// [`pull_keys`] at once, then every [`TICK_INTERVAL`], until `shutdown`. A

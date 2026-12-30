@@ -209,7 +209,7 @@ pub const RESTART_BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A task that ran at least this long before stopping restarts after the
 /// shortest wait again.
-const RESTART_BACKOFF_RESET: Duration = Duration::from_secs(300);
+pub(super) const RESTART_BACKOFF_RESET: Duration = Duration::from_secs(300);
 
 /// How long each shutdown stage may take before its tasks are abandoned.
 pub const SHUTDOWN_STAGE_DEADLINE: Duration = Duration::from_secs(30);
@@ -524,7 +524,7 @@ fn outcome(joined: Result<Outcome, JoinError>) -> Outcome {
     }
 }
 
-fn describe(result: Result<(), JoinError>) -> String {
+pub(super) fn describe(result: Result<(), JoinError>) -> String {
     match result {
         Ok(()) => "exited before shutdown".into(),
         Err(e) if e.is_panic() => {
@@ -541,10 +541,10 @@ fn describe(result: Result<(), JoinError>) -> String {
 }
 
 /// A spawned task, aborted if the future awaiting it is dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);
 
 impl AbortOnDrop {
-    async fn join(mut self) -> Result<(), JoinError> {
+    pub(super) async fn join(mut self) -> Result<(), JoinError> {
         (&mut self.0).await
     }
 }

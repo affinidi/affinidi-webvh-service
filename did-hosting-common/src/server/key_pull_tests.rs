@@ -5160,6 +5160,8 @@ struct Service {
     fx: Arc<Rotation>,
     config: Arc<crate::server::config::IdentityConfig>,
     reloads: Arc<AtomicUsize>,
+    /// How many more times opening the secret store panics.
+    panics: Arc<AtomicUsize>,
 }
 
 #[cfg(feature = "store-fjall")]
@@ -5169,6 +5171,7 @@ impl Service {
             fx: Arc::new(Rotation::new().await),
             config: Arc::default(),
             reloads: Arc::default(),
+            panics: Arc::default(),
         }
     }
 
@@ -5218,6 +5221,11 @@ impl crate::server::key_pull_loop::KeyPullHost for Service {
         Some(&self.fx.did)
     }
     fn open_secret_store(&self) -> Result<Box<dyn SecretStore>, AppError> {
+        let panics = self.panics.load(Ordering::SeqCst);
+        if panics > 0 {
+            self.panics.store(panics - 1, Ordering::SeqCst);
+            panic!("the store panics");
+        }
         Ok(Box::new(self.fx.secret_store.clone()))
     }
     async fn reload_identity(&self) -> Result<(), AppError> {
@@ -5247,6 +5255,46 @@ async fn the_loop_installs_the_fetched_keys_and_reloads() {
     assert_eq!(service.reloads.load(Ordering::SeqCst), 1);
     stop.send(true).unwrap();
     run.await.unwrap();
+}
+
+/// A loop that panics starts again and does its work; it stops when asked to,
+/// also while it waits to start again.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_loop_starts_again_after_a_panic() {
+    let service = Service::new().await;
+    let fx = &service.fx;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    assert!(
+        crate::server::key_pull_loop::spawn(&service, stopped).is_none(),
+        "no key pull configured"
+    );
+    fx.wanting(Scripted::document(fx.bundle().await)).await;
+    service.panics.store(1, Ordering::SeqCst);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run = crate::server::key_pull_loop::spawn(&service, stopped).expect("configured");
+    let new_kid = format!("{}#key-2", fx.did);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !fx.decrypts(&new_kid).await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the rotated key is taken up after the panic");
+    stop.send(true).unwrap();
+    run.await.unwrap();
+
+    service.panics.store(usize::MAX, Ordering::SeqCst);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run = crate::server::key_pull_loop::spawn(&service, stopped).expect("configured");
+    while service.panics.load(Ordering::SeqCst) == usize::MAX {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    stop.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("stopped")
+        .unwrap();
 }
 
 /// A VTA that does not answer does not hold a shutdown up.
