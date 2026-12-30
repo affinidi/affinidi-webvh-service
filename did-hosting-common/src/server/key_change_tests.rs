@@ -406,6 +406,31 @@ async fn an_upgraded_vta_is_noticed_within_a_day() {
     assert_eq!(c.vta.fetches(), fetches);
 }
 
+/// The loop asks a VTA that takes no answers to key changes whether it does by
+/// now, once the question is due.
+#[tokio::test]
+async fn the_loop_asks_what_the_vta_serves_when_it_is_due() {
+    let Change { fx, vta, pull, .. } = Change::of(Rotation::new().await, false).await;
+    // A start long ago: the question has been due since.
+    pull.ask_served_if_due(&fx.ctx(), 1).await;
+    assert_eq!(vta.asked.load(Ordering::SeqCst), 0);
+    let service = Service {
+        fx: Arc::new(fx),
+        ..Service::new().await
+    };
+    let (stop, run) = service.start();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while vta.asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the VTA is asked");
+    stop.send(true).unwrap();
+    run.await.unwrap();
+    assert_eq!(vta.asked.load(Ordering::SeqCst), 1);
+}
+
 /// Only the VTA's own notice, to the held credential, about this service, has
 /// the service do anything.
 #[tokio::test]
@@ -1325,6 +1350,34 @@ async fn a_change_of_the_signing_key_is_answered_to_its_end() {
     // An earlier phase that comes again changes nothing.
     let late = c.later("switch", &["sig-3"], &[], t + 5).await;
     assert!(!c.pull.hear(&c.fx.ctx(), late, t + 5).await);
+}
+
+/// A service that was down for the switch takes up the new keys when the
+/// document drops the old ones, and still holds the old signing key beside the
+/// old key-agreement key. It is destroyed when the VTA retires it.
+#[tokio::test]
+async fn an_old_signing_key_still_held_is_destroyed_when_it_is_retired() {
+    let c = Change::new().await;
+    let t = c.now;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(t).await;
+    c.publish(&[]).await;
+    c.unpublish("key-0").await;
+    c.unpublish("key-2").await;
+    c.fx.reload().await;
+    let (new, old) = (["sig-3", "ka-3"], ["key-0", "key-2"]);
+    assert_eq!(c.uses(), new.map(|k| c.kid(k)));
+
+    let entries = [("sig-3", &c.signing), ("ka-3", &c.ka)];
+    let entries = entries.map(|(kid, key)| c.fx.entry(kid, key, "active"));
+    c.vta.releases(3, entries.to_vec());
+    c.hears(c.later("retire", &new, &old, t + 1).await).await;
+    c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    assert!(c.fx.holds(&c.fx.signing), "the fetch leaves it");
+    c.pull.follow_change(&c.fx.ctx(), t + 1).await;
+    assert!(!c.fx.holds(&c.fx.signing));
+    assert!(c.fx.decrypts(&c.kid("key-2")).await);
+    assert_eq!(c.said().await, ["loaded", "retired"]);
 }
 
 /// The messaging client sends with the first key-agreement key of the document
