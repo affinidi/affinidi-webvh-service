@@ -1725,7 +1725,10 @@ async fn an_edge_that_cannot_sign_still_takes_its_own_did() {
             .suspend_signing("the document lists another key".into(), Some(1))
             .await;
         let before = stored(&state, "edge").await.expect("own DID");
-        let (_, log) = valid_did_log("edge").await;
+        // The log it holds: another one made now can have another DID.
+        let log = did_hosting_common::did_ops::content_log_key("edge");
+        let log = state.dids_ks.get_raw(log).await.unwrap().expect("own log");
+        let log = String::from_utf8(log).unwrap();
         let own = update_body("edge", &own_did, &log, !before.disabled);
         let (type_uri, body) = if batch {
             (MSG_SYNC_BATCH, json!({ "updates": [own] }))

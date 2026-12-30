@@ -213,6 +213,13 @@ async fn deliver(state: &AppState, via: Via, sender: &str, doc: Value) -> Option
             let status = response.status();
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&bytes).expect("HTTPS reply is JSON");
+            if !webvh_witness::trust_tasks::can_answer(state) {
+                assert_eq!(
+                    status,
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "{body}"
+                );
+            }
             if status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
                 assert_eq!(body["payload"]["code"], "unavailable", "{body}");
                 None
