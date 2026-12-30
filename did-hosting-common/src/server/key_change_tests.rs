@@ -22,7 +22,11 @@ async fn requested_by(signer: &Secret, body: Value) -> Value {
 /// A VTA that releases `bundle`, sends the notices put in `notices`, and keeps
 /// the answers it gets.
 struct Vta {
-    hears: bool,
+    hears: AtomicBool,
+    /// It was upgraded: the next question about its tasks finds the answer
+    /// among them.
+    upgraded: AtomicBool,
+    asked: AtomicUsize,
     did: String,
     bundle: StdMutex<(u64, Vec<Value>)>,
     fetches: AtomicUsize,
@@ -38,7 +42,9 @@ impl Vta {
     fn new(did: &str, hears: bool) -> Arc<Self> {
         let (notify, notices) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(Self {
-            hears,
+            hears: AtomicBool::new(hears),
+            upgraded: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
             did: did.into(),
             bundle: StdMutex::default(),
             fetches: AtomicUsize::new(0),
@@ -81,7 +87,18 @@ impl KeyFetcher for Vta {
         Ok(Some(self.did.clone()))
     }
     fn hears(&self) -> bool {
+        self.hears.load(Ordering::SeqCst)
+    }
+    async fn ask_served(
+        &self,
+        credential: &CredentialBundle,
+        _: std::time::Duration,
+    ) -> Result<(), String> {
+        assert_eq!(credential.did, ADMIN_DID);
+        self.asked.fetch_add(1, Ordering::SeqCst);
         self.hears
+            .store(self.upgraded.load(Ordering::SeqCst), Ordering::SeqCst);
+        Ok(())
     }
     async fn listen(
         &self,
@@ -364,6 +381,29 @@ async fn a_vta_that_asks_nothing_sees_nothing_new() {
     assert_eq!(c.vta.listens.load(Ordering::SeqCst), 0);
     assert_eq!(c.vta.fetches(), before);
     assert!(c.vta.answers().is_empty());
+}
+
+/// A VTA that does not take answers is asked once a day whether it does by now,
+/// without fetching keys; one that does is not asked.
+#[tokio::test]
+async fn an_upgraded_vta_is_noticed_within_a_day() {
+    let c = Change::of(Rotation::new().await, false).await;
+    let (ctx, fetches) = (c.fx.ctx(), c.vta.fetches());
+    let asked = async |after: u64| {
+        c.pull.ask_served_if_due(&ctx, c.now + after).await;
+        c.vta.asked.load(Ordering::SeqCst)
+    };
+    const DAY: u64 = 86_400;
+    assert_eq!(asked(0).await, 0, "the start asked already");
+    assert_eq!(asked(DAY - 1).await, 0);
+    assert_eq!(asked(DAY + 7_200).await, 1);
+    assert_eq!(asked(DAY + 7_215).await, 1);
+    assert!(!c.pull.may_listen(&ctx, c.now).await);
+    c.vta.upgraded.store(true, Ordering::SeqCst);
+    assert_eq!(asked(3 * DAY).await, 2);
+    assert!(c.pull.may_listen(&ctx, c.now).await);
+    assert_eq!(asked(9 * DAY).await, 2);
+    assert_eq!(c.vta.fetches(), fetches);
 }
 
 /// Only the VTA's own notice, to the held credential, about this service, has

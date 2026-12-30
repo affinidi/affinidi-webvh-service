@@ -450,11 +450,21 @@ pub trait KeyFetcher: Send + Sync {
     /// say whether it is about this service's DID at all.
     async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String>;
 
-    /// Whether the VTA's last discovery answer, in a fetch, listed the answer
-    /// to a key change ([`key_change::ADOPTED`]). Until one does the service
-    /// never listens, so a VTA that asks nothing sees nothing new.
+    /// Whether the VTA's last discovery answer, in a fetch or in
+    /// [`Self::ask_served`], listed the answer to a key change
+    /// ([`key_change::ADOPTED`]). Until one does the service never listens.
     fn hears(&self) -> bool {
         false
+    }
+
+    /// Ask the VTA which tasks it serves, and nothing else
+    /// ([`Self::hears`]).
+    async fn ask_served(
+        &self,
+        _credential: &CredentialBundle,
+        _timeout: Duration,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     /// Listen for the VTA's notices of key changes and give each to `heard`:
@@ -673,6 +683,25 @@ impl KeyFetcher for VtaKeyFetcher {
 
     fn hears(&self) -> bool {
         self.link.hears()
+    }
+
+    async fn ask_served(
+        &self,
+        credential: &CredentialBundle,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let link = self.link.clone();
+        let credential = credential.clone();
+        on_own_runtime(timeout, async move || {
+            let _turn = link.turn().await;
+            // As one that may be sent notices: a VTA that serves the answer
+            // since its upgrade may have sent one already, which is then kept.
+            let client = connect(&credential, true).await?;
+            let served = served_tasks(&link, &client).await;
+            link.close(client).await;
+            served.map(|_| ())
+        })
+        .await
     }
 
     async fn listen(
@@ -904,19 +933,13 @@ async fn connect(
         .map_err(|e| format!("could not connect to the VTA: {e}"))
 }
 
-/// What [`fetch_over_sdk`] does on the connected client.
-async fn exchange(
+/// The tasks the VTA serves, of those the pull asks about: its own dispatch
+/// table, signed like every reply. Notes whether it takes the answer to a key
+/// change ([`KeyFetcher::hears`]).
+async fn served_tasks(
     link: &Link,
     client: &vta_sdk::client::VtaClient,
-    (context_id, expected_did): (&str, &str),
-    versions: VersionPolicy,
-    sealed: &SealedNotice,
-    timeout: Duration,
-) -> Result<Fetched, String> {
-    // The VTA's own dispatch table, signed like every reply: the version is
-    // chosen from it before anything is asked, never by trying 2.0 and
-    // falling back (2.0 producer item 2 forbids asking 1.x after any refusal
-    // of a 2.0 request).
+) -> Result<Vec<String>, String> {
     let served = client
         .supported_trust_tasks(&DISCOVERY_PATTERNS)
         .await
@@ -928,6 +951,22 @@ async fn exchange(
             .all(|uri| served.iter().any(|s| s == uri)),
         Ordering::SeqCst,
     );
+    Ok(served)
+}
+
+/// What [`fetch_over_sdk`] does on the connected client.
+async fn exchange(
+    link: &Link,
+    client: &vta_sdk::client::VtaClient,
+    (context_id, expected_did): (&str, &str),
+    versions: VersionPolicy,
+    sealed: &SealedNotice,
+    timeout: Duration,
+) -> Result<Fetched, String> {
+    // The version is chosen from what the VTA serves before anything is asked,
+    // never by trying 2.0 and falling back (2.0 producer item 2 forbids asking
+    // 1.x after any refusal of a 2.0 request).
+    let served = served_tasks(link, client).await?;
     match versions.choose(&served) {
         Choice::Sealed => {
             sealed.record().await?;

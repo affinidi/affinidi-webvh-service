@@ -142,6 +142,7 @@ impl Listener {
             return;
         };
         let ctx = context(host, identity, secret_store.as_ref());
+        pull.ask_served_if_due(&ctx, now_epoch()).await;
         if !pull.may_listen(&ctx, now_epoch()).await {
             self.listening = None;
         } else if self.listening.is_none() && Instant::now() >= self.not_before {

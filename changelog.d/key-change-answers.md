@@ -11,8 +11,9 @@ administrator had to confirm that.
   each one and answer. The open change is kept in the store, so a restart in
   between still answers.
 - A service only listens once a key fetch has shown that its VTA takes the
-  answer. After upgrading the VTA, restart the service or wait for its next
-  fetch. With any other VTA, or one reached over REST only, nothing changes.
+  answer. Until then it asks its VTA once a day which tasks it serves, so it
+  notices an upgrade within about a day, or at its next start or fetch. Nothing
+  else changes with such a VTA, nor with one reached over REST only.
 - Nodes that share one store: one of them listens and answers, once every
   running node holds the keys. Upgrade all of them before the VTA changes keys:
   a node on an earlier release is not waited for.

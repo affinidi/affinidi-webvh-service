@@ -81,6 +81,11 @@ const MAX_NOTICE_AGE_SECS: u64 = 86_400;
 const LATE_ANSWER_SECS: u64 = 7 * 86_400;
 /// How many notices are remembered, so that a repeated document does nothing.
 const KEEP_HEARD: usize = 256;
+/// How often the VTA is asked which tasks it serves while it is not known to
+/// take the answer, and the most added to that at random, so that the services
+/// started together do not ask together.
+const ASK_SERVED_SECS: u64 = 86_400;
+const ASK_SERVED_SPREAD_SECS: u64 = 7_200;
 /// The first wait before an answer is tried again, and the longest.
 const RETRY_SECS: u64 = 30;
 const RETRY_MAX_SECS: u64 = 3600;
@@ -243,6 +248,9 @@ pub(super) struct Changes {
     node: String,
     /// It holds the lease ([`KeyPull::may_listen`]).
     leads: AtomicBool,
+    /// When the VTA is next asked which tasks it serves; 0 before the first
+    /// look.
+    ask_served_at: AtomicU64,
     /// The ids of the notices heard.
     heard: Mutex<VecDeque<String>>,
     /// The digest of the release this node has fetched the keys for of its own
@@ -259,6 +267,7 @@ impl Default for Changes {
         Self {
             node: uuid::Uuid::new_v4().to_string(),
             leads: AtomicBool::new(false),
+            ask_served_at: AtomicU64::new(0),
             heard: Mutex::default(),
             fetched_for: Mutex::default(),
             reloaded_for: Mutex::default(),
@@ -396,6 +405,38 @@ enum Notice {
 }
 
 impl KeyPull {
+    /// Once a day, while the VTA is not known to take the answer to a key
+    /// change, ask it: it may have been upgraded, and nothing else asks unless
+    /// keys are missing. The first question comes a day after the start, which
+    /// asks for the keys anyway.
+    pub async fn ask_served_if_due(&self, ctx: &PullContext<'_>, now: u64) {
+        if ctx.identity.withdrawn() || self.fetcher().hears() {
+            return;
+        }
+        let at = &self.changes().ask_served_at;
+        let due = at.load(Ordering::SeqCst);
+        if due != 0 && now < due {
+            return;
+        }
+        let spread = rand::random_range(0..=ASK_SERVED_SPREAD_SECS);
+        at.store(now + ASK_SERVED_SECS + spread, Ordering::SeqCst);
+        if due == 0 {
+            return;
+        }
+        let asked = match read_credential(ctx.secret_store).await {
+            Ok(Some(credential)) => self.fetcher().ask_served(&credential, self.timeout()).await,
+            Ok(None) => return,
+            Err(e) => Err(e),
+        };
+        match asked {
+            Ok(()) if self.fetcher().hears() => {
+                info!("the VTA takes answers to key changes now; this service listens for them")
+            }
+            Ok(()) => debug!("the VTA takes no answers to key changes"),
+            Err(e) => debug!("the VTA did not say which tasks it serves; asking tomorrow: {e}"),
+        }
+    }
+
     /// Whether this node is the one that listens to the VTA now: the VTA is
     /// known to serve the answers, and no other node that shares the store is
     /// listening. Asked on every tick, which renews the lease.

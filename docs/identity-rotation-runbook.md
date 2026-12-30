@@ -1003,8 +1003,9 @@ proved that it holds them. The service follows such a change by itself:
 
 1. It listens to the VTA as its credential, over TSP or DIDComm. It starts to
    once a key fetch has shown that the VTA takes the answer
-   (`vta/contexts/secrets/adopted/0.2`). After upgrading the VTA, restart the
-   service, or wait for its next fetch. A VTA reached over REST only, or one
+   (`vta/contexts/secrets/adopted/0.2`). Until then it asks the VTA once a day
+   which tasks it serves. After upgrading the VTA, restart the service to have
+   it listen at once. A VTA reached over REST only, or one
    without this task, is never listened to.
 2. On a notice (`the VTA delivers new keys`) it fetches and installs them, as
    above. A notice that is not signed by the VTA of the credential, or is about
