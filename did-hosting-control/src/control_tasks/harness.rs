@@ -198,6 +198,23 @@ pub(crate) async fn send(state: &AppState, via: Via, sender: &Caller, doc: Value
     }
 }
 
+/// An access token the session `session_id` is pinned to right now.
+async fn current_token(state: &AppState, session_id: &str) -> Option<String> {
+    let session =
+        did_hosting_common::server::auth::session::get_session(&state.sessions_ks, session_id)
+            .await
+            .unwrap()?;
+    let keys = state.jwt_keys.as_deref()?;
+    let mut claims = did_hosting_common::server::auth::jwt::JwtKeys::new_claims(
+        session.did,
+        session.session_id,
+        "owner".into(),
+        300,
+    );
+    claims.jti = session.token_id?;
+    Some(keys.encode(&claims).unwrap())
+}
+
 /// Deliver `doc` to `POST /api/trust-tasks`, with `bearer` as the session the
 /// request presents, and return the reply document.
 pub(crate) async fn https(state: &AppState, bearer: Option<AuthClaims>, doc: Value) -> Value {
@@ -207,7 +224,12 @@ pub(crate) async fn https(state: &AppState, bearer: Option<AuthClaims>, doc: Val
     // Boxed, as `call` boxes `send`: the dispatch future is deep enough that
     // a test awaiting several in a row overflows a debug-build test thread's
     // stack (seen with `method-webs` builds).
-    let headers = axum::http::HeaderMap::new();
+    let mut headers = axum::http::HeaderMap::new();
+    if let Some(bearer) = &bearer
+        && let Some(token) = current_token(state, &bearer.session_id).await
+    {
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    }
     let response = Box::pin(crate::routes::trust_tasks::dispatch_trust_task(
         bearer,
         axum::extract::State(state.clone()),
@@ -241,6 +263,34 @@ pub(crate) async fn call(
     // Boxed: a test chaining many calls would otherwise build one future deep
     // enough to overflow a debug-build test thread's stack.
     Box::pin(send(state, via, caller, doc)).await
+}
+
+/// Sign `payload` as a `type_uri` request from `caller` and deliver it over
+/// HTTPS with the access token of its session `session_id`.
+pub(crate) async fn in_session(
+    state: &AppState,
+    caller: &Caller,
+    session_id: &str,
+    type_uri: &str,
+    payload: Value,
+) -> Value {
+    let doc = signed(request(type_uri, &caller.did, payload), &caller.key).await;
+    let bearer = AuthClaims {
+        did: caller.did.clone(),
+        role: caller.role.clone(),
+        session_id: session_id.to_string(),
+        session_pubkey_b58btc: None,
+        amr: vec!["did".into()],
+        acr: "aal1".into(),
+    };
+    Box::pin(https(state, Some(bearer), doc)).await
+}
+
+/// Open a step-up for `caller`'s session `session_id`, with its access token.
+pub(crate) async fn start_step_up(state: &AppState, caller: &Caller, session_id: &str) -> Value {
+    let uri = "https://trusttasks.org/spec/auth/step-up/start/0.2";
+    let payload = json!({ "sessionId": session_id });
+    in_session(state, caller, session_id, uri, payload).await
 }
 
 /// The reply's payload when it is the task's `#response`, else a panic naming

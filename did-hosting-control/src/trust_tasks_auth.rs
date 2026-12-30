@@ -988,6 +988,7 @@ async fn refresh_v2_arm(
     // excludes it). So a session with a bound key passes `None` below: this
     // check is what stands in for it.
     let mut bound_key_verified = false;
+    let mut read_token_id = None;
     if let Some(session_id) = get_session_by_refresh(&state.sessions_ks, &refresh_token)
         .await
         .map_err(|e| unavailable(&doc, "refresh/peek", e))?
@@ -1021,6 +1022,7 @@ async fn refresh_v2_arm(
                 )
             })?;
         bound_key_verified = session.session_pubkey_b58btc.is_some();
+        read_token_id = session.token_id.clone();
 
         if let Some(meta) = get_auth_proxy_meta(state, &session_id)
             .await
@@ -1042,7 +1044,8 @@ async fn refresh_v2_arm(
     }
 
     let backend = crate::auth::DidHostingControlAuthBackend::for_refresh(state, &refresh_token)
-        .map_err(|e| denied(&doc, "refresh/backend", e))?;
+        .map_err(|e| denied(&doc, "refresh/backend", e))?
+        .keeping_step_up(read_token_id);
 
     let presented_refresh_token = refresh_token.clone();
     let resp = handle_refresh(
