@@ -3839,42 +3839,229 @@ async fn a_release_carrying_a_staged_key_withdraws_an_omitted_retiring_key() {
     assert!(!fx.decrypts(&old_kid).await);
 }
 
-/// trust-tasks-tf#1686: an empty release at a higher `bundleVersion`
-/// withdraws only the held active keys; a held staged key and a key held to
-/// decrypt stay.
+/// Nothing changed: no key is remembered revoked or destroyed, and the
+/// `bundleVersion` recorded is still `version`.
+#[cfg(feature = "store-fjall")]
+async fn assert_nothing_withdrawn(fx: &Rotation, before: &ServerSecrets, version: u64) {
+    let after = fx.secret_store.snapshot();
+    assert_eq!(after.signing_key, before.signing_key);
+    assert_eq!(after.key_agreement_key, before.key_agreement_key);
+    assert_eq!(after.operating_keys.len(), before.operating_keys.len());
+    assert_eq!(after.retired.len(), before.retired.len());
+    assert!(fx.remembered().await.is_empty(), "nothing is remembered");
+    assert_eq!(
+        stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+        Some(version)
+    );
+}
+
+/// An empty release at a higher `bundleVersion` leaves out the keys the DID
+/// document lists and the service runs on: an error, not a withdrawal. Every
+/// key stays and goes on being used, the `bundleVersion` is not recorded, and
+/// the VTA is asked again, past `max_attempts`, until it releases them.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
-async fn an_empty_release_destroys_only_the_omitted_active_keys() {
+async fn an_empty_release_keeps_every_key_and_is_asked_again() {
     let fx = Rotation::new().await;
     let hold = now_epoch() + 86_400;
-    let staged = next_staged(&fx, "key-3");
-    let staged_public =
-        Secret::from_multibase(staged["privateKeyMultibase"].as_str().unwrap(), None)
-            .unwrap()
-            .get_public_keymultibase()
-            .unwrap();
-    two_releases(
+    let mut answers = vec![Ok(rotation_release(
         &fx,
-        vec![old_retiring(&fx, hold), staged],
-        release(&fx.did, 2, Vec::new()).await,
+        1,
+        vec![old_retiring(&fx, hold), next_staged(&fx, "key-3")],
     )
-    .await;
-    let held = revocation::held_keys(&fx.secret_store.snapshot());
-    let remembered = fx.remembered().await;
-    for active in [
-        fx.signing.get_public_keymultibase().unwrap(),
-        fx.new_ka.get_public_keymultibase().unwrap(),
-    ] {
+    .await)];
+    for _ in 0..5 {
+        answers.push(Ok(release(&fx.did, 2, Vec::new()).await));
+    }
+    answers.push(Ok(rotation_release(&fx, 2, Vec::new()).await));
+    let fetcher = Scripted::sealed(answers);
+    let pull = booting(fetcher.clone());
+    let mut now = now_epoch();
+    let outcome = pull.tick_at(&fx.ctx(), now).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    let _ = fx.reload().await;
+    let before = fx.secret_store.snapshot();
+
+    pull.state().probe_pending = true;
+    for attempt in 0..5 {
+        now += 10_000;
+        let outcome = pull.tick_at(&fx.ctx(), now).await;
         assert!(
-            !held.contains(&active),
-            "an omitted active key is destroyed"
+            matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("incomplete")),
+            "attempt {attempt}: {outcome:?}"
         );
-        assert!(remembered.contains(&active));
+        assert_nothing_withdrawn(&fx, &before, 1).await;
+        let _ = fx.reload().await;
+        assert!(fx.identity.signing_suspension().is_none(), "still signs");
+        assert!(fx.decrypts(&format!("{}#key-2", fx.did)).await);
     }
-    for kept in [fx.old_ka.get_public_keymultibase().unwrap(), staged_public] {
-        assert!(held.contains(&kept), "a staged or retiring key stays");
-        assert!(!remembered.contains(&kept));
+
+    now += 10_000;
+    let outcome = pull.tick_at(&fx.ctx(), now).await;
+    assert!(
+        matches!(
+            outcome,
+            PullOutcome::Installed { .. } | PullOutcome::NothingNew
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now + 10_000).await,
+        PullOutcome::Idle,
+        "a complete release ends the question"
+    );
+}
+
+/// The DID is raised: the document lists the held signing key under a new id
+/// and a key-agreement key the service does not hold, and the VTA releases
+/// no key yet. Signing stops, the service says it is out of order, and the
+/// signing key is kept; the release that brings the keys puts it right, also
+/// after a restart.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_empty_release_during_a_raise_keeps_the_signing_key() {
+    let mut fx = Rotation::new().await;
+    let first = fx.pull(rotation_release(&fx, 1, Vec::new()).await).await;
+    assert!(matches!(first, PullOutcome::Installed { .. }), "{first:?}");
+    let _ = fx.reload().await;
+    assert!(ServiceIdentity::healthy(Some(&fx.identity), true));
+    let before = fx.secret_store.snapshot();
+
+    let raised_ka = Secret::generate_x25519(None, None).unwrap();
+    let ka_public = raised_ka.get_public_keymultibase().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    fx.publish(|doc, did| {
+        let signing_kid = format!("{did}#op-1");
+        let ka_kid = format!("{did}#msg-1");
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-0")) {
+                vm["id"] = json!(signing_kid);
+            } else {
+                vm["id"] = json!(ka_kid);
+                vm["publicKeyMultibase"] = json!(ka_public);
+            }
+        }
+        doc["authentication"] = json!([signing_kid]);
+        doc["assertionMethod"] = json!([signing_kid]);
+        doc["keyAgreement"] = json!([ka_kid]);
+    })
+    .await;
+    let _ = fx.reload().await;
+    assert!(fx.identity.signing_suspension().is_some());
+    assert!(
+        !ServiceIdentity::healthy(Some(&fx.identity), true),
+        "a service that cannot sign is not healthy"
+    );
+
+    let outcome = fx.pull(release(&fx.did, 2, Vec::new()).await).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("incomplete")),
+        "{outcome:?}"
+    );
+    assert_nothing_withdrawn(&fx, &before, 1).await;
+    fx.restart().await;
+    assert_nothing_withdrawn(&fx, &before, 1).await;
+    assert!(
+        fx.identity.key_agreement_missing(),
+        "a restart does not pass off the old key-agreement key as the listed one"
+    );
+    assert!(!ServiceIdentity::healthy(Some(&fx.identity), true));
+
+    let entries = vec![
+        sealed_entry(
+            &format!("{}#op-1", fx.did),
+            "ed25519",
+            &private_of(&fx.signing),
+            "active",
+            None,
+        ),
+        sealed_entry(
+            &format!("{}#msg-1", fx.did),
+            "x25519",
+            &private_of(&raised_ka),
+            "active",
+            None,
+        ),
+    ];
+    let outcome = fx.pull(release(&fx.did, 2, entries).await).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    let _ = fx.reload().await;
+    assert!(fx.identity.signing_suspension().is_none(), "signs again");
+    assert!(fx.decrypts(&format!("{}#msg-1", fx.did)).await);
+    assert!(ServiceIdentity::healthy(Some(&fx.identity), true));
+}
+
+/// A release to the holder of record that leaves out a key the document
+/// lists is incomplete too, whatever else it carries.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_release_without_a_listed_pair_key_withdraws_nothing() {
+    let fx = Rotation::new().await;
+    let first = fx.pull(rotation_release(&fx, 1, Vec::new()).await).await;
+    assert!(matches!(first, PullOutcome::Installed { .. }), "{first:?}");
+    let _ = fx.reload().await;
+    let before = fx.secret_store.snapshot();
+    let signing = sealed_entry(
+        &format!("{}#key-0", fx.did),
+        "ed25519",
+        &private_of(&fx.signing),
+        "active",
+        None,
+    );
+    for entries in [
+        vec![signing.clone()],
+        vec![signing, next_staged(&fx, "key-3")],
+        vec![next_staged(&fx, "key-3")],
+    ] {
+        let outcome = fx.pull(release(&fx.did, 2, entries).await).await;
+        assert!(
+            matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("incomplete")),
+            "{outcome:?}"
+        );
+        assert_nothing_withdrawn(&fx, &before, 1).await;
     }
+}
+
+/// A key the DID log revokes is destroyed and refused, as the last of its
+/// kind too: an incomplete release does not bring it back.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_key_the_log_revokes_is_destroyed_whatever_the_release_lacks() {
+    let fx = Rotation::new().await;
+    let first = fx.pull(rotation_release(&fx, 1, Vec::new()).await).await;
+    assert!(matches!(first, PullOutcome::Installed { .. }), "{first:?}");
+    let _ = fx.reload().await;
+    let public = fx.new_ka.get_public_keymultibase().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    fx.publish(|doc, _| {
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-2")) {
+                vm["revoked"] = json!("2026-01-01T00:00:00Z");
+            }
+        }
+    })
+    .await;
+    let _ = fx.reload().await;
+    let _ = fx.pull(release(&fx.did, 2, Vec::new()).await).await;
+    let _ = fx.reload().await;
+    assert!(!revocation::held_keys(&fx.secret_store.snapshot()).contains(&public));
+    assert!(fx.remembered().await.contains(&public));
+    assert!(!fx.decrypts(&format!("{}#key-2", fx.did)).await);
+    let refused = fx.pull(rotation_release(&fx, 3, Vec::new()).await).await;
+    assert!(
+        matches!(refused, PullOutcome::Refused { .. }),
+        "{refused:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4509,7 +4696,7 @@ async fn a_release_that_cannot_be_installed_withdraws_nothing() {
         let v2 = release(&fx.did, 2, all[1..].to_vec()).await;
         let outcome = sealed_pull_at(&fx.ctx(), v2, now_epoch()).await;
         assert!(
-            matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("no key is withdrawn")),
+            matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("no key is withdrawn")),
             "{outcome:?}"
         );
         let known = RevokedSet::load_for(&fx.store, Some(&fx.did), None)
@@ -4535,6 +4722,41 @@ async fn a_release_that_cannot_be_installed_withdraws_nothing() {
     assert!(
         matches!(outcome, PullOutcome::Installed { .. }),
         "{outcome:?}"
+    );
+}
+
+/// The same for a held post-quantum key peers rely on: a newer release
+/// without it, the document still listing it, is incomplete, and the service
+/// goes on decrypting with it.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_release_without_a_relied_on_post_quantum_key_withdraws_nothing() {
+    let fx = Hybrid::new().await;
+    let all = fx.active();
+    let v1 = release(&fx.did, 1, all.clone()).await;
+    let outcome = sealed_pull_at(&fx.ctx(), v1, now_epoch()).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    let _ = fx.reload().await;
+    let xwing = fx.kid("xwing");
+    let without = all
+        .iter()
+        .filter(|e| e["keyId"] != xwing.as_str())
+        .cloned()
+        .collect();
+    let v2 = release(&fx.did, 2, without).await;
+    let outcome = sealed_pull_at(&fx.ctx(), v2, now_epoch()).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Failed { reason } if reason.contains(&xwing)),
+        "{outcome:?}"
+    );
+    let _ = fx.reload().await;
+    assert!(fx.resolves(&xwing).await);
+    assert_eq!(
+        stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
+        Some(1)
     );
 }
 

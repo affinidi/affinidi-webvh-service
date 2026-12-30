@@ -137,7 +137,8 @@ client's address identify it in every per-address limit.
 - `GET /api/health` on the control plane, witness and watcher, and `GET
   /health` on the daemon, report health, not liveness. Every one of them
   (the edge's too) answers `503 degraded` while the service's identity is
-  unusable: signing suspended because its DID log revokes a current key, no
+  unusable: signing suspended (its DID log revokes a current key, or its DID
+  document lists a signing key it does not hold under that id), no
   key-agreement key loaded, or `server_did` set and no identity loaded. A
   restart does not cure that; importing a new identity does
   (`docs/identity-rotation-runbook.md` §6). Alert on it, and never point a
@@ -152,6 +153,13 @@ client's address identify it in every per-address limit.
     control-plane trouble never gets a process restarted (on an edge a
     restart would also reset the staleness clock and hide the fault).
   - `/readyz` answers `200 {"status":"ready"}` or `503 {"status":"notReady"}`.
+    While the service's identity is out of order (signing suspended, or a key
+    its DID document lists not held) it never says `ready`: a binary that
+    serves DIDs answers `200 {"status":"degraded"}`, because resolution needs
+    none of those keys and draining it would take down every DID it serves,
+    its own included; a standalone control plane or witness answers `503`
+    when it can sign nothing. Alert on `/api/health` (the daemon's
+    `/health`), which answers `503` in every one of these cases.
     Point `readinessProbe` at it. The body does not say which check failed,
     since the route is unauthenticated: that is logged at `warn`
     (`readiness: not ready`, with `storage` and `serving`). `storage` is every store the binary serves from
@@ -161,7 +169,7 @@ client's address identify it in every per-address limit.
     edge adds `serving`, the condition its `/api/health` reports (own DID
     served locally, within the staleness bound); the daemon adds `serving`
     for its own DID when its server is on. The control plane, witness and
-    watcher check storage only. Mediator connectivity is never part of
+    watcher check storage and the identity only. Mediator connectivity is never part of
     readiness: messaging reconnects on its own, and draining the instance
     would turn a degraded transport into an outage.
   - The checks run at most once a second and give up after 800 ms, which
