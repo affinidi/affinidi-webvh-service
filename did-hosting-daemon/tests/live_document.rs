@@ -355,6 +355,14 @@ impl Service {
 
     /// Publish a document with a new key-agreement key, whose id is returned.
     async fn rotate_key_agreement(&mut self) -> String {
+        // "Connected" is said once the request for live delivery is written,
+        // not once the mediator has acted on it. That request is sealed with
+        // the key this replaces, and a mediator that has the new document by
+        // then refuses it and pushes nothing on this connection. An answer
+        // shows that it was acted on.
+        let peer = self.peer(0).await;
+        self.answers(&peer, Via::Didcomm).await;
+
         let new = Secret::generate_x25519(None, None).unwrap();
         let store = did_hosting_control::secret_store::create_secret_store(&self.config).unwrap();
         let mut secrets = store.get().await.unwrap().unwrap();
