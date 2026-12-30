@@ -22,14 +22,7 @@ async fn step_up_elevates_the_session_and_refresh_reads_the_new_level() {
     let owner = member(&state, 40, Role::Owner).await;
     let tokens = session_for(&state, &owner).await;
 
-    let reply = call(
-        &state,
-        Via::Didcomm,
-        &owner,
-        &t("auth/step-up/start/0.2"),
-        json!({ "sessionId": tokens.session_id }),
-    )
-    .await;
+    let reply = start_step_up(&state, &owner, &tokens.session_id).await;
     conforms(&reply);
     let request = ok(&reply, &t("auth/step-up/start/0.2"))["approveRequest"].clone();
     assert_eq!(request["type"], t("auth/step-up/approve-request/0.5"));
@@ -107,14 +100,7 @@ async fn step_up_elevates_the_session_and_refresh_reads_the_new_level() {
     assert_eq!(claims.acr, "aal2");
 
     // An elevated session needs no further step-up.
-    let reply = call(
-        &state,
-        Via::Tsp,
-        &owner,
-        &t("auth/step-up/start/0.2"),
-        json!({ "sessionId": tokens.session_id }),
-    )
-    .await;
+    let reply = start_step_up(&state, &owner, &tokens.session_id).await;
     assert_eq!(code(&reply), "auth/step-up/start:notNeeded", "{reply}");
 }
 
@@ -127,14 +113,7 @@ async fn approver_signed_evidence_is_refused_without_spending_the_step_up() {
     let owner = member(&state, 43, Role::Owner).await;
     let tokens = session_for(&state, &owner).await;
 
-    let reply = call(
-        &state,
-        Via::Https,
-        &owner,
-        &t("auth/step-up/start/0.2"),
-        json!({ "sessionId": tokens.session_id }),
-    )
-    .await;
+    let reply = start_step_up(&state, &owner, &tokens.session_id).await;
     let request = ok(&reply, &t("auth/step-up/start/0.2"))["approveRequest"].clone();
     assert_eq!(request["type"], t("auth/step-up/approve-request/0.5"));
     assert_eq!(
@@ -188,10 +167,11 @@ async fn step_up_start_answers_someone_elses_session_as_unknown() {
     let owner = member(&state, 41, Role::Owner).await;
     let other = member(&state, 42, Role::Owner).await;
     let tokens = session_for(&state, &owner).await;
-    let reply = call(
+    let own = session_for(&state, &other).await.session_id;
+    let reply = in_session(
         &state,
-        Via::Tsp,
         &other,
+        &own,
         &t("auth/step-up/start/0.2"),
         json!({ "sessionId": tokens.session_id }),
     )
