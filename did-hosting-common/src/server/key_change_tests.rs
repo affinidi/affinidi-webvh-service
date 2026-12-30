@@ -673,26 +673,34 @@ async fn the_answer_waits_for_every_node_on_the_store() {
 }
 
 /// While the listening node waits to try again, the others go on saying what
-/// they hold, and the answer still waits for them.
+/// they hold: the answer still waits for one that lacks the keys, and goes out
+/// at once when they have come in the meantime.
 #[tokio::test]
 async fn a_wait_does_not_forget_the_other_nodes() {
-    let c = on_a_shared_store().await;
-    let other = Node::beside(&c).await;
-    assert!(c.hear(&c.notice("deliver").await).await);
-    c.pull.tick_at(&c.fx.ctx(), c.now).await;
-    // The listening node's reload does not take the key up, so it waits.
-    let follow = async |at| c.pull.follow_change(&c.fx.ctx(), at).await;
-    assert_eq!(follow(c.now + 61).await, Follow::Reload);
-    assert_eq!(follow(c.now + 61).await, Follow::Done);
-    for at in [61, 76, 91] {
-        assert_eq!(other.follow(c.now + at).await, Follow::Done);
+    for loads_meanwhile in [false, true] {
+        let c = on_a_shared_store().await;
+        let other = Node::beside(&c).await;
+        assert!(c.hear(&c.notice("deliver").await).await);
+        c.pull.tick_at(&c.fx.ctx(), c.now).await;
+        // The listening node's reload does not take the key up, so it waits.
+        let follow = async |at| c.pull.follow_change(&c.fx.ctx(), at).await;
+        assert_eq!(follow(c.now + 61).await, Follow::Reload);
+        assert_eq!(follow(c.now + 61).await, Follow::Done);
+        for at in [61, 76] {
+            assert_eq!(other.follow(c.now + at).await, Follow::Done);
+        }
+        if loads_meanwhile {
+            other.load(c.now + 80).await;
+        }
+        c.fx.reload().await;
+        c.tick(c.now + 92).await;
+        assert_eq!(c.vta.answers().len(), usize::from(loads_meanwhile));
+        if !loads_meanwhile {
+            other.load(c.now + 100).await;
+            c.tick(c.now + 101).await;
+            assert_eq!(c.vta.answers().len(), 1);
+        }
     }
-    c.fx.reload().await;
-    c.tick(c.now + 92).await;
-    assert!(c.vta.answers().is_empty(), "the other node lacks the keys");
-    other.load(c.now + 100).await;
-    c.tick(c.now + 101).await;
-    assert_eq!(c.vta.answers().len(), 1);
 }
 
 /// A change the VTA asks about again after it was answered gives a node that is
