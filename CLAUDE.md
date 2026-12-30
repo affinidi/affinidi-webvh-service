@@ -358,7 +358,11 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   `MSG_*` route that acts on `ctx.sender_did`; add a trust-task arm behind the
   gate.
 - **Replies are signed** (`seal_reply` on both sides) — every non-error
-  trust-task response, every transport; only `trust-task-error` stays unsigned.
+  trust-task response, every transport. A `trust-task-error` is signed when the
+  request verified: an edge signs those to its control plane, and the control
+  plane those to ACL members (and admitted watchers). To anyone else it stays
+  unsigned, except the refusal for want of a post-quantum proof, which is signed
+  once per document and within a per-source limit.
   No signing identity → the control plane refuses to start
   (`signing::require_signing_identity`, called by both `server::run` and the
   daemon's `build_control`); the dispatch path also refuses at request time.
@@ -405,8 +409,9 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   nowhere; ACL members (and admitted watchers) in the shared cache; any
   other signer of a sign-in row (`auth/*`, passkey login, invite redemption)
   in `crate::unlisted_signers`' sign-in cache, with a per-source quota; a
-  `did:webs` self-registration in a third, small cache. A record in any
-  cache is a replay for all of them. Such a signer's proof (unless it is a
+  `did:webs` self-registration in a third, small cache. A record in any of
+  these three is a replay for all of them. A fourth, `refusals`, is no replay
+  cache: it records which documents of such signers got a signed refusal. Such a signer's proof (unless it is a
   self-registration, verified against its own key event log, or the
   delegate of a member whose signed evidence names it —
   `trust_tasks_auth::vouched_delegate`) is verified under bounds: key-free

@@ -61,7 +61,7 @@
 //! websocket per DID, so a second process holding the same credential (a
 //! `pnm` run with it, a second node configured with the same secrets) would
 //! have the two sessions evict each other. Within a process the exchanges
-//! take turns ([`Link`]). Nodes that share a store share the credential: one
+//! take turns (`Link`). Nodes that share a store share the credential: one
 //! of them listens for key changes ([`super::key_change`]), and two that fetch
 //! at the same moment can still evict each other, which the backoff mends.
 //!
