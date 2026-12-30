@@ -955,6 +955,40 @@ async fn an_error_reply_to_anybody_else_is_not_signed() {
     }
 }
 
+/// The control plane asks once, in a signed reply, for the proof a document is
+/// missing. A copy of that document gets a small unsigned one, and the whole
+/// document is still accepted.
+#[tokio::test]
+async fn a_document_without_its_post_quantum_proof_is_answered_signed_once() {
+    for via in VIAS {
+        let f = hybrid_fleet().await;
+        let edge = f.edge.identity.clone().unwrap();
+        edge.own_posture()
+            .note(affinidi_did_common::posture::CryptoPosture::Pq, None);
+        let whole = did_hosting_server::replication::list_request(&f.edge, None)
+            .await
+            .unwrap();
+        let mut stripped = serde_json::to_value(&whole).unwrap();
+        assert_eq!(cryptosuites(&stripped).len(), 2);
+        stripped["proof"] = stripped["proof"][0].clone();
+        let stripped: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(stripped).unwrap();
+        for proofs in [2, 0, 0] {
+            let refusal = f.ask_control(via, stripped.clone()).await.unwrap();
+            assert_eq!(refusal.payload["code"], "proofInvalid", "{via:?}");
+            let made = refusal.proof.as_ref().map_or(0, |_| {
+                cryptosuites(&serde_json::to_value(&refusal).unwrap()).len()
+            });
+            assert_eq!(made, proofs, "{via:?}");
+        }
+        let reply = f.ask_control(via, whole.clone()).await.unwrap();
+        assert!(reply.type_uri.to_string().ends_with("#response"), "{via:?}");
+        // The copy of a document that was served is no more than a copy.
+        let replayed = f.ask_control(via, whole).await.unwrap();
+        assert_eq!(replayed.payload["code"], "idConflict", "{via:?}");
+        assert!(replayed.proof.is_none(), "{via:?}");
+    }
+}
+
 /// A hybrid node sends a peer that is not hybrid one proof, which a release
 /// that predates proof sets can read.
 #[tokio::test]

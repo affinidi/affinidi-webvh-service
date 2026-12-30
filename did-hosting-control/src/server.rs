@@ -152,6 +152,10 @@ pub struct AppState {
     /// [`crate::rate_limit::login_start_limiter`].
     pub login_start_rate_limiter:
         Arc<did_hosting_common::server::rate_limit::KeyedRateLimiter<String>>,
+    /// Per-source limiter for the reads anyone may ask for (`server/info`,
+    /// capability discovery). See [`crate::rate_limit::open_read_limiter`].
+    pub open_read_rate_limiter:
+        Arc<did_hosting_common::server::rate_limit::KeyedRateLimiter<String>>,
     /// Per-source limiter for passkey invite redemption
     /// (`auth/passkey/enroll/redeem/start`). See
     /// [`crate::rate_limit::redeem_limiter`].
@@ -215,6 +219,7 @@ impl AppState {
     pub fn spawn_rate_limit_gc(&self, shutdown: &CancellationToken) {
         self.ip_rate_limiter.spawn_gc(shutdown.clone());
         self.login_start_rate_limiter.spawn_gc(shutdown.clone());
+        self.open_read_rate_limiter.spawn_gc(shutdown.clone());
         self.redeem_rate_limiter.spawn_gc(shutdown.clone());
         self.webs_self_register_limiter.spawn_gc(shutdown.clone());
         self.webs_self_register_global_limiter
@@ -365,6 +370,7 @@ impl AppState {
             client_ips,
             ip_rate_limiter: Arc::new(crate::rate_limit::challenge_limiter()),
             login_start_rate_limiter: Arc::new(crate::rate_limit::login_start_limiter()),
+            open_read_rate_limiter: Arc::new(crate::rate_limit::open_read_limiter()),
             redeem_rate_limiter: Arc::new(crate::rate_limit::redeem_limiter()),
             webs_self_register_limiter: Arc::new(crate::rate_limit::webs_self_register_limiter()),
             webs_self_register_global_limiter: Arc::new(
