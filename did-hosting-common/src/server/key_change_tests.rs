@@ -494,35 +494,6 @@ async fn the_newest_challenges_are_answered() {
     assert!(c.proves(&c.vta.answers()[1], &third));
 }
 
-/// The later phases fetch the keys and are not answered; a notice of an
-/// earlier phase that arrives after them does nothing.
-#[tokio::test]
-async fn later_phases_fetch_and_are_not_answered() {
-    let c = Change::new().await;
-    assert!(c.hear(&c.notice("deliver").await).await);
-    c.tick(c.now).await;
-    assert_eq!(c.vta.answers().len(), 1);
-    for phase in ["switch", "retire"] {
-        let fetches = c.vta.fetches();
-        assert!(c.hear(&c.notice(phase).await).await, "{phase}");
-        c.tick(c.now).await;
-        assert_eq!(c.vta.fetches(), fetches + 1, "{phase}");
-    }
-    assert!(!c.hear(&c.notice("deliver").await).await);
-    c.tick(c.now).await;
-    assert_eq!(c.vta.answers().len(), 1);
-    // A revocation is a change of its own.
-    let fetches = c.vta.fetches();
-    let mut revoke = c.body("revoke");
-    revoke["payload"]["changeId"] = json!("urn:another");
-    revoke["payload"]["revoke"] = json!([c.kid("key-2")]);
-    revoke["payload"]["add"] = json!([]);
-    assert!(c.hear(&requested_by(&vta_secret(), revoke).await).await);
-    c.tick(c.now).await;
-    assert_eq!(c.vta.fetches(), fetches + 1);
-    assert_eq!(c.vta.answers().len(), 1);
-}
-
 /// A notice with members this release does not know, such as a raise's, has
 /// the keys fetched and is not answered: what it asks is not known.
 #[tokio::test]
@@ -710,6 +681,138 @@ async fn the_answer_waits_for_every_node_on_the_store() {
     // The listening node stopped: the other takes over.
     assert!(other.pull.may_listen(&ctx, c.now + 100).await);
     assert!(!c.pull.may_listen(&c.fx.ctx(), c.now + 100).await);
+}
+
+impl Node {
+    /// What the loop does on a tick at `at`.
+    async fn tick(&self, at: u64) {
+        let outcome = self.pull.tick_at(&self.fx.ctx(), at).await;
+        if let PullOutcome::Installed { .. } = outcome {
+            self.fx.reload().await;
+        }
+        if self.follow(at).await == Follow::Reload {
+            self.fx.reload().await;
+            assert_eq!(self.follow(at).await, Follow::Done);
+        }
+    }
+}
+
+/// A `deliver` notice the VTA sends again at `at`.
+async fn repeated(c: &Change, at: u64) -> Value {
+    let mut body = c.body("deliver");
+    body["issuedAt"] = json!(crate::server::time::rfc3339_at(at));
+    requested_by(&vta_secret(), body).await
+}
+
+/// A node that could not load the keys, its secret store failing, and has used
+/// up its attempts tries again when the VTA repeats its notice, though the
+/// release is the same. The same notice once more, from whoever kept it, has
+/// nobody fetch again, not even after the listening node starts anew.
+#[tokio::test]
+async fn a_repeated_notice_has_a_node_that_failed_try_again() {
+    let mut c = on_a_shared_store().await;
+    let other = Node::beside(&c).await;
+    let writes = &other.fx.secret_store.failing_sets;
+    writes.store(usize::MAX, Ordering::SeqCst);
+    let start = c.now;
+    let first = repeated(&c, start).await;
+    assert!(c.pull.hear(&c.fx.ctx(), first.clone(), start).await);
+    for at in (start..start + 3600).step_by(15) {
+        c.tick(at).await;
+        other.tick(at).await;
+    }
+    let left = writes.swap(0, Ordering::SeqCst);
+    assert_eq!(usize::MAX - left, 3, "its attempts are used up");
+    let fetches = c.vta.fetches();
+    c.pull = booting(c.vta.clone());
+    c.pull.state().probe_pending = false;
+    c.fx.identity.attach_key_pull(c.pull.clone());
+    assert!(c.pull.may_listen(&c.fx.ctx(), start + 3600).await);
+    for at in (start + 3600..start + 4200).step_by(15) {
+        c.pull.hear(&c.fx.ctx(), first.clone(), at).await;
+        c.tick(at).await;
+        other.tick(at).await;
+    }
+    assert!(c.vta.answers().is_empty(), "the other node lacks the keys");
+    assert_eq!(
+        c.vta.fetches(),
+        fetches + 1,
+        "the new listening node's, and none for the repeats"
+    );
+
+    let again = repeated(&c, start + 4200).await;
+    assert!(c.pull.hear(&c.fx.ctx(), again, start + 4200).await);
+    for at in (start + 4200..start + 4260).step_by(15) {
+        c.tick(at).await;
+        other.tick(at).await;
+    }
+    assert_eq!(c.vta.answers().len(), 1);
+}
+
+/// A running node whose secret store cannot be read lacks the keys as far as
+/// anybody can tell: the answer waits for it, however long.
+#[tokio::test]
+async fn a_node_that_cannot_read_its_keys_is_not_a_stopped_one() {
+    let c = on_a_shared_store().await;
+    let other = Node::beside(&c).await;
+    other.follow(c.now).await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    other
+        .fx
+        .secret_store
+        .unreadable
+        .store(true, Ordering::SeqCst);
+    for at in (c.now..c.now + 600).step_by(15) {
+        c.tick(at).await;
+        other.follow(at).await;
+    }
+    assert!(c.vta.answers().is_empty());
+    other
+        .fx
+        .secret_store
+        .unreadable
+        .store(false, Ordering::SeqCst);
+    other.tick(c.now + 600).await;
+    other.tick(c.now + 615).await;
+    c.tick(c.now + 616).await;
+    assert_eq!(c.vta.answers().len(), 1);
+}
+
+/// Notices that are not the VTA's do not have the secret store read, and
+/// neither does the VTA's own sent again. A credential that changed is noticed.
+#[tokio::test]
+async fn a_notice_that_is_not_believed_reads_no_secrets() {
+    let c = Change::new().await;
+    let genuine = c.notice("deliver").await;
+    assert!(c.hear(&genuine).await);
+    let reads = || c.fx.secret_store.gets.load(Ordering::SeqCst);
+    let before = reads();
+    let mut unsigned_right = genuine.clone();
+    unsigned_right["id"] = json!("urn:uuid:11111111-2222-4333-8444-555555555555");
+    let mut elsewhere = unsigned_right.clone();
+    elsewhere["recipient"] = json!("did:example:other");
+    for _ in 0..20 {
+        for notice in [&genuine, &unsigned_right, &elsewhere] {
+            assert!(!c.hear(notice).await);
+        }
+    }
+    assert_eq!(reads(), before);
+
+    let mut secrets = c.fx.secret_store.snapshot();
+    let key = Secret::generate_ed25519(None, None);
+    secrets.vta_credential = Some(
+        crate::server::vta_setup::build_vta_credential_b64(
+            "did:example:renewed",
+            &key.get_private_keymultibase().unwrap(),
+            &vta_did(),
+            None,
+        )
+        .unwrap(),
+    );
+    c.fx.secret_store.replace(secrets);
+    let followed = c.row().await;
+    assert!(!c.hear(&c.notice("deliver").await).await);
+    assert_eq!(c.row().await, followed);
 }
 
 /// While the listening node waits to try again, the others go on saying what
@@ -966,8 +1069,8 @@ async fn listening_gives_way_to_an_exchange() {
 }
 
 impl Change {
-    /// The VTA publishes the new keys behind the ones in use.
-    async fn publish(&self) {
+    /// The VTA publishes the new keys behind the ones in use; `only` some.
+    async fn publish(&self, only: &[&str]) {
         let new = [
             (
                 self.kid("sig-3"),
@@ -980,6 +1083,9 @@ impl Change {
             .publish(|doc, did| {
                 let mut add = |list: &str, entry| doc[list].as_array_mut().unwrap().push(entry);
                 for (kid, public, relationship) in new {
+                    if !only.is_empty() && !only.iter().any(|k| kid.ends_with(k)) {
+                        continue;
+                    }
                     add(
                         "verificationMethod",
                         json!({ "id": kid, "type": "Multikey", "controller": did,
@@ -1037,7 +1143,7 @@ async fn the_new_keys_are_used_from_the_switch_on() {
     let new = [c.kid("sig-3"), c.kid("ka-3")];
     assert!(c.hear(&c.notice("deliver").await).await);
     c.tick(c.now).await;
-    c.publish().await;
+    c.publish(&[]).await;
     for restarted in [false, true] {
         if restarted {
             c.restart().await;
@@ -1085,7 +1191,7 @@ async fn a_key_agreement_key_left_out_is_not_replaced() {
     let c = Change::new().await;
     assert!(c.hear(&c.notice("deliver").await).await);
     c.tick(c.now).await;
-    c.publish().await;
+    c.publish(&[]).await;
     c.fx.reload().await;
     let entries = vec![
         c.fx.entry("sig-3", &c.signing, "active"),
@@ -1098,4 +1204,268 @@ async fn a_key_agreement_key_left_out_is_not_replaced() {
     c.fx.reload().await;
     assert_eq!(c.uses(), [c.kid("key-0"), c.kid("key-2")]);
     assert!(c.fx.holds(&c.fx.new_ka) && c.fx.holds(&c.fx.signing));
+}
+
+/// The later phases of a change.
+impl Change {
+    /// A notice of `phase`, issued at `at`, about `new` and `old`.
+    async fn later(&self, phase: &str, new: &[&str], old: &[&str], at: u64) -> Value {
+        let kids = |of: &[&str]| json!(of.iter().map(|k| self.kid(k)).collect::<Vec<_>>());
+        let mut body = self.body(phase);
+        body["issuedAt"] = json!(crate::server::time::rfc3339_at(at));
+        let payload = &mut body["payload"];
+        payload["add"] = kids(new);
+        match phase {
+            "deliver" => {
+                let nonce = possession::fresh_nonce();
+                payload["challenges"] = json!([{ "keyId": self.kid(new[0]), "nonce": nonce }]);
+            }
+            "switch" => payload["switch"] = kids(new),
+            "retire" => {
+                payload["switch"] = kids(new);
+                payload["retire"] = kids(old);
+                let until = self.now + 2 * HOLD_SECS;
+                payload["holdUntil"] = json!(crate::server::time::rfc3339_at(until));
+            }
+            "revoke" => {
+                payload["changeId"] = json!("urn:revocation");
+                payload["revoke"] = kids(old);
+            }
+            _ => unreachable!(),
+        }
+        requested_by(&vta_secret(), body).await
+    }
+
+    async fn hears(&self, notice: Value) {
+        let at = notice["issuedAt"].as_str().unwrap();
+        let at = crate::server::time::parse_epoch_secs(at).unwrap();
+        assert!(self.pull.hear(&self.fx.ctx(), notice, at).await);
+    }
+
+    /// The phase of each answer, and the bundle of the last one is the one the
+    /// VTA gives now.
+    async fn said(&self) -> Vec<String> {
+        let answers = self.vta.answers();
+        let (version, entries) = self.vta.bundle.lock().unwrap().clone();
+        let bundle = release(&self.fx.did, version, entries).await;
+        if let Some(last) = answers.last() {
+            assert_eq!(last["bundleDigest"], bundle.bundle_digest());
+        }
+        let phase = |a: &Value| a["phase"].as_str().unwrap().to_string();
+        answers.iter().map(phase).collect()
+    }
+
+    /// The document no longer lists `fragment`.
+    async fn unpublish(&self, fragment: &str) {
+        let kid = self.kid(fragment);
+        self.fx
+            .publish(|doc, _| {
+                for list in [
+                    "verificationMethod",
+                    "authentication",
+                    "assertionMethod",
+                    "keyAgreement",
+                ] {
+                    if let Some(list) = doc[list].as_array_mut() {
+                        list.retain(|e| *e != json!(kid) && e["id"] != json!(kid));
+                    }
+                }
+            })
+            .await;
+    }
+}
+
+/// A change of the signing key is answered from end to end: each step once it
+/// is done, and with no administrator.
+#[tokio::test]
+async fn a_change_of_the_signing_key_is_answered_to_its_end() {
+    let c = Change::new().await;
+    let (t, ka) = (c.now, || c.fx.entry("key-2", &c.fx.new_ka, "active"));
+    let staged = c.fx.entry("sig-3", &c.signing, "staged");
+    let old = c.fx.entry("key-0", &c.fx.signing, "active");
+    c.vta.releases(2, vec![old, ka(), staged]);
+    c.hears(c.later("deliver", &["sig-3"], &[], t).await).await;
+    c.tick(t).await;
+    assert_eq!(c.said().await, ["loaded"]);
+    c.publish(&["sig-3"]).await;
+    c.fx.reload().await;
+
+    // Before the VTA gives the key for use, the service does not use it and
+    // does not say so.
+    c.hears(c.later("switch", &["sig-3"], &[], t + 1).await)
+        .await;
+    c.tick(t + 1).await;
+    assert_eq!(c.vta.answers().len(), 1);
+    assert_eq!(c.uses()[0], c.kid("key-0"));
+
+    c.vta
+        .releases(3, vec![ka(), c.fx.entry("sig-3", &c.signing, "active")]);
+    c.hears(c.later("switch", &["sig-3"], &[], t + 2).await)
+        .await;
+    // Fetched, and not taken up yet.
+    c.pull.tick_at(&c.fx.ctx(), t + 2).await;
+    let follow = c.pull.follow_change(&c.fx.ctx(), t + 2).await;
+    assert_eq!(follow, Follow::Reload);
+    assert_eq!(c.vta.answers().len(), 1);
+    c.fx.reload().await;
+    c.tick(t + 2).await;
+    assert_eq!(c.said().await, ["loaded", "switched"]);
+    assert!(c.vta.answers()[1].get("proofs").is_none());
+    assert_eq!(c.uses(), [c.kid("sig-3"), c.kid("key-2")]);
+
+    c.unpublish("key-0").await;
+    c.fx.reload().await;
+    c.hears(c.later("retire", &["sig-3"], &["key-0"], t + 3).await)
+        .await;
+    c.tick(t + 3).await;
+    assert_eq!(c.said().await, ["loaded", "switched", "retired"]);
+    assert!(!c.fx.holds(&c.fx.signing), "destroyed, every copy");
+    c.tick(t + 4000).await;
+    assert_eq!(c.vta.answers().len(), 3, "said once");
+    // An earlier phase that comes again changes nothing.
+    let late = c.later("switch", &["sig-3"], &[], t + 5).await;
+    assert!(!c.pull.hear(&c.fx.ctx(), late, t + 5).await);
+}
+
+/// The messaging client sends with the first key-agreement key of the document
+/// it holds. So the service says that it switched only when that is the new
+/// one, though it is reached at the new one already.
+#[tokio::test]
+async fn a_new_key_agreement_key_counts_as_used_once_it_is_sent_with() {
+    for new_first in [false, true] {
+        let c = Change::new().await;
+        assert!(c.hear(&c.notice("deliver").await).await);
+        c.tick(c.now).await;
+        c.publish(&[]).await;
+        if new_first {
+            c.fx.publish(|doc, _| doc["keyAgreement"].as_array_mut().unwrap().reverse())
+                .await;
+        }
+        c.fx.reload().await;
+        c.switch(3);
+        let new = ["sig-3", "ka-3"];
+        c.hears(c.later("switch", &new, &[], c.now).await).await;
+        c.tick(c.now).await;
+        c.tick(c.now + 3600).await;
+        assert_eq!(c.uses(), new.map(|k| c.kid(k)));
+        assert_eq!(c.vta.answers().len(), 1 + usize::from(new_first));
+        assert_eq!(c.row().await.unwrap()["settled"], true);
+    }
+}
+
+/// A key-agreement key the document no longer lists is held to decrypt until
+/// the latest end the VTA gave, here the notice's, and the service says so. As
+/// long as the document lists it, it says nothing.
+#[tokio::test]
+async fn a_retired_key_agreement_key_is_held_until_the_latest_end() {
+    let mut c = Change::new().await;
+    let t = c.now;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(t).await;
+    c.publish(&[]).await;
+    c.fx.reload().await;
+    c.switch(3);
+    let (new, old) = (["sig-3", "ka-3"], ["key-0", "key-2"]);
+    c.hears(c.later("retire", &new, &old, t + 1).await).await;
+    c.tick(t + 1).await;
+    assert_eq!(c.vta.answers().len(), 1, "the document lists it");
+
+    c.unpublish("key-0").await;
+    c.unpublish("key-2").await;
+    c.hears(c.later("retire", &new, &old, t + 2).await).await;
+    c.tick(t + 2).await;
+    assert_eq!(c.said().await, ["loaded", "retired"]);
+    let held = c.fx.secret_store.snapshot();
+    let ends = |held: &ServerSecrets| -> Vec<Option<u64>> {
+        let of = |r: &&crate::server::secret_store::RetiredKeys| r.ka_kid == c.kid("key-2");
+        held.retired
+            .iter()
+            .filter(of)
+            .map(|r| r.expires_at)
+            .collect()
+    };
+    let ends = ends(&held);
+    assert!(!ends.is_empty());
+    assert!(ends.iter().all(|end| *end == Some(t + 2 * HOLD_SECS)));
+    assert!(!c.fx.holds(&c.fx.signing));
+    c.restart().await;
+    assert!(c.fx.decrypts(&c.kid("key-2")).await);
+    assert_eq!(c.uses(), new.map(|k| c.kid(k)));
+}
+
+/// A verified revocation destroys the keys it names when it is heard, before
+/// anything is fetched, and is answered with a bundle that has none of them.
+#[tokio::test]
+async fn a_revoked_key_is_destroyed_when_the_notice_is_heard() {
+    let c = Change::new().await;
+    let t = c.now;
+    let public = public_of(&c.fx.new_ka);
+    let (fetches, loaded) = (c.vta.fetches(), c.fx.decrypts(&c.kid("key-2")).await);
+    assert!(loaded);
+    // Somebody else's changes nothing.
+    let mut forged = c.later("revoke", &["ka-3"], &["key-2"], t).await;
+    forged["payload"]["revoke"] = json!([c.kid("key-0")]);
+    assert!(!c.hear(&forged).await);
+    assert!(c.fx.signs());
+
+    c.hears(c.later("revoke", &["ka-3"], &["key-2"], t).await)
+        .await;
+    assert_eq!(c.vta.fetches(), fetches);
+    assert!(!c.fx.decrypts(&c.kid("key-2")).await);
+    assert!(!c.fx.holds(&c.fx.new_ka));
+    assert!(c.fx.remembered().await.contains(&public));
+    assert!(c.vta.answers().is_empty());
+
+    // The VTA replaces it, in the document too.
+    let (new, next) = (public_of(&c.ka), c.kid("ka-3"));
+    c.fx.publish(|doc, _| {
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-2")) {
+                vm["id"] = json!(next);
+                vm["publicKeyMultibase"] = json!(new);
+            }
+        }
+        doc["keyAgreement"] = json!([next]);
+    })
+    .await;
+    let signing = c.fx.entry("key-0", &c.fx.signing, "active");
+    c.vta
+        .releases(3, vec![signing, c.fx.entry("ka-3", &c.ka, "active")]);
+    c.tick(t + 1).await;
+    assert_eq!(c.said().await, ["revoked"]);
+    assert_eq!(c.uses(), [c.kid("key-0"), next]);
+}
+
+/// Every node destroys a revoked key, though one of them hears the notice; one
+/// that failed to tries again.
+#[tokio::test]
+async fn every_node_destroys_a_revoked_key() {
+    let c = on_a_shared_store().await;
+    let other = Node::beside(&c).await;
+    assert!(other.fx.holds(&c.fx.new_ka));
+    c.fx.secret_store.failing_sets.store(1, Ordering::SeqCst);
+    c.hears(c.later("revoke", &[], &["key-2"], c.now).await)
+        .await;
+    assert!(!c.fx.decrypts(&c.kid("key-2")).await);
+    assert!(c.fx.holds(&c.fx.new_ka), "the write failed");
+    other.follow(c.now).await;
+    c.pull.follow_change(&c.fx.ctx(), c.now).await;
+    for fx in [&c.fx, &other.fx] {
+        assert!(!fx.holds(&c.fx.new_ka));
+        assert!(!fx.decrypts(&c.kid("key-2")).await);
+    }
+}
+
+/// A revocation that comes after a newer notice still destroys its keys, and
+/// the newer change goes on.
+#[tokio::test]
+async fn a_late_revocation_is_acted_on_beside_a_newer_change() {
+    let c = Change::new().await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    let followed = c.row().await;
+    c.hears(c.later("revoke", &[], &["ka-3"], c.now - 60).await)
+        .await;
+    assert!(!c.fx.holds(&c.ka));
+    assert_eq!(c.row().await, followed);
 }

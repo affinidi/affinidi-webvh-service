@@ -55,6 +55,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::sealed_transfer::hpke::{MlKem1024Secret, XWingSecret};
 use vta_sdk::sealed_transfer::possession::{self, OpeningKey};
 use zeroize::Zeroizing;
@@ -88,6 +89,10 @@ const LEASE_SECS: u64 = 60;
 const NODES_SETTLE_SECS: u64 = 60;
 /// How often a node renews its row while no change is open.
 const NODE_ROW_SECS: u64 = 60;
+/// How long an answer waits for another node before that is a warning, and how
+/// often it is said again.
+const WAIT_WARN_SECS: u64 = 300;
+const WAIT_WARN_AGAIN_SECS: u64 = 1800;
 /// A node's row not renewed for this long is a stopped node's.
 const NODE_STALE_SECS: u64 = 180;
 /// A notice issued longer ago is not acted on: the VTA repeats, as a new
@@ -314,12 +319,22 @@ pub(super) struct Changes {
     ask_served_at: AtomicU64,
     /// The ids of the notices heard.
     heard: Mutex<VecDeque<String>>,
-    /// The step this node has fetched the keys for of its own accord.
+    /// The notice and release this node has fetched the keys for of its own
+    /// accord ([`asked`]).
     fetched_for: Mutex<Option<String>>,
-    /// The step this node has reloaded for.
+    /// The notice and release this node has reloaded for.
     reloaded_for: Mutex<Option<String>>,
     /// When it last wrote its [`NodeRow`]; 0 before the first.
     reported_at: AtomicU64,
+    /// The notice and release it last said it has done its part for; none since
+    /// it said that it has not.
+    said_done: Mutex<Option<String>>,
+    /// When it last warned that its answer waits for another node; 0 before.
+    warned_at: AtomicU64,
+    /// Whose notices it believes: the VTA's DID and the DID of the credential,
+    /// as last read. So a notice that is not believed costs no read of the
+    /// secret store.
+    parties: Mutex<Option<(String, String)>>,
 }
 
 impl Default for Changes {
@@ -332,22 +347,60 @@ impl Default for Changes {
             fetched_for: Mutex::default(),
             reloaded_for: Mutex::default(),
             reported_at: AtomicU64::new(0),
+            said_done: Mutex::default(),
+            warned_at: AtomicU64::new(0),
+            parties: Mutex::default(),
         }
     }
 }
 
+fn lock<T>(slot: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    slot.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What a node does once, whether it succeeds or not: something for this
+/// notice and release. The VTA repeats a notice it has no answer to, with the
+/// same release, and each time the node tries again. Only a newer notice is
+/// followed, so one that is sent again by somebody else gives no new try.
+fn asked(change: &OpenChange, release: &LoadedRelease) -> String {
+    format!(
+        "{} {} {}",
+        change.change_id,
+        change.issued_at,
+        change.step(release)
+    )
+}
+
 /// Set `slot` to `value`; whether it held something else.
 fn is_news(slot: &Mutex<Option<String>>, value: &str) -> bool {
-    let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = lock(slot);
     let news = slot.as_deref() != Some(value);
     *slot = Some(value.to_string());
     news
 }
 
 impl Changes {
+    /// Remember whose notices are believed: `credential`'s.
+    fn believe(&self, credential: &CredentialBundle) -> (String, String) {
+        let parties = (credential.vta_did.clone(), credential.did.clone());
+        *lock(&self.parties) = Some(parties.clone());
+        parties
+    }
+
+    /// Whether to warn at `now` that the answer to `change` still waits.
+    fn warns_of_wait(&self, change: &OpenChange, now: u64) -> bool {
+        let last = self.warned_at.load(Ordering::SeqCst);
+        let due = now >= change.noted_at.saturating_add(WAIT_WARN_SECS)
+            && (last == 0 || now >= last.saturating_add(WAIT_WARN_AGAIN_SECS));
+        if due {
+            self.warned_at.store(now, Ordering::SeqCst);
+        }
+        due
+    }
+
     /// Whether the document `id` was heard before; it is remembered.
     fn heard_before(&self, id: &str) -> bool {
-        let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+        let mut heard = lock(&self.heard);
         if heard.iter().any(|h| h == id) {
             return true;
         }
@@ -520,7 +573,10 @@ impl KeyPull {
         heard: mpsc::Sender<Value>,
     ) -> Result<(), String> {
         match read_credential(ctx.secret_store).await? {
-            Some(credential) => self.fetcher().listen(&credential, heard).await,
+            Some(credential) => {
+                self.changes().believe(&credential);
+                self.fetcher().listen(&credential, heard).await
+            }
             None => Ok(()),
         }
     }
@@ -563,6 +619,19 @@ impl KeyPull {
         if self.changes().heard_before(&id) {
             return false;
         }
+        // The credential may be another one by now. Read only here: nobody but
+        // the VTA has the secret store read. One that cannot be read says
+        // nothing against the notice.
+        let known = lock(&self.changes().parties).clone();
+        if let Ok(Some(credential)) = read_credential(ctx.secret_store).await
+            && known.is_some_and(|known| known != self.changes().believe(&credential))
+        {
+            warn!(
+                security_alert = true,
+                "a notice of a key change from the VTA of an earlier credential; it is ignored"
+            );
+            return false;
+        }
         let did = &ctx.identity.did;
         match notice {
             Notice::Follow(change) => {
@@ -594,6 +663,13 @@ impl KeyPull {
                     );
                 }
                 let revokes = change.phase == Phase::Revoke;
+                // One that comes late destroys keys and does not take the place
+                // of the newer change. The VTA repeats it for its answer.
+                let followed = load(ctx.store, did).await.ok().flatten();
+                if revokes && followed.is_some_and(|c| change.issued_at < c.issued_at) {
+                    self.fetch_soon();
+                    return true;
+                }
                 if let Err(e) = open(ctx.store, did, change).await {
                     // The VTA repeats the notice, and asks nothing of a
                     // service that says nothing.
@@ -629,19 +705,26 @@ impl KeyPull {
         if document["type"].as_str() != Some(CHANGED) {
             return Err(not_ours("it is no notice of a key change".into()));
         }
-        let credential = read_credential(ctx.secret_store)
-            .await
-            .map_err(Ignored::NotOurs)?
-            .ok_or_else(|| not_ours("no VTA credential is held".into()))?;
+        let known = lock(&self.changes().parties).clone();
+        let (vta_did, credential_did) = match known {
+            Some(parties) => parties,
+            None => {
+                let credential = read_credential(ctx.secret_store)
+                    .await
+                    .map_err(Ignored::NotOurs)?
+                    .ok_or_else(|| not_ours("no VTA credential is held".into()))?;
+                self.changes().believe(&credential)
+            }
+        };
         let doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(document)
             .map_err(|e| not_ours(format!("it is no Trust Task document ({e})")))?;
-        if doc.issuer.as_deref() != Some(credential.vta_did.as_str()) {
+        if doc.issuer.as_deref() != Some(vta_did.as_str()) {
             return Err(not_ours(format!(
-                "it is issued by {:?}, not the VTA ({})",
-                doc.issuer, credential.vta_did
+                "it is issued by {:?}, not the VTA ({vta_did})",
+                doc.issuer
             )));
         }
-        if doc.recipient.as_deref() != Some(credential.did.as_str()) {
+        if doc.recipient.as_deref() != Some(credential_did.as_str()) {
             return Err(not_ours(format!(
                 "it is addressed to {:?}, not the credential's DID",
                 doc.recipient
@@ -762,16 +845,25 @@ impl KeyPull {
             return Ok(Follow::Done);
         };
         let leads = self.changes().leads.load(Ordering::SeqCst);
+        // By a node that did not hear the notice too, and before the keys that
+        // replace these have come.
+        if change.phase == Phase::Revoke {
+            destroy(ctx, &change.remove).await?;
+        }
         let Some(release) = change.release.clone() else {
             // The listening node's fetch is on its way.
             self.report(ctx.store, Some(&change), None, now).await?;
             return Ok(Follow::Done);
         };
+        // Said before the secret store is read: while that fails or hangs, this
+        // node must not look like one that stopped.
+        let asked = asked(&change, &release);
+        if lock(&self.changes().said_done).as_deref() != Some(&asked) {
+            self.report(ctx.store, Some(&change), None, now).await?;
+        }
         let step = change.step(&release);
-        match change.phase {
-            Phase::Retire => let_go(ctx, &change).await?,
-            Phase::Revoke => destroy(ctx, &change.remove).await?,
-            Phase::Deliver | Phase::Switch => {}
+        if change.phase == Phase::Retire {
+            let_go(ctx, &change).await?;
         }
         let held = ctx
             .secret_store
@@ -787,9 +879,10 @@ impl KeyPull {
             Ok(keys) => keys,
             Err(why) => {
                 self.report(ctx.store, Some(&change), None, now).await?;
+                *lock(&self.changes().said_done) = None;
                 if !leads {
                     // Another node's secret store need not be this one's.
-                    if is_news(&self.changes().fetched_for, &step) {
+                    if is_news(&self.changes().fetched_for, &asked) {
                         self.fetch_soon();
                     }
                     return Ok(Follow::Done);
@@ -806,11 +899,13 @@ impl KeyPull {
             }
         };
         let done = self.done(ctx, &change, &keys, &held).await?;
-        if matches!(done, Done::NotYet(_)) && is_news(&self.changes().reloaded_for, &step) {
+        if matches!(done, Done::NotYet(_)) && is_news(&self.changes().reloaded_for, &asked) {
             return Ok(Follow::Reload);
         }
-        let says = matches!(done, Done::Yes).then_some(step.as_str());
-        self.report(ctx.store, Some(&change), says, now).await?;
+        let says = matches!(done, Done::Yes);
+        let row = says.then_some(step.as_str());
+        self.report(ctx.store, Some(&change), row, now).await?;
+        *lock(&self.changes().said_done) = says.then_some(asked);
         if !leads || now < change.not_before {
             return Ok(Follow::Done);
         }
@@ -841,7 +936,17 @@ impl KeyPull {
             }
         }
         if let Some(waiting) = self.waits_for(ctx.store, &change, &step, now).await? {
-            debug!(reason = %waiting, "the answer to the key change waits");
+            if self.changes().warns_of_wait(&change, now) {
+                warn!(
+                    change = %change.change_id,
+                    since = %super::time::rfc3339_at(change.noted_at),
+                    reason = %waiting,
+                    "the answer to the VTA's key change still waits for another node that shares \
+                     this store; until then the VTA does not go on. Look at that node's log"
+                );
+            } else {
+                debug!(reason = %waiting, "the answer to the key change waits");
+            }
             return Ok(Follow::Done);
         }
         self.answer(ctx, &change, &release, &keys, now).await?;
@@ -1632,6 +1737,42 @@ mod tests {
             nonce: String::new(),
         };
         assert!(check(&[other], vec![theirs]).is_err());
+    }
+
+    /// An answer that waits for another node is a warning after five minutes,
+    /// said again every half hour.
+    #[test]
+    fn a_long_wait_is_a_warning_now_and_then() {
+        let mut waiting = change(&[], None, vec![]);
+        waiting.noted_at = 1000;
+        let changes = Changes::default();
+        let warned: Vec<u64> = (1000..5000)
+            .step_by(15)
+            .filter(|now| changes.warns_of_wait(&waiting, *now))
+            .collect();
+        assert_eq!(warned, [1300, 3100, 4900]);
+    }
+
+    /// A key the change takes away may come to be held only when it retires;
+    /// what a node says it has done is of one phase and one release.
+    #[test]
+    fn a_release_that_still_gives_the_old_key_does_not_fit() {
+        let release = |state| LoadedRelease {
+            digest: "d".into(),
+            version: 2,
+            keys: [(kid("old"), ("z".into(), state))].into(),
+        };
+        let mut change = change(&[], None, vec![]);
+        change.remove = vec![kid("old")];
+        let mut steps = Vec::new();
+        for (phase, fits) in [(Phase::Retire, true), (Phase::Revoke, false)] {
+            change.phase = phase;
+            let retiring = change.still_given(&release(KeyState::Retiring));
+            assert_eq!(retiring.is_none(), fits, "{phase:?}");
+            assert!(change.still_given(&release(KeyState::Active)).is_some());
+            steps.push(change.step(&release(KeyState::Active)));
+        }
+        assert_eq!(steps, ["retired d", "revoked d"]);
     }
 
     /// The waits grow, to an hour at most.

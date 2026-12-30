@@ -16,10 +16,17 @@ administrator had to confirm that.
   else changes with such a VTA, nor with one reached over REST only.
 - Nodes that share one store: one of them listens and answers, once every
   running node holds the keys. Upgrade all of them before the VTA changes keys:
-  a node on an earlier release is not waited for.
-- An administrator still confirms the later steps
-  (`pnm did-mgmt key-changes advance`), and any change this release cannot
-  answer. The log says which. See `docs/identity-rotation-runbook.md`.
+  a node on an earlier release is not waited for. When a running node cannot
+  load the keys, the listening node warns after 5 minutes, and the other tries
+  again each time the VTA repeats its notice.
+- The service answers the later steps too, once each is done: it uses the new
+  keys (`switched`), the old ones only decrypt or are gone (`retired`), revoked
+  ones are destroyed (`revoked`). It destroys the keys of a revocation when it
+  hears of it.
+- An administrator still confirms what this release cannot
+  (`pnm did-mgmt key-changes advance`), above all the switch to a new X25519
+  key: the service goes on sending with the old one while the document lists it
+  first. The log says which. See `docs/identity-rotation-runbook.md`.
 
 ### Breaking — Rust API of `did_hosting_common::server::key_pull`
 

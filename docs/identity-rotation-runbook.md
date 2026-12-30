@@ -1024,7 +1024,11 @@ Nodes that share one store (Redis, DynamoDB, Cosmos DB, Firestore) share this
 work: one listens and answers, and only once every running node holds the keys.
 Each node says in the store every minute that it runs. One that falls silent,
 stopped or stuck, is waited for up to 3 minutes, and then fetches the keys when
-it runs again. Two things to see to:
+it runs again. One that runs and cannot load the keys is waited for as long as
+that lasts. After 5 minutes the listening node warns, and again every half hour
+(`still waits for another node`), with the row of the node it waits for. The
+cause is in that node's log, often a secret store it cannot read or write. It
+tries again each time the VTA repeats its notice. Two things to see to:
 
 - Upgrade every node before the VTA changes keys. A node on a release without
   this says nothing in the store, so nobody waits for it.
