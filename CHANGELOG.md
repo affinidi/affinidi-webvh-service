@@ -4,6 +4,1295 @@
 
 Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
 
+## 0.13.0 (release/0.13)
+
+### Breaking — the workspace moves to the affinidi-tdk 0.53 generation
+
+Every Affinidi / VTI crate moves together: `affinidi-tdk` 0.53,
+`affinidi-tdk-common` 0.9, `affinidi-messaging-sdk` 0.54,
+`affinidi-messaging-didcomm` 0.17, `affinidi-messaging-didcomm-service` 0.42,
+`affinidi-tsp` 0.6, `affinidi-secrets-resolver` 0.7, `affinidi-did-common` 0.6,
+`affinidi-data-integrity` 0.10, `affinidi-did-resolver-cache-sdk` 0.10,
+`affinidi-did-webs` 0.15, `affinidi-did-web` 0.3 (dev), `agent-names` 0.3,
+`didwebvh-rs` 0.8.5, `vta-sdk` 0.102, `vti-common` 0.78, `vti-secrets` 0.51,
+`trust-tasks-rs` 0.44, `trust-tasks-proof` 0.44.5, `trust-tasks-https` 0.45,
+`trust-tasks-didcomm` 0.46, `trust-tasks-build` 0.3 and the test mediator 0.60
+(dev).
+
+BREAKING for Rust consumers of `did-hosting-common`: types from these crates
+appear in its public API, and the generated `did_hosting_common::tasks` types
+now keep an absent member apart from an empty one (`trust-tasks-build` 0.3), so
+an optional array or object member is an `Option<…>` rather than a bare `Vec` /
+`Map` that defaulted to empty.
+
+- The service treats an absent member and an empty one the same way it did
+  before: `stats-sync` still refuses only a non-empty `buckets`, a server
+  registration with no `enabledMethods` (or an empty list) is still webvh-only,
+  a step-up / session invite still refuses only a non-empty `scopes`, and a
+  delegation evidence still needs a non-empty inline `credential`.
+- `cargo tree -d` lists no duplicate `affinidi-*`, `trust-tasks-*`, `vta-*` or
+  `vti-*` crate; `fuzz/Cargo.lock` is refreshed the same way.
+
+No configuration or stored data changes.
+
+### Breaking — unused `did-hosting-common` items removed
+
+Nothing in this workspace or its known consumers used these, so they are gone:
+
+- `did::SERVICE_TYPE_WEBVH_HOSTING` and `did::SERVICE_TYPE_TRUST_TASK_HTTPS`.
+  The `WebVHHosting` and `TrustTaskHTTPS` service types themselves are
+  unchanged: `add_webvh_hosting_service` and `add_trust_task_https_service`
+  still write them.
+- `WitnessClient::list_keys` and `WitnessClient::delete_key`. The witness's
+  `webvh/witness/key/list/0.1` and `webvh/witness/key/delete/0.1` Trust Tasks
+  are still served; send them through any Trust Task client.
+
+### Breaking — no chrono type in the public API; the workspace moves to the affinidi-tdk 0.55 generation
+
+`chrono` is gone from every crate in this workspace (it is unmaintained,
+RUSTSEC-2026-0543; affinidi-tdk-rs#1176). Instants are
+`std::time::SystemTime`, spans `std::time::Duration`, and a timestamp that is
+signed or received is an `affinidi_time::Rfc3339Timestamp`, which keeps the
+exact text it was given. The clock is read with `affinidi_time::now()`.
+
+BREAKING for Rust consumers of `did-hosting-common`:
+
+- `server::replay::ReplayCache::{check, check_and_insert, contains, release}`
+  take the document's `issuedAt` as `Option<SystemTime>` (was
+  `Option<DateTime<Utc>>`). From a `TrustTask`, pass
+  `doc.issued_at.as_ref().map(|t| t.system_time())`.
+- `server::trust_tasks::bound::{verify_sender_bound_at, precheck_sender_bound}`
+  take `now: SystemTime`; `BoundError::Expired` carries the document's
+  `expiresAt` as an `Rfc3339Timestamp`, echoed back exactly as received.
+- `server::error::retry_at` returns an `Rfc3339Timestamp` (UTC, the fraction
+  of a second kept, as before).
+- `server::trust_tasks::entry::SpecAclEntry`'s `created_at`, `updated_at` and
+  `expires_at` are `Option<Rfc3339Timestamp>`.
+- `server::trust_tasks::infra::health_pong_body` takes `observed_at:
+  SystemTime`.
+- The generated `did_hosting_common::tasks` types carry every `date-time`
+  member as an `Rfc3339Timestamp` (trust-tasks-build 0.4), as the framework
+  types in `trust-tasks-rs` 0.46 do.
+- New `server::time`: the RFC 3339 helpers the crates share
+  (`timestamp_at`, `rfc3339_at`, `now_timestamp`, `parse_epoch_secs`, …).
+
+No stored data or wire format changes. Every timestamp this service writes
+keeps the form `chrono` wrote: store-derived times as whole seconds with `Z`
+(`2026-01-01T00:00:00Z`), the current time in UTC with as many fractional
+digits as it needs, and a backup's `created_at` with a `+00:00` offset. A
+timestamp read from a peer or from storage is parsed at any RFC 3339
+precision or offset, and one that is passed on is passed on as received.
+Tests pin both directions (`server::time`, `trust_tasks::entry`). Newly
+minted Trust Task `issuedAt` and proof `created` stamps use the framework's
+`trust_tasks_rs::issued_at_now()` (whole seconds), as the other Trust Task
+runtimes do.
+
+Every Affinidi / VTI crate moves together onto the affinidi-tdk 0.55
+generation: `affinidi-tdk` 0.55, `affinidi-tdk-common` 0.10,
+`affinidi-messaging-sdk` 0.55.1, `affinidi-messaging-didcomm-service` 0.43,
+`affinidi-tsp` 0.7, `affinidi-data-integrity` 0.11,
+`affinidi-did-resolver-cache-sdk` 0.11.1, `affinidi-did-common` 0.6.3,
+`affinidi-did-webs` 0.17 (affinidi-keri 0.11 in the tests), `didwebvh-rs`
+0.10.1, `vta-sdk` 0.109, `vti-common` 0.85, `vti-secrets` 0.58,
+`trust-tasks-rs` 0.46, `trust-tasks-https` 0.47, `trust-tasks-didcomm` 0.48,
+`trust-tasks-proof` 0.48, `trust-tasks-build` 0.4, the test mediator 0.62
+(dev) and the new `affinidi-time` 0.1. `cargo tree -d` lists no duplicate
+`affinidi-*`, `trust-tasks-*`, `vta-*` or `vti-*` crate, with default
+features or all of them; `fuzz/Cargo.lock` is refreshed the same way.
+
+`chrono` stays in the dependency graph only transitively, through
+`vta-sdk` 0.109 and `vti-common` 0.85 (and the `affinidi-vc` 0.3 they pull);
+the `RUSTSEC-2026-0543` ignore in `deny.toml` is kept for that path alone.
+
+### Breaking — the VTI crates move to their chrono-free releases: vta-sdk 0.110, vti-common 0.86, vti-secrets 0.59
+
+`vta-sdk` 0.110, `vti-common` 0.86 and `vti-secrets` 0.59 (with `vti-specs`
+0.30, `affinidi-vc` 0.4) no longer depend on `chrono`
+(RUSTSEC-2026-0543, affinidi-tdk-rs#1176). They stay on the affinidi-tdk 0.55
+generation, so this workspace does too. The test mediator fixture moves with
+them to 0.63 (dev), which is also chrono-free. `chrono` is now out of the
+dependency graph entirely: `cargo tree -i chrono -e all --workspace
+--all-features` is empty, and the `RUSTSEC-2026-0543` ignore is removed from
+`deny.toml`.
+
+BREAKING for Rust consumers of `did-hosting-common`: vta-sdk types cross its
+API (`vta_setup::write_offline_bootstrap_request` and the setup flows take a
+`vta_sdk::provision_client::ProvisionAsk`), and `ProvisionAsk::validity` is
+now a `std::time::Duration` (was `chrono::Duration`). Build the ask with
+vta-sdk 0.110.
+
+The offline bootstrap request's 7-day `validUntil` window is unchanged; it is
+now a plain `std::time::Duration` rather than a multiple of the SDK's
+15-minute default. A test pins it.
+
+`vti-specs` 0.30 requires `vti-specs-vtc` >= 0.14.1 and `vti-specs-vtn` >=
+0.6.2, so the lock keeps a single `trust-tasks-rs` without holding those two
+up by hand.
+
+`Cargo.lock` still lists a `chrono` package: `serde_with` names it in weak
+optional features, which cargo records in the lock without building it
+(rust-lang/cargo#10801). `cargo deny` does not report it; a lockfile-only
+scanner such as `cargo audit` still does.
+
+### Breaking — offline setup opens the post-quantum bundle its request asked for
+
+Phase 2 of the offline (sealed-bundle) setup failed with `sealed-bundle open
+failed: unsupported version: 2`. Since vta-sdk 0.108 the phase 1 request asks
+the VTA for a post-quantum (v2, X-Wing) bundle, and the VTA seals one, but
+phase 2 still opened v1 bundles only.
+
+Phase 1 now records which suite its request asked for beside the seed, and
+phase 2 opens under that suite only: a request that asked for v2 refuses a v1
+bundle, so whoever relays the request cannot downgrade it to the classical
+suite.
+
+BREAKING, for code that uses `did-hosting-common` and for stored files:
+
+- `SecretStore::set_bootstrap_seed` takes the suite as a second argument
+  (`SealedSuite`), and `get_bootstrap_seed` returns `Option<BootstrapSeed>`
+  (seed and suite) instead of `Option<[u8; 32]>`. An implementer of the trait
+  stores the suite with the seed, in the same write, and clears both
+  together. A caller passes `info.suite` from `OfflineRequestInfo` /
+  `OfflinePreparedInfo` when it persists the seed.
+- `open_offline_bootstrap_response` takes `&BootstrapSeed` instead of
+  `&[u8; 32]`, and `run_vta_for_recipe`'s `offline_complete_seed` is an
+  `Option<BootstrapSeed>`. Pass what `get_bootstrap_seed` returns, or
+  `OfflineRequestInfo::bootstrap_seed()`.
+- `OfflineRequestInfo` and `OfflinePreparedInfo` gain a `suite` field and
+  `StoredSecrets` gains `bootstrap_seed_version`, so code that builds them
+  with a struct literal must set it. `OfflineRequestInfo`'s `Debug` no longer
+  prints the seed.
+- The secret-store envelope gains a `bootstrap_seed_version` member (1 or 2).
+- The `vta-request` seed file is now 33 bytes: the seed, then the version its
+  request asked for. A release before this one refuses it ("expected 32"), so
+  open a bundle with the build that wrote its request. This build still reads
+  a 32-byte file.
+
+A seed an older build stored records no suite. When the recipe still names
+the request file phase 1 wrote, the suite is taken from that signed request
+(its `kemKey`), provided the request is the one this seed signed. Otherwise
+phase 2 opens whichever bundle comes back, still pinned to the out-of-band
+digest, so a setup already in flight completes. That suite-less branch will be
+removed in the next minor release: finish any offline setup started with an
+older build before then.
+
+Running an older build between phase 1 and phase 2 of one setup can leave
+this build's `bootstrap_seed_version` beside the older build's seed (the older
+build keeps members it does not know). Phase 2 then refuses the bundle as the
+wrong suite. It fails closed; restart the setup from phase 1 with one build.
+
+`import-sealed` reads the new seed file too, and refuses a seed whose request
+asked for post-quantum sealing: post-quantum DID-secrets export is not
+supported yet, and its exporter seals v1 only.
+
+### Breaking — `ReloadOutcome::KeySetChanged`, `Rotated { listener_changed }`
+
+`did_hosting_common::server::identity::ReloadOutcome` has a new variant for a
+reload of the key set without a generation rotation; an exhaustive match on it
+needs an arm. `Rotated` gains `listener_changed`. `IdentityGeneration`,
+`ResolvedIdentityDoc` and `RequiredKey` have new fields.
+`didcomm_profile::build_tdk_profile_for_identity` is test support only
+(`test-support` feature).
+
+### Breaking — a key that only an unverified document marks revoked is suspended, not deleted
+
+A did:web document has no history and no signature, so it is not proof that a
+key was revoked. When the document of a service's own did:web identity marks
+one of its keys `revoked`, the service now **suspends** the key: it refuses it
+at once, everywhere a revoked key is refused, raises a `KEY SUSPENDED` security
+alert, and keeps the key in the secret store. A key is still deleted when a
+history the service validated revokes it (did:webvh, did:scid, did:webs), or on
+its owner's authenticated instruction; a suspended key that is later revoked
+that way is deleted too. A suspension survives a restart, a backup and a
+restore.
+
+BREAKING: the backup format is now v5, which an older release refuses. Do not
+downgrade while a key is suspended: an older release does not know
+suspensions. In `did-hosting-common`, `ResolvedIdentityDoc::revoked_keys` is
+now `revoked`, a `RevokedSet`; `RevokedSet::{in_document, stated, load}` take
+the DID whose document they read; `revocation::revoked_keys` is gone
+(`RevokedSet::in_document`, `RevokedSet::in_log`). See "A suspended key" in
+`docs/identity-rotation-runbook.md`.
+
+### Breaking — a grace period of more than ninety days is refused
+
+`[identity] rotation_grace_period` above `"90d"` stops the service at start-up,
+naming the setting, and `--grace` above it is refused.
+
+### Breaking — `features.didcomm` and `features.tsp` left out now follow the DID document
+
+Both settings now have three values. Left out, the service follows its own DID
+document: a transport the document lists is served, and one it starts to list is
+served with no restart. `true` serves it whatever the document says. `false` is
+off on purpose, at once, and a document that lists the transport no longer
+turns it on.
+
+- **A node with both settings left out had messaging off, and now starts it**
+  when its DID document lists a messaging service. **Set the transport to
+  `false` to stay off.**
+- **A node with `tsp = false` whose DID document lists `TSPTransport`** used to
+  take TSP anyway; it now refuses it. **Remove the line, or set it to `true`,**
+  to go on taking TSP.
+
+A service that starts with a transport set to `false` that its document lists
+logs an error, `GET /api/health` shows `"warnings": ["tspListedButOff"]` or
+`"didcommListedButOff"`, and the `health` command says the same in words: remove
+the line, or publish a document without the service.
+
+### Changed — `remove-acl` refuses to remove the last admin without `--force`
+
+`did-hosting-control`, `did-hosting-daemon` and `webvh-witness`
+`remove-acl` work on the store directly, so they never had the last-admin
+guard `acl/revoke` enforces. They now refuse to remove the last `admin`
+entry unless `--force` is given. An operator can still recover a service
+with no admin with `invite --did <DID> --role admin`.
+
+### Changed — `did-management/server/info` is served at 0.2
+
+The public `server/info` read moves to 0.2, which extends 0.1 with the open
+domains' self-registration terms (`selfRegistration`). 0.1 is no longer
+served: a client still sending it is refused `unsupportedType` and should
+send 0.2, whose response is a superset. The management UI and
+`did_hosting_common::client` send 0.2.
+
+### Changed — a did:webvh log may not name an update key or witness that is not Ed25519
+
+did:webvh 1.0 signs log entries and witness proofs with `eddsa-jcs-2022`
+only. `did/register` and the other write paths now refuse a log that names a
+non-Ed25519 update key or witness (an ML-DSA key, say) at the version that
+names it: no entry or witness proof could ever be signed with it, so such a
+log would leave its DID unable to update or to meet its witness threshold. A
+log entry proof made with ML-DSA was already refused and still is. Logs
+already stored are served as before.
+
+### Changed — the TDK floors move to the ML-DSA-65/87 release
+
+affinidi-data-integrity 0.10.1 (`mldsa65-jcs-2024`, `mldsa65-rdfc-2024`, and
+the TDK-defined `mldsa87-jcs-2024`), affinidi-crypto 0.5.2,
+affinidi-secrets-resolver 0.7.2, affinidi-did-common 0.6.2 (with `ml-dsa`),
+affinidi-messaging-didcomm 0.17.2 and affinidi-messaging-sdk 0.54.5. The lock
+also moves serde off the yanked 1.0.229 to 1.0.230.
+
+Data Integrity proofs on Trust Tasks still refuse ML-DSA, for every parameter
+set: trust-tasks-proof (≤ 0.46) maps no ML-DSA multicodec in its
+`CachedDidResolver`, and admits no base64url `proofValue`, which
+`mldsa65-jcs-2024` uses. Tests pin both refusals and lift with the
+trust-tasks-proof release that fixes them.
+
+### Changed — ML-DSA did:keys use the `#vm` verification method (did-key spec #78)
+
+The did:key method now gives ML-DSA keys the base64url (`u`) header and a fixed
+`#vm` verification-method fragment (`did:key:u…#vm`), so the multi-kilobyte key
+is not repeated in every `kid`. A SIOPv2 `id_token` from an ML-DSA did:key is
+accepted with the `#vm` kid, and still with the earlier `#<multikey>` one. A
+base58btc (`z`) ML-DSA did:key is refused, as the spec requires. Moves to
+affinidi-did-common 0.6.5, affinidi-data-integrity 0.11.1, didwebvh-rs 0.10.2 and
+trust-tasks-proof 0.48.1, which implement the change.
+
+### Changed — didwebvh-rs 0.11, vta-sdk 0.111, vti-common 0.87, vti-secrets 0.60
+
+Moves to didwebvh-rs 0.11 together with the VTI release built on it (vta-sdk
+0.111, vti-common 0.87, vti-secrets 0.60). A DID log whose
+`parameters.method` is unknown is now refused (it was read as
+`did:webvh:1.0`), and every proof of a proof set is verified. An ML-DSA log
+proof stays refused: this service does not enable `experimental-pqc`, so
+did:webvh 1.0 rules apply. The lockfile also takes vta-signing 0.3.1, which
+vta-sdk 0.111 needs.
+
+### Changed — test mediator 0.66
+
+The dev-dependency `affinidi-messaging-test-mediator` moves 0.63 → 0.66, the first
+mediator on didwebvh-rs 0.11, so the test graph no longer carries didwebvh-rs 0.10
+beside the workspace's 0.11. Tests only.
+
+### Changed — affinidi-tdk 0.61, vta-sdk 0.117 and trust-tasks-rs 0.48
+
+- **Library API:** these crates' types appear in `did-hosting-common`'s public
+  API, so a consumer of it moves with them.
+- **Proof sets stay refused.** trust-tasks-rs 0.48 reads a document carrying an
+  array of proofs, which earlier versions refused to parse. This service
+  verifies one proof per document, so such a document is still refused, now as
+  `proofInvalid` rather than `malformedRequest`.
+
+### Changed — wallet sign-in runs on `vti-oob-server`, and serves the operational exchange
+
+Wallet sign-in (`auth/oob/*`) is now served by `vti-oob-server`, the
+implementation of the exchange the VTI services share, in place of this
+service's own copy of the state machine. The control plane supplies only what
+is its own: the ACL as the rule for who may sign in, its identity as the step
+signer, the verifier for the member's `identify` and `grant`, and the console
+session `redeem` issues (bearer tokens under `ext`, bound to the browser's
+starter key, as before).
+
+Besides the attested exchange (`claim/0.2`, `prove/0.3`, `respond/0.3`, whose
+steps are signed for `assertionMethod`), the operational exchange is served:
+`claim/0.4`, `prove/0.6` (`identify/0.2`) and `respond/0.4` (`grant/0.4`),
+every step signed for `authentication`. The browser wallet plugin uses it, and
+falls back to it from `claim/0.2`.
+
+Sign-in records now live in a small local store under the data directory
+(`<data_dir>/oob-sign-in`), opened and emptied at startup under a lock file
+(`<data_dir>/oob-sign-in.lock`): replicas sharing a data directory now fail
+to start (the second cannot take the lock), and a store that cannot be
+opened stops startup. The lock is advisory and not reliable on NFS or other
+network filesystems; keep the data directory on local storage. As before,
+no sign-in in progress survives a restart, and wallet sign-in needs a single
+control-plane replica. Ended requests and expired ids are swept by a new
+`auth-oob-sweep` periodic task. `request` and `redeem` replies are signed for
+`authentication`, as every other reply.
+
+### Changed — a service at key assurance level 2 keeps signing members in
+
+When the service's own DID separates its keys by role (key assurance level 2
+or 3: `keyRoles`, or `keyAssurance.level` above 1), the service signs its Trust
+Tasks with its `operational` key (VTI-KEY-081), picked by role rather than as
+the first `authentication` entry, and receives on its `messaging` key. Key
+roles that name no operational key are refused rather than the attestation key
+being used. At level 2 or 3 the attested sign-in exchange is not served: its
+versions are answered `unsupportedVersion` (VTI-KEY-087), and a wallet falls
+back to the operational exchange. The level is read from the service's own DID
+document and read again after its identity changes.
+
+Not yet served: `respond/0.5` (`grant/0.5`), the exchange a wallet uses to sign
+in an identity that is itself at key assurance level 2. It needs a
+`vti-oob-server` release after 0.36.
+
+### Changed — a revoked key is recognised in every form a document gives it
+
+A revoked verification method is now matched by key material whether it gives
+its key as `publicKeyMultibase`, `publicKeyJwk` (the form of every did:webs
+key), `publicKeyBase58` or `publicKeyHex`, for every key type the service
+holds, the post-quantum ones included.
+
+A revoked method whose key cannot be read is no longer passed over. In a
+validated history (did:webvh, did:scid, did:webs) the service then uses only
+keys the latest entry publishes, readable, on a method that is not revoked. It
+suspends any other held key, never deletes it, and raises an
+`UNREADABLE REVOCATION` security alert that names the method. An entry appended
+to the DID log that publishes a suspended key makes it usable again, so no new
+DID is needed; `identity-import-log` takes that entry even when no held key is
+usable. New keys can be imported ahead of the entry that publishes them, and
+are suspended until then. In a did:web document such a method raises the alert
+and stops nothing.
+
+### Changed — affinidi-tdk 0.62, vta-sdk 0.120 and vti-common 0.96
+
+With vti-secrets 0.69, vti-oob-server 0.39 and vti-trust-task-server 0.42, all
+on `affinidi-messaging-sdk` 0.60, of which the service now carries one copy.
+**Library API:** these crates' types appear in `did-hosting-common`'s public
+API, so a consumer of it moves with them.
+
+### Changed — a VTA key reply in another issuer's name is not believed
+
+The key fetch (`vta/contexts/secrets/1.0`) checked that the VTA signed the
+reply, but not that the reply's `issuer` is the VTA. A reply that names another
+issuer is now refused, with the security alert every unbelieved reply raises. A
+reply that names no issuer is still accepted: `issuer` is optional, and the
+signature says who sent it.
+
+### Changed — a service without a resolution limit says so at start
+
+Public DID resolution is unauthenticated, and `[server.resolve_rate_limit]` is
+unset by default. An edge, watcher or daemon that resolves DIDs without a limit
+now logs a warning at start that names the setting. No request is treated
+differently. If a proxy or firewall in front of the service limits requests, the
+warning can be ignored.
+
+### Changed — setup leaves the mediator to the DID document
+
+Setup no longer writes `mediator_did` for a service whose DID is a `did:webvh`
+or a `did:webs`, in any of its ways: interactive, from a recipe, online,
+offline or self-managed. The DID document it provisions lists the mediator, and
+the service follows the document. For a `did:web`, whose document proves no
+version and so cannot be followed, setup still writes it. A value written by
+hand wins as before.
+
+**To upgrade a node that was set up earlier:** check with the `health` command
+that its DID document lists the mediator in use, delete the `mediator_did` line
+from its config, and restart it once. Until then it works as before and stays
+on the pinned mediator. A container that sets `<PREFIX>_MEDIATOR_DID` pins it
+the same way.
+
+On a witness, a watcher or an edge messaging can start up to five minutes after
+the DID document is published, when the service next reads it.
+
+### Changed — `health` names the mediator and why it is used
+
+The `health` command of every service shows the mediator chosen and whether
+`mediator_did` or the DID document chose it, and checks that its DID resolves in
+both cases. The server configuration in the console shows the mediator in use,
+where it showed only a configured one.
+
+### Changed — a superseded key is kept eight days by default, not one hour
+
+With `[identity] rotation_grace_period` left out, a key-agreement key the DID
+document no longer lists goes on decrypting for the time a peer may use a cached
+copy of the old document plus the seven days a mediator may keep a message
+queued. A copy is used for a day, or for the DID's own `ttl` if that is longer
+and the service hosts its own log, up to thirty days. One hour lost whatever
+arrived later than that. A service that uses no mediator keeps the key for the
+cache time only.
+
+A period set in the config still applies as it is, and `"0"` still retires a key
+at once. A revoked key is not kept, and a key released with a `holdUntil` is
+kept until then, as before.
+
+### Changed — a wrong `[vta] context_id` no longer stops a service
+
+A VTA gives one refusal for a context with no DID, a deactivated DID and
+withdrawn keys. A service that had never received its keys from the context took
+all three as a withdrawal, stopped, and refused its keys for good. It now asks
+the VTA which DID the context has. If it has none, or another service's, the
+service logs what to correct, goes on with its keys and asks again after a
+backoff, at most `[identity.key_pull] max_attempts` times (6 by default). After
+that it asks again only when it restarts, when its DID document lists a key it
+does not hold, or every `interval_secs` when that is set. So restart the service
+once `[vta] context_id` or the context's DID is corrected. If the DID is its
+own, it asks for the keys once more, and stops only when that is refused too.
+
+If the VTA refuses the keys and does not say which DID the context has, the keys
+may be withdrawn. The service goes on using them, logs a security alert, and
+keeps asking at the backoff, with no limit on the attempts, until the VTA says.
+
+A service that an earlier version stopped over a wrong context stays stopped,
+and its keys stay refused. The rotation runbook says how it recovers.
+
+The example recipes name a context for each service; all five named the same one.
+
+### Changed — the witness's `import-sealed` and `export-sealed` are those of the other services
+
+They take the same options and make the same checks. The witness's own import
+dropped the VTA credential, the retired keys and the extra keys it held, after
+which it could neither fetch keys nor read messages sent to a superseded key.
+
+### Changed — `/readyz`, `/health` and `identity/list` say when the service's identity is out of order
+
+- `/health` and `/api/health` answer `503 degraded` whenever signing is
+  suspended. Before, a DID document that lists another signing key suspended
+  signing without showing here.
+- `/readyz` no longer says `ready` then, nor while a key the DID document
+  lists is not held. A binary that serves DIDs answers
+  `200 {"status":"degraded"}`: it keeps serving them, its own DID included. A
+  standalone control plane or witness answers `503 {"status":"notReady"}` when
+  it can sign nothing. Anything that compares the body with `ready` must
+  expect `degraded`.
+- After a restart, a held key-agreement key that is not the one the DID
+  document lists counts as missing: the service reports it and asks its VTA
+  for the listed one. Before, it was loaded under the listed key's id and the
+  service reported healthy.
+- `identity/list/0.1` names what is out of order under
+  `ext."vnd.affinidi.webvh".outOfOrder`. While signing is suspended it is
+  refused `unavailable`, as before.
+
+### Fixed — a session refreshes until its absolute lifetime, not until its refresh deadline reaches it
+
+`auth/refresh` refused a session as `sessionLifetimeExceeded` as soon as its
+refresh deadline sat *at* its absolute ceiling, rather than once the clock
+reached the ceiling. A trigger-link (`auth/oob/*`) sign-in starts in exactly
+that state whenever its grant is shorter than the refresh-token expiry (the
+wallet grants 12 hours), so its first renewal was refused and the console
+signed out — a step-up, which renews the session the moment it is approved,
+failed with "Your session has ended" seconds after sign-in. Mandate-backed
+sessions, and any session a refresh had clamped to its ceiling, ended the same
+way, one access-token lifetime later instead of at `absoluteExpiresAt`.
+
+A refresh is now refused only once the ceiling has passed, and every token it
+mints is capped at the ceiling: the refresh deadline, as before, and now the
+access token too, so a renewal near the end cannot outlive it.
+
+### Fixed — removing the last administrator from the console can no longer delete its DIDs first
+
+The ACL page's remove dialog deletes an account's DIDs before removing its
+entry. For the last administrator the control plane refuses the removal
+(`acl/revoke` answers `lastAuthorityProtected`), but only after the DIDs had
+already been deleted. The dialog now says the account is the last
+administrator and offers nothing, and before deleting any DID it checks again
+against a fresh ACL, so a stale page cannot lose them either. The refusal is
+also worded for the operator instead of shown raw.
+
+### Fixed — a request signed by a DID this host serves is verified against the host's own log
+
+A signer whose `did:webvh` this host holds (or its listed `did:scid` alias)
+was verified by resolving its DID over the network, back to this host. Three
+cases broke:
+
+- **A self-registered account disabled for inactivity could never be
+  restored.** Disabling it makes its DID answer 404, so its
+  `account/renew` was refused as `unavailable`. Its `account/status` (an
+  offline holder's backstop) failed the same way.
+- **An owner whose own identity DID was disabled** was locked out of every
+  task, though its authority is its ACL entry's.
+- **A host that cannot reach its own public URL** (behind NAT or a proxy, or
+  on a private address) refused such signers on every request.
+
+These signers are now verified against the document the stored log implies:
+only its servable, witnessed part, as a resolver would see it. A deactivated
+log authenticates no one. Approvals (`assertionMethod`) keep their own path.
+
+### Fixed — the management UI works again for an administrator whose DID this host holds
+
+Since 0.13.0, a signer whose `did:webvh` this host holds is verified against
+the host's stored log. That check also took the management UI's requests,
+which a session signs with its own `did:key` on behalf of its subject, so
+every UI request from such an administrator was refused with
+`proof verification failed` ("verification method does not bind to document
+issuer"). The stored-log check now takes only proofs by the signer's own
+keys; a session's key is verified as it was before.
+
+### Fixed — the update and sign-in counters count again
+
+`webvh_updates_total`, `webvh_auth_challenges_total`,
+`webvh_auth_successes_total` and `webvh_auth_failures_total` (the `metrics`
+feature, read through `did-management/server/metrics/0.1`) had read 0 since the
+edge's REST management and auth routes were removed (#225): nothing incremented
+them. The control plane now counts a committed `did/register`, every challenge
+it issues (on any binding), and each `auth/authenticate` that passes or fails
+the challenge check.
+
+### Fixed — the console's panels no longer print "proof verification failed" when the session expires
+
+When a session ended — a renewal refused because it had idled out, been
+revoked or reached its absolute lifetime — the console showed "Session expired
+— sign in again", but a panel whose read was in flight at that moment (the DID
+list, for one) printed the control plane's raw `proofInvalid` text under it.
+The read had been signed as the session's subject and was then sent without
+the session's bearer, so the control plane could only refuse its proof.
+
+- A read signed as the session's subject is no longer sent once the session
+  has ended; it fails as the session ending.
+- A proof refusal on such a read counts as a session failure, not a task
+  failure, and every error message for a session failure is the same
+  sentence ("Your session has ended. Sign in again."), never the verifier's
+  wording. The mapping lives in the console's one error module.
+- While the session-expired prompt is up, panels show nothing of their own for
+  a session failure (no error box, no "refresh failing"), and signing back in
+  as the same operator reloads them. Any other failure still shows its
+  message.
+
+### Fixed — opening a DID that is still "Pending upload" no longer logs a 422
+
+The DID page asked a reserved slot for its log, which it does not have yet, so
+the control plane answered `notFound` (HTTP 422) — harmless, handled, but
+shown in the browser's console on every open of a DID just created. The log
+is now read only when the record says one has been published.
+
+### Fixed — re-registering the log a slot already holds no longer counts a version
+
+A `did/register` that resent, byte for byte, the log a slot already held was
+stored as a new version: `version_count` went up, `updated_at` moved, an edge
+sync was queued and an update was counted in stats, although no entry was
+appended. It is now an idempotent no-op: it still succeeds and answers the
+stored record, after the same verification and ownership checks, but writes
+nothing. A log with new entries is a new version as before.
+
+### Fixed — `cargo install` builds again: the workspace moves to vta-sdk 0.108 and trust-tasks-rs 0.45
+
+`cargo install` (which ignores `Cargo.lock`) stopped building: `vti-specs-vtc`
+0.13.1 widened its `trust-tasks-rs` requirement to `>=0.44.3, <0.46`, so a fresh
+resolve gave it 0.45 while `vti-specs` 0.25 (via vta-sdk 0.102) stayed on 0.44,
+and `vti-specs` failed to type-check. The VTI and Trust Tasks families move
+together: `vta-sdk` 0.108, `vti-common` 0.84, `vti-secrets` 0.57,
+`affinidi-messaging-sdk` 0.54.8, `trust-tasks-rs` 0.45.4, `trust-tasks-https`
+0.46.1, `trust-tasks-didcomm` 0.47, `trust-tasks-proof` 0.46.1, and the test
+mediator 0.61.
+
+`trust-task-discovery/0.4` is deprecated in trust-tasks-rs 0.45; it is still the
+version served (moving to 0.5 changes the wire and is its own change). ML-DSA
+signers are still refused on the client-auth path; `mldsa65-jcs-2024` proofs
+are now refused at key lookup rather than by their encoding, which
+trust-tasks-proof 0.46 accepts.
+
+### Fixed — a post-quantum `did:peer:2` with a DIDComm key and a TSP key resolves
+
+`affinidi-did-resolver-cache-sdk` 0.11.5. Such a DID carries an ML-KEM key and
+an `MLKEM768-X25519` key, and was refused as over the resolver's 1000-byte size
+limit. An ACL entry or sign-in is still limited to a DID of 2048 characters.
+
+### Fixed — a message to the service's own mediator is delivered
+
+A DIDComm message addressed to the mediator a service is connected through was
+wrapped in a forward naming that mediator as its next hop, which the mediator
+refuses. It is now sent to the mediator directly
+(`affinidi-messaging-didcomm-service` 0.47.1, `affinidi-messaging-sdk` 0.59.3).
+
+### Fixed — the fjall store does not lose a write to a conditional one
+
+With the embedded fjall store, a compare-and-swap, a take and an increment now
+exclude every other write to their keyspace, plain writes and batches included.
+A write that landed between their read and their write was overwritten: a login
+could be undone by a change to the session it replaced.
+
+### Fixed — a session is changed as it is stored
+
+The control plane's step-ups, and the limits it puts on a mandate-backed login
+and on a refresh, change the session as it is stored at that moment. A session
+that has ended is reported as ended.
+
+A refresh replaces the session only while it still issues the refresh token
+presented, and keeps activity and step-ups that landed meanwhile. The activity
+record and demotions change the stored session too.
+
+`did-hosting-common` gains `server::auth::session::update_session_with`, which
+changes a session under its row lock and says whether it was updated, refused
+or gone, and `rotate_session` and `DidHostingSessionStore::for_refresh` for a
+refresh.
+
+The sweep of expired sessions removes only the session it read. A sign-in with
+the same DID, or a challenge answered, while the sweep runs is kept.
+
+`elevate_session`, which no service here calls, raises only the session it
+read: one that ended or changed meanwhile is refused, and its tokens never
+outlive the session's `not_after`. Ending a session also retires the refresh
+token of a refresh that landed in the same moment.
+
+A sign-in with the same DID, stored while a session is signed out, can still be
+found and ended when that DID loses its access.
+
+### Fixed — an unreachable mediator no longer keeps the witness or the watcher from starting or stopping
+
+At start both waited for the mediator's DID document for as long as that took,
+without looking at their own DID document meanwhile and without an orderly
+shutdown. Every service now starts without its messaging connection after ten
+seconds and goes on trying to make it.
+
+### Fixed — an older DID document of a service hosted elsewhere is ignored
+
+A witness, a watcher or a server whose DID is hosted by another service took
+whatever document the network served as the current one, at start and at every
+reload. For a `did:webvh` and a `did:webs` it now compares versions, keeps the
+highest seen, and does not go back.
+
+The highest version seen now counts a document the service read and refused, for
+instance one that retires the signing key while the new one is not held. Signing
+stopped for that reason stays stopped over a restart until a document at least
+as new lists the key. That holds for a document first read at a start as well,
+which is refused when it lists another signing key and stops signing when it
+lists none. A service that hosts its own log refuses to start on an older one put
+back meanwhile (`identity-accept-older-log` accepts it). For one hosted
+elsewhere, publish a version past the one seen.
+
+Once a version was seen, a document whose history cannot be read is not used in
+its place: the service stays on the keys and the mediator it recorded until the
+history can be read again.
+
+### Fixed — a service could lose its messaging connection to its own request
+
+A publish that reached the control plane or the server over TSP or DIDComm and
+changed the service's own identity rebuilt the messaging listener from inside
+the message being handled, so each waited for the other until the listener gave
+up on it. `did-management/identity/retire/0.1` over messaging did the same, and
+left the service with no listener until a restart. The reload now runs on its
+own, retiring a key rebuilds nothing, and a listener that is missing for any
+reason is put back.
+
+### Fixed — `bootstrap-did` and `recreate-did` keep the mediator
+
+Both took the mediator from the config alone, and a DID recreated for a service
+without `mediator_did` listed none: the service lost its messaging without a
+word. The new DID now lists the mediator, and the transports, of the service's
+current DID document, or those it last used, and `--mediator <DID>` names
+another. When messaging is not off and none is known, the command refuses and
+changes nothing. The DID lists the mediator by its DID; it used to list what the
+mediator's own document gives as its DIDComm address, which can be a URL that no
+service can follow.
+
+### Fixed — a message on a transport the config leaves off is no longer lost in silence
+
+The messaging framework acknowledges, and so deletes, a message of a protocol
+its listener does not carry. A transport newly listed in a service's DID
+document therefore lost its messages, with no log line, until the next reload.
+Every listener of the control plane, the server, the witness, the watcher and
+the daemon now carries both protocols. A request on a transport that is off on
+purpose is logged and answered with a retryable refusal: an `unavailable` Trust
+Task error, or for a DIDComm message that is no Trust Task the problem report
+`e.m.me.res.transport-off`. Three kinds are logged and cannot be answered: a
+DIDComm message with no authenticated sender, a TSP payload that is no Trust
+Task, and one whose answer the mediator does not take.
+
+### Fixed — an edge or watcher that cannot sign answers carries out no task
+
+With its keys withdrawn or signing suspended, an edge server or watcher still
+carried out a task sent over HTTPS and then sent no answer. It now refuses
+before the task runs, with HTTP 503, as the witness does, and the same document
+can be sent again. Until it can sign, the DIDs it serves stay as they are. A
+sync of the service's own DID is still applied, because it may bring the
+document that lets the service sign again.
+
+### Fixed — setup writes `[vta] context_id`, so a new service fetches its keys
+
+No setup wrote it, and without it the runtime key pull is off: every service
+waited for keys imported by hand unless its operator had added the line. Online
+setup now asks the VTA which DID the context has and writes `context_id` when it
+is the one just minted. When it is another one, as in a context that a second
+service shares, setup leaves the line out and says how to give the service a
+context of its own.
+
+### Fixed — a witness that cannot sign answers runs no task
+
+With its keys withdrawn or signing suspended, a witness still carried out an
+authorised task sent over HTTPS, a key deletion for example, and then sent no
+answer. It now refuses before the task runs, with HTTP 503 and the retryable
+error `unavailable`; the same document can be sent again.
+
+### Fixed — a step-up raises the sign-in it was opened in
+
+A step-up, approved with `auth/step-up/approve-response` or made with a login
+passkey, raises the sign-in it was opened in. An approval stays valid while the
+session is refreshed.
+
+A client must send the session's current access token (`Authorization: Bearer`)
+when it opens a step-up, with `auth/step-up/start` or with
+`auth/passkey/login/start` and `purpose: stepUp`. Without it the start is
+refused; so it is over DIDComm and TSP, which carry no session. The session that
+`auth/step-up/start` names must be the token's own, and a passkey step-up is for
+the session whose token it carries. The console already sends it. The approver's
+decision may still come over any transport.
+
+A step-up made with a login passkey is finished before the session is next
+refreshed, or opened again. A step-up that is waiting while the service is
+updated has to be started again.
+
+### Fixed — an empty or incomplete key release from the VTA no longer costs the service its keys
+
+The runtime key pull took every sealed release (`vta/contexts/secrets/2.0`)
+with a higher `bundleVersion` as the whole truth: an empty one, which a VTA
+can give while a change of the DID's keys is not finished, withdrew and
+destroyed the keys the service was running on, and refused them for good. A
+release that would leave the service without a key its own DID document lists
+for it is now **incomplete**: an error that installs nothing, keeps every held
+key, and is asked again at the backoff until a complete release comes.
+
+A key the DID log revokes is refused and destroyed as before, an omitted key
+the release replaces is withdrawn as before, and a verified
+`vta/contexts/secrets:failedPrecondition` still withdraws the whole set.
+
+### Fixed — a service keeps asking for its keys while the VTA answers `unavailable`
+
+A VTA answers `unavailable` to `vta/contexts/secrets` while a change of the DID
+is unfinished. The service stopped asking after `[identity.key_pull]
+max_attempts`; it now keeps every key it holds and asks at the backoff until
+the VTA releases the keys.
+
+### Fixed — setup keeps the DID of a daemon or server at that service
+
+When one hosting server was registered at the VTA, setting up a daemon or a
+server, from a recipe or with the self-host choice in the wizard, published the
+new service's own DID at that other server. With two or more registered, setup
+stopped. Setup now tells the VTA that the service serves its own DID log.
+
+### Fixed — `import-sealed` opens a bundle with the seed `pnm bootstrap request` keeps
+
+pnm asks for a post-quantum seal by default and keeps a bare 32-byte seed, which
+`import-sealed` read as a classical request and refused. The name of pnm's seed
+file (`<bundle id>.v2.key`) now says which seal was asked for, and no other is
+accepted. Under a name that records nothing, the bundle's own version decides,
+and `import-sealed` warns if the bundle is sealed with X25519 alone.
+
+The identity rotation runbook now has the step that fetches the raised log, where
+pnm keeps the seed, what a classical seal costs, how to go hybrid while the
+service runs, and the right a credential needs for a rotation without a break.
+
+### Fixed — a hosting server's own DID no longer waits behind an update that cannot be delivered
+
+The control plane sends each server its updates in order, and one that is not
+acknowledged holds up the rest, for up to 19 hours. An update of the server's
+own DID could wait there, although the server may be unreachable until it has
+exactly that update. While the first update waits, the server's own DID now
+goes ahead of it, unless an assign, unassign or purge of its domain is queued
+before it. All other updates keep their order, and an older version of a DID is
+never sent after a newer one. When a server registers, its own DID is queued by
+itself instead of in a batch.
+
+### Fixed — setup prints a grant the VTA accepts
+
+The setup wizards told the VTA administrator to grant the setup key with a
+plain `--admin-expires 1h`. The VTA replaces that key with the service's
+administrator, and refuses to when the grant has only an expiry, so setup
+ended with "provision-integration call failed". They print `--admin-claim-by
+1h` now, and the form for a VTA of the Fig release beside it.
+
+The offline steps printed options that `pnm contexts create` does not have.
+They name working commands now, and grant the key in the request nothing: the
+administrator provisions, so it needs no entry.
+
+### Added — add a backup passkey from the console's Settings page
+
+The "My Passkeys" card on Settings now has an **Add passkey** button, with an
+optional label. It runs `auth/passkey/enroll/{start,finish}/0.2` for the
+signed-in subject: if you already hold a sign-in passkey, the browser first
+asks you to confirm with it, then creates the new one. Before, the control
+plane supported this but the console never offered it, and an invite to a
+subject that already has a passkey is refused, so an enrolled administrator
+had no way in the console to add a second authenticator. An administrator still
+cannot add a passkey for someone else; that remains an invite.
+
+### Added — self-registration: a VTA with no relationship to the host can register its own DID
+
+A party with no account can register one through
+`did-management/account/register/0.1`. It submits its own self-certifying
+`did:webvh` log; the request's proof is checked against the document that
+log implies, so a DID that does not resolve yet can register itself. It
+also presents admission evidence: both halves of an operator invite
+(`did-management/account/invite/{issue,list,revoke}/0.1`), or a
+`DidHostingVoucher` signed by an authorising party the domain trusts.
+`did:scid` registrants are admitted where the document lists the alias.
+An optional `referral` records how the registrant came here. It is
+verified only when the admitting voucher or invite supports it.
+
+The registrant becomes an ordinary owner. While its account lasts it is
+held to its domain's terms:
+- its DIDs sit under the domain's path prefixes;
+- it holds no agent names;
+- the terms' quotas apply, or the service's ordinary limits where the terms
+  state none;
+- it expires when unused.
+
+The holder's signed tasks (`did-management/account/renew/0.1`, sent by its
+software) and resolutions of its DIDs keep it alive. After
+`inactivityDays` (default 90) its DIDs are disabled. After `graceDays`
+(default 30) they, the account and its ACL entry are deleted. The holder is
+sent a signed `did-management/account/expiry-notice/0.1` before and at each
+step, and can ask with `did-management/account/status/0.1`.
+
+An administrator can exempt one account from its terms, or hold it to them
+again, with `did-management/account/exempt/0.1`.
+
+Each domain's terms are runtime state, managed by administrators with
+`did-management/account/policy/{list,set}/0.1`:
+- open or closed;
+- the trusted authorising parties, with labels;
+- path prefixes, quotas and lifecycle.
+
+`[[hosting.guest_register]]` only seeds a domain's terms at first start.
+`did-management/server/info/0.2` publishes the open domains' terms, so a
+registrant can read the path rules before it mints its DID.
+
+### Added — retired config settings no longer stop an upgrade
+
+Every config table is strict, so a key a release removed stopped the service
+at start (`unknown field`). `did-hosting-server`, `did-hosting-control` and
+`did-hosting-daemon` now keep a registry of the settings they retired, each
+`Ignore` or `Refuse`:
+
+- **Ignore** (`control_url`, `[[watchers]]`, `[watcher_sync]`,
+  `step_up_trusted_vta_did`, `[trust_tasks] enforce_proofs = true`, the edge's
+  `[limits] default_max_*`, `[secrets] plaintext_mode = false`): the service
+  loads without it. At startup it comments the line out of the file in place,
+  under `# <date> retired (<binary> <version>): <reason>`, keeping the rest of
+  the file byte for byte, its permissions and a `<file>.bak-<date>` copy. A
+  secret value is not kept. A read-only file (a ConfigMap) is left alone with
+  one warning per line.
+- **Refuse** (`[trust_tasks] enforce_proofs = false`, `[secrets.plaintext]`,
+  `plaintext_bootstrap_seed`, `plaintext_mode = true`): dropping it would
+  weaken a control or change where keys come from, so the service still does
+  not start, and the error now says what to do.
+
+`config-migrate [--dry-run]` does the same offline on every binary.
+
+### Added — a self-managed daemon adds the wallet sign-in services its own DID lacks
+
+A daemon whose own DID was minted before setup added `SignInPortal` and
+`TrustTaskHTTPS` (or from an older template) served everything except wallet
+sign-in, and the operator had to publish the entries by hand. A
+**self-managed** daemon holds its DID's update key, so when the sign-in
+self-check finds a required service missing it now publishes a new DID log
+version that adds exactly the missing entries, derived from `public_url` with
+the same helpers setup uses (the portal only for an `https` origin). It goes
+through the control plane's own `did/register` path: the slot's lock, the
+append-only check (a second instance racing it loses cleanly), the edge sync
+and the own-identity hook. Nothing else in the document changes; an entry
+that is present but wrong is still only reported; the log line names what was
+published. Not done when the log has pre-rotation or witnesses, or when the
+daemon's key is not an update key.
+
+On by default; `[identity] auto_publish_sign_in_services = false` turns it
+off. A VTA-provisioned DID is never changed by the daemon: its VTA keeps the
+log, so the warning still prints the entries and the `pnm did-mgmt dids edit`
+command. For a self-managed daemon the warning no longer points at a VTA.
+
+### Added — ML-DSA-44/65/87 verification methods are hosted, and an ML-DSA `id_token` can sign in
+
+A `did:webvh` document may publish ML-DSA-44, -65 and -87 verification
+methods (`Multikey`, multicodec `0x1210` / `0x1211` / `0x1212`). The service
+registers and serves them as written; tests hold all three parameter sets to
+it, including a log of ML-DSA-87 documents larger than the 64 KiB every task
+but `did/register` is held to.
+
+The `siopIdToken` delegation evidence of a proxied `auth/authenticate` may be
+an ML-DSA-44, -65 or -87 JWS (RFC 9964) by an ML-DSA key its issuer lists
+under `authentication`. The key fixes the algorithm: the header's `alg` must
+name exactly the key's algorithm and parameter set (`EdDSA` or `Ed25519` for
+an Ed25519 key), so a mismatched or unknown `alg` is refused before the
+signature is checked. Before, the header's `alg` was not read at all.
+
+### Added — an ML-DSA `id_token` key may be an AKP `publicKeyJwk` or an ML-DSA `did:key`
+
+The `siopIdToken` delegation evidence of a proxied `auth/authenticate` may now
+be signed by an ML-DSA-44, -65 or -87 key its issuer publishes as an RFC 9964
+AKP `publicKeyJwk` (`JsonWebKey` / `JsonWebKey2020`), as well as a `Multikey`.
+`alg` names the parameter set and `pub` must have its length; a JWK carrying
+`priv`, a method carrying both `publicKeyJwk` and `publicKeyMultibase`, and any
+JWK that is not AKP are refused. An issuer may also be an ML-DSA `did:key`
+(as affinidi-did-common 0.6.2 mints one): its key is read from the identifier,
+and the `kid` must be its one verification method. In every case the key still
+fixes the algorithm, so the header's `alg` must name exactly its parameter set.
+
+Session keys and the `auth/oob` bound key stay Ed25519, and so do a
+`did:webvh` log's update keys and witnesses.
+
+### Added — a member whose VTA is at key assurance level 2 can sign in to the console with their wallet
+
+Wallet sign-in now serves `auth/oob/respond/0.5`, carrying the `grant/0.5` a
+level-2 VTA sends: the member's decision signed by its `operational` key for
+`authentication` (VTI-KEY-089). Before, only a grant signed for
+`assertionMethod` was accepted, so a level-2 member could not sign in.
+
+- A grant is verified as its version requires: `grant/0.3` and `0.4` under
+  the member's `assertionMethod`, `grant/0.5` under its `authentication`.
+  From a member whose DID separates its keys by role, any version is
+  accepted only under its `operational` key, never its attestation key
+  (VTI-KEY-234).
+- A grant from a member whose DID log is deactivated is refused: the log is
+  read afresh at `respond`, so a document the DID cache still holds from
+  before the deactivation does not let it through.
+- A grant signed by the session key of one of the approver's own console
+  sessions is refused in every version (VTI-KEY-235). Session keys are now
+  indexed by key and by the session's subject, so a lookup reads only the
+  approver's own sessions. Every session sweep re-indexes each live
+  session, so sessions written before the upgrade, by an older release
+  sharing the store, or by a restored backup are indexed by the next sweep;
+  until a sweep has completed (and after a restore) the lookup reads the
+  session rows instead. More than 64 of the approver's own sessions on one
+  key, or a lookup that runs out of time, is refused.
+- `redeem` does not re-check the approver's deactivation; a deactivation
+  between `respond` and `redeem` is bounded by the exchange's 120-second
+  decision window. A `did:webs` approver's deactivation is not tracked.
+- A refused `auth/oob/prove` is held to two seconds, so its timing does not
+  say whether a DID is in the ACL (T15).
+- Level-1 members sign in as before, with either exchange.
+
+Requires `vti-oob-server` 0.37 (with `vta-sdk` 0.118, `vti-common` 0.94,
+`vti-trust-task-server` 0.40, `vti-secrets` 0.67).
+
+### Added — the service uses its post-quantum keys: ML-KEM-1024, X-Wing and ML-DSA-65
+
+The service's own identity now tracks its whole key-agreement set (X25519,
+ML-KEM-1024 and `MLKEM768-X25519`) and its ML-DSA operational keys, not only
+the X25519 key.
+
+- A rotation that changes only the post-quantum keys is detected: the new keys
+  are reloaded in place, on the same websocket, and a key-agreement key the
+  document dropped is held over to decrypt for the rotation grace period
+  (never a revoked one).
+- The ML-DSA-65 operational key the document lists is loaded beside the
+  Ed25519 one, so TSP signs hybrid; it is withheld with signing when signing
+  is suspended.
+- TSP decrypts with held keys the document does not list (held over, staged,
+  a retired generation's), named to the messaging SDK; a revoked key is never
+  named. Every listener names them on each new connection from the
+  messaging framework's on-connect hook, before the first TSP frame is
+  unpacked or acknowledged, so no TSP frame sealed to a held key is lost on a
+  start, restart or rebuild; a connection that cannot be registered retries
+  rather than receive without them.
+- A key rotation on the same mediator and transports no longer rebuilds the
+  listener: the new keys reach it through the shared resolver, and the
+  connection is kept.
+- Health is degraded, with a `security_alert` log naming the fix, while the
+  document advertises a key the service does not hold (`env=pq-hybrid`
+  DIDComm without the ML-KEM-1024 key, a TSP `encryptionKey` without its
+  X-Wing key, an ML-DSA operational key).
+- The service's listeners share its secrets resolver, so a key it loads or
+  drops reaches the running connection at once, and no reconnect brings back
+  a dropped key.
+
+`affinidi-messaging-sdk` 0.60.1 and `affinidi-messaging-didcomm-service`
+0.48.1 (the on-connect hook).
+
+### Added — the service fetches its own keys from its VTA when its DID document changes
+
+A control plane, daemon or server that holds a VTA credential now asks its VTA
+for its keys with `vta/contexts/secrets/1.0` when a reload finds keys its DID
+document lists and it does not hold, instead of waiting for an operator's
+`import-secrets --vta-bundle`. A fetched bundle goes through the same install
+path as the offline import (checked against the current document and the
+hosted log, revoked keys refused), then the service reloads. The fetch runs on
+its own tick with a timeout, backs off and is bounded; `[identity.key_pull]`
+configures it (on by default, and it does nothing without a VTA credential and
+`[vta] context_id`).
+
+Version 1.0 carries keys in the clear and releases every active key of the
+context, so the service never asks it while its own DID document lists a
+post-quantum key: it refuses locally and names `import-sealed`. A bundle that
+still holds one is refused whole, with a security alert. A reply is
+believed only when its proof is the VTA's, it is addressed to the service's
+credential, it is fresh, and it matches the pinned response schema. A believed
+refusal `vta/contexts/secrets:failedPrecondition` from a context seen to hold
+the service's DID withdraws the identity. At once the service drops
+every key from memory, suspends signing and stops its messaging listener; then
+it remembers every key it held as revoked, records the withdrawal (so it
+survives a restart) and purges the keys. From a context never seen to hold the
+DID, it stops in the same way, refuses the keys it held for good and records
+it, and flags the likely misconfiguration; it destroys nothing, keeping the
+keys quarantined until the operator recovers. A server backup carries the record that the service
+stopped and the keys it refused (a daemon backup already carried its whole
+identity keyspace), so a restored service stays stopped. A refusal that is not believed is ignored.
+At boot a service whose document lists only classical keys asks its VTA once,
+whatever is missing, so a withdrawal is learnt again after a restart. The new `identity-clear-withdrawal` command
+is the way back for the same DID once the VTA has rotated it to a fresh key
+set. It also clears a recorded halt, as one act with destroying every key
+the halt refused that the secret store still holds (retired ones included);
+if that fails, nothing is cleared. The import of the fresh set drops any
+halted key it replaces rather than retiring it. There is no un-halt onto the
+same keys. The server backup format is now version 4; a restore, on the
+server or the daemon, only ever adds to the halt and withdrawal records, so
+even a stale or crafted backup can stop a service but never restart one. It refuses for a deactivated DID, and while
+the secret store holds a revoked key or keys the current document does not
+list.
+
+### Added — `identity-lift-suspension` lists suspended keys and lifts one
+
+On every service, with the service stopped. It refuses while the current
+document still marks the key revoked or cannot be read (`--offline` accepts
+the latter), and for a key revoked on verified evidence.
+
+### Added — the runtime key pull fetches hybrid post-quantum key sets over `vta/contexts/secrets/2.0`
+
+The runtime key pull now asks `vta/contexts/secrets/2.0` whenever the VTA
+serves it, as read from the VTA's signed discovery answer before anything is
+asked. The keys arrive sealed (sealed transfer v3, ML-KEM-1024) to a fresh key
+the request names, so a service whose DID document lists ML-DSA-65,
+ML-KEM-1024 or X-Wing keys pulls them at runtime instead of waiting for
+`import-sealed`. Version 1.0 is asked only for a classical-only document of a
+VTA serving no 2.0, and never again for a context once asked with 2.0: that is
+recorded before the request is sent, so a request that times out counts too.
+
+A 2.0 release is installed whole or not at all, under the rotation lock: it
+must match the service's own DID document, read fresh; its `bundleVersion` may
+not be lower than the highest installed; and no key in it may be one the
+service has revoked, refused when it halted, or suspended until an operator
+lifts it. A key the DID's history does not clear is stored suspended, as by an
+import. `active` keys are installed
+through the same path as an import. `staged` keys the document does not list
+yet decrypt only. `retiring` key-agreement keys decrypt only until their
+`holdUntil`. On a higher `bundleVersion`, held keys the release omits are remembered
+revoked and destroyed at once: every one, for a release carrying a `staged`
+or `retiring` key (made to the holder of record); only the active ones for
+any other, so a key held to decrypt keeps its hold until `holdUntil`. When
+only an unverified (did:web) document shows an omitted key to be active, it is
+suspended instead of destroyed. Keys are withdrawn only by a release that can be
+installed: one that brings new keys but leaves out the signing or key-agreement
+key the document lists is refused, and withdraws nothing. If the secret store
+cannot be written, the withdrawn keys leave memory at once and the next attempt
+deletes them. Signing, stopped when a withdrawn key is the current one, resumes
+once the reload has moved on to its replacement and every advertised key is
+held; no restart is needed. A document that stopped listing the signing key
+meanwhile still stops it, until one at least as new lists it. A held `staged` key the release says nothing of stays staged. When
+a `staged` key goes live, the key it replaces is kept in the retired set only,
+until its hold or grace period ends, a crash midway included. A halt now also refuses the suspended keys the
+service holds. After the install the
+reload loads keys the document lists and the live set lacks, even when the
+document itself is unchanged, so post-quantum keys reach the messaging profile
+and the TSP decryption keys as at boot.
+
+Every answer, of either version, must name the request it answers in its
+`threadId`, as every VTA release does. One that does not is a failed attempt: it
+installs, halts and destroys nothing. An import that takes a new identity, or a
+bare key pair, now gives each retired key it carries over an expiry, the end of
+the grace period it was given.
+
+A verified `failedPrecondition` withdraws or halts the identity as for 1.0.
+`notReleasable` is a refusal. Key material outside the seal raises a security
+alert telling the operator to rotate the DID's keys. A classical-only proof
+from a VTA whose DID lists an ML-DSA key, or an unsigned reply, fails with a
+security alert and changes nothing. A backup carries the 2.0 marker and the
+installed `bundleVersion`; a restore never lowers it.
+
+### Added — a service moves to the mediator its DID document lists, with no restart
+
+With `mediator_did` left out of the config, the control plane, the server, the
+witness, the watcher and the daemon use the mediator their own DID document
+lists, and move when it changes. The service first proves that it can connect to
+the new mediator, at start-up as well, moves its listener there, and goes on
+answering messages at the old one for eight days, for peers with a cached
+document. A restart in between picks the old mediator up again. If the new
+mediator cannot be reached, the service stays on the old one, says so in
+`GET /api/health` (`mediatorUnreachable`), and goes on trying. Four old
+mediators are drained at once; a fifth move gives up the one that would end
+first, with an error in the log.
+
+Only a document whose version is proven, and not older than the newest one
+seen, moves a service. For a `did:webvh` or a `did:webs` the proof is its
+verified log, read from the network when the service does not host it. A
+`did:web` has none: such a service stays on the mediator it has, shows
+`mediatorNotProven`, and needs `mediator_did`.
+
+A `mediator_did` in the config still wins. When the document lists another
+mediator, the service logs an error and health shows `mediatorPinned`.
+
+### Added — health names a mediator that stopped answering
+
+`GET /api/health` shows `"warnings": ["mediatorDown"]` once the mediator in use
+has not been connected for a minute, and `didDocumentUnread` beside it when the
+service cannot read its own DID document either.
+
+### Added — a service says that its key pull is off
+
+A service set up with a VTA and without `[vta] context_id` logs a warning once at
+start. **Existing installations:** compare `pnm contexts get <id>` with the
+service's `server_did`; if they match, set `context_id` to that context. Do not
+set a context whose DID belongs to another service. To stay on imports by hand
+and silence the warning, set `[identity.key_pull] enabled = false`.
+
+**A witness or watcher whose config already had `[vta] context_id`:** the line
+did nothing while it ran, and is used now. Check before the upgrade that it names
+the context whose DID is the service's own, that the DID is active at the VTA,
+and that its keys are not withdrawn. If the DID is deactivated or its keys are
+withdrawn, the service stops and refuses its current keys for good. To hold this
+off, set `[identity.key_pull] enabled = false` before the upgrade.
+
+### Added — the witness and the watcher fetch their own keys from their VTA
+
+A witness or watcher that holds a VTA credential now asks its VTA for the keys
+its DID document lists and it does not hold, as a control plane, daemon and
+server do: on a reload that finds one missing, and once at start. `[identity.key_pull]`
+configures it, on by default, and it does nothing without a credential and
+`[vta] context_id`. Before, a rotation of either needed an operator to bring
+the keys, and the watcher had no command to do so.
+
+With it, a VTA's refusal that the context no longer holds the DID withdraws the
+identity on these services too. The commands for the way back are now on both:
+`identity-clear-withdrawal`, `import-secrets`, `import-sealed` and
+`export-sealed`.
+
+A witness or watcher inside the daemon uses the daemon's identity, which the
+daemon already fetches.
+
+### Removed — unused `did-hosting-common` API
+
+Nothing in this workspace or its known consumers used these, so they are gone:
+
+- `StepUpAuth` (and its re-export from `did-hosting-control::auth`) and the
+  `server::passkey::routes` module with its unrouted `step_up_check` demo
+  handler. Step-up is the `auth/step-up/*` Trust Tasks; `AppError::StepUpRequired`
+  stays.
+- The REST-era wire types `CreateDidRequest`, `CheckNameRequest`,
+  `DidRegisterResponse`, `StatsSyncPayload` and `RefreshResponse`, and
+  `AuthenticateResponse::{access,refresh}_expires_at_epoch`.
+- `server::auth::session::finalize_challenge_session`,
+  `server::passkey::store::{store_auth_state, get_all_passkeys}` (the login
+  ceremony keeps its state in its own row; `take_auth_state` still reads rows
+  opened before that change), `AuthConfig::pending_challenge_retry_after_secs`,
+  `AppError::validation_message` and `setup_recipe::peek_service`.
+- `SERVICE_TYPE_WEBVH_HOSTING_LEGACY`, documented as accepted on read but read
+  nowhere.
+- Every `server::store::key_prefix` constant except `DID`. Several no longer
+  matched the keys the store writes (`PASSKEY`, `TIMESERIES`).
+
+Unused dependencies were dropped from the server, control, daemon and common
+crates, and `webauthn-rs-proto` from the workspace.
+
+### Security — a Data Integrity proof is held to its cryptosuite's sizes before it is decoded
+
+A Trust Task proof's `proofValue`, and a `did:key` `verificationMethod`, are
+now refused when larger than any value their cryptosuite reads (an Ed25519
+signature, or an ML-DSA one), before the base58 decoding whose cost grows
+with the square of their length.
+
+### Security — `/readyz` no longer says which check failed, and never makes a caller wait
+
+`/readyz` is unauthenticated, and its body named the failed check
+(`storage` or `serving`). Anyone who could reach the port could tell a lost
+store from a stale edge. The body is now `{"status":"ready"}` or
+`{"status":"notReady"}`, with `200` or `503` as before. Which check failed is
+logged at `warn` (`readiness: not ready`), beside the cause it already logged.
+BREAKING for anything that read `storage` or `serving` from the body: use the
+status code, or the log.
+
+Concurrent `/readyz` callers queued on one lock while a round of checks ran,
+up to 800 ms each when the store was slow, so a flood of probes could park
+tasks without bound. Now one caller runs the round and the others answer at
+once from the previous round, or `notReady` before the first one finishes.
+
+### Security — a peer's trust-task error can no longer forge log lines
+
+The control plane logs an inbound `trust-task-error` before any proof is
+checked. Its peer-supplied `code` and `message` were written to the log
+verbatim, so an unauthenticated sender could embed newlines (or ANSI escapes)
+to forge log lines, or send one oversized field. Both are now sanitized first:
+control characters become spaces, whitespace collapses, and each is capped at
+200 characters with the cut marked. Invisible Unicode format characters
+(bidi overrides, zero-width marks) are removed too, and the sender is
+sanitized the same way.
+
+### Security — wallet sign-in's records and sessions are bounded
+
+`auth/oob/*` documents are accepted for at most five minutes after their
+`issuedAt`; a stated `expiresAt` can shorten that, never lengthen it, so no
+document makes the service remember its `id` for longer. An `id` is recorded
+only for a `request` or for a document about a request that exists, the
+record holds at most 250,000 ids and refuses as `unavailable` past that (as
+does a sign-in record that cannot be read), and non-`request` documents, open
+requests (10,000) and open `redeem` polls (1,000) each have a global ceiling;
+documents about a live request have their own budget (12,000 a minute),
+apart from the 6,000 a minute for the rest, so junk cannot crowd out a real
+sign-in. Every global budget is charged before the document's proof is
+checked, so no proof check escapes a ceiling. One request has at most 24 ids
+recorded (its steps and polls; a poll refused for want of a slot spends none);
+past that its documents are refused unrecorded, so no request — anyone can
+open one — fills the record, and the budgets over the longest retention stay
+under half the cap. Per-address caps count an IPv6 client's
+network, as every other per-address limit. An unusable document `id` is
+`malformedRequest`. A wallet session lasts at most eight hours whatever the
+grant's `sessionEndsAt`, and a `redeem` whose reply cannot be signed ends the
+session it created.
+
+### Security — at key assurance level 2 only the operational key signs
+
+`import-secrets` and the sealed VTA bundle import pick the signing and
+key-agreement keys by role and `key_id` — the document's `operational` and
+`messaging` keys — rather than the bundle's first Ed25519 and X25519 entries.
+Boot and every identity reload refuse a stored signing key that is not the
+private half of the key the DID document lists for signing — read as
+`publicKeyMultibase` or an Ed25519 `publicKeyJwk`, any other form refusing —
+and when the document cannot be read at boot, a generation that separates its
+keys by role is held to the key recorded with it, or refused. Every reload
+re-checks, `Unchanged` ones included: once the document no longer lists the
+key the service signs with (a raise to level 2 whose operational key is not
+in the secret store), or names no key the service may sign with, signing is
+suspended: every Trust Task is refused `unavailable`, the key leaves the
+secrets resolver and the messaging profile so no TSP or DIDComm envelope is
+signed with it, and a security alert is logged. A reload reads the service's
+own hosted log first, ignores a document older than the newest version seen
+(recorded with the identity generation), and resumes signing only on a
+document at least as new as the one that suspended it — never on one
+resolved over the network, whose log cannot be seen; a restart re-checks.
+Where the service hosts its own log, a network-resolved document neither
+suspends nor resumes. The newest version seen is kept per DID (a DID change
+starts again). The service refuses to start on its own hosted log when the
+log cannot be read or does not validate (a network copy is never used in its
+place), or when it is older than the newest version recorded (a restore from
+an older backup), since it may list a key since retired; the new offline
+`identity-accept-older-log` command accepts such a log deliberately, logged
+as a security alert and recorded on the identity generation, which the next
+boot reports once as a security alert. Identity generations that cannot be
+read now refuse startup rather than being skipped and overwritten, and
+refuse `identity-rotate-keys` before it writes anything (no orphaned secret);
+a rotation also refuses a local log older than the version recorded, and
+records the version it appends. Generations
+recorded before this release carry no version mark, so the first boot after
+upgrading cannot detect an older log; the mark is recorded from then on. Each suspend and resume rebuilds the messaging
+listener, so TSP and DIDComm stop signing with a suspended key and sign
+again once it resumes; a rebuild that fails is retried on the next reload.
+`import-secrets` reads the service's own hosted log before resolving over the
+network, and `identity-rotate-keys` and `identity-scid-alias` hold the signing
+key to the document as boot does. A retired
+identity generation keeps only its key-agreement key: its signing key never
+signs again. A wallet sign-in believes the service's key assurance level only
+for the signing key it was read for, so the attested exchange is never signed
+with a new operational key. `identity-rotate-keys` and the self-managed
+publish of the sign-in services refuse a DID at level 2 or 3: its log is
+signed by an update key the VTA holds.
+
 ## 0.12.0 (release/0.12)
 
 ### Breaking — `did-hosting-common` lock-guard and invite signatures
