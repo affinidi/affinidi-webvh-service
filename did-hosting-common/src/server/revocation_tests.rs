@@ -1,5 +1,6 @@
 use super::*;
 use crate::server::secret_store::{OperatingKey, OperatingKeyRole, RetiredKeys};
+use crate::server::test_log::CapturedLog;
 
 fn public(secret: &Secret) -> String {
     secret.get_public_keymultibase().unwrap()
@@ -514,20 +515,6 @@ fn a_key_revoked_as_a_jwk_is_the_held_multikey() {
     }
 }
 
-/// What a security alert says, captured.
-#[derive(Clone, Default)]
-struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// An unreadable revoked method in a validated history suspends every key the
 /// document does not publish unrevoked; what could be read is still revoked.
 /// In an unverified document it is an alert, and changes nothing.
@@ -566,18 +553,12 @@ fn a_revoked_key_that_cannot_be_read_suspends_or_alerts_by_the_evidence() {
 
     let did = "did:web:unreadable-revocation.example";
     let document = revoking_jwks(did, &jwks);
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
-    let set = tracing::subscriber::with_default(subscriber, || {
-        RevokedSet::stated(Some(did), Some(&document), None).unwrap()
-    });
+    let (log, guard) = CapturedLog::start(tracing::Level::INFO);
+    let set = RevokedSet::stated(Some(did), Some(&document), None).unwrap();
+    drop(guard);
     assert!(set.is_suspended_only(&public(&key)));
     assert_eq!(set.len(), 1, "no row names the other: {set:?}");
-    let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let said = log.text();
     assert!(said.contains("security_alert=true"), "{said}");
     assert!(said.contains("UNREADABLE REVOCATION") && said.contains("#jwk-1"));
     assert!(!said.contains("#jwk-0"), "{said}");
