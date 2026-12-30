@@ -254,7 +254,7 @@ where
     // Answered once per document: a copy of one already refused gets silence.
     // Under an id of its own, so that a document stripped of a proof on the
     // way cannot stop the whole one from being accepted.
-    let unanswered = |e: &did_hosting_common::server::trust_tasks::BoundError| {
+    let is_answered = |e: &did_hosting_common::server::trust_tasks::BoundError| {
         e.answers_issuer()
             && state
                 .replay_cache
@@ -284,7 +284,7 @@ where
         }
         if e.is_transient() {
             Refusal::Deferred(e.reject_reason())
-        } else if unanswered(&e) {
+        } else if is_answered(&e) {
             Refusal::PostQuantumRequired(e.reject_reason())
         } else {
             Refusal::Unverified(e.reject_reason())

@@ -1,6 +1,6 @@
 //! The control plane's own rate limits: per client address on
-//! `POST /api/auth/challenge`, and per source on opening a passkey login and
-//! on invite redemption.
+//! `POST /api/auth/challenge`, and per source on opening a passkey login, on
+//! invite redemption and on the reads that need no proof.
 //!
 //! `POST /api/auth/challenge` is the only unauthenticated request-shape
 //! exposed by the control plane (everything else requires Bearer
@@ -88,6 +88,28 @@ pub fn login_start_limiter() -> KeyedRateLimiter<String> {
     KeyedRateLimiter::new(
         LOGIN_START_LIMITER_NAME,
         LOGIN_START_MAX_PER_WINDOW,
+        WINDOW_SECS,
+    )
+}
+
+/// Open reads (`server/info`, capability discovery) one source may ask for
+/// per [`WINDOW_SECS`]. They need no proof, and each is answered with a signed
+/// reply addressed to that one request, so none can be kept for the next: with
+/// a post-quantum key, several kilobytes and a signature for a request of a few
+/// bytes. The console asks once a page load, and a client once a connection.
+pub const OPEN_READ_MAX_PER_WINDOW: u64 = 120;
+
+/// The `limiter` a refused open read names.
+pub const OPEN_READ_LIMITER_NAME: &str = "open-read-per-source";
+
+/// The per-source limiter for the open reads. A source is what the transport
+/// vouches for, as for [`redeem_limiter`]: the client IP on HTTPS (`ip:…`),
+/// the authenticated sender on TSP and DIDComm (`vid:…`). Per-process, for the
+/// reason [`redeem_limiter`] gives.
+pub fn open_read_limiter() -> KeyedRateLimiter<String> {
+    KeyedRateLimiter::new(
+        OPEN_READ_LIMITER_NAME,
+        OPEN_READ_MAX_PER_WINDOW,
         WINDOW_SECS,
     )
 }

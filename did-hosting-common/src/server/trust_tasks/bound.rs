@@ -413,9 +413,13 @@ pub const POST_QUANTUM_REQUIRED: &str = "this service requires a post-quantum pr
      your DID document lists for the same purpose";
 
 /// Whether `payload`, of a `trust-task-error`, refuses the proof of the
-/// document it answers. Read from its code.
+/// document it answers. Read from its code, which `trust-task-error/0.1`
+/// spells `proof_invalid`.
 pub fn refuses_the_proof(payload: &Value) -> bool {
-    payload.get("code").and_then(Value::as_str) == Some("proofInvalid")
+    matches!(
+        payload.get("code").and_then(Value::as_str),
+        Some("proofInvalid" | "proof_invalid")
+    )
 }
 
 /// What a sender is told about a proof that did not verify: the kind of

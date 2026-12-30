@@ -600,6 +600,108 @@ async fn distributed_mode_replicates_over_https() {
     mediator.join().await.expect("mediator shutdown");
 }
 
+/// One tick for a server nothing can be delivered to (its DID does not
+/// resolve): the head is tried, then the server's own DID, and no other row.
+/// The head is tried again when it is due, whether or not the own DID is.
+#[tokio::test]
+async fn a_deferred_head_lets_only_the_servers_own_did_go_first() {
+    use did_hosting_common::did_ops::{DidRecord, content_log_key, did_key};
+    use did_hosting_common::server::store::KS_OUTBOUND_QUEUE;
+    use did_hosting_control::outbox::{
+        OutboxEntry, Subject, enqueue_ref, list_pending_for_target, run_tick,
+    };
+
+    let mediator = TestMediator::spawn().await.expect("spawn test mediator");
+    let shutdown = CancellationToken::new();
+    let did_resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .expect("did resolver");
+    let (control_did, control_signing, control_ka) = mint_didcomm_peer(&mediator).await;
+    let control_identity = ServiceIdentity::for_didcomm_test(
+        &control_did,
+        control_signing,
+        control_ka,
+        mediator.did(),
+        ProtocolSet {
+            didcomm: true,
+            tsp: false,
+        },
+    )
+    .await
+    .expect("control identity");
+    let (control, _control_dir) = control_state(control_identity, did_resolver).await;
+    let control_svc =
+        did_hosting_control::server::start_didcomm_service(&control, shutdown.clone())
+            .await
+            .expect("start control DIDComm service")
+            .expect("control has a mediator — service must start");
+    control.didcomm_service.set(control_svc).ok();
+
+    // Nothing listens on port 1, so the DID never resolves.
+    let edge = "did:webvh:QmEdge:127.0.0.1%3A1:edge";
+    for (mnemonic, did_id) in [
+        ("alice", "did:webvh:QmA:host:alice"),
+        ("bob", "did:webvh:QmB:host:bob"),
+        ("edge", edge),
+    ] {
+        let record: DidRecord = serde_json::from_value(serde_json::json!({
+            "owner": "did:example:owner",
+            "mnemonic": mnemonic,
+            "created_at": 1,
+            "updated_at": 1,
+            "version_count": 1,
+            "did_id": did_id,
+            "content_size": 2,
+            "method": "webvh",
+        }))
+        .expect("record");
+        control
+            .dids_ks
+            .insert(did_key(mnemonic), &record)
+            .await
+            .unwrap();
+        control
+            .dids_ks
+            .insert_raw(content_log_key(mnemonic), b"{}".to_vec())
+            .await
+            .unwrap();
+        let subject = Subject::Did {
+            mnemonic: mnemonic.into(),
+        };
+        assert!(enqueue_ref(&control, edge, subject).await.unwrap());
+    }
+    let attempts = || async {
+        list_pending_for_target(&control.store, edge)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, entry)| entry.attempts)
+            .collect::<Vec<_>>()
+    };
+
+    let report = run_tick(&control).await;
+    assert_eq!(attempts().await, [1, 0, 1], "alice, bob, the server's own");
+    assert_eq!(report.deferred, 1, "one target, counted once");
+
+    let queue = control.store.keyspace(KS_OUTBOUND_QUEUE).unwrap();
+    let (key, head) = list_pending_for_target(&control.store, edge)
+        .await
+        .unwrap()
+        .remove(0);
+    let due = OutboxEntry {
+        next_attempt_at: 0,
+        ..head
+    };
+    queue.insert(key, &due).await.unwrap();
+    run_tick(&control).await;
+    let after = attempts().await;
+    assert_eq!(after[..2], [2, 0], "the head kept its turn");
+
+    shutdown.cancel();
+    mediator.shutdown();
+    mediator.join().await.expect("mediator shutdown");
+}
+
 // ---------------------------------------------------------------------------
 // Daemon mode — one identity, one listener (owned by the control-plane
 // role), an embedded server-role AppState that never starts a listener of

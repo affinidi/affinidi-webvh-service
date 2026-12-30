@@ -423,3 +423,41 @@ async fn a_members_delegate_is_not_held_to_the_strangers_slots() {
         "the delegate was resolved"
     );
 }
+
+/// Every answer to an open read is signed, so a source may ask for only so many
+/// a minute, whoever it says it is, and the refusal is not signed.
+#[tokio::test]
+async fn open_reads_are_limited_per_source() {
+    const DISCOVERY: &str = "trust-task-discovery/0.4";
+    let (mut state, _dir) = state().await;
+    // One an hour: nothing refills while the test runs.
+    state.open_read_rate_limiter =
+        Arc::new(did_hosting_common::server::rate_limit::KeyedRateLimiter::new("test", 1, 3600));
+    let caller = stranger(77);
+    let mut unsigned = request(&t(SERVER_INFO), "unused", json!({}));
+    unsigned.as_object_mut().unwrap().remove("issuer");
+    let ask = async |via: Via| match via {
+        Via::Https => https(&state, None, unsigned.clone()).await,
+        _ => send_signed(&state, via, &caller, SERVER_INFO).await,
+    };
+    // The two messaging transports vouch for the same sender.
+    for (via, before) in [(Via::Tsp, 1), (Via::Didcomm, 0), (Via::Https, 1)] {
+        for _ in 0..before {
+            ok(&ask(via).await, &t(SERVER_INFO));
+        }
+        let refused = ask(via).await;
+        assert_eq!(code(&refused), "unavailable", "{via:?} {refused}");
+        assert!(refused["payload"]["retryAfter"].is_string(), "{refused}");
+        assert!(refused.get("proof").is_none(), "{refused}");
+    }
+    // Discovery shares the bound; another sender, and another task, do not.
+    let refused = send_signed(&state, Via::Tsp, &caller, DISCOVERY).await;
+    assert_eq!(code(&refused), "unavailable", "{refused}");
+    let other = stranger(78);
+    ok(
+        &send_signed(&state, Via::Tsp, &other, SERVER_INFO).await,
+        &t(SERVER_INFO),
+    );
+    let challenge = send_signed(&state, Via::Tsp, &caller, CHALLENGE).await;
+    assert_ne!(challenge["payload"]["code"], "unavailable", "{challenge}");
+}

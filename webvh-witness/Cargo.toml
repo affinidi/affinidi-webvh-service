@@ -95,6 +95,8 @@ uuid = { workspace = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
+# `test-support` builds the hybrid identities of the Trust Task tests.
+did-hosting-common = { path = "../did-hosting-common", features = ["server-core", "test-support"] }
 # The Trust Task tests drive each transport entry point over a fjall store in
 # a temp dir.
 tempfile = { workspace = true }

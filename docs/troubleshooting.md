@@ -147,7 +147,7 @@ control plane on every connect.
 | The passkey prompt never appears | WebAuthn needs `public_url` set and the console served from that origin over `https` (or `http://localhost`). |
 | An invite fails after a few attempts | Five wrong claim codes cancel the invite. Mint a new one: `invite --did <did> --role <role>`, or from the console. |
 | A wallet sign-in shows no location | No GeoIP database is configured; see [GeoIP](geoip.md). |
-| `429 Too Many Requests` on `POST /api/trust-tasks` | The per-address limit. Behind a reverse proxy, set `server.trusted_proxies` so clients are told apart (see [deployment](deployment.md)). |
+| `429 Too Many Requests` on `POST /api/trust-tasks` | A per-address limit: challenges, passkey logins, invite redemption, self-registration, or `server/info` and capability discovery (120 a minute together). Behind a reverse proxy, set `server.trusted_proxies` so clients are told apart (see [deployment](deployment.md)). |
 
 ## Still stuck
 

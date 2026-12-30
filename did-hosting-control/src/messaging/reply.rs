@@ -106,8 +106,8 @@ impl RoutedReply {
 /// one that answers anybody else stays unsigned: nobody gets this service's
 /// signature over words of their own by sending a document it refuses, nor a
 /// proof set of several kilobytes for a few bytes. The one exception is a
-/// fixed text ([`sign_proof_refusal`]). An error that cannot be signed goes
-/// unsigned.
+/// fixed text, once for each document ([`Requester::AskedForASet`]). An error
+/// that cannot be signed goes unsigned.
 ///
 /// A control plane that cannot sign does not start, and
 /// [`dispatch_trust_task_doc`] refuses every request up front should the key
@@ -127,8 +127,10 @@ pub(super) async fn seal_reply(
             )),
             DispatchOutcome::Rejected(err) => {
                 let err = match standing {
-                    Requester::Member => sign_error(state, secret, requester, err).await,
-                    Requester::Unproven => sign_proof_refusal(state, secret, requester, err).await,
+                    Requester::Member | Requester::AskedForASet => {
+                        sign_error(state, secret, requester, err).await
+                    }
+                    Requester::Unproven => err,
                 };
                 RoutedReply::Framework(Box::new(DispatchOutcome::Rejected(err)))
             }
@@ -141,7 +143,9 @@ pub(super) async fn seal_reply(
                 .is_some_and(|t| t.starts_with(vta_sdk::inbound::TRUST_TASK_ERROR_PREFIX));
             if is_error {
                 return RoutedReply::Document(match standing {
-                    Requester::Member => sign_error(state, secret, requester, value).await,
+                    Requester::Member | Requester::AskedForASet => {
+                        sign_error(state, secret, requester, value).await
+                    }
                     Requester::Unproven => value,
                 });
             }
@@ -156,24 +160,6 @@ pub(super) async fn seal_reply(
         RoutedReply::Terminal => RoutedReply::Terminal,
         sealed @ RoutedReply::Sealed(_) => sealed,
     }
-}
-
-/// Sign `err` if it asks its requester for a post-quantum proof. A hybrid
-/// requester that sent one proof learns from the set this carries that this
-/// control plane makes and reads them, and sends its next request as one. The
-/// requester's proofs verified, so this answers no stranger. Any other error,
-/// and this one when it cannot be signed, stays unsigned.
-async fn sign_proof_refusal(
-    state: &AppState,
-    secret: &dyn did_hosting_common::server::trust_tasks::SignsDocuments,
-    requester: &str,
-    err: trust_tasks_rs::ErrorResponse,
-) -> trust_tasks_rs::ErrorResponse {
-    use did_hosting_common::server::trust_tasks::bound::POST_QUANTUM_REQUIRED;
-    if err.payload.message.as_deref() != Some(POST_QUANTUM_REQUIRED) {
-        return err;
-    }
-    sign_error(state, secret, requester, err).await
 }
 
 /// Sign the `trust-task-error` `err`, addressed to `requester`; as it is when

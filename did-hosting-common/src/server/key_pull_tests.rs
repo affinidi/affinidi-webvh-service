@@ -3919,6 +3919,50 @@ async fn an_empty_release_keeps_every_key_and_is_asked_again() {
     );
 }
 
+/// `unavailable` is asked again past `max_attempts`, every key kept: the VTA
+/// answers it while a change of the DID is unfinished, however long that
+/// takes.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn unavailable_is_asked_again_until_the_vta_releases() {
+    let fx = Rotation::new().await;
+    let mut answers = vec![Ok(rotation_release(&fx, 1, Vec::new()).await)];
+    for _ in 0..5 {
+        answers.push(Err(VtaError::Unavailable { retry_after: None }));
+    }
+    answers.push(Ok(rotation_release(&fx, 1, Vec::new()).await));
+    let pull = booting(Scripted::sealed(answers));
+    let mut now = now_epoch();
+    let first = pull.tick_at(&fx.ctx(), now).await;
+    assert!(matches!(first, PullOutcome::Installed { .. }), "{first:?}");
+    let _ = fx.reload().await;
+    let before = fx.secret_store.snapshot();
+    pull.state().probe_pending = true;
+    for attempt in 0..5 {
+        now += 10_000;
+        let outcome = pull.tick_at(&fx.ctx(), now).await;
+        assert!(
+            matches!(&outcome, PullOutcome::Failed { .. }),
+            "attempt {attempt}: {outcome:?}"
+        );
+        assert_nothing_withdrawn(&fx, &before, 1).await;
+    }
+    now += 10_000;
+    let outcome = pull.tick_at(&fx.ctx(), now).await;
+    assert!(
+        matches!(
+            outcome,
+            PullOutcome::Installed { .. } | PullOutcome::NothingNew
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        pull.tick_at(&fx.ctx(), now + 10_000).await,
+        PullOutcome::Idle,
+        "a release ends the question"
+    );
+}
+
 /// The DID is raised: the document lists the held signing key under a new id
 /// and a key-agreement key the service does not hold, and the VTA releases
 /// no key yet. Signing stops, the service says it is out of order, and the

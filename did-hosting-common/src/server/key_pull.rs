@@ -139,7 +139,8 @@
 //!   rely on): a release that does (an empty one, or one with a key missing)
 //!   is **incomplete**. It is an error, not a withdrawal:
 //!   nothing is installed, every held key stays, and the VTA is asked again
-//!   at the backoff, however many attempts that takes. A key the DID log
+//!   at the backoff, however many attempts that takes, as it is while it
+//!   answers `unavailable` (a change of the DID is unfinished). A key the DID log
 //!   revokes is refused and destroyed all the same, and a VTA withdraws a
 //!   DID's whole key set with `failedPrecondition` (below);
 //! - `active` keys installed; `staged` keys the document does not list yet
@@ -1255,7 +1256,8 @@ struct PullState {
     /// The VTA refused the keys, and whether that is a withdrawal is not
     /// settled ([`KeyPull::precondition_failed`]): asked until it is, however
     /// many attempts that takes. An answer that is not believed settles
-    /// nothing. Also set by an incomplete release ([`missing_listed_keys`]).
+    /// nothing. Also set by an incomplete release ([`missing_listed_keys`])
+    /// and by `unavailable`.
     unsettled: bool,
     /// The VTA sent a notice of a key change ([`KeyPull::hear`]), and the keys
     /// were not fetched since.
@@ -1916,6 +1918,20 @@ impl KeyPull {
             ) => {
                 return PullOutcome::Refused {
                     reason: format!("the VTA refused the key fetch: {e}"),
+                };
+            }
+            // A change of the DID's keys is unfinished at the VTA, which
+            // releases them when it is (2.0 Conformance item 8), or the VTA
+            // is briefly out of service. Asked until it answers.
+            Err(VtaError::Unavailable { .. }) => {
+                self.state().unsettled = true;
+                info!(
+                    did = %ctx.identity.did,
+                    "the VTA cannot release this DID's keys yet; every held key is kept, and the \
+                     VTA is asked again"
+                );
+                return PullOutcome::Failed {
+                    reason: "the VTA cannot release the keys yet".into(),
                 };
             }
             // A reply not bound to the request, a bundle that did not open
