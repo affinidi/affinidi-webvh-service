@@ -1669,6 +1669,82 @@ async fn signed_to(recipient: &str, type_uri: &str, payload: Value) -> Value {
     .unwrap()
 }
 
+/// An edge that cannot sign its answers carries out no directive on any
+/// transport and remembers none: the same document is served once it can.
+#[tokio::test]
+async fn an_edge_that_cannot_sign_carries_out_no_directive() {
+    let cp = control();
+    for via in VIAS {
+        let (mut state, _dir) = edge_state().await;
+        let working = state.identity.clone();
+        let (did, key) = edge();
+        let withdrawn = ServiceIdentity::from_signing_secret(&did, key)
+            .await
+            .unwrap();
+        withdrawn.withdraw("withdrawn".into()).await;
+        state.identity = Some(withdrawn);
+
+        let (did_id, log) = valid_did_log("alice").await;
+        let update = signed(
+            MSG_SYNC_UPDATE,
+            &cp,
+            update_body("alice", &did_id, &log, false),
+        )
+        .await;
+        let ping = signed(MSG_HEALTH_PING, &cp, json!({})).await;
+        for doc in [&update, &ping] {
+            if let Via::Https = via {
+                let (status, headers, body) = post_https(&state, doc).await;
+                assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                assert!(headers.contains_key(axum::http::header::RETRY_AFTER));
+                assert!(body.is_empty());
+            } else {
+                assert!(deliver(&state, via, &cp.0, doc.clone()).await.is_none());
+            }
+        }
+        assert!(stored(&state, "alice").await.is_none(), "{via:?}");
+
+        state.identity = working;
+        let reply = deliver(&state, via, &cp.0, update).await.expect("answered");
+        assert_eq!(answered(&reply, MSG_SYNC_UPDATE)["status"], "applied");
+        assert!(stored(&state, "alice").await.is_some(), "{via:?}");
+        assert!(deliver(&state, via, &cp.0, ping).await.is_some());
+    }
+}
+
+/// A sync of the edge's own DID is applied although it cannot be answered: a
+/// document that lists the edge's key again is what lets it sign.
+#[tokio::test]
+async fn an_edge_that_cannot_sign_still_takes_its_own_did() {
+    for batch in [false, true] {
+        let (state, _dir, own_did) = self_hosted_edge().await;
+        state
+            .identity
+            .as_ref()
+            .unwrap()
+            .suspend_signing("the document lists another key".into(), Some(1))
+            .await;
+        let before = stored(&state, "edge").await.expect("own DID");
+        // The log it holds: another one made now can have another DID.
+        let log = did_hosting_common::did_ops::content_log_key("edge");
+        let log = state.dids_ks.get_raw(log).await.unwrap().expect("own log");
+        let log = String::from_utf8(log).unwrap();
+        let own = update_body("edge", &own_did, &log, !before.disabled);
+        let (type_uri, body) = if batch {
+            (MSG_SYNC_BATCH, json!({ "updates": [own] }))
+        } else {
+            (MSG_SYNC_UPDATE, own)
+        };
+        let doc = signed_to(&own_did, type_uri, body).await;
+        assert!(
+            deliver(&state, Via::Tsp, &control().0, doc).await.is_none(),
+            "no answer can be signed"
+        );
+        let after = stored(&state, "edge").await.expect("own DID");
+        assert_ne!(after.disabled, before.disabled, "batch: {batch}");
+    }
+}
+
 /// The edge's own DID is local state the control plane never published: it
 /// is not reported at registration, a listing that lacks it leaves the edge
 /// clean rather than stale, and a `sync/delete` of it is refused.

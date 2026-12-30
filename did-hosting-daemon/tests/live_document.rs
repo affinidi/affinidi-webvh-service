@@ -23,6 +23,8 @@ use did_hosting_common::server::acl::{AclEntry, Role, store_acl_entry};
 use did_hosting_common::server::config::{FeaturesConfig, SecretsConfig, StoreConfig};
 use did_hosting_common::server::domain::DomainScope;
 use did_hosting_common::server::identity::{ServiceIdentity, load_identity};
+use did_hosting_common::server::key_pull::KeyPull;
+use did_hosting_common::server::key_pull_loop;
 use did_hosting_common::server::own_mediator;
 use did_hosting_common::server::proven_document;
 use did_hosting_common::server::secret_store::{SecretBackend, ServerSecrets};
@@ -355,6 +357,14 @@ impl Service {
 
     /// Publish a document with a new key-agreement key, whose id is returned.
     async fn rotate_key_agreement(&mut self) -> String {
+        // "Connected" is said once the request for live delivery is written,
+        // not once the mediator has acted on it. That request is sealed with
+        // the key this replaces, and a mediator that has the new document by
+        // then refuses it and pushes nothing on this connection. An answer
+        // shows that it was acted on.
+        let peer = self.peer(0).await;
+        self.answers(&peer, Via::Didcomm).await;
+
         let new = Secret::generate_x25519(None, None).unwrap();
         let store = did_hosting_control::secret_store::create_secret_store(&self.config).unwrap();
         let mut secrets = store.get().await.unwrap().unwrap();
@@ -777,6 +787,34 @@ async fn retiring_a_generation_over_messaging_keeps_the_listener() {
     assert!(service.identity().secret(&old.ka_kid).is_none());
     service.connected().await;
     service.answers(&peer, Via::Didcomm).await;
+    service.stop().await;
+}
+
+/// Once the VTA has withdrawn the keys, the next tick of the key pull takes
+/// the main listener down, and no reload or mediator check puts it back.
+#[tokio::test]
+async fn a_withdrawal_stops_the_listener_for_good() {
+    let mut service = Service::start(false, None, FeaturesConfig::default()).await;
+    service.connected().await;
+    let vta = did_hosting_common::server::config::VtaConfig {
+        did: Some("did:web:vta.example".into()),
+        context_id: Some("node".into()),
+        ..Default::default()
+    };
+    let pull = KeyPull::for_vta(&Default::default(), &vta).expect("configured");
+    service.identity().attach_key_pull(pull.clone());
+    let messaging = service.state.didcomm_service.get().unwrap().clone();
+
+    service.identity().withdraw("withdrawn".into()).await;
+    assert!(pull.listener_needs_stopping(service.identity()));
+    assert!(!messaging.list_listeners().await.is_empty(), "still up");
+    key_pull_loop::pull_keys(&service.state).await;
+    assert!(messaging.list_listeners().await.is_empty());
+    assert!(!pull.listener_needs_stopping(service.identity()));
+
+    service.reload().await;
+    own_mediator::follow(&service.state).await.unwrap();
+    assert!(messaging.list_listeners().await.is_empty());
     service.stop().await;
 }
 

@@ -496,6 +496,19 @@ pub fn identity_signing_secret(
     })
 }
 
+/// Whether a service can sign an answer now ([`identity_signing_secret`]). One
+/// that cannot refuses a task before it runs: its peers refuse an unsigned
+/// answer, so nobody would learn what the task did.
+pub fn can_sign(
+    identity: Option<&crate::server::identity::ServiceIdentity>,
+    did: Option<&str>,
+) -> bool {
+    match (identity, did) {
+        (Some(identity), Some(did)) => identity_signing_secret(identity, did).is_ok(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

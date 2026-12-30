@@ -20,6 +20,22 @@ pub fn identity(did: &str) -> String {
     strip_scid_src(did).into_owned()
 }
 
+/// Whether two DIDs are verified by the same did:webvh log: equal, or both of
+/// one SCID, as a did:webvh and a did:scid spelling of it are. For asking
+/// *which log* a DID names; an authorization decision compares [`identity`],
+/// under which the two spellings differ (VTI-KEY-164).
+pub fn same_log(a: &str, b: &str) -> bool {
+    fn scid(did: &str) -> Option<&str> {
+        let rest = did
+            .strip_prefix("did:webvh:")
+            .or_else(|| did.strip_prefix("did:scid:vh:1:"))?;
+        rest.split([':', '?', '#', '/'])
+            .next()
+            .filter(|scid| !scid.is_empty())
+    }
+    same_reference(a, b) || scid(a).is_some_and(|scid_a| scid(b) == Some(scid_a))
+}
+
 /// The `did:scid:vh:1:<scid>?src=…` alias of a hosted `did:webvh` log: what a
 /// log lists in `alsoKnownAs` to link its two forms (VTI-KEY-166).
 pub fn scid_alias(webvh_did: &str) -> String {
@@ -218,6 +234,33 @@ pub fn webvh_log_did(did: &str, document: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn spellings_of_one_scid_name_the_same_log() {
+        let webvh = "did:webvh:QmScid:host.example:path";
+        for same in [
+            webvh,
+            "did:webvh:QmScid:moved.example",
+            "did:scid:vh:1:QmScid",
+            "did:scid:vh:1:QmScid?src=host.example/path",
+        ] {
+            assert!(same_log(webvh, same), "{same}");
+            assert!(same_log(same, webvh), "{same}");
+        }
+        for other in [
+            "did:webvh:QmOther:host.example:path",
+            "did:webvh:QmScid2:host.example:path",
+            "did:scid:vh:1:QmOther?src=host.example/path",
+            "did:scid:ke:1:QmScid",
+            "did:web:QmScid",
+            "did:webvh:",
+            "",
+        ] {
+            assert!(!same_log(webvh, other), "{other}");
+        }
+        assert!(!same_log("did:webvh:", "did:scid:vh:1:"));
+        assert!(same_log("did:web:a.example", "did:web:a.example"));
+    }
 
     #[test]
     fn identity_drops_only_the_scid_locator() {

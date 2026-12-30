@@ -282,7 +282,7 @@ keys and DID.
 | Daemon's signing + key-agreement keys | Provisioned by the VTA at setup | Generated locally at setup |
 | Daemon's own DID | Minted by the VTA | A locally built `did:webvh`, hosted by the daemon itself |
 | `vta_credential` in secrets | Set | Never set |
-| `[vta]` config table | `url`, `did`, `context_id` | Empty / omitted |
+| `[vta]` config table | `url`, `did`, and `context_id` when the VTA confirms that the context has this DID, for the [key pull](identity-rotation-runbook.md#7-fetching-the-keys-from-the-vta-at-runtime) | Empty / omitted |
 | Tenant DID publication | Tenants' VTAs publish over TSP / DIDComm / HTTPS | **Identical** — self-managed changes only how the daemon gets *its own* identity |
 
 **Daemon only.** The standalone binaries refuse the self-managed choice.
@@ -439,7 +439,7 @@ its own prefix. The full list, with every config key, is in the
 | `DID_HOSTING_PUBLIC_URL`, `CONTROL_PUBLIC_URL`, `DAEMON_PUBLIC_URL` | server, control, daemon | `public_url` |
 | `CONTROL_DID_HOSTING_URL`, `DAEMON_DID_HOSTING_URL` | control, daemon | `did_hosting_url` |
 | `DID_HOSTING_CONTROL_DID` | server | `control_did` |
-| `<PREFIX>_VTA_URL`, `_VTA_DID`, `_VTA_CONTEXT_ID` | server, control, witness | `[vta]` |
+| `<PREFIX>_VTA_URL`, `_VTA_DID`, `_VTA_CONTEXT_ID` | server, control, witness, watcher | `[vta]` |
 | `CONTROL_REGISTRY_HEALTH_CHECK_INTERVAL` | control | `registry.health_check_interval` |
 | `WATCHER_SOURCE_DIDS` | watcher | `sync.source_dids` (comma-separated) |
 | `DID_HOSTING_IDENTITY_MODE` | daemon | `identity.mode` |

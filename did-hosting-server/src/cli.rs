@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use did_hosting_common::server::cli::{
-    CliResult, ConfigCommand, IdentityCommand, KeysCommand, Loader, ServiceConfig, TspCommand,
-    VtaCommand,
+    CliResult, ConfigCommand, IdentityCommand, KeysCommand, KeysConfig, Loader, ServiceConfig,
+    TspCommand, VtaCommand,
 };
 use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, HostingConfig, IdentityConfig, SecretsConfig, ServerConfig,
@@ -160,7 +160,7 @@ pub enum Command {
     Config(ConfigCommand),
 }
 
-impl ServiceConfig for AppConfig {
+impl KeysConfig for AppConfig {
     fn config_path(&self) -> &Path {
         &self.config_path
     }
@@ -176,6 +176,12 @@ impl ServiceConfig for AppConfig {
     fn mediator_did(&self) -> Option<&str> {
         self.mediator_did.as_deref()
     }
+    fn identity(&self) -> &IdentityConfig {
+        &self.identity
+    }
+}
+
+impl ServiceConfig for AppConfig {
     fn public_url(&self) -> Option<&str> {
         self.public_url.as_deref()
     }
@@ -184,9 +190,6 @@ impl ServiceConfig for AppConfig {
     }
     fn hosting(&self) -> &HostingConfig {
         &self.hosting
-    }
-    fn identity(&self) -> &IdentityConfig {
-        &self.identity
     }
     fn server(&self) -> &ServerConfig {
         &self.server

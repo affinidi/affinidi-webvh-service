@@ -26,7 +26,9 @@
 //! signer's DID could not be resolved, the replay cache is full) is
 //! [`Inbound::Deferred`]: still unanswered over DIDComm and TSP, where the
 //! control plane re-sends what it is not answered, and `503` with
-//! `Retry-After` and no body on the HTTPS binding.
+//! `Retry-After` and no body on the HTTPS binding. So is one that arrives while
+//! this edge cannot sign an answer: it is refused before it is carried out,
+//! except for a sync of the edge's own DID.
 //!
 //! ## The claimed issuer is checked before its DID is ever resolved
 //!
@@ -619,7 +621,8 @@ pub enum Inbound {
     /// of a type that takes no answer, or the reply could not be signed.
     /// The HTTPS binding answers a bare `403`, with no document.
     NoReply,
-    /// The document could not be checked just now ([`Refusal::Deferred`]).
+    /// The document could not be checked just now ([`Refusal::Deferred`]), or
+    /// this edge cannot sign an answer to it, and it was not carried out.
     /// Nothing is sent back over DIDComm or TSP; the HTTPS binding answers
     /// `503` with `Retry-After` and no document.
     Deferred(Deferred),
@@ -660,6 +663,9 @@ pub async fn dispatch_inbound_document(
             warn!(%type_uri, "control-plane document refused: no DID resolver configured to verify it");
             return Inbound::NoReply;
         };
+        if !can_answer(state) && !carries_own_did(state, &doc.payload) {
+            return cannot_answer(&type_uri);
+        }
         return match dispatch_control_plane_op(state, sender, doc, &verifier).await {
             Some(ControlPlaneReply::Reply(reply)) => seal_reply(state, reply).await.into(),
             Some(ControlPlaneReply::Unverified(_)) | None => Inbound::NoReply,
@@ -667,6 +673,10 @@ pub async fn dispatch_inbound_document(
         };
     }
     if crate::trust_tasks_infra::owns(&type_uri) {
+        // The other infrastructure tasks take no answer.
+        if type_uri == MSG_HEALTH_PING && !can_answer(state) {
+            return cannot_answer(&type_uri);
+        }
         return match crate::trust_tasks_infra::dispatch(state, sender, doc).await {
             Ok(Some(reply)) => seal_reply(state, reply).await.into(),
             Ok(None) => Inbound::NoReply,
@@ -679,6 +689,41 @@ pub async fn dispatch_inbound_document(
         "trust task of a type this server does not implement"
     );
     Inbound::NoReply
+}
+
+/// Whether this edge can sign an answer now: not while its keys are withdrawn
+/// or signing is suspended.
+fn can_answer(state: &AppState) -> bool {
+    did_hosting_common::server::trust_tasks::can_sign(
+        state.identity.as_deref(),
+        state.config.server_did.as_deref(),
+    )
+}
+
+/// Refuse a task this edge could carry out but not answer, before it runs and
+/// before it is remembered: the control plane sends it again.
+fn cannot_answer(type_uri: &str) -> Inbound {
+    warn!(%type_uri, "trust task refused: this server cannot sign an answer");
+    Inbound::Deferred(Deferred {
+        retry_after_secs: DEFERRED_RETRY_AFTER_SECS,
+    })
+}
+
+/// Whether a `sync/update` or `sync/batch` payload updates this edge's own
+/// slot. Applied even when no answer can be signed: it may bring the document
+/// that lets the edge sign again
+/// ([`crate::identity_rotation::on_did_published`]).
+fn carries_own_did(state: &AppState, payload: &Value) -> bool {
+    let Some(own) = crate::control_register::own_did_mnemonic(state) else {
+        return false;
+    };
+    let is_own = |update: &Value| {
+        update["logContent"].is_string() && update["mnemonic"].as_str() == Some(own.as_str())
+    };
+    is_own(payload)
+        || payload["updates"]
+            .as_array()
+            .is_some_and(|updates| updates.iter().any(is_own))
 }
 
 async fn handle_fallback(

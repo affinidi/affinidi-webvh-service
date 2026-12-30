@@ -115,7 +115,9 @@ pub struct KeyPullConfig {
     #[serde(default = "default_key_pull_timeout")]
     pub timeout_secs: u64,
     /// Failed attempts after which the pull stops asking for the same
-    /// missing keys, until a reload finds a different set missing.
+    /// missing keys, until a reload finds a different set missing. Not a limit
+    /// while the VTA refuses the keys and has not said whether that is a
+    /// withdrawal: that is asked until it is settled.
     #[serde(default = "default_key_pull_attempts")]
     pub max_attempts: u32,
     /// The wait after the first failed attempt; doubled after each further

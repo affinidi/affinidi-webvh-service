@@ -24,7 +24,8 @@ and for a retired one `retiredAt` / `expiresAt`) and `rotationGraceSeconds`.
 
 An edge, witness or watcher has no live identity task. Use
 `identity-list` against a stopped edge (or control plane, or daemon), and the
-logs below for the witness and watcher.
+logs below for the witness and watcher. All of them fetch their keys from the
+VTA themselves ([§7](#7-fetching-the-keys-from-the-vta-at-runtime)).
 
 ---
 
@@ -648,8 +649,9 @@ every path that uses a held key goes through it:
   never loaded, and logged as unverifiable.
 - **The current key.** A revoked current signing or key-agreement key is
   deleted, never kept. The service suspends signing at once: every Trust
-  Task is refused `unavailable`, `/api/health` (`/health` on the daemon)
-  reports `degraded`, and a `security_alert` names the fix. No later document
+  Task is refused `unavailable` (by an edge with a bare `503`; an edge or a
+  watcher still applies a sync of its own DID), `/api/health` (`/health` on
+  the daemon) reports `degraded`, and a `security_alert` names the fix. No later document
   alone resumes signing. It resumes without a restart only when a reload moves
   on to the keys that replace the revoked one and every key the document
   advertises is held, as when a runtime key pull brings them; a suspension for
@@ -673,8 +675,8 @@ every path that uses a held key goes through it:
   when the signing or key-agreement key is revoked, or deleted. The sealing
   step itself refuses a revoked key, whatever its caller checked.
 - **A document that cannot be read.** The CLI doors (`import-secrets`,
-  `import-sealed`, `export-sealed`, `bootstrap-did`, `recreate-did`, the
-  witness's `export-sealed` and `import-sealed`) read the identity's
+  `import-sealed`, `export-sealed`, `bootstrap-did`, `recreate-did`, on
+  every service that has them) read the identity's
   current DID document from the log this store hosts. A log is the
   identity's only when the DID it names is the identity's, SCID and host
   included: two root DIDs on different hosts share `.well-known`, and one's
@@ -851,14 +853,14 @@ Serve a did:web identity only from a host you control, or use did:webvh.
 
 ## 7. Fetching the keys from the VTA at runtime
 
-A control plane, daemon or server provisioned online holds a VTA credential
+A control plane, daemon, server, witness or watcher provisioned online holds a VTA credential
 (`ServerSecrets.vta_credential`: the context-scoped admin its setup minted).
 When a reload finds keys its DID document lists and it does not hold — a
 rotation it refused for want of the new key, a coverage gap, a signing key the
 document lists and the secret store lacks — it asks its VTA for them with
 `vta/contexts/secrets` instead of waiting for an `import-secrets`. The
 fetch runs on its own tick (`identity-key-pull` on the control plane; the
-identity sweep on a server), never inside the reload, on the transport the
+key pull task on a server, witness or watcher), never inside the reload, on the transport the
 VTA's DID document advertises (TSP, then DIDComm, then REST).
 
 **Which version.** On the same session, the service first reads the VTA's
@@ -886,10 +888,20 @@ context_id = "my-service"        # the context whose DID is this service's
 enabled = true                   # default; nothing happens without a credential
 interval_secs = 0                # default: fetch only when keys are missing
 timeout_secs = 30                # one fetch, connection included
-max_attempts = 6                 # per set of missing keys
+max_attempts = 6                 # per set of missing keys; see "cannot be read" below
 backoff_secs = 30                # doubled after each failure…
 backoff_max_secs = 3600          # …up to this
 ```
+
+**One context per service.** `context_id` must name the context whose DID is this
+service's. A context has one DID, the first one minted in it. Two services in one
+context would both ask for the keys of that DID, and a VTA that withdraws it would
+stop both. Online setup asks the VTA and writes `context_id` only when the DID is
+the one it just minted; otherwise it says what to do. A service set up by an
+earlier version has no `context_id`, and logs `the runtime key pull is off` at
+start. To turn the pull on, compare `pnm contexts get <id>` with `server_did`, set
+`context_id`, and restart. A service set up offline has no VTA credential and
+fetches nothing; bring its keys with `import-sealed`.
 
 A 1.0 reply is believed only if its proof verifies and is the VTA's own, it is
 addressed to the credential's DID, it was issued within 5 minutes of now, and
@@ -909,7 +921,9 @@ the service reads it. What the service does with the answer:
 | 2.0 answer signed only classically by a VTA whose DID lists an ML-DSA key, unsigned, or not bound to the request | Installs nothing, changes nothing, logs a security alert; counts as a failed attempt. |
 | A reply that does not match the schema (an unknown `keyType`, an extra member) | Installs nothing, logs a security alert, and counts as an attempt. |
 | A refusal `vta/contexts/secrets:failedPrecondition` (1.0 or 2.0), believed, from a context the service has seen hold its DID | The keys are withdrawn. At once, the service suspends signing for good and stops its messaging listener. Then, in this order and within `timeout_secs`, it remembers every key it holds as revoked, records that it is withdrawn, and purges the keys from the secret store. Then, whether or not those writes succeeded, it drops every key from memory. A write that failed or stalled is retried every tick. A restart stays withdrawn: the messaging service does not start. For the way back, see below. |
-| The same refusal from a context never seen to hold the service's DID | Most likely `[vta] context_id` names the wrong context, or no DID is recorded on it. The service stops as for a withdrawal: it drops every key from memory, suspends signing and stops its listener, with a security alert. The refusal is still believed, so it refuses the keys it held for good: every key-loading and import path refuses them, as it does revoked keys. It records the halt, so a restart stays stopped, and a backup carries the halt and its refused keys, so a restored service stays stopped too. A backup is trusted operator input, and a restore only ever adds to these records: even a stale or crafted backup can stop a service or mark keys refused, never restart one. One case is not carried whole: if the store being restored into already records another DID as stopped, a backup's record for the halted DID is dropped (the store's stays), with a security alert and a count in the restore summary. That DID's halted keys are still restored as refused, but the record that it stopped is not: check the DID the service operates as before starting it. Nothing is destroyed at the halt, because the keys may have been imported offline: the halt keeps them, quarantined, until you recover. The one exception is ordinary expiry: a retired entry holding a halted key is still removed at the end of its grace period, and refused until then. Recovery is one act, and it destroys them. Fix the configuration, import a fresh key set the DID's document lists, stop the service, then run `identity-clear-withdrawal`. It applies the same checks as below and refuses a halted key as the new current set; then it destroys every halted key the secret store still holds, retired ones included (purged and zeroized, logged with the keys and the reason "halt cleared by operator"), and only then clears the record. If the destruction fails, nothing is cleared and the service stays halted. The import of the fresh set is itself an operator act and destroys the halted keys it replaces: it drops them instead of keeping them in the retired set. The halted keys stay refused for good. There is no way back onto the same keys, even after a false alarm: recover through a fresh key set. |
+| The same refusal from a context never seen to hold the service's DID, and the VTA says the context has no DID or another one (`vta/contexts/get`) | Nothing changes. A failed attempt, with the reason in the log, retried after the backoff, at most `max_attempts` times; then not until a restart, a reload that finds keys missing, or `interval_secs`. No DID or another one says nothing of this DID's keys: correct `[vta] context_id`, or record the DID on the context, and restart the service. |
+| The same refusal from a context never seen to hold the service's DID, and which DID the context has cannot be read, or the VTA says it is this one and does not answer when asked for the keys again | **The keys may be withdrawn, and the service goes on using them.** It keeps asking at the backoff, at least every `backoff_max_secs`, with no limit on the attempts, until the VTA settles it. An attempt that cannot read the context's DID logs a security alert. Check with `pnm contexts get <id>`, and stop the service if the keys are withdrawn. |
+| The same refusal from a context never seen to hold the service's DID, the VTA says that this is the context's DID, and the VTA refuses the keys once more when asked again | The DID is deactivated, or its keys were withdrawn before the service first fetched them. The service stops as for a withdrawal: it drops every key from memory, suspends signing and stops its listener, with a security alert. The refusal is still believed, so it refuses the keys it held for good: every key-loading and import path refuses them, as it does revoked keys. It records the halt, so a restart stays stopped, and a backup carries the halt and its refused keys, so a restored service stays stopped too. A backup is trusted operator input, and a restore only ever adds to these records: even a stale or crafted backup can stop a service or mark keys refused, never restart one. One case is not carried whole: if the store being restored into already records another DID as stopped, a backup's record for the halted DID is dropped (the store's stays), with a security alert and a count in the restore summary. That DID's halted keys are still restored as refused, but the record that it stopped is not: check the DID the service operates as before starting it. Nothing is destroyed at the halt, because the keys may have been imported offline: the halt keeps them, quarantined, until you recover. The one exception is ordinary expiry: a retired entry holding a halted key is still removed at the end of its grace period, and refused until then. Recovery is one act, and it destroys them. Import a fresh key set the DID's document lists, stop the service, then run `identity-clear-withdrawal`. It applies the same checks as below and refuses a halted key as the new current set; then it destroys every halted key the secret store still holds, retired ones included (purged and zeroized, logged with the keys and the reason "halt cleared by operator"), and only then clears the record. If the destruction fails, nothing is cleared and the service stays halted. The import of the fresh set is itself an operator act and destroys the halted keys it replaces: it drops them instead of keeping them in the retired set. The halted keys stay refused for good. There is no way back onto the same keys, even after a false alarm: recover through a fresh key set. |
 | A refusal or response that is not believed (unsigned, signed by another key, addressed elsewhere, stale) | Logged as a security alert and ignored. |
 | No answer, or any other refusal | Retried after the backoff, at most `max_attempts` times for the same missing keys. |
 
@@ -938,6 +952,15 @@ are the ones that document gives, with a `publicKeyMultibase` on the signing
 key to check against. A refusal names the keys at fault. The withdrawn keys stay remembered as revoked for good, so
 importing them again is refused; only a fresh key set brings the service
 back. An offline import into a withdrawn store prints this hint.
+
+**A service halted by a wrong context.** An earlier version could halt when
+`[vta] context_id` named a context with no DID or with another service's. There
+is no way back onto the same keys here either. Correct `context_id` first (compare
+`pnm contexts get <id>` with `server_did`), or remove it to stay on imports by
+hand; otherwise the service asks the wrong context again. Then bring a fresh key
+set as above: have the VTA rotate the DID, import the new set, publish the
+rotated document, and run `identity-clear-withdrawal`, which destroys the halted
+keys.
 
 The credential is a context-scoped admin with `key-export` over its own context
 (what online setup mints). A VTA that refuses with `permissionDenied` names the

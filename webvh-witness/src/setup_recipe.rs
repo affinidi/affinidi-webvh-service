@@ -113,6 +113,7 @@ pub async fn apply_recipe(
 
     let outcome =
         run_vta_for_recipe(&recipe, ask, messages, setup_key, offline_complete_seed).await?;
+    let own_context_id = outcome.context_id();
 
     let (
         witness_did,
@@ -217,7 +218,7 @@ pub async fn apply_recipe(
         vta: VtaConfig {
             url: vta_url,
             did: vta_did_persisted,
-            context_id: None,
+            context_id: own_context_id,
         },
         identity: Default::default(),
         replay: Default::default(),

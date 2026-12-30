@@ -47,7 +47,8 @@ mediator_did = "did:webvh:mediator.example.com"
 
 [vta]
 did = "did:webvh:vta.example.com"
-context_id = "did-hosting"
+# A context of its own: two services in one context share one DID's keys.
+context_id = "hosting-control"
 
 # Air-gapped flow — see did-hosting-server-build.toml for the full pattern.
 # Phase 1:  vta_mode = "offline-prepare",   request_path = "..."

@@ -67,6 +67,12 @@ pub struct OnlineProvisionOutcome {
     /// The runtime path is unchanged: it deserialises this and calls
     /// `SessionStore::login` exactly like before.
     pub vta_credential_b64: String,
+    /// The VTA context to record in the config (`[vta] context_id`), for the
+    /// service to fetch its keys from at runtime: only one that the VTA
+    /// confirms to have [`Self::integration_did`] as its DID. A context shared
+    /// with another service has that one's, and the VTA's answers about that
+    /// DID's keys would be taken for this one's.
+    pub context_id: Option<String>,
 }
 
 /// Drive the online provision-integration round-trip end-to-end.
@@ -83,7 +89,7 @@ pub async fn online_provision_setup(
 
     let OnlineProvisionInputs {
         vta_did,
-        context_id: _context_id,
+        context_id: _,
         ask,
         messages,
         setup_key,
@@ -91,6 +97,7 @@ pub async fn online_provision_setup(
 
     let setup_did = setup_key.did.clone();
     let setup_pk_mb = setup_key.private_key_multibase().to_string();
+    let context_id = ask.context.clone();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let drain = tokio::spawn(async move { drain_provision_events_to_stderr(&mut rx).await });
@@ -111,7 +118,7 @@ pub async fn online_provision_setup(
     // operator sees the final lines before our success summary.
     let _ = drain.await;
 
-    reply_to_outcome(reply, vta_did, &setup_pk_mb)
+    Ok(confirm_context(reply_to_outcome(reply, vta_did, &setup_pk_mb)?, context_id).await)
 }
 
 /// Drive the online provision-integration round-trip *honouring the
@@ -161,7 +168,8 @@ pub async fn online_provision_flight(
         match event {
             // REST one-shot path completes here.
             VtaEvent::Connected { reply, .. } => {
-                return reply_to_outcome(reply, vta_did, &setup_pk_mb);
+                let outcome = reply_to_outcome(reply, vta_did, &setup_pk_mb)?;
+                return Ok(confirm_context(outcome, ask.context).await);
             }
             VtaEvent::Failed(reason) => {
                 eprintln!();
@@ -191,7 +199,8 @@ pub async fn online_provision_flight(
                 while let Some(fev) = frx.recv().await {
                     match fev {
                         VtaEvent::Connected { reply, .. } => {
-                            return reply_to_outcome(reply, vta_did, &setup_pk_mb);
+                            let outcome = reply_to_outcome(reply, vta_did, &setup_pk_mb)?;
+                            return Ok(confirm_context(outcome, ask.context).await);
                         }
                         VtaEvent::Failed(reason) => {
                             eprintln!();
@@ -283,7 +292,79 @@ pub(super) fn reply_to_outcome(
         vta_did,
         vta_url,
         vta_credential_b64,
+        context_id: None,
     })
+}
+
+/// How long setup waits for the VTA to say which DID a context has.
+const CONTEXT_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Ask the VTA which DID `context_id` has, and set the outcome's `context_id`
+/// when it is the one just minted. Otherwise say what that means for the
+/// service. Never fails the setup: the DID is minted, and the service runs
+/// without fetching keys.
+async fn confirm_context(
+    mut outcome: OnlineProvisionOutcome,
+    context_id: String,
+) -> OnlineProvisionOutcome {
+    let credential = CredentialBundle {
+        did: outcome.admin_did.clone(),
+        private_key_multibase: outcome.admin_signing_key_mb.clone(),
+        vta_did: outcome.vta_did.clone(),
+        vta_url: outcome.vta_url.clone(),
+    };
+    // Boxed: held inline, the VTA client's future makes a service's `main` too
+    // deep for the compiler of the minimum Rust version.
+    let ask = Box::pin(crate::server::key_pull::context_did(
+        &credential,
+        &context_id,
+    ));
+    let answer = tokio::time::timeout(CONTEXT_ANSWER_TIMEOUT, ask)
+        .await
+        .unwrap_or_else(|_| Err("the VTA did not answer in time".into()));
+    match check_context(&context_id, &outcome.integration_did, answer) {
+        Ok(()) => {
+            eprintln!("  [OK] The service will fetch its keys from the VTA context `{context_id}`");
+            outcome.context_id = Some(context_id);
+        }
+        Err(why) => {
+            eprintln!();
+            eprintln!("  NOTE: this service will not fetch its keys from the VTA by itself.");
+            eprintln!("  {why}");
+            eprintln!();
+        }
+    }
+    outcome
+}
+
+/// Whether `answer`, the DID the VTA says `context_id` has, is `minted`. The
+/// error says why not, and what the operator can do.
+pub(super) fn check_context(
+    context_id: &str,
+    minted: &str,
+    answer: Result<Option<String>, String>,
+) -> Result<(), String> {
+    match answer {
+        Ok(Some(did)) if crate::scid::same_log(&did, minted) => Ok(()),
+        Ok(Some(did)) => Err(format!(
+            "The VTA context `{context_id}` has another DID as its own: {did}. A service needs a \
+             context of its own for this. If another service uses that DID, run setup again with \
+             a context ID no service uses yet. If it is an earlier DID of this service, an \
+             administrator of the VTA can replace it with \
+             `pnm contexts update-did {context_id} {minted}`; then set context_id = \
+             \"{context_id}\" under [vta] in the config."
+        )),
+        Ok(None) => Err(format!(
+            "The VTA context `{context_id}` has no DID recorded. An administrator of the VTA can \
+             record this service's with `pnm contexts update-did {context_id} {minted}`; then set \
+             context_id = \"{context_id}\" under [vta] in the config."
+        )),
+        Err(why) => Err(format!(
+            "Could not check that the VTA context `{context_id}` has this service's DID ({why}). \
+             If `pnm contexts get {context_id}` shows {minted}, set context_id = \
+             \"{context_id}\" under [vta] in the config."
+        )),
+    }
 }
 
 /// Build the `ServerSecrets.vta_credential` value (base64url of a JSON

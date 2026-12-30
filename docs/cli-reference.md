@@ -2903,24 +2903,26 @@ WebVH Witness Node
 Usage: webvh-witness [OPTIONS] [COMMAND]
 
 Commands:
-  setup                     Run interactive setup wizard to generate config.toml
-  uninstall                 Teardown a witness install: clears managed secrets and removes the config file (+ `.bak`, + `witness-did.jsonl`)
-  health                    Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
-  identity-lift-suspension  List the service's suspended keys, or lift one's suspension
-  add-acl                   Add an access control entry
-  list-acl                  List all access control entries
-  remove-acl                Remove an access control entry
-  create-witness            Create a new witness identity
-  list-witnesses            List all witness identities
-  delete-witness            Delete a witness identity
-  reset-witness-kek-claim   Clear a key-encryption-key creation claim left by a witness process that stopped while creating it. Refused once a key is recorded
-  setup-offline-prepare     Step 1/2 of the offline (air-gapped VTA) setup wizard
-  setup-offline-complete    Step 2/2 of the offline setup wizard
-  vta-request               Write an offline VTA bootstrap request (for air-gapped VTAs)
-  export-sealed             Export this witness's DID + signing/KA keys as an HPKE-sealed migration bundle. See `did-hosting-server export-sealed` for semantics
-  import-sealed             Open a sealed `DidSecrets` migration bundle and import the contained keys as this witness's identity
-  vta-open                  Open a sealed VTA bootstrap response
-  help                      Print this message or the help of the given subcommand(s)
+  setup                      Run interactive setup wizard to generate config.toml
+  uninstall                  Teardown a witness install: clears managed secrets and removes the config file (+ `.bak`, + `witness-did.jsonl`)
+  health                     Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
+  identity-lift-suspension   List the service's suspended keys, or lift one's suspension
+  identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
+  add-acl                    Add an access control entry
+  list-acl                   List all access control entries
+  remove-acl                 Remove an access control entry
+  create-witness             Create a new witness identity
+  list-witnesses             List all witness identities
+  delete-witness             Delete a witness identity
+  reset-witness-kek-claim    Clear a key-encryption-key creation claim left by a witness process that stopped while creating it. Refused once a key is recorded
+  setup-offline-prepare      Step 1/2 of the offline (air-gapped VTA) setup wizard
+  setup-offline-complete     Step 2/2 of the offline setup wizard
+  vta-request                Write an offline VTA bootstrap request (for air-gapped VTAs)
+  import-secrets             Import secrets from a VTA secrets bundle or individual keys
+  export-sealed              Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle
+  import-sealed              Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
+  vta-open                   Open a sealed VTA bootstrap response
+  help                       Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <CONFIG>
@@ -3030,6 +3032,27 @@ Options:
 
       --offline
           Lift even when the DID's current document cannot be read (no hosted log, no resolution), with a warning. If it still marks the key revoked, the service suspends it again when it reads it
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `webvh-witness identity-clear-withdrawal`
+
+```text
+Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set.
+
+Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused for a deactivated DID, and unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — every key it holds is one the current document lists, and its signing and key-agreement keys are the ones that document gives. The runtime key pull never clears it.
+
+It also recovers from a halt (a context never seen to hold the DID refused its keys): every key the halt refused that the secret store still holds, retired ones included, is destroyed before the record is cleared; a halted key as the new current set is refused, and if the destruction fails nothing is cleared.
+
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first, or a running one keeps operating as withdrawn and may write the record again.
+
+Usage: webvh-witness identity-clear-withdrawal [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
 
   -h, --help
           Print help (see a summary with '-h')
@@ -3257,10 +3280,57 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+### `webvh-witness import-secrets`
+
+```text
+Import secrets from a VTA secrets bundle or individual keys
+
+Usage: webvh-witness import-secrets [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --vta-bundle <VTA_BUNDLE>
+          Base64url-encoded VTA secrets bundle (from `vta create-did-webvh`)
+
+      --signing-key <SIGNING_KEY>
+          Ed25519 signing key (multibase-encoded)
+
+      --ka-key <KA_KEY>
+          X25519 key agreement key (multibase-encoded, required with --signing-key)
+
+      --jwt-key <JWT_KEY>
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
+
+      --vta-credential <VTA_CREDENTIAL>
+          VTA credential bundle (base64url-encoded). Without it, a bundle for the held identity keeps the held credential
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
+
+      --force
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
+
+      --offline
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
+
+  -h, --help
+          Print help
+```
+
 ### `webvh-witness export-sealed`
 
 ```text
-Export this witness's DID + signing/KA keys as an HPKE-sealed migration bundle. See `did-hosting-server export-sealed` for semantics
+Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle.
+
+Reads the receiver's `bootstrap-request.json` (same shape that `vta-request` or `setup-offline-prepare` produces), loads the existing identity from the configured secret store, wraps the keys as a `DidSecrets` payload, and seals to the receiver's ephemeral X25519 pubkey. Prints a SHA-256 digest that the receiver MUST verify out-of-band before opening. The receiver opens it with `import-sealed`.
 
 Usage: webvh-witness export-sealed [OPTIONS] --request <REQUEST>
 
@@ -3280,16 +3350,16 @@ Options:
           Optional file to write the SHA-256 digest to. Always printed to stderr regardless
 
       --offline
-          Export even when the witness's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked, with a warning
+          Export even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked, with a warning
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ### `webvh-witness import-sealed`
 
 ```text
-Open a sealed `DidSecrets` migration bundle and import the contained keys as this witness's identity
+Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
 
 Usage: webvh-witness import-sealed [OPTIONS] --bundle <BUNDLE> --expect-digest <EXPECT_DIGEST>
 
@@ -3301,7 +3371,7 @@ Options:
           Path to the configuration file
 
       --expect-digest <EXPECT_DIGEST>
-          Expected SHA-256 digest of the armored ciphertext
+          Expected SHA-256 digest of the armored ciphertext (from the operator, out-of-band)
 
       --seed <SEED>
           Path to the ephemeral seed the receiver saved when generating the bootstrap-request.json
@@ -3309,16 +3379,25 @@ Options:
           [default: bootstrap-seed.bin]
 
       --producer-pubkey <PRODUCER_PUBKEY>
-          Optional Ed25519 public key of the producer (multibase- encoded, matches `#key-0` in the producer's DID document). When supplied, the bundle's `DidSigned` assertion is verified against it; omit to fall back to digest-only trust
+          Optional Ed25519 public key of the producer (multibase- encoded): the key `export-sealed` prints as the producer's signing key (its kid is named there too). When supplied, the bundle's `DidSigned` assertion is verified against it; omit to fall back to digest-only trust
 
       --jwt-key <JWT_KEY>
-          Optional Ed25519 JWT signing key (multibase-encoded, auto-generated if omitted)
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
 
       --force
-          Overwrite existing secrets without prompting
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
 
       --offline
-          Import even when the witness's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked, with a warning
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
 
   -h, --help
           Print help
@@ -3377,10 +3456,14 @@ WebVH Watcher — Read-Only DID Mirror
 Usage: webvh-watcher [OPTIONS] [COMMAND]
 
 Commands:
-  setup                     Provision the watcher's DID from a VTA context and write config.toml
-  health                    Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
-  identity-lift-suspension  List the service's suspended keys, or lift one's suspension
-  help                      Print this message or the help of the given subcommand(s)
+  setup                      Provision the watcher's DID from a VTA context and write config.toml
+  health                     Run health check diagnostics. Exits non-zero when a check fails (or, with --strict, warns), so it can gate a deploy or a container probe
+  identity-lift-suspension   List the service's suspended keys, or lift one's suspension
+  identity-clear-withdrawal  Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set
+  import-secrets             Import secrets from a VTA secrets bundle or individual keys
+  export-sealed              Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle
+  import-sealed              Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
+  help                       Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <CONFIG>
@@ -3470,5 +3553,149 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+```
+
+### `webvh-watcher identity-clear-withdrawal`
+
+```text
+Operate as the service's DID again after its VTA withdrew the keys (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID to a fresh key set.
+
+Import the new key set first (`import-secrets --vta-bundle` or `import-sealed`) and publish the rotated document. Refused for a deactivated DID, and unless the secret store holds no revoked key — the withdrawn keys stay revoked for good — every key it holds is one the current document lists, and its signing and key-agreement keys are the ones that document gives. The runtime key pull never clears it.
+
+It also recovers from a halt (a context never seen to hold the DID refused its keys): every key the halt refused that the secret store still holds, retired ones included, is destroyed before the record is cleared; a halted key as the new current set is refused, and if the destruction fails nothing is cleared.
+
+The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first, or a running one keeps operating as withdrawn and may write the record again.
+
+Usage: webvh-watcher identity-clear-withdrawal [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `webvh-watcher import-secrets`
+
+```text
+Import secrets from a VTA secrets bundle or individual keys
+
+Usage: webvh-watcher import-secrets [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --vta-bundle <VTA_BUNDLE>
+          Base64url-encoded VTA secrets bundle (from `vta create-did-webvh`)
+
+      --signing-key <SIGNING_KEY>
+          Ed25519 signing key (multibase-encoded)
+
+      --ka-key <KA_KEY>
+          X25519 key agreement key (multibase-encoded, required with --signing-key)
+
+      --jwt-key <JWT_KEY>
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
+
+      --vta-credential <VTA_CREDENTIAL>
+          VTA credential bundle (base64url-encoded). Without it, a bundle for the held identity keeps the held credential
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
+
+      --force
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
+
+      --offline
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
+
+  -h, --help
+          Print help
+```
+
+### `webvh-watcher export-sealed`
+
+```text
+Export this service's DID + signing/KA keys as an HPKE-sealed migration bundle.
+
+Reads the receiver's `bootstrap-request.json` (same shape that `vta-request` or `setup-offline-prepare` produces), loads the existing identity from the configured secret store, wraps the keys as a `DidSecrets` payload, and seals to the receiver's ephemeral X25519 pubkey. Prints a SHA-256 digest that the receiver MUST verify out-of-band before opening. The receiver opens it with `import-sealed`.
+
+Usage: webvh-watcher export-sealed [OPTIONS] --request <REQUEST>
+
+Options:
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --request <REQUEST>
+          Path to the receiver's bootstrap-request.json
+
+      --out <OUT>
+          Path for the ASCII-armored sealed output
+
+          [default: sealed-export.txt]
+
+      --digest-out <DIGEST_OUT>
+          Optional file to write the SHA-256 digest to. Always printed to stderr regardless
+
+      --offline
+          Export even when the service's current DID document cannot be read (no hosted log, no resolution): only the revocations it remembers are checked, with a warning
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `webvh-watcher import-sealed`
+
+```text
+Open a sealed `DidSecrets` migration bundle and import the contained keys as this service's identity. Inverse of `export-sealed` on the sending side
+
+Usage: webvh-watcher import-sealed [OPTIONS] --bundle <BUNDLE> --expect-digest <EXPECT_DIGEST>
+
+Options:
+      --bundle <BUNDLE>
+          Path to the ASCII-armored sealed bundle
+
+  -c, --config <CONFIG>
+          Path to the configuration file
+
+      --expect-digest <EXPECT_DIGEST>
+          Expected SHA-256 digest of the armored ciphertext (from the operator, out-of-band)
+
+      --seed <SEED>
+          Path to the ephemeral seed the receiver saved when generating the bootstrap-request.json
+
+          [default: bootstrap-seed.bin]
+
+      --producer-pubkey <PRODUCER_PUBKEY>
+          Optional Ed25519 public key of the producer (multibase- encoded): the key `export-sealed` prints as the producer's signing key (its kid is named there too). When supplied, the bundle's `DidSigned` assertion is verified against it; omit to fall back to digest-only trust
+
+      --jwt-key <JWT_KEY>
+          Ed25519 JWT signing key (multibase-encoded). Without it, a bundle for the held identity keeps the held JWT key, and anything else gets a fresh one
+
+      --rotate-jwt-key
+          Replace the held JWT signing key with a fresh one (signs every console session out)
+
+      --new-identity
+          The bundle is for another DID than `server_did`: the service is taking a new identity (set `server_did` to it first)
+
+      --force
+          Overwrite existing (readable) secrets without prompting
+
+      --discard-unreadable
+          Replace held secrets that cannot be read (nothing they hold is kept); without it an unreadable secret store refuses the import
+
+      --offline
+          Import even when the identity's current DID document cannot be read (no hosted log, no resolution): only the revocations this service remembers are checked, with a warning
+
+  -h, --help
+          Print help
 ```
 <!-- END webvh-watcher -->

@@ -35,7 +35,7 @@ use tracing::error;
 use trust_tasks_rs::{RejectReason, TrustTask};
 
 use crate::server::AppState;
-use crate::trust_tasks::{Via, dispatch_inbound_document};
+use crate::trust_tasks::{Via, can_answer, dispatch_inbound_document};
 
 /// Logs, but does not itself refuse, a request reaching this route with no
 /// `ConnectInfo<SocketAddr>` extension. Production always serves this router
@@ -96,6 +96,15 @@ pub async fn receive(
                 .into_response();
         }
     };
+    // Withdrawn or suspended: no task runs and no answer can be signed. Said
+    // unsigned, as it changes nothing for the requester but when to retry.
+    if !can_answer(&state) {
+        let refusal = doc.reject_with(
+            format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            RejectReason::Unavailable { retry_after: None },
+        );
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(refusal)).into_response();
+    }
     let refusal = doc.reject_with(
         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         RejectReason::PermissionDenied {

@@ -24,6 +24,10 @@
 //!   only ever holds a source's documents, so a stranger minting DIDs cannot
 //!   fill it and defer a real sync.
 //! - A replay of a document already applied gets no reply.
+//! - A watcher that cannot sign its answer applies nothing and remembers
+//!   nothing, so the same document can be sent again ([`can_answer`]). A sync
+//!   of its own DID is applied all the same: it may bring the document that
+//!   lets the watcher sign again.
 //!
 //! Every reply to a verified document is signed by the watcher.
 
@@ -44,7 +48,7 @@ use trust_tasks_rs::{DeclaredErrorCode, ErrorPayload, RejectReason, StandardCode
 use did_hosting_common::didcomm_types::{MSG_SYNC_BATCH, MSG_SYNC_DELETE, MSG_SYNC_UPDATE};
 use did_hosting_common::server::replay::ReplayError;
 use did_hosting_common::server::trust_tasks::{
-    TransportBoundVerifier, identity_signing_secret, sign_document, verify_sender_bound,
+    TransportBoundVerifier, can_sign, identity_signing_secret, sign_document, verify_sender_bound,
 };
 
 use crate::server::AppState;
@@ -152,6 +156,11 @@ pub async fn dispatch_inbound_document(
         .await;
     }
 
+    if !can_answer(state) && !carries_did(&doc.payload, my_did) {
+        warn!(issuer = %principal, %type_uri, "sync refused: this watcher cannot sign an answer");
+        return None;
+    }
+
     match state.replay_cache.check(
         &principal,
         &doc.id,
@@ -182,6 +191,28 @@ pub async fn dispatch_inbound_document(
         Err(e) => error_value(doc.reject_with(reply_id(), e)),
     };
     seal(state, my_did, &principal, reply).await
+}
+
+/// Whether this watcher can sign an answer now: not while its keys are
+/// withdrawn or signing is suspended.
+pub fn can_answer(state: &AppState) -> bool {
+    can_sign(
+        state.identity.as_deref(),
+        state.config.server_did.as_deref(),
+    )
+}
+
+/// Whether a `sync/update` or `sync/batch` payload carries a log of `did`.
+fn carries_did(payload: &Value, did: &str) -> bool {
+    let is_own = |update: &Value| {
+        update["didId"]
+            .as_str()
+            .is_some_and(|d| did_hosting_common::scid::same_log(d, did))
+    };
+    is_own(payload)
+        || payload["updates"]
+            .as_array()
+            .is_some_and(|updates| updates.iter().any(is_own))
 }
 
 /// An error document as the untyped reply shape the transports carry.

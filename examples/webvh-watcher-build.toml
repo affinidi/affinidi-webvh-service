@@ -7,7 +7,7 @@
 # context credential go to the secrets backend.
 #
 # Online mode needs a setup key first:
-#   webvh-watcher setup --setup-key-out setup-key.json --context did-hosting
+#   webvh-watcher setup --setup-key-out setup-key.json --context hosting-watcher
 #   (run the printed `pnm contexts create` command)
 #   webvh-watcher setup --from webvh-watcher-build.toml --setup-key-file setup-key.json
 # ============================================================================
@@ -34,7 +34,8 @@ mediator_did = "did:webvh:mediator.example.com"
 
 [vta]
 did = "did:webvh:vta.example.com"
-context_id = "did-hosting"
+# A context of its own: two services in one context share one DID's keys.
+context_id = "hosting-watcher"
 
 [secrets]
 backend = "keyring"

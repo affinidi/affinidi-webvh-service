@@ -14,7 +14,8 @@
 //! `timeout_secs`, so a VTA that does not answer never holds a reload up.
 //! Failed attempts back off (doubling from `backoff_secs` to
 //! `backoff_max_secs`) and stop after `max_attempts` for the same missing
-//! keys; a reload that finds a different set missing starts again. With
+//! keys; a reload that finds a different set missing starts again. (A refusal
+//! that may mean a withdrawal is asked about until it is settled.) With
 //! `interval_secs` set it also fetches on that interval. At boot it asks
 //! once whatever is wanted, so a withdrawal the VTA still asserts is learnt
 //! again after a restart.
@@ -169,10 +170,14 @@
 //!   written down. The way back for the same DID is the operator's
 //!   `identity-clear-withdrawal` ([`clear_withdrawal`]), onto a fresh key set
 //!   the current document lists; never the runtime pull.
-//! - **Never seen**: most likely `[vta] context_id` names the wrong context,
-//!   or no DID is recorded on it. The refusal is still believed, so the
-//!   service stops as for a withdrawal — every live key out of memory,
-//!   signing suspended, the listener stopped, with a security alert — and
+//! - **Never seen**: the pull asks the VTA which DID the context has. None, or
+//!   another one, is a wrong `[vta] context_id` and says nothing of this
+//!   DID's keys: a failed attempt, retried after the backoff. While the VTA
+//!   does not say, the keys may be withdrawn: the service goes on with them
+//!   and is not bound by `max_attempts`, but asks until it is told. When it
+//!   is this service's DID, the refusal is about its keys, so the service
+//!   stops as for a withdrawal — every live key out of memory, signing
+//!   suspended, the listener stopped, with a security alert — and
 //!   refuses the keys it held live for good — halt rows
 //!   (`revocation::HALTED_PREFIX`) that every key-loading and install door
 //!   reads like revoked keys — and records it, so a restart stays stopped.
@@ -426,6 +431,11 @@ pub trait KeyFetcher: Send + Sync {
     /// Before it sends a 2.0 request it calls `request.sealed`
     /// ([`SealedNotice::record`]), and sends none if that fails.
     async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String>;
+
+    /// The DID the VTA has recorded as the request's context's own, `None`
+    /// when it has none. Asked after a `failedPrecondition`, which does not
+    /// say whether it is about this service's DID at all.
+    async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String>;
 }
 
 /// The fetcher that talks to the VTA: `vta-sdk`'s client over the transport
@@ -465,42 +475,62 @@ impl vta_sdk::session::SessionBackend for MemorySessions {
 #[async_trait::async_trait]
 impl KeyFetcher for VtaKeyFetcher {
     async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String> {
-        // The SDK's transport selection holds a non-`Send` error across its
-        // awaits, so the exchange runs on a runtime of its own, on a blocking
-        // thread, bounded by the request's timeout there too.
         let credential = request.credential.clone();
         let context_id = request.context_id.clone();
         let expected_did = request.expected_did.clone();
         let versions = request.versions;
         let sealed = request.sealed.clone();
         let timeout = request.timeout;
-        tokio::task::spawn_blocking(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("no runtime for the key fetch: {e}"))?;
-            runtime.block_on(async move {
-                let exchange = fetch_over_sdk(
-                    &credential,
-                    &context_id,
-                    &expected_did,
-                    versions,
-                    &sealed,
-                    timeout,
-                );
-                tokio::time::timeout(timeout, exchange)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(format!(
-                            "the VTA did not answer within {} s",
-                            timeout.as_secs()
-                        ))
-                    })
-            })
+        on_own_runtime(timeout, async move || {
+            fetch_over_sdk(
+                &credential,
+                &context_id,
+                &expected_did,
+                versions,
+                &sealed,
+                timeout,
+            )
+            .await
         })
         .await
-        .map_err(|e| format!("the key fetch stopped: {e}"))?
     }
+
+    async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
+        let credential = request.credential.clone();
+        let context_id = request.context_id.clone();
+        on_own_runtime(request.timeout, async move || {
+            context_did(&credential, &context_id).await
+        })
+        .await
+    }
+}
+
+/// Run `exchange` with the VTA for at most `timeout`. The SDK's transport
+/// selection holds a non-`Send` error across its awaits, so it runs on a
+/// runtime of its own, on a blocking thread.
+async fn on_own_runtime<T, F>(timeout: Duration, exchange: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: AsyncFnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("no runtime for the key fetch: {e}"))?;
+        runtime.block_on(async move {
+            tokio::time::timeout(timeout, exchange())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(format!(
+                        "the VTA did not answer within {} s",
+                        timeout.as_secs()
+                    ))
+                })
+        })
+    })
+    .await
+    .map_err(|e| format!("the key fetch stopped: {e}"))?
 }
 
 /// One exchange over `vta-sdk`'s client, on one session: the VTA's
@@ -514,6 +544,29 @@ async fn fetch_over_sdk(
     sealed: &SealedNotice,
     timeout: Duration,
 ) -> Result<Fetched, String> {
+    let client = connect(credential).await?;
+    let fetched = exchange(&client, context_id, expected_did, versions, sealed, timeout).await;
+    client.shutdown().await;
+    fetched
+}
+
+/// The DID that the VTA holding `credential` has recorded as `context_id`'s,
+/// `None` when it has none: the DID whose keys a pull with that context asks
+/// for.
+pub(super) async fn context_did(
+    credential: &CredentialBundle,
+    context_id: &str,
+) -> Result<Option<String>, String> {
+    let client = connect(credential).await?;
+    let context = client.get_context(context_id).await;
+    client.shutdown().await;
+    context
+        .map(|context| context.did)
+        .map_err(|e| format!("the VTA did not say which DID the context has: {e}"))
+}
+
+/// A session with the VTA as `credential`, held in memory only.
+async fn connect(credential: &CredentialBundle) -> Result<vta_sdk::client::VtaClient, String> {
     use vta_sdk::session::{SessionStore, TransportChoice};
     let sessions = SessionStore::with_backend(Box::new(MemorySessions::default()));
     sessions
@@ -529,7 +582,7 @@ async fn fetch_over_sdk(
     // client this returns requires signed replies (never
     // `trusting_unsigned_replies` here) and binds their signer to
     // `credential.vta_did`.
-    let client = sessions
+    sessions
         .connect_with_transport(
             SESSION_KEY,
             credential.vta_url.as_deref(),
@@ -537,10 +590,7 @@ async fn fetch_over_sdk(
             TransportChoice::Auto,
         )
         .await
-        .map_err(|e| format!("could not connect to the VTA: {e}"))?;
-    let fetched = exchange(&client, context_id, expected_did, versions, sealed, timeout).await;
-    client.shutdown().await;
-    fetched
+        .map_err(|e| format!("could not connect to the VTA: {e}"))
 }
 
 /// What [`fetch_over_sdk`] does on the connected client.
@@ -915,6 +965,13 @@ struct PullState {
     not_before: u64,
     /// When the last attempt finished (for `interval_secs`).
     last_attempt: u64,
+    /// Why the last attempt failed, for the "gave up" logs.
+    last_failure: String,
+    /// The VTA refused the keys, and whether that is a withdrawal is not
+    /// settled ([`KeyPull::precondition_failed`]): asked until it is, however
+    /// many attempts that takes. An answer that is not believed settles
+    /// nothing.
+    unsettled: bool,
     /// Whether "attempts exhausted" was already said for `want`.
     exhausted_said: bool,
     /// A withdrawal or halt acted on in memory and not yet written down.
@@ -986,7 +1043,18 @@ impl KeyPull {
             info!("the runtime key pull is turned off ([identity.key_pull] enabled = false)");
             return None;
         }
-        let context_id = vta.context_id.clone().filter(|c| !c.is_empty())?;
+        let Some(context_id) = vta.context_id.clone().filter(|c| !c.is_empty()) else {
+            if vta.did.is_some() {
+                warn!(
+                    "the runtime key pull is off: [vta] context_id is not set, so after a key \
+                     rotation this service waits for its keys to be imported by hand. Set it to \
+                     the VTA context whose DID is this service's own, not to one shared with \
+                     another service. It also needs the VTA credential that online setup \
+                     stores. To keep it off, set [identity.key_pull] enabled = false"
+                );
+            }
+            return None;
+        };
         Some(Arc::new(Self {
             config: config.clone(),
             context_id,
@@ -1067,6 +1135,9 @@ impl KeyPull {
         if now < state.not_before {
             return false;
         }
+        if state.unsettled {
+            return true;
+        }
         if state.want.is_some() || state.probe_pending {
             if state.attempts < self.config.max_attempts.max(1) {
                 return true;
@@ -1079,6 +1150,7 @@ impl KeyPull {
                         attempts = state.attempts,
                         missing = ?state.want,
                         reason = %state.want_why,
+                        last_failure = %state.last_failure,
                         "the runtime key pull gave up asking the VTA for the keys the DID \
                          document lists; import them offline (`import-secrets --vta-bundle` or \
                          `import-sealed`)"
@@ -1087,9 +1159,10 @@ impl KeyPull {
                     error!(
                         security_alert = true,
                         attempts = state.attempts,
-                        "the boot check could not reach the VTA; this service will not learn \
-                         of a withdrawal of its keys until a reload finds keys missing or it \
-                         restarts"
+                        last_failure = %state.last_failure,
+                        "the boot check gave up without a usable answer from the VTA; unless \
+                         `interval_secs` is set, this service will not learn of a withdrawal of \
+                         its keys until a reload finds keys missing or it restarts"
                     );
                 }
             }
@@ -1107,6 +1180,15 @@ impl KeyPull {
     fn record(&self, outcome: &PullOutcome, now: u64) {
         let mut state = self.state();
         state.last_attempt = now;
+        if let PullOutcome::Failed { reason } = outcome {
+            state.last_failure = reason.clone();
+        }
+        if matches!(
+            outcome,
+            PullOutcome::Installed { .. } | PullOutcome::NothingNew
+        ) {
+            state.unsettled = false;
+        }
         if matches!(
             outcome,
             PullOutcome::Idle | PullOutcome::Withdrawn | PullOutcome::Halted { .. }
@@ -1120,11 +1202,8 @@ impl KeyPull {
             state.probe_pending = false;
             state.attempts = 0;
             state.not_before = 0;
-            if state.want.is_none() {
-                return;
-            }
         }
-        if state.want.is_none() && !state.probe_pending {
+        if state.want.is_none() && !state.probe_pending && !state.unsettled {
             return;
         }
         state.attempts = state.attempts.saturating_add(1);
@@ -1159,7 +1238,7 @@ impl KeyPull {
         if ctx.identity.withdrawn() || !self.due(now) {
             return PullOutcome::Idle;
         }
-        let outcome = self.attempt(ctx, now).await;
+        let outcome = self.ask(ctx, now, false).await;
         match &outcome {
             PullOutcome::Idle | PullOutcome::Withdrawn | PullOutcome::Halted { .. } => {}
             PullOutcome::Installed { notes } => {
@@ -1263,7 +1342,9 @@ impl KeyPull {
         PullOutcome::Refused { reason }
     }
 
-    async fn attempt(&self, ctx: &PullContext<'_>, now: u64) -> PullOutcome {
+    /// Fetch and act on the answer. `again`: the second request of an attempt
+    /// whose first was refused ([`Self::precondition_failed`]).
+    async fn ask(&self, ctx: &PullContext<'_>, now: u64, again: bool) -> PullOutcome {
         let credential = match read_credential(ctx.secret_store).await {
             Ok(Some(credential)) => credential,
             Ok(None) => {
@@ -1315,7 +1396,9 @@ impl KeyPull {
             }
         };
         let document = match fetched {
-            Fetched::Sealed(answer) => return self.sealed_answer(ctx, *answer, now).await,
+            Fetched::Sealed(answer) => {
+                return self.sealed_answer(ctx, &request, *answer, now, again).await;
+            }
             Fetched::NotAsked(why) => return self.not_asked(why, &listed),
             // A 1.0 answer where 1.0 may not be asked: a fetcher out of step
             // with the policy. Nothing in it is read.
@@ -1366,11 +1449,9 @@ impl KeyPull {
             Ok(Reply::Refused {
                 code,
                 unbelieved: None,
-            }) if code == WITHDRAWN_CODE => match self.seen_holding(ctx).await {
-                Ok(true) => self.begin_withdrawal(ctx, now).await,
-                Ok(false) => self.halt(ctx, None, now).await,
-                Err(e) => self.halt(ctx, Some(e), now).await,
-            },
+            }) if code == WITHDRAWN_CODE => {
+                self.precondition_failed(ctx, &request, now, again).await
+            }
             Ok(Reply::Refused {
                 code,
                 unbelieved: Some(why),
@@ -1465,19 +1546,17 @@ impl KeyPull {
     async fn sealed_answer(
         &self,
         ctx: &PullContext<'_>,
+        request: &FetchRequest,
         answer: Result<ContextSecretsRelease, VtaError>,
         now: u64,
+        again: bool,
     ) -> PullOutcome {
         let release = match answer {
             Ok(release) => release,
             // Believed: the SDK makes this variant only from a refusal whose
             // proof verified as the VTA's (2.0 producer item 9).
             Err(VtaError::ContextKeysWithdrawn(_)) => {
-                return match self.seen_holding(ctx).await {
-                    Ok(true) => self.begin_withdrawal(ctx, now).await,
-                    Ok(false) => self.halt(ctx, None, now).await,
-                    Err(e) => self.halt(ctx, Some(e), now).await,
-                };
+                return self.precondition_failed(ctx, request, now, again).await;
             }
             Err(VtaError::KeysExposed(why)) => {
                 error!(
@@ -1563,9 +1642,86 @@ impl KeyPull {
         Ok(seen.as_deref() == Some(ctx.identity.did.as_str()))
     }
 
-    /// A believed `failedPrecondition` from a context never seen to hold this
-    /// DID (or whose record cannot be read): stop operating as in a
-    /// withdrawal — every live key out of memory, signing suspended, the
+    /// A believed `failedPrecondition`: the context has no DID whose keys may
+    /// be used. From a context seen to hold this DID it is a withdrawal. From
+    /// one never seen to (or whose record cannot be read), it is about this
+    /// service only if the VTA also says that the context's DID is this
+    /// service's. A context with no DID or another one is a wrong `[vta]
+    /// context_id`, no word on this DID's keys: a failed attempt.
+    ///
+    /// The DID may have been recorded on the context after the refusal and
+    /// before that answer, and the refusal is then out of date. So the keys
+    /// are asked for once more, and only a refusal of that request (`again`)
+    /// halts the service; any other answer to it is taken as it is.
+    async fn precondition_failed(
+        &self,
+        ctx: &PullContext<'_>,
+        request: &FetchRequest,
+        now: u64,
+        again: bool,
+    ) -> PullOutcome {
+        let unreadable = match self.seen_holding(ctx).await {
+            Ok(true) => return self.begin_withdrawal(ctx, now).await,
+            Ok(false) => None,
+            Err(e) => Some(e),
+        };
+        if again {
+            return self.halt(ctx, unreadable, now).await;
+        }
+        self.state().unsettled = true;
+        if let Some(e) = &unreadable {
+            error!(
+                did = %ctx.identity.did,
+                security_alert = true,
+                "the VTA answered {WITHDRAWN_CODE} for context `{}`, and the record of whether \
+                 this context ever released this service's keys cannot be read ({e}); asking the \
+                 VTA which DID the context has",
+                self.context_id
+            );
+        }
+        let has = match tokio::time::timeout(request.timeout, self.fetcher.context_did(request))
+            .await
+            .unwrap_or_else(|_| Err("the VTA did not answer in time".into()))
+        {
+            Ok(Some(did)) if crate::scid::same_log(&did, &ctx.identity.did) => {
+                return Box::pin(self.ask(ctx, now, true)).await;
+            }
+            Ok(Some(did)) => format!("has another DID, {did}"),
+            Ok(None) => "has no DID recorded".into(),
+            Err(why) => {
+                error!(
+                    did = %ctx.identity.did,
+                    security_alert = true,
+                    reason = %why,
+                    "the VTA answered {WITHDRAWN_CODE} for context `{}`, and which DID the \
+                     context has could not be read: this service's keys may be withdrawn, and it \
+                     goes on with them and keeps asking until the VTA says. Check with `pnm \
+                     contexts get {}`",
+                    self.context_id, self.context_id
+                );
+                return PullOutcome::Failed {
+                    reason: format!(
+                        "the VTA answered {WITHDRAWN_CODE} for context `{}`, and which DID the \
+                         context has could not be read: {why}",
+                        self.context_id
+                    ),
+                };
+            }
+        };
+        self.state().unsettled = false;
+        PullOutcome::Failed {
+            reason: format!(
+                "the VTA context `{}` {has}, so it has no keys for this service ({}), which goes \
+                 on with the keys it holds. Correct [vta] context_id, or record this DID on the \
+                 context (`pnm contexts update-did`)",
+                self.context_id, ctx.identity.did
+            ),
+        }
+    }
+
+    /// A believed `failedPrecondition` for this service's DID from a context
+    /// never seen to release its keys (or whose record cannot be read): stop
+    /// operating as in a withdrawal — every live key out of memory, signing suspended, the
     /// listener stopped — and record it, so a restart stays stopped; but
     /// destroy nothing, since the keys may have been imported offline. The
     /// operator clears it with `identity-clear-withdrawal`.
@@ -1577,12 +1733,12 @@ impl KeyPull {
     ) -> PullOutcome {
         let identity = ctx.identity;
         let reason = format!(
-            "the VTA answered {WITHDRAWN_CODE} for context `{}`, which has never been seen to \
-             hold this service's DID{}: most likely `[vta] context_id` names the wrong context, \
-             or no DID is recorded on it. The service has stopped operating as its DID and \
-             stays stopped across restarts. The keys it held are refused for good, never \
-             used again, but not destroyed. Correct the configuration, import a fresh key set \
-             the DID's document lists, then run `identity-clear-withdrawal`",
+            "the VTA answered {WITHDRAWN_CODE} for context `{}`, whose keys this service has \
+             never been seen to receive{}: its DID is deactivated, or its keys were withdrawn. \
+             The service has stopped operating as its DID and stays stopped across restarts. \
+             The keys it held are refused for good, never used again, but not destroyed. \
+             Import a fresh key set the DID's document lists (or, if `[vta] context_id` is \
+             wrong, correct it as well), then run `identity-clear-withdrawal`",
             self.context_id,
             unreadable
                 .map(|e| format!(" (the record cannot be read: {e})"))

@@ -823,17 +823,16 @@ pub fn spawn_workers(state: &AppState, sup: &mut Supervisor, skip: &'static [&'s
     // The runtime key pull, its own worker: a fetch waits on the VTA for up
     // to its timeout, which must hold up no periodic tick.
     if !skip.contains(&tasks::IDENTITY_KEY_PULL)
-        && state
-            .identity
-            .as_ref()
-            .is_some_and(|i| i.key_pull().is_some())
+        && did_hosting_common::server::key_pull_loop::enabled(state)
     {
         let pull_state = state.clone();
         sup.spawn(
             Stage::Workers,
             tasks::IDENTITY_KEY_PULL,
             Policy::Restart,
-            move |sd| crate::identity_rotation::run_key_pull_loop(pull_state.clone(), sd.watch()),
+            move |sd| {
+                did_hosting_common::server::key_pull_loop::run(pull_state.clone(), sd.watch())
+            },
         );
     }
     let periodic_state = state.clone();

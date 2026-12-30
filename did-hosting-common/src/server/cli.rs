@@ -38,6 +38,10 @@ pub enum Service {
     Control,
     /// `did-hosting-daemon`, both in one process.
     Daemon,
+    /// `webvh-witness`, the standalone witness.
+    Witness,
+    /// `webvh-watcher`, the standalone watcher.
+    Watcher,
 }
 
 impl Service {
@@ -47,6 +51,8 @@ impl Service {
             Self::Server => "did-hosting-server",
             Self::Control => "did-hosting-control",
             Self::Daemon => "did-hosting-daemon",
+            Self::Witness => "webvh-witness",
+            Self::Watcher => "webvh-watcher",
         }
     }
 
@@ -56,6 +62,8 @@ impl Service {
             Self::Server => "server",
             Self::Control => "control",
             Self::Daemon => "daemon",
+            Self::Witness => "witness",
+            Self::Watcher => "watcher",
         }
     }
 
@@ -65,6 +73,8 @@ impl Service {
             Self::Server => "server",
             Self::Control => "control plane",
             Self::Daemon => "daemon",
+            Self::Witness => "witness",
+            Self::Watcher => "watcher",
         }
     }
 
@@ -76,15 +86,19 @@ impl Service {
             Self::Control => OfflineOpenNextStep::Setup {
                 binary: self.binary(),
             },
-            Self::Server | Self::Daemon => OfflineOpenNextStep::ImportSecrets {
-                binary: self.binary(),
-            },
+            Self::Server | Self::Daemon | Self::Witness | Self::Watcher => {
+                OfflineOpenNextStep::ImportSecrets {
+                    binary: self.binary(),
+                }
+            }
         }
     }
 }
 
-/// What the shared commands read from a binary's configuration.
-pub trait ServiceConfig {
+/// What the commands on the service's own keys ([`KeysCommand`],
+/// [`ClearWithdrawalArgs`]) read from a binary's configuration: every
+/// service has it, the witness and the watcher included.
+pub trait KeysConfig {
     /// The file the configuration was loaded from.
     fn config_path(&self) -> &Path;
     /// The service's store (`[store]`).
@@ -95,14 +109,18 @@ pub trait ServiceConfig {
     fn server_did(&self) -> Option<&str>;
     /// The mediator its DID advertises.
     fn mediator_did(&self) -> Option<&str>;
+    /// `[identity]`.
+    fn identity(&self) -> &IdentityConfig;
+}
+
+/// What the other shared commands read from a binary's configuration.
+pub trait ServiceConfig: KeysConfig {
     /// The public URL it serves.
     fn public_url(&self) -> Option<&str>;
     /// `[features]`.
     fn features(&self) -> &FeaturesConfig;
     /// `[hosting]`.
     fn hosting(&self) -> &HostingConfig;
-    /// `[identity]`.
-    fn identity(&self) -> &IdentityConfig;
     /// `[server]`: the bind address.
     fn server(&self) -> &ServerConfig;
     /// `[auth]`.
@@ -217,29 +235,7 @@ pub enum IdentityCommand {
         #[arg(long)]
         did_witness: Option<PathBuf>,
     },
-    /// Operate as the service's DID again after its VTA withdrew the keys
-    /// (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID
-    /// to a fresh key set.
-    ///
-    /// Import the new key set first (`import-secrets --vta-bundle` or
-    /// `import-sealed`) and publish the rotated document. Refused for a
-    /// deactivated DID, and unless the secret store holds no revoked key —
-    /// the withdrawn keys stay revoked for good — every key it holds is one
-    /// the current document lists, and its signing and key-agreement keys
-    /// are the ones that document gives. The runtime key pull never clears
-    /// it.
-    ///
-    /// It also recovers from a halt (a context never seen to hold the DID
-    /// refused its keys): every key the halt refused that the secret store
-    /// still holds, retired ones included, is destroyed before the record is
-    /// cleared; a halted key as the new current set is refused, and if the
-    /// destruction fails nothing is cleared.
-    ///
-    /// The service must be STOPPED: a local (fjall) store is locked while it
-    /// runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop
-    /// every process using it first, or a running one keeps operating as
-    /// withdrawn and may write the record again.
-    IdentityClearWithdrawal,
+    IdentityClearWithdrawal(ClearWithdrawalArgs),
     IdentityLiftSuspension(LiftSuspensionArgs),
     /// Stop honouring a superseded identity generation immediately.
     ///
@@ -301,6 +297,48 @@ impl LiftSuspensionArgs {
     }
 }
 
+/// Operate as the service's DID again after its VTA withdrew the keys
+/// (`vta/contexts/secrets:failedPrecondition`) and then rotated the DID
+/// to a fresh key set.
+///
+/// Import the new key set first (`import-secrets --vta-bundle` or
+/// `import-sealed`) and publish the rotated document. Refused for a
+/// deactivated DID, and unless the secret store holds no revoked key —
+/// the withdrawn keys stay revoked for good — every key it holds is one
+/// the current document lists, and its signing and key-agreement keys
+/// are the ones that document gives. The runtime key pull never clears
+/// it.
+///
+/// It also recovers from a halt (a context never seen to hold the DID
+/// refused its keys): every key the halt refused that the secret store
+/// still holds, retired ones included, is destroyed before the record is
+/// cleared; a halted key as the new current set is refused, and if the
+/// destruction fails nothing is cleared.
+///
+/// The service must be STOPPED: a local (fjall) store is locked while it
+/// runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop
+/// every process using it first, or a running one keeps operating as
+/// withdrawn and may write the record again.
+#[derive(Debug, clap::Args)]
+pub struct ClearWithdrawalArgs {}
+
+impl ClearWithdrawalArgs {
+    /// Run against the service's own store and secret store. Local only: it
+    /// opens them directly, and no transport reaches it.
+    pub async fn run<C: KeysConfig>(&self, config: &C) -> CliResult {
+        // Its security alert must reach a log: subcommands do not set
+        // tracing up otherwise.
+        super::config::init_tracing(&super::config::LogConfig::default());
+        super::cli_identity::run_clear_withdrawal(
+            config.store(),
+            config.secrets(),
+            config.config_path(),
+            config.server_did(),
+        )
+        .await
+    }
+}
+
 impl IdentityCommand {
     /// Run the command as `service`, against the configuration `load`
     /// returns.
@@ -350,17 +388,7 @@ impl IdentityCommand {
                 super::config::init_tracing(&super::config::LogConfig::default());
                 cli_identity::run_accept_older_log(config.store(), config.server_did()).await
             }
-            Self::IdentityClearWithdrawal => {
-                // Its security alert must reach a log.
-                super::config::init_tracing(&super::config::LogConfig::default());
-                cli_identity::run_clear_withdrawal(
-                    config.store(),
-                    config.secrets(),
-                    config.config_path(),
-                    config.server_did(),
-                )
-                .await
-            }
+            Self::IdentityClearWithdrawal(args) => args.run(&config).await,
             Self::IdentityLiftSuspension(args) => {
                 args.run(config.store(), config.server_did()).await
             }
@@ -398,7 +426,7 @@ impl IdentityCommand {
 /// so whether it has a mediator is read from what it recorded; not known, it
 /// is taken to have one, which keeps a key longer.
 fn default_grace_secs(
-    config: &impl ServiceConfig,
+    config: &impl KeysConfig,
     generations: Option<&[super::identity::IdentityGeneration]>,
 ) -> u64 {
     let current = generations.and_then(|g| g.first());
@@ -702,7 +730,7 @@ pub enum KeysCommand {
 
 impl KeysCommand {
     /// Run the command against the configuration `load` returns.
-    pub async fn run<C: ServiceConfig>(self, service: Service, load: Loader<'_, C>) -> CliResult {
+    pub async fn run<C: KeysConfig>(self, service: Service, load: Loader<'_, C>) -> CliResult {
         let config = load()?;
         match self {
             Self::ImportSecrets {
@@ -783,7 +811,7 @@ impl KeysCommand {
 /// document (from this service's hosted log, else resolved), then the
 /// store's revocations and hosted log, the plan, and the write — the same
 /// path the runtime pull takes. Says what it stored.
-async fn install_bundle_cli<C: ServiceConfig>(
+async fn install_bundle_cli<C: KeysConfig>(
     config: &C,
     secret_store: &dyn super::secret_store::SecretStore,
     bundle: &vta_sdk::did_secrets::DidSecretsBundle,
@@ -826,7 +854,7 @@ async fn install_bundle_cli<C: ServiceConfig>(
 /// that does not validate is an error, as is a remembered set that cannot
 /// be read. Without a `did` (no `server_did`, a pair import), only the
 /// remembered set.
-async fn read_revoked_seen<C: ServiceConfig>(
+async fn read_revoked_seen<C: KeysConfig>(
     config: &C,
     did: Option<&str>,
     document: Option<&serde_json::Value>,
@@ -896,7 +924,7 @@ fn report_import_plan(plan: &super::key_import::ImportPlan) {
     }
 }
 
-async fn import_secrets<C: ServiceConfig>(
+async fn import_secrets<C: KeysConfig>(
     config: &C,
     vta_bundle: Option<String>,
     signing_key: Option<String>,
@@ -996,7 +1024,7 @@ async fn import_secrets<C: ServiceConfig>(
     Ok(())
 }
 
-async fn export_sealed<C: ServiceConfig>(
+async fn export_sealed<C: KeysConfig>(
     config: &C,
     service: Service,
     request: &Path,
@@ -1169,7 +1197,7 @@ pub fn exportable_bundle(
     })
 }
 
-async fn import_sealed<C: ServiceConfig>(
+async fn import_sealed<C: KeysConfig>(
     config: &C,
     bundle: &Path,
     expect_digest: &str,
@@ -1496,7 +1524,7 @@ mod tests;
 /// does not validate) or when `offline` accepts the remembered revocations
 /// alone ([`super::revocation::require_resolved`]); otherwise a document that
 /// cannot be read refuses.
-async fn current_document<C: ServiceConfig>(
+async fn current_document<C: KeysConfig>(
     config: &C,
     did: &str,
     offline: bool,
@@ -1521,7 +1549,7 @@ async fn current_document<C: ServiceConfig>(
 /// when it hosts `did` (so the role-based pick works offline, and first), else
 /// resolved within a few seconds. The error says why the network resolve
 /// failed.
-async fn resolve_bundle_document<C: ServiceConfig>(
+async fn resolve_bundle_document<C: KeysConfig>(
     config: &C,
     did: &str,
 ) -> Result<serde_json::Value, String> {

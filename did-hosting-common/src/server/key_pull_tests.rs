@@ -216,6 +216,8 @@ struct Scripted {
     calls: AtomicUsize,
     sealed_calls: AtomicUsize,
     policies: StdMutex<Vec<VersionPolicy>>,
+    /// The DID the context has; unset, the service's own.
+    context_did: StdMutex<Option<Result<Option<String>, String>>>,
 }
 
 impl Scripted {
@@ -227,6 +229,7 @@ impl Scripted {
             calls: AtomicUsize::new(0),
             sealed_calls: AtomicUsize::new(0),
             policies: StdMutex::default(),
+            context_did: StdMutex::default(),
         })
     }
     /// Always the document `doc`.
@@ -253,6 +256,7 @@ impl Scripted {
             calls: AtomicUsize::new(0),
             sealed_calls: AtomicUsize::new(0),
             policies: StdMutex::default(),
+            context_did: StdMutex::default(),
         })
     }
     /// 1.0 requests sent.
@@ -288,6 +292,11 @@ impl KeyFetcher for Scripted {
             Choice::None(why) => Ok(Fetched::NotAsked(why)),
         }
     }
+
+    async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
+        let scripted = self.context_did.lock().unwrap().clone();
+        scripted.unwrap_or_else(|| Ok(Some(request.expected_did.clone())))
+    }
 }
 
 /// Never answers within the pull's timeout.
@@ -298,6 +307,10 @@ impl KeyFetcher for Silent {
     async fn fetch(&self, _request: &FetchRequest) -> Result<Fetched, String> {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         Err("unreachable".into())
+    }
+
+    async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
+        Ok(Some(request.expected_did.clone()))
     }
 }
 
@@ -993,8 +1006,211 @@ async fn a_believed_failed_precondition_from_a_context_seen_to_hold_the_did_dest
     assert_eq!(fetcher.calls(), 1);
 }
 
-/// The same refusal from a context never seen to hold this DID (most likely
-/// a misconfigured `context_id`) stops operating as a withdrawal does —
+/// The same refusal from a context that has no DID, another DID, or whose DID
+/// cannot be read, never seen to hold this one: a wrong `context_id`, not a
+/// withdrawal. Nothing stops, nothing is refused, and it is asked again.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_failed_precondition_about_no_did_of_ours_changes_nothing() {
+    for context_did in [
+        Ok(None),
+        Ok(Some("did:webvh:other:elsewhere.example".to_string())),
+        Err("no answer".to_string()),
+    ] {
+        for sealed in [false, true] {
+            let fx = Rotation::new().await;
+            let before = fx.secret_store.snapshot();
+            let fetcher = if sealed {
+                Scripted::sealed(vec![Err(VtaError::ContextKeysWithdrawn("none".into()))])
+            } else {
+                Scripted::document(refusal(WITHDRAWN_CODE).await)
+            };
+            *fetcher.context_did.lock().unwrap() = Some(context_did.clone());
+            let pull = booting(fetcher.clone());
+            let now = now_epoch();
+            let outcome = pull.tick_at(&fx.ctx(), now).await;
+            assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+            assert!(!fx.identity.withdrawn());
+            assert!(fx.identity.signing_suspension().is_none());
+            assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+            assert!(fx.remembered().await.keys().is_empty());
+            assert_eq!(fx.secret_store.snapshot().signing_key, before.signing_key);
+            let asked = fetcher.calls() + fetcher.sealed_calls();
+            pull.tick_at(&fx.ctx(), now + 1_000).await;
+            assert!(
+                fetcher.calls() + fetcher.sealed_calls() > asked,
+                "asked again after the backoff"
+            );
+        }
+    }
+}
+
+/// The DID is recorded on the context between the refusal and the question
+/// which DID it has: the keys are asked for again, and their answer stands.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_did_recorded_after_the_refusal_halts_nothing() {
+    let fx = Rotation::new().await;
+    // The second request gets no refusal (the script has no more answers).
+    let fetcher = Scripted::sealed(vec![Err(VtaError::ContextKeysWithdrawn("none".into()))]);
+    let outcome = booting(fetcher.clone())
+        .tick_at(&fx.ctx(), now_epoch())
+        .await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    assert_eq!(fetcher.sealed_calls(), 2, "asked again before halting");
+    assert!(!fx.identity.withdrawn());
+    assert!(fx.identity.signing_suspension().is_none());
+    assert!(!withdrawal_recorded(&fx.store, &fx.did).await.unwrap());
+    assert!(fx.remembered().await.keys().is_empty());
+}
+
+/// Halting takes two refusals, and either spelling of the service's DID.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn two_refusals_halt_whichever_way_the_context_spells_the_did() {
+    for scid in [false, true] {
+        let fx = Rotation::new().await;
+        let refused = || Err(VtaError::ContextKeysWithdrawn("none".into()));
+        let fetcher = Scripted::sealed(vec![refused(), refused()]);
+        let did = match scid {
+            false => fx.did.clone(),
+            true => crate::scid::scid_alias(&fx.did),
+        };
+        assert_eq!(scid, did != fx.did);
+        *fetcher.context_did.lock().unwrap() = Some(Ok(Some(did)));
+        let outcome = booting(fetcher.clone())
+            .tick_at(&fx.ctx(), now_epoch())
+            .await;
+        assert!(matches!(outcome, PullOutcome::Halted { .. }), "{outcome:?}");
+        assert_eq!(fetcher.sealed_calls(), 2);
+        assert!(fx.identity.withdrawn());
+    }
+}
+
+/// A record of what the context released that cannot be read is no reason to
+/// halt by itself: the VTA is asked which DID the context has, as without one.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn an_unreadable_record_still_asks_which_did_the_context_has() {
+    for (context_did, halts) in [
+        (Ok(None), false),
+        (Ok(Some("did:webvh:other:other.example".into())), false),
+        (Err("no answer".to_string()), false),
+        (Ok(Some(String::new())), true),
+    ] {
+        let fx = Rotation::new().await;
+        let refused = || Err(VtaError::ContextKeysWithdrawn("none".into()));
+        let fetcher = Scripted::sealed(vec![refused(), refused()]);
+        *fetcher.context_did.lock().unwrap() = Some(match halts {
+            true => Ok(Some(fx.did.clone())),
+            false => context_did,
+        });
+        let pull = booting(fetcher);
+        fx.store
+            .keyspace(KS_IDENTITY)
+            .unwrap()
+            .insert(
+                format!("{SEEN_PREFIX}{}", pull.context_id).into_bytes(),
+                &json!({"not": "a DID"}),
+            )
+            .await
+            .unwrap();
+        let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+        assert_eq!(
+            matches!(outcome, PullOutcome::Halted { .. }),
+            halts,
+            "{outcome:?}"
+        );
+        assert_eq!(fx.identity.withdrawn(), halts);
+        assert_eq!(
+            withdrawal_recorded(&fx.store, &fx.did).await.unwrap(),
+            halts
+        );
+    }
+}
+
+/// While the VTA refuses the keys and does not say which DID the context has,
+/// they may be withdrawn: the service goes on, and asks at the backoff, past
+/// `max_attempts`, until the VTA says.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_refusal_the_vta_does_not_explain_is_asked_about_until_it_does() {
+    for (settled, halts) in [(true, true), (false, false)] {
+        for boot in [true, false] {
+            let fx = Rotation::new().await;
+            let refused = || Err(VtaError::ContextKeysWithdrawn("none".into()));
+            let fetcher = Scripted::sealed((0..30).map(|_| refused()).collect());
+            *fetcher.context_did.lock().unwrap() = Some(Err("no answer".into()));
+            // At boot, or on `interval_secs` with nothing missing.
+            let every_minute = KeyPullConfig {
+                interval_secs: 60,
+                ..config(3)
+            };
+            let pull = match boot {
+                true => booting(fetcher.clone()),
+                false => KeyPull::new(&every_minute, &vta(), fetcher.clone()).unwrap(),
+            };
+            pull.state().probe_pending = boot;
+            let mut now = now_epoch();
+            for asked in 1..=8 {
+                pull.tick_at(&fx.ctx(), now).await;
+                assert_eq!(fetcher.sealed_calls(), asked);
+                pull.tick_at(&fx.ctx(), now + 1).await;
+                assert_eq!(fetcher.sealed_calls(), asked, "not before the backoff");
+                // `backoff_max_secs`, never longer.
+                now += 100;
+            }
+            assert!(!fx.identity.withdrawn());
+            assert!(!pull.state().exhausted_said);
+
+            *fetcher.context_did.lock().unwrap() = Some(match settled {
+                true => Ok(Some(fx.did.clone())),
+                false => Ok(None),
+            });
+            pull.tick_at(&fx.ctx(), now).await;
+            assert_eq!(fx.identity.withdrawn(), halts);
+            // A wrong context: the ordinary bound again, and why is said.
+            if boot && !halts {
+                let asked = fetcher.sealed_calls();
+                pull.tick_at(&fx.ctx(), now + 1_000).await;
+                assert_eq!(fetcher.sealed_calls(), asked);
+                let state = pull.state();
+                assert!(state.exhausted_said);
+                assert!(
+                    state.last_failure.contains("has no DID recorded"),
+                    "{}",
+                    state.last_failure
+                );
+            }
+        }
+    }
+}
+
+/// The VTA names this service's DID, and the request that would confirm the
+/// refusal gets no answer: still not settled, so still asked.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_refusal_that_is_not_confirmed_is_asked_about_until_it_is() {
+    let fx = Rotation::new().await;
+    let refused = || Err(VtaError::ContextKeysWithdrawn("none".into()));
+    let silent = || Err(VtaError::Protocol("no answer".into()));
+    let mut answers = vec![refused()];
+    answers.extend((0..8).map(|_| silent()));
+    answers.extend([refused(), refused()]);
+    let fetcher = Scripted::sealed(answers);
+    let pull = booting(fetcher.clone());
+    let mut now = now_epoch();
+    for _ in 0..8 {
+        pull.tick_at(&fx.ctx(), now).await;
+        assert!(!fx.identity.withdrawn());
+        now += 100;
+    }
+    pull.tick_at(&fx.ctx(), now).await;
+    assert!(fx.identity.withdrawn());
+}
+
+/// The same refusal from a context never seen to release this DID's keys, and
+/// whose DID the VTA says it is, stops operating as a withdrawal does —
 /// every key out of memory, recorded so a restart stays stopped — but
 /// destroys nothing until the operator recovers: `identity-clear-withdrawal`,
 /// onto a fresh key set, destroys every halted key held (retired ones too),
@@ -3440,9 +3656,8 @@ async fn each_2_0_refusal_maps_to_its_outcome() {
     assert!(fx.secret_store.snapshot().signing_key.is_empty());
 
     let fx = Rotation::new().await;
-    let pull = booting(Scripted::sealed(vec![Err(VtaError::ContextKeysWithdrawn(
-        "withdrawn".into(),
-    ))]));
+    let refused = || Err(VtaError::ContextKeysWithdrawn("withdrawn".into()));
+    let pull = booting(Scripted::sealed(vec![refused(), refused()]));
     let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
     assert!(matches!(outcome, PullOutcome::Halted { .. }), "{outcome:?}");
     assert!(fx.identity.withdrawn());
@@ -4030,8 +4245,8 @@ async fn a_halt_refuses_the_suspended_keys_too() {
     let old = public_of(&fx.old_ka);
     assert!(fx.remembered().await.is_uncleared_only(&old));
 
-    let withdrawn = VtaError::ContextKeysWithdrawn("withdrawn".into());
-    let pull = booting(Scripted::sealed(vec![Err(withdrawn)]));
+    let refused = || Err(VtaError::ContextKeysWithdrawn("withdrawn".into()));
+    let pull = booting(Scripted::sealed(vec![refused(), refused()]));
     let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
     assert!(matches!(outcome, PullOutcome::Halted { .. }), "{outcome:?}");
     for when in ["halted", "restarted"] {
@@ -4150,6 +4365,10 @@ impl KeyFetcher for OverHttp {
         })
         .await
         .unwrap()
+    }
+
+    async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
+        Ok(Some(request.expected_did.clone()))
     }
 }
 
@@ -4534,6 +4753,10 @@ async fn a_2_0_request_that_times_out_still_ends_1_x() {
         async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String> {
             request.sealed.record().await?;
             std::future::pending().await
+        }
+
+        async fn context_did(&self, request: &FetchRequest) -> Result<Option<String>, String> {
+            Ok(Some(request.expected_did.clone()))
         }
     }
     let fx = Rotation::new().await;
@@ -4926,4 +5149,192 @@ async fn a_crash_between_the_reload_writes_keeps_the_replaced_keys_grace_period(
     fx.secret_store.set(&secrets).await.unwrap();
     fx.restart().await;
     assert!(!fx.decrypts(&old_kid).await);
+}
+
+// -- the loop every service runs --------------------------------------------
+
+/// A service whose messaging is not up.
+#[cfg(feature = "store-fjall")]
+#[derive(Clone)]
+struct Service {
+    fx: Arc<Rotation>,
+    config: Arc<crate::server::config::IdentityConfig>,
+    reloads: Arc<AtomicUsize>,
+    /// How many more times opening the secret store panics.
+    panics: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "store-fjall")]
+impl Service {
+    async fn new() -> Self {
+        Self {
+            fx: Arc::new(Rotation::new().await),
+            config: Arc::default(),
+            reloads: Arc::default(),
+            panics: Arc::default(),
+        }
+    }
+
+    /// Run the loop. Dropping the sender, or sending, stops it.
+    fn start(
+        &self,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(crate::server::key_pull_loop::run(self.clone(), stopped));
+        (stop, run)
+    }
+}
+
+#[cfg(feature = "store-fjall")]
+#[async_trait::async_trait]
+impl crate::server::own_mediator::MessagingHost for Service {
+    const LISTENER_ID: &'static str = "test";
+
+    fn identity(&self) -> Option<&Arc<ServiceIdentity>> {
+        Some(&self.fx.identity)
+    }
+    fn store(&self) -> &Store {
+        &self.fx.store
+    }
+    fn messaging(&self) -> Option<&affinidi_messaging_didcomm_service::DIDCommService> {
+        None
+    }
+    async fn start_service(
+        &self,
+        _listeners: Vec<affinidi_messaging_didcomm_service::ListenerConfig>,
+        _shutdown: tokio_util::sync::CancellationToken,
+    ) -> Result<affinidi_messaging_didcomm_service::DIDCommService, AppError> {
+        Err(AppError::Internal("no messaging in this test".into()))
+    }
+}
+
+#[cfg(feature = "store-fjall")]
+#[async_trait::async_trait]
+impl crate::server::key_pull_loop::KeyPullHost for Service {
+    fn identity_config(&self) -> &crate::server::config::IdentityConfig {
+        &self.config
+    }
+    fn server_did(&self) -> Option<&str> {
+        Some(&self.fx.did)
+    }
+    fn open_secret_store(&self) -> Result<Box<dyn SecretStore>, AppError> {
+        let panics = self.panics.load(Ordering::SeqCst);
+        if panics > 0 {
+            self.panics.store(panics - 1, Ordering::SeqCst);
+            panic!("the store panics");
+        }
+        Ok(Box::new(self.fx.secret_store.clone()))
+    }
+    async fn reload_identity(&self) -> Result<(), AppError> {
+        self.reloads.fetch_add(1, Ordering::SeqCst);
+        self.fx.reload().await;
+        Ok(())
+    }
+}
+
+/// The loop fetches at once, installs, and reloads the service onto the key
+/// its document lists, without waiting for the reload interval.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_loop_installs_the_fetched_keys_and_reloads() {
+    let service = Service::new().await;
+    let fx = &service.fx;
+    fx.wanting(Scripted::document(fx.bundle().await)).await;
+    let (stop, run) = service.start();
+    let new_kid = format!("{}#key-2", fx.did);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !fx.decrypts(&new_kid).await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the rotated key is taken up");
+    assert_eq!(service.reloads.load(Ordering::SeqCst), 1);
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
+/// A loop that panics starts again and does its work; it stops when asked to,
+/// also while it waits to start again.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_loop_starts_again_after_a_panic() {
+    let service = Service::new().await;
+    let fx = &service.fx;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    assert!(
+        crate::server::key_pull_loop::spawn(&service, stopped).is_none(),
+        "no key pull configured"
+    );
+    fx.wanting(Scripted::document(fx.bundle().await)).await;
+    service.panics.store(1, Ordering::SeqCst);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run = crate::server::key_pull_loop::spawn(&service, stopped).expect("configured");
+    let new_kid = format!("{}#key-2", fx.did);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !fx.decrypts(&new_kid).await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the rotated key is taken up after the panic");
+    stop.send(true).unwrap();
+    run.await.unwrap();
+
+    service.panics.store(usize::MAX, Ordering::SeqCst);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run = crate::server::key_pull_loop::spawn(&service, stopped).expect("configured");
+    while service.panics.load(Ordering::SeqCst) == usize::MAX {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    stop.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("stopped")
+        .unwrap();
+}
+
+/// A VTA that does not answer does not hold a shutdown up.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn the_loop_stops_with_a_fetch_in_flight() {
+    let service = Service::new().await;
+    let slow = KeyPullConfig {
+        timeout_secs: 60,
+        ..config(3)
+    };
+    let pull = KeyPull::new(&slow, &vta(), Arc::new(Silent)).unwrap();
+    service.fx.identity.attach_key_pull(pull.clone());
+    let (stop, run) = service.start();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while pull.try_begin().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first tick starts at once");
+    stop.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("stopped without waiting for the VTA")
+        .unwrap();
+}
+
+/// Keys withdrawn while messaging is still starting: its listener may yet
+/// come up, so the loop goes on looking for one to stop.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_withdrawal_before_messaging_is_up_still_stops_the_listener_later() {
+    let service = Service::new().await;
+    let fx = &service.fx;
+    let pull = fx
+        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .await;
+    crate::server::key_pull_loop::pull_keys(&service).await;
+    assert!(fx.identity.withdrawn());
+    assert_eq!(service.reloads.load(Ordering::SeqCst), 0);
+    assert!(pull.listener_needs_stopping(&fx.identity));
 }
