@@ -148,6 +148,19 @@ const EXEMPT: &[Exemption] = &[
          RevokedSet it loads",
     ),
     (
+        "did-hosting-common/src/server/key_change.rs::done",
+        "fn done(&self,ctx:&PullContext<'_>,change:&OpenChange",
+        1,
+        "compares ids: which keys the identity runs on, and which are still beside them",
+    ),
+    (
+        "did-hosting-common/src/server/key_change.rs::held_under",
+        "fn held_under(ctx:&PullContext<'_>,held:Option<&ServerSecrets>",
+        1,
+        "names the keys to destroy: destroy hands them to enforce_revocations and let_go \
+         to purge, and nothing uses one",
+    ),
+    (
         "did-hosting-common/src/server/key_change.rs::follow",
         "fn follow(&self,ctx:&PullContext<'_>,now:u64)",
         1,

@@ -510,7 +510,7 @@ enum Ignored {
 #[derive(Debug, PartialEq, Eq)]
 enum Notice {
     /// To be done and answered.
-    Follow(OpenChange),
+    Follow(Box<OpenChange>),
     /// To fetch the keys: it cannot be read further.
     Unreadable(String),
 }
@@ -670,7 +670,7 @@ impl KeyPull {
                     self.fetch_soon();
                     return true;
                 }
-                if let Err(e) = open(ctx.store, did, change).await {
+                if let Err(e) = open(ctx.store, did, *change).await {
                     // The VTA repeats the notice, and asks nothing of a
                     // service that says nothing.
                     warn!("the key change could not be recorded ({e}); it is not answered yet");
@@ -793,7 +793,7 @@ impl KeyPull {
         if let Err(why) = check_keys(&ctx.identity.did, &notice) {
             return Ok(Notice::Unreadable(why));
         }
-        Ok(Notice::Follow(OpenChange {
+        Ok(Notice::Follow(Box::new(OpenChange {
             change_id: notice.change_id,
             phase: notice.phase,
             add: if notice.switch.is_empty() {
@@ -818,7 +818,7 @@ impl KeyPull {
             settled: false,
             attempts: 0,
             not_before: 0,
-        }))
+        })))
     }
 
     /// Go on with the change being followed: say whether this node holds the
