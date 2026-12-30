@@ -8,11 +8,11 @@
 //!
 //! 1. [`KeyPull::hear`] takes a notice: only one whose proof verifies as the
 //!    VTA the held credential names, addressed to that credential, about this
-//!    service's DID and context. It keeps the change ([`OpenChange`]) in the
+//!    service's DID and context. It keeps the change (`OpenChange`) in the
 //!    store, so a restart still answers, and has the pull fetch the keys at
 //!    once.
 //! 2. The pull installs the release and notes which bundle it was
-//!    ([`note_release`]).
+//!    (`note_release`).
 //! 3. [`KeyPull::follow_change`], after the reload, reads the secret store
 //!    back, checks that the new key-agreement keys decrypt, proves every key
 //!    the notice challenges, and answers.
@@ -25,7 +25,7 @@
 //! one connection for each DID. So one node, the owner of a lease in the
 //! store, listens and answers; the others fetch when they see the change. Each
 //! node keeps a row there at all times, which says what it holds, so the one
-//! that answers knows whom to wait for ([`LeaseRow`], [`NodeRow`]). A store
+//! that answers knows whom to wait for (`LeaseRow`, `NodeRow`). A store
 //! only one process can open needs none of it ([`Store::is_shared`]).
 
 use std::collections::{BTreeMap, VecDeque};
