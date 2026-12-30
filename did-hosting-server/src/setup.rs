@@ -497,11 +497,11 @@ async fn run_online_provision(
         transport: TransportSelection::from_flags(didcomm, tsp).unwrap_or(TransportSelection::Both),
         remote: None,
     };
-    let ask = vta_setup::build_webvh_provision_ask(
+    let ask = vta_setup::serve_own_log(vta_setup::build_webvh_provision_ask(
         &context_id,
         &shape,
         Some(&format!("did-hosting-server setup — {context_id}")),
-    );
+    ));
 
     eprintln!();
     eprintln!("  Provisioning server DID via VTA...");
