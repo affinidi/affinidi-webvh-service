@@ -25,8 +25,8 @@ rust-version = "1.95.0"
 [workspace.dependencies]
 
 # Affinidi Trust Development Kit
-# Moves in lockstep with vta-sdk / vti-common: vta-sdk 0.120 and vti-common
-# 0.96 both depend on affinidi-tdk ^0.62, so all three resolve to a single
+# Moves in lockstep with vta-sdk / vti-common: vta-sdk 0.122 and vti-common
+# 0.98 both depend on affinidi-tdk ^0.62, so all three resolve to a single
 # affinidi-tdk copy. This number is not chosen independently — read it off
 # whichever vta-sdk/vti-common pair the block below pins, and move it in the
 # same commit. A plain `cargo update` that floats vti-common on its own is how
@@ -57,7 +57,7 @@ affinidi-messaging-didcomm = { version = "0.17.3", features = ["post-quantum"] }
 affinidi-secrets-resolver = "0.7.5"
 # ML-DSA (FIPS 204) verification for the ML-DSA-44/65/87 JWS a SIOPv2
 # `id_token` may carry (`server::didcomm_unpack`). The same 0.5 line
-# affinidi-tdk 0.62 and vta-sdk 0.120 are built on; the `ml-dsa` feature is
+# affinidi-tdk 0.62 and vta-sdk 0.122 are built on; the `ml-dsa` feature is
 # named here rather than left to whichever dependency happens to turn it on.
 # 0.5.2 decodes an AKP `publicKeyJwk` (RFC 9964) to its ML-DSA key.
 affinidi-crypto = { version = "0.5.2", default-features = false, features = ["ed25519", "ml-dsa"] }
@@ -265,12 +265,14 @@ affinidi-did-common = "0.6.5"
 # resolution with `DocumentMismatch`.
 affinidi-did-webs = "0.17.0"
 
-# VTA SDK — 0.120, with vti-common 0.96, vti-secrets 0.69, vti-oob-server
-# 0.39 and vti-trust-task-server 0.42 (did-hosting-control), trust-tasks-rs
+# VTA SDK — 0.122, with vti-common 0.98, vti-secrets 0.71, vti-oob-server
+# 0.41 and vti-trust-task-server 0.44 (did-hosting-control), trust-tasks-rs
 # 0.48, affinidi-tdk 0.62, affinidi-messaging-sdk 0.60, -didcomm-service 0.48
-# and the test mediator 0.72: the line `vti-oob-server` 0.39 is built on.
+# and the test mediator 0.72: the line `vti-oob-server` 0.41 is built on.
 # 0.119 is the first with the `vta/contexts/secrets/2.0` client the runtime key
-# pull uses (`VtaClient::fetch_context_secrets_sealed`).
+# pull uses (`VtaClient::fetch_context_secrets_sealed`), 0.122 the first with
+# the proofs of possession a holder answers a key change with
+# (`sealed_transfer::possession`).
 # Wallet sign-in is served through `vti-oob-server` (the one implementation
 # of `auth/oob/*` the VTI services share), so this set moves when it does.
 # trust-tasks-rs 0.48 made a document's `proof` a `ProofOrSet`; this service
@@ -380,7 +382,7 @@ affinidi-did-webs = "0.17.0"
 # (`specs-core`, `specs-vta`); the others are never named in this repository,
 # and `vti-specs-vtc` alone is 850,000 generated lines that took 13 GiB to
 # compile in a fuzz build. Name a family here if code starts to use it.
-vta-sdk = { version = "0.120", default-features = false, features = [
+vta-sdk = { version = "0.122", default-features = false, features = [
   "session",
   "provision-integration",
   "provision-client",
