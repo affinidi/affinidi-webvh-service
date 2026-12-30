@@ -160,7 +160,31 @@ async fn call_probe(ts: &TestServer, path: &str) -> (StatusCode, Value) {
     )
 }
 
-/// `/readyz` is the store alone on a control plane: a stale own DID degrades
+/// A control plane that can sign nothing refuses every Trust Task, so it is
+/// neither healthy nor ready.
+#[tokio::test]
+async fn neither_healthy_nor_ready_while_signing_is_suspended() {
+    let ts = TestServer::start().await;
+    let identity = ts.state.identity.as_ref().expect("has an identity");
+    assert_eq!(call_probe(&ts, "/readyz").await.0, StatusCode::OK);
+    identity
+        .suspend_signing("the document lists another signing key".into(), Some(2))
+        .await;
+    assert_eq!(
+        call_probe(&ts, "/readyz").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"status": "notReady"})
+        )
+    );
+    assert_eq!(
+        call_health(ts.router()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(call_probe(&ts, "/livez").await.0, StatusCode::OK);
+}
+
+/// `/readyz` follows the store on a control plane whose identity is in order: a stale own DID degrades
 /// `/api/health` but leaves the control plane ready, because it serves no
 /// resolution. With its data directory gone it is not ready, and `/livez`
 /// stays `200` throughout.

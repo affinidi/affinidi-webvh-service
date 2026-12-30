@@ -76,7 +76,8 @@ pub async fn health(state: AppState) -> (StatusCode, Json<HealthResponse>) {
     )
 }
 
-/// The edge's `/readyz` check: its store, then the condition `/api/health`
+/// The edge's `/readyz` check: its store, its identity (out of order is
+/// `degraded`, never drained: resolution needs no key), then the condition `/api/health`
 /// reports, as the `serving` check. Both say the same thing to a load
 /// balancer: an edge whose own DID is not served, or that has gone past its
 /// replication staleness bound, may serve wrong or out-of-date state, which
@@ -84,6 +85,13 @@ pub async fn health(state: AppState) -> (StatusCode, Json<HealthResponse>) {
 pub fn readiness_probe(state: &AppState) -> did_hosting_common::server::probes::ReadinessProbe {
     let serving_state = state.clone();
     did_hosting_common::server::probes::ReadinessProbe::new(state.dids_ks.clone())
+        .with_identity(
+            did_hosting_common::server::identity::ServiceIdentity::operating_check(
+                state.identity.clone(),
+                state.config.server_did.is_some(),
+            ),
+            true,
+        )
         .with_serving_check(std::sync::Arc::new(move || {
             let state = serving_state.clone();
             Box::pin(async move {

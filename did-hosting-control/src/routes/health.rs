@@ -55,12 +55,19 @@ pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRe
     )
 }
 
-/// The control plane's `/readyz` check: its store, and nothing else. Its
+/// The control plane's `/readyz` check: its store, and whether it can sign
+/// (without that it refuses every Trust Task). Its
 /// `/api/health` own-DID check is about whether DID resolution serves the
 /// right identity, and a standalone control plane serves no resolution, so
 /// it is not a reason to stop sending it management traffic.
 pub fn readiness_probe(state: &AppState) -> did_hosting_common::server::probes::ReadinessProbe {
-    did_hosting_common::server::probes::ReadinessProbe::new(state.dids_ks.clone())
+    did_hosting_common::server::probes::ReadinessProbe::new(state.dids_ks.clone()).with_identity(
+        did_hosting_common::server::identity::ServiceIdentity::operating_check(
+            state.identity.clone(),
+            state.config.server_did.is_some(),
+        ),
+        false,
+    )
 }
 
 /// `GET /livez` and `GET /readyz` (see [`did_hosting_common::server::probes`]),

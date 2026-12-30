@@ -767,6 +767,39 @@ async fn the_fleet_is_administered_over_trust_tasks() {
     assert_eq!(code(&reply), "did-management/registry/deregister:notFound");
 }
 
+/// `identity/list` says when the service's identity is out of order: a key
+/// its DID document lists that it does not hold is named in the webvh
+/// extension, and gone from the answer once the key is there. While signing is
+/// suspended the task is refused `unavailable`: nothing could sign an answer.
+#[tokio::test]
+async fn identity_list_says_when_the_identity_is_out_of_order() {
+    use did_hosting_common::server::identity::RequiredKey;
+    let (state, _dir) = state().await;
+    let admin = member(&state, 55, Role::Admin).await;
+    let uri = t("did-management/identity/list/0.1");
+    let identity = state.identity.as_ref().unwrap();
+    identity.check_coverage(&[RequiredKey {
+        kid: format!("{}#kem", identity.did),
+        public_multibase: None,
+        why: "a sender seals to it",
+    }]);
+    let reply = call(&state, Via::Tsp, &admin, &uri, json!({})).await;
+    conforms(&reply);
+    let said = reply["payload"]["ext"]["vnd.affinidi.webvh"]["outOfOrder"].to_string();
+    assert!(said.contains("#kem"), "{reply}");
+
+    identity.check_coverage(&[]);
+    let reply = call(&state, Via::Tsp, &admin, &uri, json!({})).await;
+    conforms(&reply);
+    assert!(reply["payload"].get("ext").is_none(), "{reply}");
+
+    identity
+        .suspend_signing("the document lists another signing key".into(), Some(2))
+        .await;
+    let reply = call(&state, Via::Tsp, &admin, &uri, json!({})).await;
+    assert_eq!(code(&reply), "unavailable", "{reply}");
+}
+
 #[tokio::test]
 async fn the_service_describes_itself_to_administrators_only() {
     let (state, _dir) = state().await;
