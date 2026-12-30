@@ -24,7 +24,9 @@
   settles an outbox entry: a control plane sends the entry again as a set.
 - A `trust-task-error` an edge returns in the HTTPS reply is now handled as one
   that arrives as a message: a retryable one keeps the outbox entry queued,
-  where it used to settle it.
+  where it used to settle it, and one that refuses the document's proof keeps it
+  too, whether the edge's release writes `proofInvalid` or, as
+  `trust-task-error/0.1` does, `proof_invalid`.
 - `identity-proof-sets` lists the DIDs known to accept a proof set, or forgets
   one.
 

@@ -91,6 +91,8 @@ tracing-subscriber = { workspace = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
+# `test-support` builds the hybrid identities of the Trust Task tests.
+did-hosting-common = { path = "../did-hosting-common", features = ["server-core", "test-support"] }
 affinidi-data-integrity = { workspace = true }
 affinidi-secrets-resolver = { workspace = true }
 didwebvh-rs = { workspace = true }

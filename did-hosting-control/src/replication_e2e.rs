@@ -658,6 +658,124 @@ async fn hybrid_nodes_learn_to_sign_with_both_keys() {
     }
 }
 
+/// What the outbox makes of a refusal in an HTTPS reply: a final one settles
+/// the entry, a retryable one is sent again after a wait, and one of the proof
+/// goes again at once as a set, or waits when it was one. The same whichever
+/// version of `trust-task-error` the edge's release answers with.
+#[tokio::test]
+async fn a_refusal_in_an_https_reply_is_settled_or_sent_again() {
+    use crate::outbox::{HeadAction, head_action};
+    use did_hosting_common::server::auth::session::now_epoch;
+    use did_hosting_common::server::trust_tasks::{identity_document_signer, sign_document};
+    use trust_tasks_rs::TrustTask;
+
+    /// What the edge answers next (error version, code, retryable), and
+    /// whether the document it got last carried a set.
+    type Script = Arc<std::sync::Mutex<((&'static str, &'static str, bool), Option<bool>)>>;
+
+    let mut f = hybrid_fleet().await;
+    let script: Script = Arc::new(std::sync::Mutex::new((("", "", false), None)));
+    let edge = f.edge.identity.clone().unwrap();
+    let edge_did = f.edge_did.clone();
+    let answer = {
+        let script = script.clone();
+        move |axum::Json(doc): axum::Json<TrustTask<Value>>| async move {
+            let (version, code, retryable) = {
+                let mut script = script.lock().unwrap();
+                script.1 = Some(doc.proof.as_ref().unwrap().is_set());
+                script.0
+            };
+            let refusal: TrustTask<Value> = serde_json::from_value(json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": format!("https://trusttasks.org/spec/trust-task-error/{version}"),
+                "threadId": doc.id,
+                "issuer": edge_did,
+                "recipient": doc.issuer,
+                "issuedAt": did_hosting_common::server::time::rfc3339_at(now_epoch()),
+                "payload": { "code": code, "retryable": retryable },
+            }))
+            .unwrap();
+            let signer = identity_document_signer(&edge, &edge_did).unwrap();
+            axum::Json(sign_document(&refusal, &signer).await.unwrap())
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/api/trust-tasks", axum::routing::post(answer));
+    let served = tokio::spawn(async move { axum::serve(listener, app).await });
+    did_hosting_common::server::trust_tasks::send::allow_loopback_peer_endpoints_for_tests();
+
+    // The edge's document names that endpoint and no messaging service.
+    let control = f.control.identity.clone().unwrap();
+    let (_, document) = ServiceIdentity::hybrid_for_tests(&f.edge_did, 92)
+        .await
+        .unwrap();
+    let mut document = serde_json::to_value(document).unwrap();
+    document["service"] = json!([{
+        "id": format!("{}#tasks", f.edge_did),
+        "type": "TrustTaskHTTPS",
+        "serviceEndpoint": base,
+    }]);
+    know(
+        &control,
+        &f.edge_did,
+        serde_json::from_value(document).unwrap(),
+    )
+    .await;
+    f.control.did_resolver = Some(control.did_resolver.clone());
+    let messaging = affinidi_messaging_didcomm_service::DIDCommService::start(
+        affinidi_messaging_didcomm_service::DIDCommServiceConfig { listeners: vec![] },
+        affinidi_messaging_didcomm_service::Router::new(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    f.control.didcomm_service = Arc::new(std::sync::OnceLock::from(messaging));
+
+    // (what the edge answers, whether the document it answers is a set, and
+    // whether its entry is then settled, due at once, or waits)
+    #[derive(Debug, PartialEq)]
+    enum Then {
+        Settled,
+        AtOnce,
+        Waits,
+    }
+    let peers = control.proof_set_peers().unwrap().clone();
+    for (refusal, set, then) in [
+        (("0.6", "taskFailed", false), false, Then::Settled),
+        (("0.6", "taskFailed", true), false, Then::Waits),
+        (("0.1", "proof_invalid", false), false, Then::AtOnce),
+        (("0.6", "proofInvalid", false), false, Then::AtOnce),
+        (("0.1", "proof_invalid", false), true, Then::Waits),
+        (("0.6", "proofInvalid", false), true, Then::Waits),
+    ] {
+        while let Some((key, _)) = f.head().await {
+            crate::outbox::remove(&f.control.store, key).await.unwrap();
+        }
+        if !set {
+            peers.forget(&f.edge_did).await.unwrap();
+        }
+        crate::server_push::send_domain_purge(&f.control, &f.edge_did, "edge.example.com")
+            .await
+            .unwrap();
+        *script.lock().unwrap() = (refusal, None);
+        crate::outbox::run_tick(&f.control).await;
+        assert_eq!(script.lock().unwrap().1, Some(set), "{refusal:?}");
+        let found = match f.head().await {
+            None => Then::Settled,
+            Some((_, entry)) if head_action(&entry, now_epoch()) == HeadAction::Send => {
+                Then::AtOnce
+            }
+            Some((_, entry)) => {
+                assert!(entry.last_error.is_some(), "{refusal:?}: a hard failure");
+                Then::Waits
+            }
+        };
+        assert_eq!(found, then, "{refusal:?} set: {set}");
+    }
+    served.abort();
+}
+
 /// The other way round: an edge whose one proof the control plane refuses
 /// learns from the refusal.
 #[tokio::test]

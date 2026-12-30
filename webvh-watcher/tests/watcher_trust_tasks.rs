@@ -512,6 +512,70 @@ async fn a_sender_that_disagrees_with_the_proof_is_not_answered() {
     }
 }
 
+/// A hybrid watcher tells an issuer whose document lacks its post-quantum proof
+/// so, once per document, in a refusal signed with both keys. The whole
+/// document is still accepted afterwards.
+#[tokio::test]
+async fn a_document_without_its_post_quantum_proof_is_refused_once() {
+    const ME: &str = "did:web:watcher.example";
+    const CALLER: &str = "did:web:caller.example";
+    use did_hosting_common::server::trust_tasks::{
+        build_service_verifier, identity_document_signer, send::build_signed_request,
+    };
+    for via in VIAS {
+        let (mut state, _dir) = watcher_state().await;
+        let (me, my_document) = ServiceIdentity::hybrid_for_tests(ME, 21).await.unwrap();
+        let (caller, document) = ServiceIdentity::hybrid_for_tests(CALLER, 22).await.unwrap();
+        let mut cache = me.did_resolver.clone();
+        cache.add_did_document(ME, my_document).await;
+        cache.add_did_document(CALLER, document).await;
+        // It sends a set whoever asks.
+        caller
+            .own_posture()
+            .note(affinidi_tdk::did_common::posture::CryptoPosture::Pq, None);
+        let mut config = (*state.config).clone();
+        config.server_did = Some(ME.into());
+        config.sync.source_dids = vec![CALLER.into()];
+        state.config = Arc::new(config);
+        state.trust_tasks_verifier = build_service_verifier(Some(&me))
+            .map(|verifier| Arc::new(verifier.without_forced_refresh()));
+        state.identity = Some(me);
+
+        let whole = build_signed_request(
+            MSG_SYNC_DELETE,
+            CALLER,
+            ME,
+            json!({ "mnemonic": "alice" }),
+            &identity_document_signer(&caller, CALLER).unwrap(),
+        )
+        .await
+        .unwrap();
+        let whole = serde_json::to_value(whole).unwrap();
+        assert_eq!(whole["proof"].as_array().unwrap().len(), 2);
+        let mut stripped = whole.clone();
+        stripped["proof"] = whole["proof"][0].clone();
+
+        let refusal = deliver(&state, via, CALLER, stripped.clone())
+            .await
+            .unwrap_or_else(|| panic!("{via:?}: refused with an answer"));
+        assert_eq!(refusal["payload"]["code"], "proofInvalid", "{via:?}");
+        assert_eq!(refusal["threadId"], whole["id"], "{via:?}");
+        assert_eq!(refusal["issuer"], ME, "{via:?}");
+        assert_eq!(refusal["recipient"], CALLER, "{via:?}");
+        assert_eq!(refusal["proof"].as_array().unwrap().len(), 2, "{via:?}");
+        assert_eq!(
+            deliver(&state, via, CALLER, stripped).await,
+            None,
+            "{via:?}: answered once"
+        );
+        let reply = deliver(&state, via, CALLER, whole).await.expect("answered");
+        assert!(
+            reply["type"].as_str().unwrap().ends_with("#response"),
+            "{via:?} {reply}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_replay_is_refused() {
     for via in VIAS {
