@@ -429,14 +429,16 @@ impl Gate<'_, '_> {
     ///   issuer itself, or — for a session that already exists — as that
     ///   session's delegate key.
     /// - An open read is counted against its source: anyone may ask, and each
-    ///   answer is signed.
+    ///   answer is signed. Over TSP and DIDComm, where a source is its sender
+    ///   and a sender costs nothing to create, all of those outside the ACL
+    ///   also share one limit.
     async fn admit(
         &self,
         doc: &trust_tasks_rs::TrustTask<Value>,
     ) -> Result<Admission, RoutedReply> {
         let (sender, type_uri, rule) = (self.sender, self.type_uri.as_str(), self.rule);
         if is_open_read(type_uri)
-            && let Err(e) = self.state.open_read_rate_limiter.try_consume(self.source())
+            && let Err(e) = self.charge_open_read().await
         {
             return Err(rejected(doc, e.failure_reject_reason()));
         }
@@ -765,16 +767,39 @@ impl Gate<'_, '_> {
         }
     }
 
+    /// Count one open read. The shared limit is not for members, so that no
+    /// one else can use up what they need; a failed ACL lookup counts as an
+    /// unknown sender.
+    async fn charge_open_read(&self) -> Result<(), did_hosting_common::server::error::AppError> {
+        let state = self.state;
+        state.open_read_rate_limiter.try_consume(self.source())?;
+        if self.https.is_some()
+            || matches!(
+                did_hosting_common::server::acl::get_acl_entry(&state.acl_ks, self.sender).await,
+                Ok(Some(_))
+            )
+        {
+            return Ok(());
+        }
+        state
+            .open_read_shared_limiter
+            .try_consume(crate::rate_limit::OPEN_READ_SHARED_KEY.to_string())
+    }
+
     /// Whether `doc`'s sender has not been told yet that its proofs do not
     /// suffice; recorded, so that a copy of it gets no signature. Under an id
     /// of its own, so that a document stripped of a proof on the way cannot
-    /// stop the whole one from being accepted.
+    /// stop the whole one from being accepted. For a signer the ACL does not
+    /// list only within the bounds of `crate::unlisted_signers`.
     fn not_told_before(&self, doc: &trust_tasks_rs::TrustTask<Value>, listed_signer: bool) -> bool {
         let state = self.state;
         let cache = if listed_signer {
             &state.replay_cache
         } else {
-            &state.unlisted_signers.other
+            if !state.unlisted_signers.charge_refusal(self.source()) {
+                return false;
+            }
+            &state.unlisted_signers.refusals
         };
         cache
             .check(

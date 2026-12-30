@@ -1107,6 +1107,69 @@ async fn a_document_without_its_post_quantum_proof_is_answered_signed_once() {
     }
 }
 
+/// What the control plane signs and remembers for a refused signer outside the
+/// ACL is bounded: a few signed refusals for each source, none for a copy, and a
+/// record of its own, whose loss only costs the signature.
+#[tokio::test]
+async fn refusals_to_unlisted_signers_are_signed_within_bounds() {
+    let challenge = "https://trusttasks.org/spec/auth/challenge/0.1";
+    let mut f = hybrid_fleet().await;
+    f.control.unlisted_signers =
+        Arc::new(crate::unlisted_signers::UnlistedSigners::default().with_refusals_per_hour(2));
+    let identity = f.control.identity.clone().unwrap();
+    identity
+        .own_posture()
+        .note(affinidi_did_common::posture::CryptoPosture::Pq, None);
+    let document = async |seed: u8| {
+        let (did, signer) = crate::signing::test_util::did_key_signer(&[seed; 32]);
+        let doc = did_hosting_common::server::trust_tasks::send::build_signed_request(
+            challenge,
+            &did,
+            &f.control_did,
+            json!({}),
+            &signer,
+        )
+        .await
+        .unwrap();
+        (did, serde_json::to_vec(&doc).unwrap())
+    };
+    let signed = async |(did, doc): &(String, Vec<u8>)| {
+        let reply = crate::tsp::run_tsp_trust_task(&f.control, did, doc)
+            .await
+            .unwrap()
+            .expect("answered");
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["payload"]["code"], "proofInvalid", "{reply}");
+        reply.get("proof").is_some()
+    };
+    let records = || f.control.unlisted_signers.refusals.len();
+
+    let first = document(101).await;
+    assert!(signed(&first).await);
+    // The copy takes the second of the two, and no record.
+    assert!(!signed(&first).await);
+    assert!(!signed(&document(101).await).await, "a third");
+    assert_eq!(records(), 1);
+    assert!(signed(&document(102).await).await, "another source");
+    assert_eq!(records(), 2);
+
+    // Full: the refusal still goes out, unsigned.
+    let max = crate::unlisted_signers::REFUSALS_MAX_ENTRIES;
+    for i in 0..max * 2 {
+        let _ = f.control.unlisted_signers.refusals.check(
+            &format!("did:key:{}", i / 50),
+            &i.to_string(),
+            Some(std::time::SystemTime::now()),
+        );
+    }
+    assert_eq!(records(), max);
+    assert!(!signed(&document(103).await).await, "full");
+    // Nothing of it is where accepted documents are recorded.
+    assert!(f.control.unlisted_signers.other.is_empty());
+    assert!(f.control.unlisted_signers.sign_in.is_empty());
+    assert!(f.control.replay_cache.is_empty());
+}
+
 /// A hybrid node sends a peer that is not hybrid one proof, which a release
 /// that predates proof sets can read.
 #[tokio::test]

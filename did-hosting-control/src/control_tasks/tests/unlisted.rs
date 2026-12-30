@@ -461,3 +461,40 @@ async fn open_reads_are_limited_per_source() {
     let challenge = send_signed(&state, Via::Tsp, &caller, CHALLENGE).await;
     assert_ne!(challenge["payload"]["code"], "unavailable", "{challenge}");
 }
+
+/// Over TSP and DIDComm a sender costs nothing to create, so those outside the
+/// ACL share one limit on open reads. A member and a client over HTTPS are not
+/// counted in it.
+#[tokio::test]
+async fn unknown_senders_share_a_limit_on_open_reads() {
+    let (mut state, _dir) = state().await;
+    state.open_read_shared_limiter =
+        Arc::new(did_hosting_common::server::rate_limit::KeyedRateLimiter::new("test", 2, 3600));
+    let admin = member(&state, 79, Role::Admin).await;
+    for via in [Via::Https, Via::Tsp, Via::Didcomm] {
+        ok(
+            &send_signed(&state, via, &admin, SERVER_INFO).await,
+            &t(SERVER_INFO),
+        );
+    }
+    for (seed, via, served) in [
+        (80, Via::Https, true),
+        (81, Via::Tsp, true),
+        (82, Via::Didcomm, true),
+        (83, Via::Tsp, false),
+        (84, Via::Didcomm, false),
+        (85, Via::Https, true),
+    ] {
+        let reply = send_signed(&state, via, &stranger(seed), SERVER_INFO).await;
+        if served {
+            ok(&reply, &t(SERVER_INFO));
+        } else {
+            assert_eq!(code(&reply), "unavailable", "{via:?} {reply}");
+            assert!(reply.get("proof").is_none(), "{reply}");
+        }
+    }
+    ok(
+        &send_signed(&state, Via::Tsp, &admin, SERVER_INFO).await,
+        &t(SERVER_INFO),
+    );
+}
