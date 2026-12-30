@@ -56,6 +56,7 @@ pub mod size;
 #[allow(clippy::result_large_err)]
 pub mod handlers;
 pub mod infra;
+pub mod requester;
 pub mod send;
 pub mod transport;
 pub mod verifier;
@@ -70,6 +71,7 @@ pub use bound::{
 /// private/loopback-hosted identity (`HostPolicy::AllowPrivate`) without taking
 /// a direct dependency on `didwebvh-rs`.
 pub use didwebvh_rs::host_policy::HostPolicy;
+pub use requester::RequesterKeys;
 pub use transport::{TSP_BINDING_URI, TspTransportHandler};
 pub use verifier::{
     TransportBoundVerifier, VerifyFailure, VerifyFailureKind, build_service_verifier,

@@ -1,4 +1,5 @@
-//! Shared `send-trust-task` CLI logic: sign one Trust Task with a `did:key`,
+//! Shared `send-trust-task` CLI logic: sign one Trust Task with the keys of a
+//! `did:key`, or of a DID that lists its own (a secrets bundle),
 //! `POST` it to a running control plane's `/api/trust-tasks`, verify the
 //! signed reply, and print the response payload as JSON.
 //!
@@ -17,12 +18,15 @@ use std::path::Path;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
 use affinidi_did_resolver_cache_sdk::network_resolvers::HostPolicy as CacheHostPolicy;
-use affinidi_tdk::secrets_resolver::secrets::Secret;
+use affinidi_tdk::secrets_resolver::secrets::{KeyType, Secret};
 use serde_json::Value;
+use vta_sdk::did_secrets::DidSecretsBundle;
 use vta_sdk::provision_client::EphemeralSetupKey;
 
-use super::trust_tasks::send::{build_signed_request, post_trust_task_https_verified};
-use super::trust_tasks::{HostPolicy, TransportBoundVerifier};
+use super::identity::{MethodRef, ed25519_signing_set, pq_signing_set, signing_secret_matches};
+use super::key_pull::InstallBundle;
+use super::trust_tasks::requester::{Service, send_request};
+use super::trust_tasks::{HostPolicy, RequesterKeys, TransportBoundVerifier};
 
 /// The registry prefix every Type URI this workspace speaks starts with.
 const SPEC_PREFIX: &str = "https://trusttasks.org/spec/";
@@ -110,8 +114,8 @@ pub fn parse_payload(inline: Option<&str>, file: Option<&Path>) -> Result<Value,
     Ok(value)
 }
 
-/// Sign `payload` as a `type_uri` request from the `--key` did:key, POST it to
-/// `server_did`'s `/api/trust-tasks`, verify the reply is `server_did`'s own
+/// Sign `payload` as a `type_uri` request with the keys in the `--key` file,
+/// POST it to `server_did`'s `/api/trust-tasks`, verify the reply is `server_did`'s own
 /// signed `#response`, and return its payload. A signed `trust-task-error`
 /// (and an unsigned refusal) is returned as an error naming its code.
 ///
@@ -129,23 +133,6 @@ pub async fn send_signed_task(
     let base = url.unwrap_or_else(|| loopback_base_url(default_host, default_port));
     let endpoint = format!("{}/api/trust-tasks", base.trim_end_matches('/'));
 
-    // Same did:key JSON `setup --setup-key-out` writes.
-    let key = EphemeralSetupKey::load_from(key_path)?;
-    let from = key.did.clone();
-    let mut signer = Secret::from_multibase(key.private_key_multibase(), None)
-        .map_err(|e| format!("the key is not a usable signing key: {e}"))?;
-    // Pin the signer's verificationMethod to the did:key's own VM
-    // (`did:key:<mb>#<mb>`). `from_multibase` leaves a hash-derived id the
-    // issuer does not control, so the recipient would reject the proof.
-    let public_mb = signer
-        .get_public_keymultibase()
-        .map_err(|e| format!("the key has no usable public key: {e}"))?;
-    signer.id = format!("{from}#{public_mb}");
-
-    let doc = build_signed_request(type_uri, &from, server_did, payload, &signer)
-        .await
-        .map_err(|e| format!("failed to sign the request: {e}"))?;
-
     // Resolve `server_did` to verify its signed reply — proves the answer came
     // from the real service DID, not another process holding the port.
     // `AllowPrivate`: this command dials a loopback/private endpoint by
@@ -158,10 +145,19 @@ pub async fn send_signed_task(
     )
     .await
     .map_err(|e| format!("could not build a DID resolver: {e}"))?;
-    let verifier =
-        TransportBoundVerifier::with_did_cache_and_host_policy(resolver, HostPolicy::AllowPrivate);
+    let verifier = TransportBoundVerifier::with_did_cache_and_host_policy(
+        resolver.clone(),
+        HostPolicy::AllowPrivate,
+    );
 
-    let reply = post_trust_task_https_verified(&from, server_did, &endpoint, &doc, &verifier)
+    let (from, keys) = load_signer(key_path, &resolver).await?;
+    let service = Service {
+        did: server_did,
+        url: &endpoint,
+        resolver: &resolver,
+        verifier: &verifier,
+    };
+    let reply = send_request(type_uri, &from, &keys, &service, payload)
         .await
         .map_err(|e| format!("request to {endpoint} failed: {e}"))?;
 
@@ -171,6 +167,86 @@ pub async fn send_signed_task(
     let payload: Value = crate::witness_client::read_reply(type_uri, reply)
         .map_err(|e| format!("request to {endpoint}: {e}"))?;
     Ok(payload)
+}
+
+/// The DID and keys in the `--key` file: the did:key JSON `setup
+/// --setup-key-out` writes, or a DID secrets bundle (`did` and `secrets`) of a
+/// DID that lists its own keys. Of a bundle, the keys used are the ones the
+/// DID's current document lists for its own requests.
+async fn load_signer(
+    path: &Path,
+    resolver: &DIDCacheClient,
+) -> Result<(String, RequesterKeys), Box<dyn std::error::Error>> {
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?,
+    );
+    // Not the parser's own words, which can quote the file.
+    if let Ok(bundle) = serde_json::from_str::<DidSecretsBundle>(&text) {
+        let bundle = InstallBundle(bundle);
+        let document = resolver
+            .resolve(&bundle.0.did)
+            .await
+            .map_err(|e| format!("could not resolve {}: {e}", bundle.0.did))?
+            .doc;
+        return bundle_signer(&bundle.0, &serde_json::to_value(&document)?);
+    }
+
+    let key = EphemeralSetupKey::load_from(path)?;
+    let from = key.did.clone();
+    let mut signer = Secret::from_multibase(key.private_key_multibase(), None)
+        .map_err(|e| format!("the key is not a usable signing key: {e}"))?;
+    // Pin the signer's verificationMethod to the did:key's own VM
+    // (`did:key:<mb>#<mb>`). `from_multibase` leaves a hash-derived id the
+    // issuer does not control, so the recipient would reject the proof.
+    let public_mb = signer
+        .get_public_keymultibase()
+        .map_err(|e| format!("the key has no usable public key: {e}"))?;
+    signer.id = format!("{from}#{public_mb}");
+    Ok((from, signer.into()))
+}
+
+/// The keys of `bundle` that `document`, its DID's, lists for signing requests:
+/// an Ed25519 one, and an ML-DSA-65 one where the document lists any ML-DSA
+/// key. A bundle without it is refused rather than signed with half.
+fn bundle_signer(
+    bundle: &DidSecretsBundle,
+    document: &Value,
+) -> Result<(String, RequesterKeys), Box<dyn std::error::Error>> {
+    let did = &bundle.did;
+    // The first of the `listed` keys that the bundle holds, of type `wanted`.
+    let held = |listed: &[MethodRef], wanted: KeyType| -> Result<Option<Secret>, String> {
+        for method in listed {
+            let Some(entry) = bundle.secrets.iter().find(|e| e.key_id == method.kid) else {
+                continue;
+            };
+            let key = vta_sdk::did_key::secret_from_entry(entry)
+                .map_err(|e| format!("the bundle's key {} cannot be used: {e}", method.kid))?;
+            if key.get_key_type() != wanted {
+                continue;
+            }
+            signing_secret_matches(
+                &key.get_private_keymultibase().map_err(|e| e.to_string())?,
+                &method.kid,
+                method.public_multibase.as_deref(),
+            )?;
+            return Ok(Some(key));
+        }
+        Ok(None)
+    };
+    let classical =
+        held(&ed25519_signing_set(did, document), KeyType::Ed25519)?.ok_or_else(|| {
+            format!("the bundle holds no Ed25519 key that {did} lists to sign requests with")
+        })?;
+    let keys = RequesterKeys::from(classical);
+    let listed = pq_signing_set(did, document);
+    if listed.is_empty() {
+        return Ok((did.clone(), keys));
+    }
+    let post_quantum = held(&listed, KeyType::MlDsa65)?.ok_or_else(|| {
+        format!("{did} lists an ML-DSA key, and the bundle holds no ML-DSA-65 key it lists")
+    })?;
+    Ok((did.clone(), keys.with_post_quantum(post_quantum)?))
 }
 
 /// The `send-trust-task` command: resolve `--type`, parse the payload, send,
@@ -328,5 +404,91 @@ mod tests {
             loopback_base_url("localhost", 8530),
             "http://localhost:8530"
         );
+    }
+
+    /// A bundle of the keys of a hybrid DID, and its document.
+    async fn hybrid_bundle() -> (DidSecretsBundle, Value) {
+        use crate::server::identity::ServiceIdentity;
+        use vta_sdk::did_secrets::SecretEntry;
+        use vta_sdk::keys::KeyType as Vta;
+        const DID: &str = "did:web:operator.example";
+        let (_, document) = ServiceIdentity::hybrid_for_tests(DID, 7).await.unwrap();
+        let entry = |id: &str, key_type, secret: Secret| SecretEntry {
+            key_id: format!("{DID}#{id}"),
+            key_type,
+            private_key_multibase: secret.get_private_keymultibase().unwrap(),
+        };
+        let bundle = DidSecretsBundle {
+            did: DID.into(),
+            secrets: vec![
+                entry(
+                    "key-2",
+                    Vta::MlDsa65,
+                    Secret::generate_ml_dsa_65(None, Some(&[7; 32])),
+                ),
+                entry(
+                    "key-1",
+                    Vta::Ed25519,
+                    Secret::generate_ed25519(None, Some(&[7; 32])),
+                ),
+            ],
+        };
+        (bundle, serde_json::to_value(&document).unwrap())
+    }
+
+    /// A bundle signs with the keys its DID document lists, and is refused when
+    /// it lacks one of them or holds another key under its name.
+    #[tokio::test]
+    async fn a_bundle_signs_with_the_keys_its_document_lists() {
+        let (bundle, document) = hybrid_bundle().await;
+        let (did, keys) = bundle_signer(&bundle, &document).unwrap();
+        assert_eq!(did, bundle.did);
+        assert!(keys.has_post_quantum());
+
+        // A document without an ML-DSA key asks for the Ed25519 one only.
+        let mut classical = document.clone();
+        for list in ["/authentication", "/keyRoles/operational"] {
+            *classical.pointer_mut(list).unwrap() = serde_json::json!([format!("{did}#key-1")]);
+        }
+        let (_, keys) = bundle_signer(&bundle, &classical).unwrap();
+        assert!(!keys.has_post_quantum());
+
+        let refused = |bundle: &DidSecretsBundle, why: &str| {
+            let err = bundle_signer(bundle, &document).err().unwrap().to_string();
+            assert!(err.contains(why), "{err}");
+        };
+        let mut without = bundle.clone();
+        without.secrets.remove(0);
+        refused(&without, "no ML-DSA-65 key it lists");
+        let mut without = bundle.clone();
+        without.secrets.remove(1);
+        refused(&without, "no Ed25519 key");
+        for (entry, other) in [
+            (0, Secret::generate_ml_dsa_65(None, Some(&[8; 32]))),
+            (1, Secret::generate_ed25519(None, Some(&[8; 32]))),
+        ] {
+            let mut replaced = bundle.clone();
+            replaced.secrets[entry].private_key_multibase =
+                other.get_private_keymultibase().unwrap();
+            let kid = replaced.secrets[entry].key_id.clone();
+            refused(&replaced, &kid);
+        }
+        assert!(bundle_signer(&bundle, &serde_json::json!({ "id": did })).is_err());
+    }
+
+    /// The `did:key` file `setup --setup-key-out` writes still signs, with its
+    /// one key.
+    #[tokio::test]
+    async fn a_did_key_file_signs_with_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        let key = EphemeralSetupKey::generate().unwrap();
+        key.persist_to(&path).unwrap();
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let (did, keys) = load_signer(&path, &resolver).await.unwrap();
+        assert_eq!(did, key.did);
+        assert!(!keys.has_post_quantum());
     }
 }

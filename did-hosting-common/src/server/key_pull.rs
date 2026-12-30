@@ -665,7 +665,7 @@ pub struct FetchedBundle {
 }
 
 /// The SDK's bundle type, for the install path, zeroized when dropped.
-struct InstallBundle(DidSecretsBundle);
+pub(crate) struct InstallBundle(pub(crate) DidSecretsBundle);
 
 impl From<&FetchedBundle> for InstallBundle {
     fn from(fetched: &FetchedBundle) -> Self {

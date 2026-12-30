@@ -257,8 +257,9 @@ pub enum AdminCommand {
     /// prints an empty array `[]`. A genuine refusal (an ungranted or revoked
     /// key) is reported as an error rather than an empty array.
     FetchMetrics {
-        /// Path to the signer's did:key JSON file — the MetricsReader key,
-        /// same format `setup --setup-key-out` writes.
+        /// Path to the signer's key file — the MetricsReader key: a did:key
+        /// JSON file as `setup --setup-key-out` writes, or the secrets bundle
+        /// of a DID.
         #[arg(long)]
         key: PathBuf,
         /// Base URL of the running service. Defaults to
@@ -271,14 +272,14 @@ pub enum AdminCommand {
     /// response payload as JSON.
     ///
     /// Every management operation is a Trust Task (docs/trust-tasks.md lists
-    /// them). Signs the request with the `--key` did:key, POSTs it to the
+    /// them). Signs the request with the `--key` file, POSTs it to the
     /// running service's `POST /api/trust-tasks`, verifies the reply is the
     /// service's own signed response, and prints its payload. The key is
     /// authorised like any other client: by its proof and its ACL entry (add it
     /// with `add-acl`). A refusal is reported as an error with its code.
     SendTrustTask {
-        /// Path to the signer's did:key JSON file — same format
-        /// `setup --setup-key-out` writes.
+        /// Path to the signer's key file: a did:key JSON file as `setup
+        /// --setup-key-out` writes, or the secrets bundle of a DID.
         #[arg(long)]
         key: PathBuf,
         /// The task: a full Type URI, or `<slug>/<version>` such as

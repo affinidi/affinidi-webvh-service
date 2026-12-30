@@ -819,6 +819,142 @@ async fn a_strangers_proof_set_leaves_no_record() {
     assert_eq!(known, [f.edge_did.as_str()]);
 }
 
+/// An error answers a member as any reply does: addressed to it and signed with
+/// both keys, over each transport.
+#[tokio::test]
+async fn an_error_reply_to_a_member_is_signed_with_both_keys() {
+    for via in VIAS {
+        let f = hybrid_fleet().await;
+        let edge = f.edge.identity.clone().unwrap();
+        // It sends a set whoever asks.
+        edge.own_posture()
+            .note(affinidi_did_common::posture::CryptoPosture::Pq, None);
+        // Refused by the task itself, for its cursor.
+        let request = did_hosting_server::replication::list_request(&f.edge, Some("no cursor"))
+            .await
+            .unwrap();
+        let refusal = f.ask_control(via, request.clone()).await.unwrap();
+        assert!(
+            did_hosting_common::server::trust_tasks::is_framework_error(&refusal.type_uri),
+            "{via:?} {refusal:?}"
+        );
+        assert_ne!(refusal.payload["code"], "proofInvalid", "{via:?}");
+        assert_eq!(refusal.thread_id.as_deref(), Some(request.id.as_str()));
+        assert_eq!(
+            cryptosuites(&serde_json::to_value(&refusal).unwrap()),
+            ["eddsa-jcs-2022", "mldsa65-jcs-2024"],
+            "{via:?}"
+        );
+        did_hosting_common::server::trust_tasks::verify_sender_bound(
+            &refusal,
+            Some(&f.control_did),
+            None,
+            &f.edge_did,
+            &did_hosting_server::messaging::state_verifier(&f.edge).unwrap(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{via:?}: the edge can verify the error: {e}"));
+    }
+}
+
+/// A control plane whose document lists no ML-DSA key signs an error with one
+/// proof.
+#[tokio::test]
+async fn a_classical_control_plane_signs_an_error_with_one_proof() {
+    let f = fleet().await;
+    let request = did_hosting_server::replication::list_request(&f.edge, Some("no cursor"))
+        .await
+        .unwrap();
+    let refusal = f.ask_control(Via::Tsp, request).await.unwrap();
+    assert!(did_hosting_common::server::trust_tasks::is_framework_error(
+        &refusal.type_uri
+    ));
+    assert!(!refusal.proof.as_ref().expect("signed").is_set());
+}
+
+/// An error that answers anybody else is not signed, and stays small: an
+/// altered document, one without a proof, one from a DID without an ACL entry,
+/// and one from a verified signer this service does not deal with.
+#[tokio::test]
+async fn an_error_reply_to_anybody_else_is_not_signed() {
+    const STRANGER: &str = "did:web:stranger.example";
+    const ECHOED: &str = "words-of-the-sender";
+    let f = hybrid_fleet().await;
+    let (stranger, document) = ServiceIdentity::hybrid_for_tests(STRANGER, 94)
+        .await
+        .unwrap();
+    know(f.control.identity.as_ref().unwrap(), STRANGER, document).await;
+    let edge = f.edge.identity.clone().unwrap();
+    for node in [&stranger, &edge] {
+        node.own_posture()
+            .note(affinidi_did_common::posture::CryptoPosture::Pq, None);
+    }
+    let signed = async |from: &ServiceIdentity, did: &str, task: &str, id: &str, payload: Value| {
+        let mut doc = did_hosting_common::server::trust_tasks::send::build_request(
+            task,
+            did,
+            &f.control_did,
+            payload,
+        )
+        .unwrap();
+        doc.id = id.into();
+        let signer =
+            did_hosting_common::server::trust_tasks::identity_document_signer(from, did).unwrap();
+        did_hosting_common::server::trust_tasks::sign_document(&doc, &signer)
+            .await
+            .unwrap()
+    };
+    let ask = async |did: &str, doc: Value| -> Value {
+        let reply =
+            crate::tsp::run_tsp_trust_task(&f.control, did, &serde_json::to_vec(&doc).unwrap())
+                .await
+                .unwrap()
+                .expect("answered");
+        serde_json::from_slice(&reply).unwrap()
+    };
+    let list = <did_hosting_common::tasks::did_management::did::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+    let info =
+        <did_hosting_common::tasks::did_management::server::info::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+    let own = signed(&edge, &f.edge_did, list, ECHOED, json!({ "limit": 1 })).await;
+    let mut altered = serde_json::to_value(&own).unwrap();
+    altered["payload"]["limit"] = json!(2);
+    let mut unsigned = altered.clone();
+    unsigned.as_object_mut().unwrap().remove("proof");
+    let unlisted = signed(&stranger, STRANGER, list, ECHOED, json!({ "limit": 1 })).await;
+    let unlisted = serde_json::to_value(&unlisted).unwrap();
+    // An open read, which a signer without an ACL entry may ask for, and an
+    // answer to a member when it is refused.
+    let nope = json!({ "nope": true });
+    let open = signed(&stranger, STRANGER, info, ECHOED, nope.clone()).await;
+    let open = serde_json::to_value(&open).unwrap();
+    let same = signed(&edge, &f.edge_did, info, ECHOED, nope).await;
+    let to_member = ask(&f.edge_did, serde_json::to_value(&same).unwrap()).await;
+    assert_eq!(cryptosuites(&to_member).len(), 2);
+
+    for (what, did, doc) in [
+        ("altered", f.edge_did.as_str(), altered),
+        ("without a proof", &f.edge_did, unsigned),
+        ("not in the ACL", STRANGER, unlisted),
+        ("a verified stranger", STRANGER, open),
+    ] {
+        let asked = doc.to_string().len();
+        let error = ask(did, doc).await;
+        assert!(
+            error["type"]
+                .as_str()
+                .unwrap()
+                .contains("/trust-task-error/"),
+            "{what}: {error}"
+        );
+        assert!(error.get("proof").is_none(), "{what}: {error}");
+        if what == "a verified stranger" {
+            assert_eq!(error["payload"], to_member["payload"]);
+        }
+        assert!(error.to_string().len() < asked + 1024, "{what}: {error}");
+    }
+}
+
 /// A hybrid node sends a peer that is not hybrid one proof, which a release
 /// that predates proof sets can read.
 #[tokio::test]

@@ -1214,7 +1214,7 @@ Options:
           Path to the configuration file
 
       --key <KEY>
-          Path to the signer's did:key JSON file — the MetricsReader key, same format `setup --setup-key-out` writes
+          Path to the signer's key file — the MetricsReader key: a did:key JSON file as `setup --setup-key-out` writes, or the secrets bundle of a DID
 
       --url <URL>
           Base URL of the running service. Defaults to `http://<server.host>:<server.port>` from config (a wildcard bind such as `0.0.0.0` / `::` is dialled as loopback)
@@ -1228,7 +1228,7 @@ Options:
 ```text
 Send one signed Trust Task to the running service and print the response payload as JSON.
 
-Every management operation is a Trust Task (docs/trust-tasks.md lists them). Signs the request with the `--key` did:key, POSTs it to the running service's `POST /api/trust-tasks`, verifies the reply is the service's own signed response, and prints its payload. The key is authorised like any other client: by its proof and its ACL entry (add it with `add-acl`). A refusal is reported as an error with its code.
+Every management operation is a Trust Task (docs/trust-tasks.md lists them). Signs the request with the `--key` file, POSTs it to the running service's `POST /api/trust-tasks`, verifies the reply is the service's own signed response, and prints its payload. The key is authorised like any other client: by its proof and its ACL entry (add it with `add-acl`). A refusal is reported as an error with its code.
 
 Usage: did-hosting-control send-trust-task [OPTIONS] --key <KEY> --type <TYPE>
 
@@ -1237,7 +1237,7 @@ Options:
           Path to the configuration file
 
       --key <KEY>
-          Path to the signer's did:key JSON file — same format `setup --setup-key-out` writes
+          Path to the signer's key file: a did:key JSON file as `setup --setup-key-out` writes, or the secrets bundle of a DID
 
       --type <TYPE>
           The task: a full Type URI, or `<slug>/<version>` such as `identity/list/0.1` or `did-management/registry/list/0.2`
@@ -2181,7 +2181,7 @@ Options:
           Path to the configuration file
 
       --key <KEY>
-          Path to the signer's did:key JSON file — the MetricsReader key, same format `setup --setup-key-out` writes
+          Path to the signer's key file — the MetricsReader key: a did:key JSON file as `setup --setup-key-out` writes, or the secrets bundle of a DID
 
       --url <URL>
           Base URL of the running service. Defaults to `http://<server.host>:<server.port>` from config (a wildcard bind such as `0.0.0.0` / `::` is dialled as loopback)
@@ -2195,7 +2195,7 @@ Options:
 ```text
 Send one signed Trust Task to the running service and print the response payload as JSON.
 
-Every management operation is a Trust Task (docs/trust-tasks.md lists them). Signs the request with the `--key` did:key, POSTs it to the running service's `POST /api/trust-tasks`, verifies the reply is the service's own signed response, and prints its payload. The key is authorised like any other client: by its proof and its ACL entry (add it with `add-acl`). A refusal is reported as an error with its code.
+Every management operation is a Trust Task (docs/trust-tasks.md lists them). Signs the request with the `--key` file, POSTs it to the running service's `POST /api/trust-tasks`, verifies the reply is the service's own signed response, and prints its payload. The key is authorised like any other client: by its proof and its ACL entry (add it with `add-acl`). A refusal is reported as an error with its code.
 
 Usage: did-hosting-daemon send-trust-task [OPTIONS] --key <KEY> --type <TYPE>
 
@@ -2204,7 +2204,7 @@ Options:
           Path to the configuration file
 
       --key <KEY>
-          Path to the signer's did:key JSON file — same format `setup --setup-key-out` writes
+          Path to the signer's key file: a did:key JSON file as `setup --setup-key-out` writes, or the secrets bundle of a DID
 
       --type <TYPE>
           The task: a full Type URI, or `<slug>/<version>` such as `identity/list/0.1` or `did-management/registry/list/0.2`

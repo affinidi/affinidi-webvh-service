@@ -96,7 +96,7 @@ pub(crate) async fn dispatch_trust_task_doc(
             )));
         }
     };
-    let reply = route_trust_task_doc(
+    let (reply, requester) = route_trust_task_doc(
         state,
         sender,
         bearer,
@@ -107,7 +107,20 @@ pub(crate) async fn dispatch_trust_task_doc(
         large_doc_charge,
     )
     .await?;
-    Ok(seal_reply(state, &secret, sender, reply).await)
+    Ok(seal_reply(state, &secret, sender, requester, reply).await)
+}
+
+/// Who a reply answers, as far as the gate established it: what decides
+/// whether a `trust-task-error` is signed ([`seal_reply`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Requester {
+    /// The document's proof verified, and its signer is listed in the ACL (or
+    /// is a configured watcher acknowledging a sync).
+    Member,
+    /// Anyone else: no proof was verified, or its signer is not one this
+    /// service deals with. A `did:key` made for the occasion proves nothing
+    /// more than that somebody asked.
+    Unproven,
 }
 
 /// The routing half of [`dispatch_trust_task_doc`]; replies are signed by the
@@ -143,7 +156,7 @@ pub(super) async fn route_trust_task_doc(
     doc: trust_tasks_rs::TrustTask<Value>,
     verifier: &did_hosting_common::server::trust_tasks::TransportBoundVerifier,
     large_doc_charge: Option<did_hosting_common::server::trust_tasks::size::LargeDocumentCharge>,
-) -> Result<RoutedReply, DIDCommServiceError> {
+) -> Result<(RoutedReply, Requester), DIDCommServiceError> {
     let my_vid = state
         .config
         .server_did
@@ -165,7 +178,7 @@ pub(super) async fn route_trust_task_doc(
     // reads one, and a local copy is a second place for it to drift from.
     if type_uri.starts_with(vta_sdk::inbound::TRUST_TASK_ERROR_PREFIX) {
         settle_peer_error(state, sender, my_vid, verifier, &doc).await;
-        return Ok(RoutedReply::Terminal);
+        return Ok((RoutedReply::Terminal, Requester::Unproven));
     }
 
     let gate = Gate {
@@ -179,11 +192,11 @@ pub(super) async fn route_trust_task_doc(
     };
     let admitted = match gate.admit(&doc).await {
         Ok(admitted) => admitted,
-        Err(refused) => return Ok(refused),
+        Err(refused) => return Ok((refused, Requester::Unproven)),
     };
     let listed_signer = match gate.prefilter(&doc, &admitted).await {
         Ok(listed_signer) => listed_signer,
-        Err(refused) => return Ok(refused),
+        Err(refused) => return Ok((refused, Requester::Unproven)),
     };
     let signed = admitted.signed;
     let self_registering = admitted.self_registering;
@@ -192,7 +205,12 @@ pub(super) async fn route_trust_task_doc(
         .await
     {
         Ok(verified) => verified,
-        Err(refused) => return Ok(refused),
+        Err(refused) => return Ok((refused, Requester::Unproven)),
+    };
+    let requester = if signed && listed_signer {
+        Requester::Member
+    } else {
+        Requester::Unproven
     };
     let replay_cache = match gate.check_replay(
         &doc,
@@ -202,7 +220,7 @@ pub(super) async fn route_trust_task_doc(
         &verified.principal,
     ) {
         Ok(replay_cache) => replay_cache,
-        Err(refused) => return Ok(refused),
+        Err(refused) => return Ok((refused, requester)),
     };
     let recorded = replay_cache.map(|_| {
         (
@@ -229,7 +247,7 @@ pub(super) async fn route_trust_task_doc(
     {
         replay_cache.release(signer, id, *issued_at);
     }
-    reply
+    Ok((reply?, requester))
 }
 
 /// The refusal of `doc` with `reason`, as the framework answers it.

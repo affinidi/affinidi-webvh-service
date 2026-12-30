@@ -301,8 +301,9 @@ const REPLY_CRYPTOSUITES: ReadonlyMap<unknown, string> = new Map([
  * Throws an {@link ApiError} (status 502: the upstream answered with
  * something the console will not accept) naming the first failure.
  *
- * Error documents are not passed here: the framework lets a
- * `trust-task-error` travel unsigned, and a rejection authorises nothing.
+ * Error documents are not passed here: a `trust-task-error` may be unsigned
+ * (the service signs one only for a member whose proof it verified), and a
+ * rejection authorises nothing.
  */
 export function checkReply(
   sent: Pick<TrustTaskDocument<unknown>, "id" | "type" | "issuer">,

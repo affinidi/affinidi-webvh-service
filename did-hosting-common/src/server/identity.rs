@@ -2124,17 +2124,34 @@ pub(crate) fn key_agreement_set(did: &str, document: &serde_json::Value) -> Vec<
 /// attestation key ([`IdentityGeneration::pq_signing_set`]).
 pub(crate) fn pq_signing_set(did: &str, document: &serde_json::Value) -> Vec<MethodRef> {
     use vta_sdk::keys::KeyType;
-    let roles = document.get("keyRoles").is_some_and(|r| r.is_object());
-    let operational = role_members(did, document, "operational");
-    method_refs(did, document, "authentication", |t| {
+    operational_set(did, document, |t| {
         matches!(
             t,
             Some(KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87)
         )
     })
-    .into_iter()
-    .filter(|m| !roles || operational.contains(&m.kid))
-    .collect()
+}
+
+/// [`pq_signing_set`] for the Ed25519 methods.
+pub(crate) fn ed25519_signing_set(did: &str, document: &serde_json::Value) -> Vec<MethodRef> {
+    operational_set(did, document, |t| {
+        matches!(t, Some(vta_sdk::keys::KeyType::Ed25519))
+    })
+}
+
+/// The methods of a kind `document` lists under `authentication`, only those
+/// bound to `operational` where it has key roles.
+fn operational_set(
+    did: &str,
+    document: &serde_json::Value,
+    kind: impl Fn(Option<vta_sdk::keys::KeyType>) -> bool,
+) -> Vec<MethodRef> {
+    let roles = document.get("keyRoles").is_some_and(|r| r.is_object());
+    let operational = role_members(did, document, "operational");
+    method_refs(did, document, "authentication", kind)
+        .into_iter()
+        .filter(|m| !roles || operational.contains(&m.kid))
+        .collect()
 }
 
 /// Whether the method `kid` (under `relationship`) is marked `revoked`.
