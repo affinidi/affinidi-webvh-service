@@ -17,9 +17,10 @@ and silence the warning, set `[identity.key_pull] enabled = false`.
 
 **A witness or watcher whose config already had `[vta] context_id`:** the line
 did nothing while it ran, and is used now. Check before the upgrade that it names
-the context whose DID is the service's own. If that DID is deactivated at the
-VTA, or its keys are withdrawn, the service stops and refuses its current keys
-for good. To hold this off, set `[identity.key_pull] enabled = false`.
+the context whose DID is the service's own, that the DID is active at the VTA,
+and that its keys are not withdrawn. If the DID is deactivated or its keys are
+withdrawn, the service stops and refuses its current keys for good. To hold this
+off, set `[identity.key_pull] enabled = false` before the upgrade.
 
 ### Changed — a wrong `[vta] context_id` no longer stops a service
 
@@ -33,6 +34,10 @@ that it asks again only when it restarts, when its DID document lists a key it
 does not hold, or every `interval_secs` when that is set. So restart the service
 once `[vta] context_id` or the context's DID is corrected. If the DID is its
 own, it asks for the keys once more, and stops only when that is refused too.
+
+If the VTA refuses the keys and does not say which DID the context has, the keys
+may be withdrawn. The service goes on using them, logs a security alert, and
+keeps asking at the backoff, with no limit on the attempts, until the VTA says.
 
 A service that an earlier version stopped over a wrong context stays stopped,
 and its keys stay refused. The rotation runbook says how it recovers.

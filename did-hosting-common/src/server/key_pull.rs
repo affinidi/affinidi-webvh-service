@@ -14,7 +14,8 @@
 //! `timeout_secs`, so a VTA that does not answer never holds a reload up.
 //! Failed attempts back off (doubling from `backoff_secs` to
 //! `backoff_max_secs`) and stop after `max_attempts` for the same missing
-//! keys; a reload that finds a different set missing starts again. With
+//! keys; a reload that finds a different set missing starts again. (A refusal
+//! that may mean a withdrawal is asked about until it is settled.) With
 //! `interval_secs` set it also fetches on that interval. At boot it asks
 //! once whatever is wanted, so a withdrawal the VTA still asserts is learnt
 //! again after a restart.
@@ -171,9 +172,12 @@
 //!   the current document lists; never the runtime pull.
 //! - **Never seen**: the pull asks the VTA which DID the context has. None, or
 //!   another one, is a wrong `[vta] context_id` and says nothing of this
-//!   DID's keys: a failed attempt, retried after the backoff. When it is this
-//!   service's DID, the refusal is about its keys, so the service stops as
-//!   for a withdrawal — every live key out of memory, signing suspended, the listener stopped, with a security alert — and
+//!   DID's keys: a failed attempt, retried after the backoff. While the VTA
+//!   does not say, the keys may be withdrawn: the service goes on with them
+//!   and is not bound by `max_attempts`, but asks until it is told. When it
+//!   is this service's DID, the refusal is about its keys, so the service
+//!   stops as for a withdrawal — every live key out of memory, signing
+//!   suspended, the listener stopped, with a security alert — and
 //!   refuses the keys it held live for good — halt rows
 //!   (`revocation::HALTED_PREFIX`) that every key-loading and install door
 //!   reads like revoked keys — and records it, so a restart stays stopped.
@@ -963,6 +967,11 @@ struct PullState {
     last_attempt: u64,
     /// Why the last attempt failed, for the "gave up" logs.
     last_failure: String,
+    /// The VTA refused the keys, and whether that is a withdrawal is not
+    /// settled ([`KeyPull::precondition_failed`]): asked until it is, however
+    /// many attempts that takes. An answer that is not believed settles
+    /// nothing.
+    unsettled: bool,
     /// Whether "attempts exhausted" was already said for `want`.
     exhausted_said: bool,
     /// A withdrawal or halt acted on in memory and not yet written down.
@@ -1126,6 +1135,9 @@ impl KeyPull {
         if now < state.not_before {
             return false;
         }
+        if state.unsettled {
+            return true;
+        }
         if state.want.is_some() || state.probe_pending {
             if state.attempts < self.config.max_attempts.max(1) {
                 return true;
@@ -1173,6 +1185,12 @@ impl KeyPull {
         }
         if matches!(
             outcome,
+            PullOutcome::Installed { .. } | PullOutcome::NothingNew
+        ) {
+            state.unsettled = false;
+        }
+        if matches!(
+            outcome,
             PullOutcome::Idle | PullOutcome::Withdrawn | PullOutcome::Halted { .. }
         ) {
             state.probe_pending = false;
@@ -1184,11 +1202,8 @@ impl KeyPull {
             state.probe_pending = false;
             state.attempts = 0;
             state.not_before = 0;
-            if state.want.is_none() {
-                return;
-            }
         }
-        if state.want.is_none() && !state.probe_pending {
+        if state.want.is_none() && !state.probe_pending && !state.unsettled {
             return;
         }
         state.attempts = state.attempts.saturating_add(1);
@@ -1653,6 +1668,7 @@ impl KeyPull {
         if again {
             return self.halt(ctx, unreadable, now).await;
         }
+        self.state().unsettled = true;
         if let Some(e) = &unreadable {
             error!(
                 did = %ctx.identity.did,
@@ -1679,7 +1695,8 @@ impl KeyPull {
                     reason = %why,
                     "the VTA answered {WITHDRAWN_CODE} for context `{}`, and which DID the \
                      context has could not be read: this service's keys may be withdrawn, and it \
-                     goes on with them until the VTA answers. Check with `pnm contexts get {}`",
+                     goes on with them and keeps asking until the VTA says. Check with `pnm \
+                     contexts get {}`",
                     self.context_id, self.context_id
                 );
                 return PullOutcome::Failed {
@@ -1691,6 +1708,7 @@ impl KeyPull {
                 };
             }
         };
+        self.state().unsettled = false;
         PullOutcome::Failed {
             reason: format!(
                 "the VTA context `{}` {has}, so it has no keys for this service ({}), which goes \
@@ -1702,8 +1720,8 @@ impl KeyPull {
     }
 
     /// A believed `failedPrecondition` for this service's DID from a context
-    /// never seen to release its keys (or whose record cannot be read): stop operating as in a
-    /// withdrawal — every live key out of memory, signing suspended, the
+    /// never seen to release its keys (or whose record cannot be read): stop
+    /// operating as in a withdrawal — every live key out of memory, signing suspended, the
     /// listener stopped — and record it, so a restart stays stopped; but
     /// destroy nothing, since the keys may have been imported offline. The
     /// operator clears it with `identity-clear-withdrawal`.

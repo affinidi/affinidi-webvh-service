@@ -1129,30 +1129,84 @@ async fn an_unreadable_record_still_asks_which_did_the_context_has() {
     }
 }
 
-/// While the VTA does not say which DID the context has, the service goes on,
-/// and what it gives up on says why, not that the VTA was out of reach.
+/// While the VTA refuses the keys and does not say which DID the context has,
+/// they may be withdrawn: the service goes on, and asks at the backoff, past
+/// `max_attempts`, until the VTA says.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
-async fn giving_up_on_the_second_answer_keeps_its_reason() {
+async fn a_refusal_the_vta_does_not_explain_is_asked_about_until_it_does() {
+    for (settled, halts) in [(true, true), (false, false)] {
+        for boot in [true, false] {
+            let fx = Rotation::new().await;
+            let refused = || Err(VtaError::ContextKeysWithdrawn("none".into()));
+            let fetcher = Scripted::sealed((0..30).map(|_| refused()).collect());
+            *fetcher.context_did.lock().unwrap() = Some(Err("no answer".into()));
+            // At boot, or on `interval_secs` with nothing missing.
+            let every_minute = KeyPullConfig {
+                interval_secs: 60,
+                ..config(3)
+            };
+            let pull = match boot {
+                true => booting(fetcher.clone()),
+                false => KeyPull::new(&every_minute, &vta(), fetcher.clone()).unwrap(),
+            };
+            pull.state().probe_pending = boot;
+            let mut now = now_epoch();
+            for asked in 1..=8 {
+                pull.tick_at(&fx.ctx(), now).await;
+                assert_eq!(fetcher.sealed_calls(), asked);
+                pull.tick_at(&fx.ctx(), now + 1).await;
+                assert_eq!(fetcher.sealed_calls(), asked, "not before the backoff");
+                // `backoff_max_secs`, never longer.
+                now += 100;
+            }
+            assert!(!fx.identity.withdrawn());
+            assert!(!pull.state().exhausted_said);
+
+            *fetcher.context_did.lock().unwrap() = Some(match settled {
+                true => Ok(Some(fx.did.clone())),
+                false => Ok(None),
+            });
+            pull.tick_at(&fx.ctx(), now).await;
+            assert_eq!(fx.identity.withdrawn(), halts);
+            // A wrong context: the ordinary bound again, and why is said.
+            if boot && !halts {
+                let asked = fetcher.sealed_calls();
+                pull.tick_at(&fx.ctx(), now + 1_000).await;
+                assert_eq!(fetcher.sealed_calls(), asked);
+                let state = pull.state();
+                assert!(state.exhausted_said);
+                assert!(
+                    state.last_failure.contains("has no DID recorded"),
+                    "{}",
+                    state.last_failure
+                );
+            }
+        }
+    }
+}
+
+/// The VTA names this service's DID, and the request that would confirm the
+/// refusal gets no answer: still not settled, so still asked.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_refusal_that_is_not_confirmed_is_asked_about_until_it_is() {
     let fx = Rotation::new().await;
     let refused = || Err(VtaError::ContextKeysWithdrawn("none".into()));
-    let fetcher = Scripted::sealed((0..9).map(|_| refused()).collect());
-    *fetcher.context_did.lock().unwrap() = Some(Err("no answer".into()));
+    let silent = || Err(VtaError::Protocol("no answer".into()));
+    let mut answers = vec![refused()];
+    answers.extend((0..8).map(|_| silent()));
+    answers.extend([refused(), refused()]);
+    let fetcher = Scripted::sealed(answers);
     let pull = booting(fetcher.clone());
     let mut now = now_epoch();
-    for _ in 0..6 {
+    for _ in 0..8 {
         pull.tick_at(&fx.ctx(), now).await;
-        now += 1_000;
+        assert!(!fx.identity.withdrawn());
+        now += 100;
     }
-    assert_eq!(fetcher.sealed_calls(), 3, "bounded by max_attempts");
-    assert!(!fx.identity.withdrawn());
-    let state = pull.state();
-    assert!(state.exhausted_said);
-    assert!(
-        state.last_failure.contains(WITHDRAWN_CODE) && state.last_failure.contains("no answer"),
-        "{}",
-        state.last_failure
-    );
+    pull.tick_at(&fx.ctx(), now).await;
+    assert!(fx.identity.withdrawn());
 }
 
 /// The same refusal from a context never seen to release this DID's keys, and
