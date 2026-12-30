@@ -135,6 +135,12 @@ const EXEMPT: &[Exemption] = &[
         "opens the backend through open_secret_store and logs a failure; reads no key",
     ),
     (
+        "did-hosting-common/src/server/key_pull_loop.rs::context",
+        "fn context<'a,H:KeyPullHost>(host:&'a H",
+        1,
+        "hands the opened backend on to the key pull; reads no key",
+    ),
+    (
         "did-hosting-common/src/server/key_change.rs::held_keys",
         "fn held_keys(change:&OpenChange",
         1,
