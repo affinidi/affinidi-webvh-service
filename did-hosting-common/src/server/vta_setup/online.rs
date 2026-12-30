@@ -3,6 +3,7 @@
 //! outcomes.
 
 use super::*;
+use crate::server::operator_messages::key_change_grant;
 
 // ---------------------------------------------------------------------------
 // Online provision-integration helper
@@ -331,6 +332,9 @@ async fn confirm_context(
     match check_context(&context_id, &outcome.integration_did, answer) {
         Ok(()) => {
             eprintln!("  [OK] The service will fetch its keys from the VTA context `{context_id}`");
+            eprintln!();
+            eprintln!("{}", key_change_grant(&context_id, &outcome.admin_did));
+            eprintln!();
             outcome.context_id = Some(context_id);
         }
         Err(why) => {

@@ -69,6 +69,38 @@ pub fn offline_admin_steps(context_id: &str) -> String {
     )
 }
 
+/// The rights of a service's credential that follows changes of its DID's keys:
+/// an administrator's, with the right to keys that wait, and without
+/// `key-export`, under which the VTA gives no key before it is in use.
+fn key_change_rights() -> String {
+    let admin = vta_sdk::acl::role_capability_ceiling("admin").unwrap_or_default();
+    let mut rights: Vec<&str> = admin.to_vec();
+    rights.retain(|right| *right != "key-export");
+    rights.push("context-secrets-release");
+    rights.join(",")
+}
+
+/// How the VTA's administrator lets the service follow a change of its DID's
+/// keys. Setup cannot ask for this: the VTA binds the right to the entry that
+/// holds it, and never moves it from the setup key to the credential.
+pub fn key_change_grant(context_id: &str, credential_did: &str) -> String {
+    format!(
+        "  OPTIONAL: with the right `context-secrets-release` the service receives the new
+  keys of its own DID before they are in use. Without it, a change of the DID's
+  keys needs an administrator, and the service has the new keys only once they
+  are in use. To grant it, an administrator of the VTA runs:
+
+    pnm acl update {credential_did} \\
+      --contexts {context_id} \\
+      --capabilities {}
+
+  The list replaces the credential's rights. It names all an administrator
+  has except `key-export`, which would keep the VTA from giving keys early. A VTA of the
+  Fig release does not have this right and refuses the command.",
+        key_change_rights()
+    )
+}
+
 /// Messages for the `did-hosting-daemon` binary (unified server + control + witness).
 pub struct WebvhDaemonMessages;
 
@@ -207,6 +239,41 @@ mod tests {
             current.contains("--contexts ctx --claim-by 1h\n") && !current.contains("--expires")
         );
         assert!(fig.ends_with("--contexts ctx --expires 1h --handoff"));
+    }
+
+    /// The command names this service's own context and credential. Its list
+    /// replaces the rights held, so it names every one but `key-export`.
+    #[test]
+    fn the_key_change_grant_keeps_every_other_right() {
+        let text = key_change_grant("ctx", "did:key:z6MkA");
+        let (_, command) = text.split_once("    pnm ").unwrap();
+        let (command, _) = command.split_once("\n\n").unwrap();
+        let args: Vec<&str> = command.split_whitespace().filter(|a| *a != "\\").collect();
+        let (list, rest) = args.split_last().unwrap();
+        let expected = "acl update did:key:z6MkA --contexts ctx --capabilities";
+        assert_eq!(rest.join(" "), expected);
+        let rights: Vec<&str> = list.split(',').collect();
+        let admin = vta_sdk::acl::role_capability_ceiling("admin").unwrap();
+        for right in admin {
+            assert_eq!(rights.contains(right), *right != "key-export", "{right}");
+        }
+        assert!(vta_sdk::acl::ADDITIVE_CAPABILITIES.contains(&"context-secrets-release"));
+        assert_eq!(rights.last(), Some(&"context-secrets-release"));
+        assert_eq!(rights.len(), admin.len());
+        for says in ["receives the new", "Without it", "replaces"] {
+            assert!(text.contains(says), "{says}");
+        }
+    }
+
+    /// The runbook gives the same list.
+    #[test]
+    fn the_runbook_names_the_same_rights() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/identity-rotation-runbook.md"
+        );
+        let runbook = std::fs::read_to_string(path).unwrap();
+        assert!(runbook.contains(&format!("--capabilities {}\n", key_change_rights())));
     }
 
     /// Offline, the administrator provisions: the request's key gets no entry.
