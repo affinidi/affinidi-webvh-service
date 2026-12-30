@@ -1008,7 +1008,8 @@ proved that it holds them. The service follows such a change by itself:
    without this task, is never listened to.
 2. On a notice (`the VTA delivers new keys`) it fetches and installs them, as
    above. A notice that is not signed by the VTA of the credential, or is about
-   another DID or context, is ignored with a security alert.
+   another DID or context, is ignored with a security alert, at most one a
+   minute. So is one older than the notice being followed, without an alert.
 3. It proves each new key and answers (`the VTA recorded that this service holds
    the new keys`). An answer that doesn't arrive is tried again with a growing
    wait, for up to 7 days after the time the VTA gave, and across restarts.
@@ -1020,8 +1021,17 @@ new keys, and any change the service can't answer:
 
 Nodes that share one store (Redis, DynamoDB, Cosmos DB, Firestore) share this
 work: one listens and answers, and only once every running node holds the keys.
-A node that stopped is waited for up to 3 minutes. Keep the nodes' clocks
-synchronised.
+Each node says in the store every minute that it runs. One that falls silent,
+stopped or stuck, is waited for up to 3 minutes, and then fetches the keys when
+it runs again. Two things to see to:
+
+- Upgrade every node before the VTA changes keys. A node on a release without
+  this says nothing in the store, so nobody waits for it.
+- Keep the nodes' clocks synchronised. A node more than 3 minutes behind is taken
+  for a stopped one, and one a minute ahead starts to listen beside another.
+
+A notice that comes while a node is fetching or stopped can be missed. The VTA
+repeats it.
 
 **At boot**, a service with the pull configured asks once whatever is
 wanted, in the background and under the same backoff and bound. A withdrawal

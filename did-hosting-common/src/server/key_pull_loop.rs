@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{error, warn};
 
@@ -15,7 +15,7 @@ use super::config::IdentityConfig;
 use super::error::AppError;
 use super::identity::ServiceIdentity;
 use super::key_change::Follow;
-use super::key_pull::{Heard, KeyPull, PullContext, PullOutcome, TICK_INTERVAL};
+use super::key_pull::{KeyPull, MAX_PARKED, PullContext, PullOutcome, TICK_INTERVAL};
 use super::own_mediator::{self, MessagingHost};
 use super::secret_store::SecretStore;
 use super::supervise::{
@@ -113,9 +113,15 @@ async fn reload<H: KeyPullHost>(host: &H) {
 const LISTEN_RETRY_MIN: Duration = Duration::from_secs(30);
 const LISTEN_RETRY_MAX: Duration = Duration::from_secs(900);
 
+/// The task that holds the connection, and what it hears.
+struct Listening {
+    task: AbortOnDrop<Result<(), String>>,
+    notices: mpsc::Receiver<serde_json::Value>,
+}
+
 /// The connection the VTA's key changes come in on. Dropped, it closes.
 struct Listener {
-    listening: Option<AbortOnDrop<Result<Heard, String>>>,
+    listening: Option<Listening>,
     not_before: Instant,
     wait: Duration,
 }
@@ -140,29 +146,37 @@ impl Listener {
             self.listening = None;
         } else if self.listening.is_none() && Instant::now() >= self.not_before {
             let host = host.clone();
-            self.listening = Some(AbortOnDrop(tokio::spawn(async move {
+            let (heard, notices) = mpsc::channel(MAX_PARKED);
+            let task = AbortOnDrop(tokio::spawn(async move {
                 let (Some((identity, pull)), Some(secret_store)) =
                     (pull_of(&host), secret_store_of(&host))
                 else {
-                    return Ok(Heard::Nothing);
+                    return Ok(());
                 };
-                pull.listen(&context(&host, identity, secret_store.as_ref()))
+                pull.listen(&context(&host, identity, secret_store.as_ref()), heard)
                     .await
-            })));
+            }));
+            self.listening = Some(Listening { task, notices });
         }
     }
 
-    /// What listening brought; never, while nobody listens.
-    async fn heard(&mut self) -> Heard {
+    /// The next notice, or `None` when listening ended; neither, while nobody
+    /// listens. A notice does not end it, so one that is not believed costs no
+    /// new connection.
+    async fn heard(&mut self) -> Option<serde_json::Value> {
         let Some(listening) = &mut self.listening else {
             return std::future::pending().await;
         };
-        let heard = (&mut listening.0).await;
+        // Closed once the task is done and what it heard is read.
+        if let Some(notice) = listening.notices.recv().await {
+            return Some(notice);
+        }
+        let ended = (&mut listening.task.0).await;
         self.listening = None;
-        match heard {
-            Ok(Ok(heard)) => {
+        match ended {
+            Ok(Ok(())) => {
                 self.wait = LISTEN_RETRY_MIN;
-                return heard;
+                return None;
             }
             Ok(Err(why)) => warn!(
                 reason = %why,
@@ -173,7 +187,7 @@ impl Listener {
         }
         self.not_before = Instant::now() + self.wait;
         self.wait = (self.wait * 2).min(LISTEN_RETRY_MAX);
-        Heard::Nothing
+        None
     }
 }
 
@@ -245,7 +259,7 @@ pub async fn run<H: KeyPullHost>(host: H, mut shutdown: watch::Receiver<bool>) {
                     listener.keep(&host).await;
                 }
                 heard = listener.heard() => {
-                    if let Heard::Notice(notice) = heard {
+                    if let Some(notice) = heard {
                         if hear(&host, notice).await {
                             pull_keys(&host).await;
                         }

@@ -23,14 +23,14 @@
 //!
 //! **Several nodes on one store** share the credential, and a mediator holds
 //! one connection for each DID. So one node, the owner of a lease in the
-//! store, listens and answers; the others fetch when they see the change, and
-//! say in the store that they hold the keys. The answer waits for them
-//! ([`LeaseRow`], [`NodeRow`]). A store only one process can open needs none
-//! of it ([`Store::is_shared`]).
+//! store, listens and answers; the others fetch when they see the change. Each
+//! node keeps a row there at all times, which says what it holds, so the one
+//! that answers knows whom to wait for ([`LeaseRow`], [`NodeRow`]). A store
+//! only one process can open needs none of it ([`Store::is_shared`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use affinidi_data_integrity::signer::Signer as _;
 use affinidi_tdk::secrets_resolver::SecretsResolver as _;
@@ -39,14 +39,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use vta_sdk::sealed_transfer::hpke::{MlKem1024Secret, XWingSecret};
 use vta_sdk::sealed_transfer::possession::{self, OpeningKey};
 use zeroize::Zeroizing;
 
-use super::key_pull::{
-    AnswerRequest, Heard, KeyPull, MAX_REPLY_SKEW_SECS, PullContext, read_credential,
-};
+use super::key_pull::{AnswerRequest, KeyPull, MAX_REPLY_SKEW_SECS, PullContext, read_credential};
+use super::log_limit::{DEFAULT_INTERVAL_SECS, WarnLimit};
 use super::revocation::RevokedSet;
 use super::secret_store::ServerSecrets;
 use super::store::{KS_IDENTITY, KeyspaceHandle, Store};
@@ -67,8 +67,10 @@ const NODE_PREFIX: &str = "key-pull:node:";
 
 /// How long the listening node keeps its lease without renewing it.
 const LEASE_SECS: u64 = 60;
-/// How long after a notice the other nodes have to show themselves.
+/// How long after a notice a node that is just starting has to show itself.
 const NODES_SETTLE_SECS: u64 = 60;
+/// How often a node renews its row while no change is open.
+const NODE_ROW_SECS: u64 = 60;
 /// A node's row not renewed for this long is a stopped node's.
 const NODE_STALE_SECS: u64 = 180;
 /// A notice issued longer ago is not acted on: the VTA repeats, as a new
@@ -141,8 +143,10 @@ struct OpenChange {
     add: Vec<String>,
     carried: Option<Vec<String>>,
     challenges: Vec<Challenge>,
-    /// When the change was first heard of, and by when the VTA expects an
-    /// answer to its last notice (Unix seconds).
+    /// When the VTA issued the notice (Unix seconds).
+    issued_at: u64,
+    /// When the change was opened, or opened again after it was settled, and by
+    /// when the VTA expects an answer to its last notice (Unix seconds).
     noted_at: u64,
     adopt_before: u64,
     /// The release installed since the notice; none yet, or none that fits.
@@ -210,13 +214,17 @@ struct LeaseRow {
     until: u64,
 }
 
-/// What a node says of the change it sees in the store.
+/// What a node says of itself, open change or not. A node that has nothing to
+/// say of the change is one to wait for.
 #[derive(Debug, Serialize, Deserialize)]
 struct NodeRow {
     at: u64,
-    change_id: String,
-    /// It holds the change's keys, and decrypts with the new ones.
-    loaded: bool,
+    /// The change it last saw, and the digest of the release whose keys it
+    /// holds for it, and decrypts with.
+    #[serde(default)]
+    change_id: Option<String>,
+    #[serde(default)]
+    loaded: Option<String>,
 }
 
 /// What [`KeyPull::follow_change`] needs of its caller.
@@ -237,12 +245,13 @@ pub(super) struct Changes {
     leads: AtomicBool,
     /// The ids of the notices heard.
     heard: Mutex<VecDeque<String>>,
-    /// The change this node has fetched the keys for of its own accord.
+    /// The digest of the release this node has fetched the keys for of its own
+    /// accord.
     fetched_for: Mutex<Option<String>>,
     /// The digest of the release this node has reloaded for.
     reloaded_for: Mutex<Option<String>>,
-    /// It has a [`NodeRow`] in the store.
-    reported: AtomicBool,
+    /// When it last wrote its [`NodeRow`]; 0 before the first.
+    reported_at: AtomicU64,
 }
 
 impl Default for Changes {
@@ -253,7 +262,7 @@ impl Default for Changes {
             heard: Mutex::default(),
             fetched_for: Mutex::default(),
             reloaded_for: Mutex::default(),
-            reported: AtomicBool::new(false),
+            reported_at: AtomicU64::new(0),
         }
     }
 }
@@ -404,11 +413,16 @@ impl KeyPull {
         may
     }
 
-    /// Wait for the VTA's next notice ([`super::key_pull::KeyFetcher::listen`]).
-    pub async fn listen(&self, ctx: &PullContext<'_>) -> Result<Heard, String> {
+    /// Listen to the VTA, giving its notices to `heard`
+    /// ([`super::key_pull::KeyFetcher::listen`]).
+    pub async fn listen(
+        &self,
+        ctx: &PullContext<'_>,
+        heard: mpsc::Sender<Value>,
+    ) -> Result<(), String> {
         match read_credential(ctx.secret_store).await? {
-            Some(credential) => self.fetcher().listen(&credential).await,
-            None => Ok(Heard::Nothing),
+            Some(credential) => self.fetcher().listen(&credential, heard).await,
+            None => Ok(()),
         }
     }
 
@@ -421,11 +435,20 @@ impl KeyPull {
         let notice = match self.read_notice(ctx, document, now).await {
             Ok(notice) => notice,
             Err(Ignored::NotOurs(why)) => {
-                warn!(
-                    security_alert = true,
-                    reason = %why,
-                    "a notice of a key change that is not believed; it is ignored"
-                );
+                // Anybody can send one: a line a minute, not one for each.
+                static NOT_BELIEVED: WarnLimit = WarnLimit::new(DEFAULT_INTERVAL_SECS);
+                match NOT_BELIEVED.admit() {
+                    Some(held_back) => warn!(
+                        security_alert = true,
+                        reason = %why,
+                        held_back,
+                        "a notice of a key change that is not believed; it is ignored"
+                    ),
+                    None => debug!(
+                        reason = %why,
+                        "a notice of a key change that is not believed; it is ignored"
+                    ),
+                }
                 return false;
             }
             Err(Ignored::Nothing(why)) => {
@@ -568,11 +591,11 @@ impl KeyPull {
             .unwrap_or_else(|e| {
                 warn!("the key change being followed cannot be read: {e}");
                 None
-            })
+            });
+        let same = followed
+            .as_ref()
             .filter(|c| c.change_id == notice.change_id);
-        if let Some(followed) = &followed
-            && notice.phase < followed.phase
-        {
+        if same.is_some_and(|c| notice.phase < c.phase) {
             return Err(Ignored::Nothing("the change is past this phase"));
         }
         if notice.phase != Phase::Deliver {
@@ -580,6 +603,11 @@ impl KeyPull {
                 change_id: notice.change_id,
                 phase: notice.phase,
             });
+        }
+        // Late on its way, or sent again by somebody who kept it: it must not
+        // take the place of a newer one, of this change or another.
+        if followed.as_ref().is_some_and(|c| issued < c.issued_at) {
+            return Err(Ignored::Nothing("a newer notice was heard"));
         }
         let Ok(adopt_before) = super::time::parse_epoch_secs(&notice.adopt_before) else {
             return Ok(Notice::Unreadable("its adoptBefore cannot be read".into()));
@@ -593,7 +621,10 @@ impl KeyPull {
             add: notice.add,
             carried: notice.carried,
             challenges: notice.challenges,
-            noted_at: followed.map_or(now, |c| c.noted_at),
+            issued_at: issued,
+            noted_at: same
+                .filter(|c| c.owes_answer(now))
+                .map_or(now, |c| c.noted_at),
             adopt_before,
             release: None,
             settled: false,
@@ -620,17 +651,15 @@ impl KeyPull {
 
     async fn follow(&self, ctx: &PullContext<'_>, now: u64) -> Result<Follow, String> {
         let did = ctx.identity.did.as_str();
-        let change = load(ctx.store, did)
-            .await?
-            .filter(|c| c.owes_answer(now) && now >= c.not_before);
+        let change = load(ctx.store, did).await?.filter(|c| c.owes_answer(now));
         let Some(change) = change else {
-            self.withdraw_report(ctx.store).await;
+            self.show_itself(ctx.store, now).await?;
             return Ok(Follow::Done);
         };
         let leads = self.changes().leads.load(Ordering::SeqCst);
         let Some(release) = change.release.clone() else {
             // The listening node's fetch is on its way.
-            self.report(ctx.store, &change, false, now).await?;
+            self.report(ctx.store, Some(&change), None, now).await?;
             return Ok(Follow::Done);
         };
         let held = ctx
@@ -642,10 +671,10 @@ impl KeyPull {
         let keys = match held_keys(&change, &release, &held) {
             Ok(keys) => keys,
             Err(why) => {
-                self.report(ctx.store, &change, false, now).await?;
+                self.report(ctx.store, Some(&change), None, now).await?;
                 if !leads {
                     // Another node's secret store need not be this one's.
-                    if is_news(&self.changes().fetched_for, &change.change_id) {
+                    if is_news(&self.changes().fetched_for, &release.digest) {
                         self.fetch_soon();
                     }
                     return Ok(Follow::Done);
@@ -673,8 +702,9 @@ impl KeyPull {
         if !loaded && is_news(&self.changes().reloaded_for, &release.digest) {
             return Ok(Follow::Reload);
         }
-        self.report(ctx.store, &change, loaded, now).await?;
-        if !leads {
+        let holds = loaded.then_some(release.digest.as_str());
+        self.report(ctx.store, Some(&change), holds, now).await?;
+        if !leads || now < change.not_before {
             return Ok(Follow::Done);
         }
         if !loaded {
@@ -685,7 +715,7 @@ impl KeyPull {
             update(ctx.store, did, &change.change_id, |c| c.back_off(now)).await?;
             return Ok(Follow::Done);
         }
-        if let Some(waiting) = self.waits_for(ctx.store, &change, now).await? {
+        if let Some(waiting) = self.waits_for(ctx.store, &change, &release, now).await? {
             debug!(reason = %waiting, "the answer to the key change waits");
             return Ok(Follow::Done);
         }
@@ -777,13 +807,30 @@ impl KeyPull {
         }
     }
 
+    /// Keep this node's row fresh while no change is open. The first time, take
+    /// the rows of stopped nodes away: nothing else reads them until then.
+    async fn show_itself(&self, store: &Store, now: u64) -> Result<(), String> {
+        let last = self.changes().reported_at.load(Ordering::SeqCst);
+        if !store.is_shared() || (last != 0 && now < last.saturating_add(NODE_ROW_SECS)) {
+            return Ok(());
+        }
+        if last == 0 {
+            for (key, node) in node_rows(store).await? {
+                if !node.is_some_and(|n| n.is_fresh(now)) {
+                    remove_row(store, key).await?;
+                }
+            }
+        }
+        self.report(store, None, None, now).await
+    }
+
     /// Say in the store what this node holds of `change`, for the node that
-    /// answers.
+    /// answers: the digest of the release whose keys it decrypts with.
     async fn report(
         &self,
         store: &Store,
-        change: &OpenChange,
-        loaded: bool,
+        change: Option<&OpenChange>,
+        loaded: Option<&str>,
         now: u64,
     ) -> Result<(), String> {
         if !store.is_shared() {
@@ -791,36 +838,26 @@ impl KeyPull {
         }
         let row = NodeRow {
             at: now,
-            change_id: change.change_id.clone(),
-            loaded,
+            change_id: change.map(|c| c.change_id.clone()),
+            loaded: loaded.map(Into::into),
         };
         let key = format!("{NODE_PREFIX}{}", self.changes().node).into_bytes();
         rows(store)?
             .insert(key, &row)
             .await
             .map_err(|e| e.to_string())?;
-        self.changes().reported.store(true, Ordering::SeqCst);
+        self.changes().reported_at.store(now, Ordering::SeqCst);
         Ok(())
     }
 
-    /// No change is waiting for an answer: this node's row goes.
-    async fn withdraw_report(&self, store: &Store) {
-        if self.changes().reported.swap(false, Ordering::SeqCst)
-            && let Ok(ks) = rows(store)
-        {
-            let key = format!("{NODE_PREFIX}{}", self.changes().node).into_bytes();
-            if let Err(e) = ks.remove(key).await {
-                debug!("this node's row stays until it is stale: {e}");
-            }
-        }
-    }
-
     /// What the answer waits for among the nodes that share the store: time
-    /// for each to have shown itself, then every one that has to hold the keys.
+    /// for one that is starting to show itself, then every one that has not
+    /// loaded the keys of `release`.
     async fn waits_for(
         &self,
         store: &Store,
         change: &OpenChange,
+        release: &LoadedRelease,
         now: u64,
     ) -> Result<Option<String>, String> {
         if !store.is_shared() {
@@ -831,22 +868,18 @@ impl KeyPull {
                 "the other nodes have not all seen the change yet".into(),
             ));
         }
-        let ks = rows(store)?;
-        let reports = ks
-            .prefix_iter_raw(NODE_PREFIX.as_bytes().to_vec())
-            .await
-            .map_err(|e| e.to_string())?;
-        for (key, raw) in reports {
+        for (key, row) in node_rows(store).await? {
             let node = String::from_utf8_lossy(&key).into_owned();
-            let row: NodeRow = match serde_json::from_slice(&raw) {
-                Ok(row) => row,
-                Err(e) => return Ok(Some(format!("{node} cannot be read ({e})"))),
+            let Some(row) = row else {
+                // A running node writes it anew before the next look.
+                remove_row(store, key).await?;
+                return Ok(Some(format!("{node} could not be read")));
             };
-            if row.at.saturating_add(NODE_STALE_SECS) < now {
-                if let Err(e) = ks.remove(key).await {
-                    debug!("a stopped node's row stays: {e}");
-                }
-            } else if row.change_id != change.change_id || !row.loaded {
+            if !row.is_fresh(now) {
+                remove_row(store, key).await?;
+            } else if row.change_id.as_deref() != Some(&change.change_id)
+                || row.loaded.as_deref() != Some(&release.digest)
+            {
                 return Ok(Some(format!("{node} has not loaded the keys")));
             }
         }
@@ -854,8 +887,31 @@ impl KeyPull {
     }
 }
 
-/// Keep `change` as the one being followed. A repeated notice brings new
-/// challenges; when the change was first heard of stays.
+impl NodeRow {
+    /// Whether its node still runs, as far as the store shows.
+    fn is_fresh(&self, now: u64) -> bool {
+        now <= self.at.saturating_add(NODE_STALE_SECS)
+    }
+}
+
+/// The rows of the nodes that share `store`; `None` for one that cannot be
+/// read.
+async fn node_rows(store: &Store) -> Result<Vec<(Vec<u8>, Option<NodeRow>)>, String> {
+    let rows = rows(store)?
+        .prefix_iter_raw(NODE_PREFIX.as_bytes().to_vec())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|(key, raw)| (key, serde_json::from_slice(&raw).ok()))
+        .collect())
+}
+
+async fn remove_row(store: &Store, key: Vec<u8>) -> Result<(), String> {
+    rows(store)?.remove(key).await.map_err(|e| e.to_string())
+}
+
+/// Keep `change` as the one being followed.
 async fn open(store: &Store, did: &str, change: OpenChange) -> Result<(), String> {
     rows(store)?
         .insert(change_key(did), &change)
@@ -1090,6 +1146,7 @@ mod tests {
             add: add.iter().map(|k| kid(k)).collect(),
             carried: carried.map(|c| c.iter().map(|k| kid(k)).collect()),
             challenges,
+            issued_at: 0,
             noted_at: 0,
             adopt_before: 100,
             release: None,

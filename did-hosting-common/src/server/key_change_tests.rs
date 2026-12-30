@@ -83,11 +83,18 @@ impl KeyFetcher for Vta {
     fn hears(&self) -> bool {
         self.hears
     }
-    async fn listen(&self, credential: &CredentialBundle) -> Result<Heard, String> {
+    async fn listen(
+        &self,
+        credential: &CredentialBundle,
+        heard: tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<(), String> {
         assert_eq!(credential.did, ADMIN_DID);
         self.listens.fetch_add(1, Ordering::SeqCst);
-        let notice = self.notices.lock().await.recv().await;
-        Ok(notice.map_or(Heard::Nothing, Heard::Notice))
+        let mut notices = self.notices.lock().await;
+        while let Some(notice) = notices.recv().await {
+            heard.send(notice).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
     async fn answer(&self, request: &AnswerRequest) -> Result<Value, String> {
         assert_eq!(request.credential.did, ADMIN_DID);
@@ -306,7 +313,8 @@ async fn keys_that_do_not_decrypt_are_not_answered_for() {
     assert_eq!(c.vta.answers().len(), 1);
 }
 
-/// The loop does it all, from the notice on.
+/// The loop does it all, from the notice on, over one connection: a notice it
+/// does not believe ends nothing.
 #[tokio::test]
 async fn the_loop_hears_a_change_and_answers_it() {
     let c = Change::new().await;
@@ -318,7 +326,11 @@ async fn the_loop_hears_a_change_and_answers_it() {
         panics: Arc::default(),
     };
     let (stop, run) = service.start();
-    c.vta.notify.send(notice).unwrap();
+    let mut forged = notice.clone();
+    forged["payload"]["adoptBefore"] = json!(crate::server::time::rfc3339_at(c.now + 1));
+    for sent in [forged.clone(), forged, notice] {
+        c.vta.notify.send(sent).unwrap();
+    }
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while c.vta.answers().is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -330,6 +342,7 @@ async fn the_loop_hears_a_change_and_answers_it() {
     stop.send(true).unwrap();
     run.await.unwrap();
     assert_eq!(c.vta.answers().len(), 1);
+    assert_eq!(c.vta.listens.load(Ordering::SeqCst), 1);
 }
 
 /// A VTA whose discovery does not list the answer is never listened to, and
@@ -571,85 +584,280 @@ async fn a_bundle_that_lacks_a_new_key_is_not_answered_for() {
     assert_eq!(c.vta.answers().len(), 1);
 }
 
+/// A second node on the store of [`Change`]: its own secret store, identity and
+/// pull.
+struct Node {
+    fx: Rotation,
+    pull: Arc<KeyPull>,
+}
+
+impl Node {
+    async fn beside(c: &Change) -> Self {
+        let pull = booting(c.vta.clone());
+        pull.state().probe_pending = false;
+        let secrets = c.fx.secret_store.snapshot();
+        let fx = Rotation {
+            did: c.fx.did.clone(),
+            signing: c.fx.signing.clone(),
+            old_ka: c.fx.old_ka.clone(),
+            new_ka: c.fx.new_ka.clone(),
+            store: c.fx.store.clone(),
+            secret_store: MemSecretStore::new(secrets.clone()),
+            identity: load_identity(Some(&c.fx.did), None, protocols(), &secrets, &c.fx.store)
+                .await
+                .unwrap(),
+        };
+        fx.identity.attach_key_pull(pull.clone());
+        fx.reload().await;
+        Self { fx, pull }
+    }
+
+    async fn follow(&self, at: u64) -> Follow {
+        self.pull.follow_change(&self.fx.ctx(), at).await
+    }
+
+    /// A tick at which it fetches the keys and loads them.
+    async fn load(&self, at: u64) {
+        self.pull.tick_at(&self.fx.ctx(), at).await;
+        self.fx.reload().await;
+        assert_eq!(self.follow(at).await, Follow::Done);
+        assert!(self.fx.decrypts(&format!("{}#ka-3", self.fx.did)).await);
+    }
+}
+
+/// [`Change`] on a store that several nodes can share.
+async fn on_a_shared_store() -> Change {
+    let mut fx = Rotation::new().await;
+    fx.store = fx.store.shared_for_tests();
+    Change::of(fx, true).await
+}
+
 /// Nodes that share a store: one listens and answers, once every node holds
 /// the keys.
 #[tokio::test]
 async fn the_answer_waits_for_every_node_on_the_store() {
-    let mut fx = Rotation::new().await;
-    fx.store = fx.store.shared_for_tests();
-    let c = Change::of(fx, true).await;
-    let pull = booting(c.vta.clone());
-    pull.state().probe_pending = false;
-    let secrets = c.fx.secret_store.snapshot();
-    let other = Rotation {
-        did: c.fx.did.clone(),
-        signing: c.fx.signing.clone(),
-        old_ka: c.fx.old_ka.clone(),
-        new_ka: c.fx.new_ka.clone(),
-        store: c.fx.store.clone(),
-        secret_store: MemSecretStore::new(secrets.clone()),
-        identity: load_identity(Some(&c.fx.did), None, protocols(), &secrets, &c.fx.store)
-            .await
-            .unwrap(),
-    };
-    other.identity.attach_key_pull(pull.clone());
-    other.reload().await;
-    assert!(!pull.may_listen(&other.ctx(), c.now).await, "one listens");
+    let c = on_a_shared_store().await;
+    let other = Node::beside(&c).await;
+    let ctx = other.fx.ctx();
+    assert!(!other.pull.may_listen(&ctx, c.now).await, "one listens");
     assert!(c.pull.may_listen(&c.fx.ctx(), c.now + 30).await, "renewed");
-    assert!(!pull.may_listen(&other.ctx(), c.now + 80).await);
+    assert!(!other.pull.may_listen(&ctx, c.now + 80).await);
 
     assert!(c.hear(&c.notice("deliver").await).await);
     c.tick(c.now).await;
-    assert!(c.vta.answers().is_empty(), "the other node has to be seen");
-    assert_eq!(
-        pull.follow_change(&other.ctx(), c.now + 61).await,
-        Follow::Done
-    );
+    assert!(c.vta.answers().is_empty(), "a starting node has a minute");
+    assert_eq!(other.follow(c.now + 61).await, Follow::Done);
     c.tick(c.now + 61).await;
     assert!(c.vta.answers().is_empty(), "the other node lacks the keys");
 
-    let outcome = pull.tick_at(&other.ctx(), c.now + 61).await;
+    let outcome = other.pull.tick_at(&ctx, c.now + 61).await;
     assert!(
         matches!(outcome, PullOutcome::Installed { .. }),
         "{outcome:?}"
     );
-    assert_eq!(
-        pull.follow_change(&other.ctx(), c.now + 61).await,
-        Follow::Reload
-    );
+    assert_eq!(other.follow(c.now + 61).await, Follow::Reload);
     c.tick(c.now + 61).await;
     assert!(
         c.vta.answers().is_empty(),
         "the other node has not loaded them"
     );
-    other.reload().await;
-    pull.follow_change(&other.ctx(), c.now + 61).await;
+    other.fx.reload().await;
+    other.follow(c.now + 61).await;
     assert!(c.vta.answers().is_empty(), "the listening node answers");
     c.tick(c.now + 75).await;
     assert_eq!(c.vta.answers().len(), 1);
 
     // The listening node stopped: the other takes over.
-    assert!(pull.may_listen(&other.ctx(), c.now + 100).await);
+    assert!(other.pull.may_listen(&ctx, c.now + 100).await);
     assert!(!c.pull.may_listen(&c.fx.ctx(), c.now + 100).await);
 }
 
-/// A node that stopped is not waited for longer than its report is fresh.
+/// While the listening node waits to try again, the others go on saying what
+/// they hold, and the answer still waits for them.
 #[tokio::test]
-async fn a_stopped_node_does_not_hold_the_answer() {
-    let mut fx = Rotation::new().await;
-    fx.store = fx.store.shared_for_tests();
-    let c = Change::of(fx, true).await;
-    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
-    let stopped = json!({ "at": c.now, "change_id": CHANGE, "loaded": false });
-    ks.insert(b"key-pull:node:stopped".to_vec(), &stopped)
-        .await
-        .unwrap();
+async fn a_wait_does_not_forget_the_other_nodes() {
+    let c = on_a_shared_store().await;
+    let other = Node::beside(&c).await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.pull.tick_at(&c.fx.ctx(), c.now).await;
+    // The listening node's reload does not take the key up, so it waits.
+    let follow = async |at| c.pull.follow_change(&c.fx.ctx(), at).await;
+    assert_eq!(follow(c.now + 61).await, Follow::Reload);
+    assert_eq!(follow(c.now + 61).await, Follow::Done);
+    for at in [61, 76, 91] {
+        assert_eq!(other.follow(c.now + at).await, Follow::Done);
+    }
+    c.fx.reload().await;
+    c.tick(c.now + 92).await;
+    assert!(c.vta.answers().is_empty(), "the other node lacks the keys");
+    other.load(c.now + 100).await;
+    c.tick(c.now + 101).await;
+    assert_eq!(c.vta.answers().len(), 1);
+}
+
+/// A change the VTA asks about again after it was answered gives a node that is
+/// just starting its minute again, and the wait before an answer is tried again
+/// holds.
+#[tokio::test]
+async fn a_change_opened_again_starts_over() {
+    let c = on_a_shared_store().await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    c.tick(c.now + 61).await;
+    assert_eq!(c.vta.answers().len(), 1);
+
+    let again = async |at| {
+        let notice = c.notice("deliver").await;
+        assert!(c.pull.hear(&c.fx.ctx(), notice, at).await);
+    };
+    again(c.now + 600).await;
+    c.tick(c.now + 659).await;
+    assert_eq!(c.vta.answers().len(), 1, "it has not had its minute");
+    // Asked again while it is open: the minute does not start over.
+    again(c.now + 659).await;
+    c.vta.replies.lock().unwrap().push_back(Err("lost".into()));
+    c.tick(c.now + 660).await;
+    assert_eq!(c.vta.answers().len(), 2);
+    c.tick(c.now + 689).await;
+    assert_eq!(c.vta.answers().len(), 2, "it waits before it tries again");
+    c.tick(c.now + 690).await;
+    assert_eq!(c.vta.answers().len(), 3);
+}
+
+/// A node says that it runs before there is a change, so one that is busy when
+/// it comes is waited for, until it has been silent for three minutes.
+#[tokio::test]
+async fn a_running_node_that_says_nothing_is_waited_for() {
+    let c = on_a_shared_store().await;
+    let other = Node::beside(&c).await;
+    other.follow(c.now).await;
     assert!(c.hear(&c.notice("deliver").await).await);
     c.tick(c.now).await;
     c.tick(c.now + 180).await;
     assert!(c.vta.answers().is_empty());
     c.tick(c.now + 181).await;
     assert_eq!(c.vta.answers().len(), 1);
+}
+
+/// What a node holds is said of one release: the keys of an earlier one do not
+/// count. A row that cannot be read does not hold the answer for good.
+#[tokio::test]
+async fn only_the_release_the_answer_names_counts() {
+    let c = on_a_shared_store().await;
+    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+    let says = async |row: Value| {
+        ks.insert(b"key-pull:node:other".to_vec(), &row)
+            .await
+            .unwrap();
+    };
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    let at = c.now + 61;
+    says(json!({ "at": at, "change_id": CHANGE, "loaded": "an earlier release" })).await;
+    c.tick(at).await;
+    assert!(c.vta.answers().is_empty(), "an earlier release");
+    let digest = c.row().await.unwrap()["release"]["digest"].clone();
+    says(json!({ "at": at, "change_id": "urn:another", "loaded": digest })).await;
+    c.tick(at).await;
+    assert!(c.vta.answers().is_empty(), "another change");
+    says(json!("no row")).await;
+    c.tick(at).await;
+    assert!(c.vta.answers().is_empty(), "a running node writes it anew");
+    says(json!({ "at": at, "change_id": CHANGE, "loaded": digest })).await;
+    c.tick(at).await;
+    assert_eq!(c.vta.answers().len(), 1);
+
+    let c = on_a_shared_store().await;
+    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+    ks.insert(b"key-pull:node:other".to_vec(), &json!("no row"))
+        .await
+        .unwrap();
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now + 61).await;
+    assert!(c.vta.answers().is_empty());
+    c.tick(c.now + 76).await;
+    assert_eq!(c.vta.answers().len(), 1);
+}
+
+/// Without a change a node renews its row once a minute, and when it starts it
+/// takes away the rows of nodes that stopped. A store of one process has none.
+#[tokio::test]
+async fn a_node_keeps_one_row() {
+    let c = on_a_shared_store().await;
+    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+    let stopped = json!({ "at": c.now - 181 });
+    let running = json!({ "at": c.now - 180 });
+    for (key, row) in [("stopped", &stopped), ("running", &running)] {
+        ks.insert(format!("key-pull:node:{key}").into_bytes(), row)
+            .await
+            .unwrap();
+    }
+    let ours = async || -> Vec<u64> {
+        let rows = ks
+            .prefix_iter_raw(b"key-pull:node:".to_vec())
+            .await
+            .unwrap();
+        assert!(!rows.iter().any(|(k, _)| k.ends_with(b":stopped")));
+        assert!(rows.iter().any(|(k, _)| k.ends_with(b":running")));
+        rows.iter()
+            .filter(|(k, _)| !k.ends_with(b":running"))
+            .map(|(_, raw)| {
+                serde_json::from_slice::<Value>(raw).unwrap()["at"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect()
+    };
+    for (at, written) in [(0, 0), (59, 0), (60, 60), (75, 60)] {
+        c.pull.follow_change(&c.fx.ctx(), c.now + at).await;
+        assert_eq!(ours().await, [c.now + written], "{at}");
+    }
+
+    let alone = Change::new().await;
+    alone.tick(alone.now).await;
+    let ks = alone.fx.store.keyspace(KS_IDENTITY).unwrap();
+    let rows = ks
+        .prefix_iter_raw(b"key-pull:node:".to_vec())
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+}
+
+/// A notice that comes after a newer one, late or sent again by somebody who
+/// kept it, does not take its place; not after a restart either.
+#[tokio::test]
+async fn an_older_notice_does_not_replace_a_newer_one() {
+    let mut c = Change::new().await;
+    let older = |change: &str| {
+        let mut body = c.body("deliver");
+        body["issuedAt"] = json!(crate::server::time::rfc3339_at(c.now - 1));
+        body["payload"]["changeId"] = json!(change);
+        body
+    };
+    let olders = [
+        requested_by(&vta_secret(), older("urn:another")).await,
+        requested_by(&vta_secret(), older(CHANGE)).await,
+    ];
+    assert!(c.hear(&c.notice("deliver").await).await);
+    let followed = c.row().await;
+    for restarted in [false, true] {
+        if restarted {
+            c.pull = booting(c.vta.clone());
+            c.fx.restart().await;
+            c.fx.identity.attach_key_pull(c.pull.clone());
+            assert!(c.pull.may_listen(&c.fx.ctx(), c.now).await);
+        }
+        for older in &olders {
+            assert!(!c.hear(older).await, "restarted: {restarted}");
+            assert_eq!(c.row().await, followed);
+        }
+    }
+    c.tick(c.now).await;
+    assert_eq!(c.vta.answers().len(), 1);
+    // As old as the one followed is not older.
+    let mut same = c.body("deliver");
+    same["payload"]["changeId"] = json!("urn:another");
+    assert!(c.hear(&requested_by(&vta_secret(), same).await).await);
 }
 
 /// What the service keeps about a change is its own, not a backup's: the VTA

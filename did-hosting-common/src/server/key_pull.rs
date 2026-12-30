@@ -457,11 +457,17 @@ pub trait KeyFetcher: Send + Sync {
         false
     }
 
-    /// Wait for the VTA's next notice of a key change. It ends with
-    /// [`Heard::Nothing`] after a while, and as soon as another exchange of
-    /// this fetcher needs the credential's one connection.
-    async fn listen(&self, _credential: &CredentialBundle) -> Result<Heard, String> {
-        Ok(Heard::NotServed)
+    /// Listen for the VTA's notices of key changes and give each to `heard`:
+    /// documents that say they are one, with nothing in them checked yet
+    /// ([`KeyPull::hear`]). It ends after a while, as soon as another exchange
+    /// of this fetcher needs the credential's one connection, and at once with
+    /// a VTA that cannot be listened to.
+    async fn listen(
+        &self,
+        _credential: &CredentialBundle,
+        _heard: tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     /// Send the answer to a key change. The VTA's reply document, a refusal
@@ -469,18 +475,6 @@ pub trait KeyFetcher: Send + Sync {
     async fn answer(&self, _request: &AnswerRequest) -> Result<Value, String> {
         Err("this fetcher answers no key change".into())
     }
-}
-
-/// What listening to the VTA brought.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Heard {
-    /// The VTA cannot be listened to over the transport it is reached by.
-    NotServed,
-    /// A document that says it is a notice of a key change. Nothing in it is
-    /// checked yet ([`KeyPull::hear`]).
-    Notice(Value),
-    /// Nothing, this time.
-    Nothing,
 }
 
 /// An answer to a key change ([`key_change::ADOPTED`]).
@@ -502,8 +496,11 @@ pub struct VtaKeyFetcher {
 const LISTEN_FOR: Duration = Duration::from_secs(3600);
 /// How long each wait for a message is, while listening.
 const LISTEN_SLICE_SECS: u64 = 30;
-/// How many notices that came during another exchange are kept.
-const MAX_PARKED: usize = 8;
+/// How many notices wait to be read, and how many messages are looked through
+/// for one when a connection is closed.
+pub(super) const MAX_PARKED: usize = 8;
+/// How long closing a connection may take. It is held for that long too.
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 
 /// What the exchanges of one [`VtaKeyFetcher`] share. A mediator holds one
 /// connection for each DID, and all of them are the credential's: they take
@@ -562,21 +559,35 @@ impl Link {
         self.parked.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Keep `notice` for the next time somebody listens.
+    fn park(&self, notice: Value) {
+        let mut parked = self.parked();
+        if parked.len() == MAX_PARKED {
+            parked.pop_front();
+        }
+        parked.push_back(notice);
+    }
+
     /// Keep the notices that came on `client` while it was used for something
-    /// else, then close it.
+    /// else, then close it. Within [`CLOSE_WITHIN`]: past it, the client is
+    /// dropped.
     async fn close(&self, client: vta_sdk::client::VtaClient) {
-        if self.hears() {
-            while let Ok(Some(message)) = client.receive_next(0).await {
-                if let Some(notice) = notice_in(&message) {
-                    let mut parked = self.parked();
-                    if parked.len() == MAX_PARKED {
-                        parked.pop_front();
+        let closed = async {
+            if self.hears() {
+                for _ in 0..MAX_PARKED {
+                    let Ok(Some(message)) = client.receive_next(0).await else {
+                        break;
+                    };
+                    if let Some(notice) = notice_in(&message) {
+                        self.park(notice);
                     }
-                    parked.push_back(notice);
                 }
             }
+            client.shutdown().await;
+        };
+        if tokio::time::timeout(CLOSE_WITHIN, closed).await.is_err() {
+            debug!("the connection to the VTA did not close in time; it is dropped");
         }
-        client.shutdown().await;
     }
 }
 
@@ -664,9 +675,16 @@ impl KeyFetcher for VtaKeyFetcher {
         self.link.hears()
     }
 
-    async fn listen(&self, credential: &CredentialBundle) -> Result<Heard, String> {
-        if let Some(notice) = self.link.parked().pop_front() {
-            return Ok(Heard::Notice(notice));
+    async fn listen(
+        &self,
+        credential: &CredentialBundle,
+        heard: tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<(), String> {
+        let parked = std::mem::take(&mut *self.link.parked());
+        for notice in parked {
+            if heard.send(notice).await.is_err() {
+                return Ok(());
+            }
         }
         // The connection is opened and closed on a thread of its own, which
         // outlives this future: it is told when the future is dropped, and
@@ -678,7 +696,7 @@ impl KeyFetcher for VtaKeyFetcher {
         let credential = credential.clone();
         on_own_runtime(LISTEN_FOR * 2, async move || {
             let _turn = turn;
-            listen_over_sdk(&link, &credential, &gone).await
+            listen_over_sdk(&link, &credential, &gone, heard).await
         })
         .await
     }
@@ -705,13 +723,14 @@ impl KeyFetcher for VtaKeyFetcher {
     }
 }
 
-/// Listen as `credential` until a notice comes, the connection is wanted for
-/// another exchange, or `gone` says nobody waits any more.
+/// Listen as `credential`, giving each notice to `heard`, until the connection
+/// is wanted for another exchange, or `gone` says nobody waits any more.
 async fn listen_over_sdk(
     link: &Link,
     credential: &CredentialBundle,
     gone: &tokio_util::sync::CancellationToken,
-) -> Result<Heard, String> {
+    heard: tokio::sync::mpsc::Sender<Value>,
+) -> Result<(), String> {
     let mut wanted = link.wanted.subscribe();
     let give_way = async {
         tokio::select! {
@@ -723,32 +742,44 @@ async fn listen_over_sdk(
     tokio::pin!(give_way);
     let client = tokio::select! {
         biased;
-        _ = &mut give_way => return Ok(Heard::Nothing),
+        _ = &mut give_way => return Ok(()),
         client = connect(credential, true) => client?,
     };
-    let heard = loop {
+    let ended = loop {
         let message = tokio::select! {
             biased;
-            _ = &mut give_way => break Ok(Heard::Nothing),
+            _ = &mut give_way => break Ok(()),
             message = client.receive_next(LISTEN_SLICE_SECS) => message,
         };
         match message {
             Ok(Some(message)) => {
                 if let Some(notice) = notice_in(&message) {
-                    break Ok(Heard::Notice(notice));
+                    // Its reader may be in the exchange that wants the
+                    // connection: do not wait for it then.
+                    tokio::select! {
+                        biased;
+                        room = heard.reserve() => match room {
+                            Ok(room) => room.send(notice),
+                            Err(_) => break Ok(()),
+                        },
+                        _ = &mut give_way => {
+                            link.park(notice);
+                            break Ok(());
+                        }
+                    }
                 }
             }
             Ok(None) => {}
             Err(VtaError::UnsupportedTransport(why)) => {
                 debug!(reason = %why, "the VTA cannot be listened to for key changes");
                 link.hears.store(false, Ordering::SeqCst);
-                break Ok(Heard::NotServed);
+                break Ok(());
             }
             Err(e) => break Err(format!("the connection to the VTA ended: {e}")),
         }
     };
     link.close(client).await;
-    heard
+    ended
 }
 
 /// Run `exchange` with the VTA for at most `timeout`. The SDK's transport
