@@ -313,7 +313,9 @@ recovery re-invites.
   transport accepted but nobody acknowledged is re-sent on a wait that
   doubles from 1 min to 1 h (up to 24 sends). A row older than 7 days is
   dropped, and the edge's next registration resyncs whatever it missed.
-  Recipients are idempotent, and each target's rows are delivered in order.
+  Recipients are idempotent, and each target's rows are delivered in order,
+  with one exception: while the first row waits, an update of the target's own
+  DID may go ahead of it.
 - **Step-up authentication is a session concept.** `auth/step-up/start` and
   the approver's `auth/step-up/approve-response` raise a *browser session's*
   assurance level (aal1 → aal2). A document sent over TSP or DIDComm carries

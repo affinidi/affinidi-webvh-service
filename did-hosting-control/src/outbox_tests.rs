@@ -447,6 +447,177 @@ async fn a_did_row_does_not_grow_with_the_log() {
     assert!(raw.len() < 1024, "{} bytes", raw.len());
 }
 
+// ── The target's own DID ──────────────────────────────────────────────────
+
+/// A hosting server whose own DID is a slot of this control plane.
+const SELF_HOSTED: &str = "did:webvh:QEdge:edge.example.com:edge";
+
+/// Queue `alice`, sent and awaiting its ack, as the head for [`SELF_HOSTED`].
+/// Returns the head's key.
+async fn deferred_head(state: &AppState) -> Vec<u8> {
+    put_slot(state, "alice", "did:webvh:Q1:h:alice", 1).await;
+    enqueue_ref(state, SELF_HOSTED, did("alice")).await.unwrap();
+    let (key, entry) = head(&state.store, SELF_HOSTED).await.unwrap().unwrap();
+    record_sent(&state.store, key.clone(), &entry, "urn:uuid:head")
+        .await
+        .unwrap()
+        .unwrap();
+    key
+}
+
+/// The slot the outbox would send ahead of `head_key` at `now`.
+async fn ahead(state: &AppState, head_key: &[u8], now: u64) -> Option<OutboxEntry> {
+    own_did_row_ahead(state, SELF_HOSTED, head_key, now)
+        .await
+        .unwrap()
+        .map(|(_, entry)| entry)
+}
+
+/// Behind a deferred head, only the sync of the target's own DID is chosen,
+/// whatever is queued between them, and only while it is due.
+#[tokio::test]
+async fn the_targets_own_did_goes_ahead_of_a_deferred_head() {
+    let (state, _dir) = state().await;
+    let head_key = deferred_head(&state).await;
+    put_slot(&state, "bob", "did:webvh:Q1:h:bob", 1).await;
+    enqueue_ref(&state, SELF_HOSTED, did("bob")).await.unwrap();
+    let now = now_epoch();
+    assert_eq!(
+        ahead(&state, &head_key, now).await,
+        None,
+        "no other DID does"
+    );
+
+    put_slot(&state, "edge", SELF_HOSTED, 2).await;
+    enqueue_batch(&state.store, SELF_HOSTED, vec!["bob".into(), "edge".into()])
+        .await
+        .unwrap();
+    enqueue_ref(&state, SELF_HOSTED, did("edge")).await.unwrap();
+    let (key, entry) = own_did_row_ahead(&state, SELF_HOSTED, &head_key, now_epoch())
+        .await
+        .unwrap()
+        .expect("the own DID's row");
+    assert_eq!(entry.subject, Some(did("edge")));
+    assert_eq!(
+        prepare(&state, &entry).await.unwrap().unwrap().body["versionCount"],
+        2
+    );
+    assert_eq!(
+        ahead(&state, &key, now_epoch()).await,
+        None,
+        "it is the head"
+    );
+
+    // Sent: it waits for its own ack like any row.
+    record_sent(&state.store, key, &entry, "urn:uuid:own")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ahead(&state, &head_key, now_epoch()).await, None);
+}
+
+/// The path of the target's DID may hold another DID, or nothing: neither
+/// sync corrects the target's document, so neither goes ahead.
+#[tokio::test]
+async fn only_a_slot_that_publishes_the_targets_did_goes_ahead() {
+    let (state, _dir) = state().await;
+    let head_key = deferred_head(&state).await;
+    put_slot(&state, "edge", "did:webvh:QOther:other.example.com:edge", 1).await;
+    enqueue_ref(&state, SELF_HOSTED, did("edge")).await.unwrap();
+    assert_eq!(ahead(&state, &head_key, now_epoch()).await, None);
+
+    delete_slot(&state, "edge").await;
+    assert_eq!(ahead(&state, &head_key, now_epoch()).await, None);
+
+    put_slot(&state, "edge", SELF_HOSTED, 1).await;
+    assert!(ahead(&state, &head_key, now_epoch()).await.is_some());
+}
+
+/// The own DID does not pass an assign, unassign or purge of its own domain
+/// (the server refuses a DID of a domain it does not serve, and a purge
+/// deletes it), nor a sync with a literal log an earlier version queued.
+/// Another domain's ops do not hold it.
+#[tokio::test]
+async fn the_own_did_waits_for_the_rows_that_must_precede_it() {
+    for (msg_type, body, holds) in [
+        (
+            MSG_REPLICA_DOMAIN_ASSIGN,
+            json!({ "domain": "Edge.example.com" }),
+            true,
+        ),
+        (
+            MSG_REPLICA_DOMAIN_UNASSIGN,
+            json!({ "domain": "edge.example.com" }),
+            true,
+        ),
+        (
+            MSG_REPLICA_DOMAIN_PURGE,
+            json!({ "domain": "edge.example.com" }),
+            true,
+        ),
+        (
+            MSG_REPLICA_DOMAIN_PURGE,
+            json!({ "domain": "other.example.com" }),
+            false,
+        ),
+        (
+            MSG_SYNC_UPDATE,
+            json!({ "mnemonic": "edge", "versionCount": 1 }),
+            true,
+        ),
+    ] {
+        let (state, _dir) = state().await;
+        let head_key = deferred_head(&state).await;
+        enqueue(&state.store, SELF_HOSTED, msg_type, body.clone())
+            .await
+            .unwrap();
+        put_slot(&state, "edge", SELF_HOSTED, 2).await;
+        enqueue_ref(&state, SELF_HOSTED, did("edge")).await.unwrap();
+        // Queued after it, so never in its way.
+        enqueue(
+            &state.store,
+            SELF_HOSTED,
+            MSG_REPLICA_DOMAIN_PURGE,
+            json!({ "domain": "edge.example.com" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ahead(&state, &head_key, now_epoch()).await.is_none(),
+            holds,
+            "{msg_type} {body}"
+        );
+    }
+}
+
+/// Tries made ahead of its turn wait as long as any, but leave the row the
+/// budget to be tried again once it is the head.
+#[tokio::test]
+async fn tries_ahead_of_turn_do_not_use_up_the_budget() {
+    let (state, _dir) = state().await;
+    let head_key = deferred_head(&state).await;
+    put_slot(&state, "edge", SELF_HOSTED, 1).await;
+    enqueue_ref(&state, SELF_HOSTED, did("edge")).await.unwrap();
+    let rows = list_pending_for_target(&state.store, SELF_HOSTED)
+        .await
+        .unwrap();
+    let (key, entry) = rows[1].clone();
+    let worn = OutboxEntry {
+        attempts: MAX_ATTEMPTS,
+        unacked: MAX_UNACKED,
+        ..entry
+    };
+    outbox_ks(&state.store)
+        .unwrap()
+        .insert(key, &worn)
+        .await
+        .unwrap();
+    let entry = ahead(&state, &head_key, now_epoch()).await.unwrap();
+    assert!(entry.attempts * 2 < MAX_ATTEMPTS && entry.unacked * 2 < MAX_UNACKED);
+    assert_eq!(compute_backoff(entry.attempts), MAX_BACKOFF_SECS);
+    assert_eq!(ack_wait(entry.unacked), MAX_ACK_WAIT_SECS);
+}
+
 // ── Migration ─────────────────────────────────────────────────────────────
 
 /// A row queued by an earlier version (old key layout, literal body, awaiting
