@@ -313,7 +313,12 @@ async fn confirm_context(
         vta_did: outcome.vta_did.clone(),
         vta_url: outcome.vta_url.clone(),
     };
-    let ask = crate::server::key_pull::context_did(&credential, &context_id);
+    // Boxed: held inline, the VTA client's future makes a service's `main` too
+    // deep for the compiler of the minimum Rust version.
+    let ask = Box::pin(crate::server::key_pull::context_did(
+        &credential,
+        &context_id,
+    ));
     let answer = tokio::time::timeout(CONTEXT_ANSWER_TIMEOUT, ask)
         .await
         .unwrap_or_else(|_| Err("the VTA did not answer in time".into()));
