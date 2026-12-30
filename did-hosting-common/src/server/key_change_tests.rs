@@ -672,6 +672,138 @@ async fn the_answer_waits_for_every_node_on_the_store() {
     assert!(!c.pull.may_listen(&c.fx.ctx(), c.now + 100).await);
 }
 
+impl Node {
+    /// What the loop does on a tick at `at`.
+    async fn tick(&self, at: u64) {
+        let outcome = self.pull.tick_at(&self.fx.ctx(), at).await;
+        if let PullOutcome::Installed { .. } = outcome {
+            self.fx.reload().await;
+        }
+        if self.follow(at).await == Follow::Reload {
+            self.fx.reload().await;
+            assert_eq!(self.follow(at).await, Follow::Done);
+        }
+    }
+}
+
+/// A `deliver` notice the VTA sends again at `at`.
+async fn repeated(c: &Change, at: u64) -> Value {
+    let mut body = c.body("deliver");
+    body["issuedAt"] = json!(crate::server::time::rfc3339_at(at));
+    requested_by(&vta_secret(), body).await
+}
+
+/// A node that could not load the keys, its secret store failing, and has used
+/// up its attempts tries again when the VTA repeats its notice, though the
+/// release is the same. The same notice once more, from whoever kept it, has
+/// nobody fetch again, not even after the listening node starts anew.
+#[tokio::test]
+async fn a_repeated_notice_has_a_node_that_failed_try_again() {
+    let mut c = on_a_shared_store().await;
+    let other = Node::beside(&c).await;
+    let writes = &other.fx.secret_store.failing_sets;
+    writes.store(usize::MAX, Ordering::SeqCst);
+    let start = c.now;
+    let first = repeated(&c, start).await;
+    assert!(c.pull.hear(&c.fx.ctx(), first.clone(), start).await);
+    for at in (start..start + 3600).step_by(15) {
+        c.tick(at).await;
+        other.tick(at).await;
+    }
+    let left = writes.swap(0, Ordering::SeqCst);
+    assert_eq!(usize::MAX - left, 3, "its attempts are used up");
+    let fetches = c.vta.fetches();
+    c.pull = booting(c.vta.clone());
+    c.pull.state().probe_pending = false;
+    c.fx.identity.attach_key_pull(c.pull.clone());
+    assert!(c.pull.may_listen(&c.fx.ctx(), start + 3600).await);
+    for at in (start + 3600..start + 4200).step_by(15) {
+        c.pull.hear(&c.fx.ctx(), first.clone(), at).await;
+        c.tick(at).await;
+        other.tick(at).await;
+    }
+    assert!(c.vta.answers().is_empty(), "the other node lacks the keys");
+    assert_eq!(
+        c.vta.fetches(),
+        fetches + 1,
+        "the new listening node's, and none for the repeats"
+    );
+
+    let again = repeated(&c, start + 4200).await;
+    assert!(c.pull.hear(&c.fx.ctx(), again, start + 4200).await);
+    for at in (start + 4200..start + 4260).step_by(15) {
+        c.tick(at).await;
+        other.tick(at).await;
+    }
+    assert_eq!(c.vta.answers().len(), 1);
+}
+
+/// A running node whose secret store cannot be read lacks the keys as far as
+/// anybody can tell: the answer waits for it, however long.
+#[tokio::test]
+async fn a_node_that_cannot_read_its_keys_is_not_a_stopped_one() {
+    let c = on_a_shared_store().await;
+    let other = Node::beside(&c).await;
+    other.follow(c.now).await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    other
+        .fx
+        .secret_store
+        .unreadable
+        .store(true, Ordering::SeqCst);
+    for at in (c.now..c.now + 600).step_by(15) {
+        c.tick(at).await;
+        other.follow(at).await;
+    }
+    assert!(c.vta.answers().is_empty());
+    other
+        .fx
+        .secret_store
+        .unreadable
+        .store(false, Ordering::SeqCst);
+    other.tick(c.now + 600).await;
+    other.tick(c.now + 615).await;
+    c.tick(c.now + 616).await;
+    assert_eq!(c.vta.answers().len(), 1);
+}
+
+/// Notices that are not the VTA's do not have the secret store read, and
+/// neither does the VTA's own sent again. A credential that changed is noticed.
+#[tokio::test]
+async fn a_notice_that_is_not_believed_reads_no_secrets() {
+    let c = Change::new().await;
+    let genuine = c.notice("deliver").await;
+    assert!(c.hear(&genuine).await);
+    let reads = || c.fx.secret_store.gets.load(Ordering::SeqCst);
+    let before = reads();
+    let mut unsigned_right = genuine.clone();
+    unsigned_right["id"] = json!("urn:uuid:11111111-2222-4333-8444-555555555555");
+    let mut elsewhere = unsigned_right.clone();
+    elsewhere["recipient"] = json!("did:example:other");
+    for _ in 0..20 {
+        for notice in [&genuine, &unsigned_right, &elsewhere] {
+            assert!(!c.hear(notice).await);
+        }
+    }
+    assert_eq!(reads(), before);
+
+    let mut secrets = c.fx.secret_store.snapshot();
+    let key = Secret::generate_ed25519(None, None);
+    secrets.vta_credential = Some(
+        crate::server::vta_setup::build_vta_credential_b64(
+            "did:example:renewed",
+            &key.get_private_keymultibase().unwrap(),
+            &vta_did(),
+            None,
+        )
+        .unwrap(),
+    );
+    c.fx.secret_store.replace(secrets);
+    let followed = c.row().await;
+    assert!(!c.hear(&c.notice("deliver").await).await);
+    assert_eq!(c.row().await, followed);
+}
+
 /// While the listening node waits to try again, the others go on saying what
 /// they hold: the answer still waits for one that lacks the keys, and goes out
 /// at once when they have come in the meantime.
