@@ -886,6 +886,27 @@ fn build_ask_hosted_serverless_folds_path_no_webvh_vars() {
     assert_eq!(ask.label.as_deref(), Some("lbl"));
 }
 
+/// A service that serves its own log says so: null, which the SDK never
+/// replaces with the server registered at the VTA.
+#[test]
+fn serving_the_own_log_is_said_in_the_ask() {
+    let ask = serve_own_log(build_webvh_provision_ask(
+        "webvh",
+        &WebvhDidShape::Hosted {
+            origin: "https://did.example.com",
+            did_path: "",
+            mediator_did: None,
+            transport: TransportSelection::Both,
+            remote: None,
+        },
+        None,
+    ));
+    assert_eq!(
+        ask.integration_template_vars.get("WEBVH_SERVER"),
+        Some(&serde_json::Value::Null)
+    );
+}
+
 #[test]
 fn build_ask_hosted_tsp_only_uses_tsp_template() {
     let ask = build_webvh_provision_ask(

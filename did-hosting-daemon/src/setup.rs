@@ -568,11 +568,14 @@ async fn run_online_provision(
         transport,
         remote,
     };
-    let ask = vta_setup::build_webvh_provision_ask(
+    let mut ask = vta_setup::build_webvh_provision_ask(
         &context_id,
         &shape,
         Some(&format!("did-hosting-daemon setup — {context_id}")),
     );
+    if self_host {
+        ask = vta_setup::serve_own_log(ask);
+    }
 
     eprintln!();
     eprintln!("  Provisioning daemon DID via VTA...");

@@ -376,6 +376,18 @@ pub fn build_webvh_provision_ask(
     ask
 }
 
+/// Say in `ask` that the service serves its own DID log: `WEBVH_SERVER` is
+/// null, which the VTA reads as "publish nowhere". Without the variable the
+/// SDK takes the only hosting server registered at the VTA, and the service's
+/// DID is then minted at, and published by, that other server.
+pub fn serve_own_log(
+    mut ask: vta_sdk::provision_client::ProvisionAsk,
+) -> vta_sdk::provision_client::ProvisionAsk {
+    ask.integration_template_vars
+        .insert("WEBVH_SERVER".to_string(), serde_json::Value::Null);
+    ask
+}
+
 /// Validity of an offline bootstrap request: 7 days. The offline ferry
 /// round-trip (hand the request to the VTA operator, wait for the sealed
 /// bundle to come back) needs more headroom than the online default the ask
