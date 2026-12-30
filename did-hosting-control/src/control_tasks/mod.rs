@@ -149,6 +149,7 @@ macro_rules! control_tasks {
                         Box::pin(serve::<$($seg)::+::Payload, _>(
                             state,
                             bearer,
+                            https.map(|h| h.headers),
                             self_certified,
                             self_registered,
                             transport,
@@ -378,6 +379,7 @@ pub(crate) static SERVED_TRUST_TASK_URIS: std::sync::LazyLock<Vec<&'static str>>
 async fn serve<P, V>(
     state: &AppState,
     bearer: Option<&AuthClaims>,
+    headers: Option<&axum::http::HeaderMap>,
     self_certified: Option<&crate::webs_self_register::SelfCertifiedWebs>,
     self_registered: Option<&crate::account_register::SelfRegisteredAccount>,
     transport: &(impl TransportHandler + Sync),
@@ -421,6 +423,7 @@ where
                 // The identity: a did:scid issuer without its `src` locator.
                 caller: parties.issuer.as_deref().map(did_hosting_common::scid::identity),
                 bearer,
+                headers,
                 // Only the type the gate verified it for: a self-certified
                 // did:webs has no standing on any other row.
                 self_certified: self_certified.filter(|_| {
@@ -456,6 +459,8 @@ pub(crate) struct Cx<'a> {
     /// The bearer session an HTTPS request presented, if any. Its assurance
     /// level applies only when its subject is the proven caller.
     bearer: Option<&'a AuthClaims>,
+    /// The headers of an HTTPS request, for [`Cx::bearer_token_id`].
+    headers: Option<&'a axum::http::HeaderMap>,
     /// A `did:webs` outside the ACL that the gate verified against the key
     /// event log its own `did/register/0.1` submits
     /// ([`crate::webs_self_register`]). Set on that row alone; `None` on every
@@ -485,6 +490,21 @@ impl Cx<'_> {
     /// The bearer session the request presented, when it presented one.
     pub fn bearer_session(&self) -> Option<&AuthClaims> {
         self.bearer
+    }
+
+    /// The id (`jti`) of the access token [`Cx::bearer_session`] was presented
+    /// with. A session is pinned to one such token, so this tells the sign-in
+    /// it came from apart from a later one under the same session id.
+    pub fn bearer_token_id(&self) -> Option<String> {
+        let bearer = self.bearer?;
+        let header = self.headers?.get(axum::http::header::AUTHORIZATION)?;
+        let (scheme, token) = header.to_str().ok()?.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
+        let keys = self.state.jwt_keys.as_deref()?;
+        let claims = keys.decode(token.trim()).ok()?;
+        (claims.session_id == bearer.session_id && !claims.jti.is_empty()).then_some(claims.jti)
     }
 
     /// Refuse a request that carries a bearer session below `aal2`, with the

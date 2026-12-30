@@ -143,13 +143,19 @@ const STANDING: &[(&str, &str)] = &[
         "admin; an `aal2` session over HTTPS when one is presented",
     ),
     // Sessions and step-up.
-    ("auth/step-up/start/0.2", "the session's subject"),
+    (
+        "auth/step-up/start/0.2",
+        "the session's subject, over HTTPS with the session's access token",
+    ),
     (
         "auth/step-up/approve-response/0.7",
         "the approver named in the step-up request (an ACL member)",
     ),
     ("auth/revoke-session/0.2", "the session's subject"),
-    ("auth/passkey/login/start/0.2", "anyone (unsigned allowed)"),
+    (
+        "auth/passkey/login/start/0.2",
+        "anyone (unsigned allowed); a step-up: over HTTPS with the session's access token",
+    ),
     (
         "auth/passkey/login/finish/0.2",
         "the `did:key` the login ceremony is bound to; the passkey's subject must be in the ACL",

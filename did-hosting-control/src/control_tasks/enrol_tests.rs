@@ -550,12 +550,13 @@ async fn step_up_and_login_credentials_are_kept_apart() {
             "{via:?} {reply}"
         );
         // Nor as a session step-up for its subject.
+        let session = session_for(&state, &dana).await.session_id;
         let start = ok(
-            &unsigned(
+            &super::harness::in_session(
                 &state,
-                via,
-                &browser,
-                LOGIN_START,
+                &dana,
+                &session,
+                &t(LOGIN_START),
                 json!({ "purpose": "stepUp", "subject": dana.did }),
             )
             .await,
@@ -1061,14 +1062,7 @@ async fn step_up_accepts_its_own_passkey_and_refuses_a_login_one() {
     let session_id = tokens.session_id.clone();
 
     // No step-up passkey yet: didSigned only, no webauthn gate offered.
-    let reply = call(
-        &state,
-        Via::Https,
-        &dana,
-        &t(STEP_UP_START),
-        json!({ "sessionId": session_id }),
-    )
-    .await;
+    let reply = super::harness::start_step_up(&state, &dana, &session_id).await;
     conforms(&reply);
     let request = ok(&reply, &t(STEP_UP_START))["approveRequest"].clone();
     assert_eq!(
@@ -1088,14 +1082,7 @@ async fn step_up_accepts_its_own_passkey_and_refuses_a_login_one() {
 
     // Now the start offers a WebAuthn gate, bound to the ceremony's own
     // challenge — the same value, not merely an equal-looking one.
-    let reply = call(
-        &state,
-        Via::Https,
-        &dana,
-        &t(STEP_UP_START),
-        json!({ "sessionId": session_id }),
-    )
-    .await;
+    let reply = super::harness::start_step_up(&state, &dana, &session_id).await;
     conforms(&reply);
     let request = ok(&reply, &t(STEP_UP_START))["approveRequest"].clone();
     assert_eq!(
@@ -1137,14 +1124,7 @@ async fn step_up_accepts_its_own_passkey_and_refuses_a_login_one() {
 
     // Single use: that refusal burned the challenge. A fresh start, and an
     // assertion with no user verification: also refused.
-    let reply = call(
-        &state,
-        Via::Https,
-        &dana,
-        &t(STEP_UP_START),
-        json!({ "sessionId": session_id }),
-    )
-    .await;
+    let reply = super::harness::start_step_up(&state, &dana, &session_id).await;
     let request = ok(&reply, &t(STEP_UP_START))["approveRequest"].clone();
     let challenge = request["payload"]["challenge"]
         .as_str()
@@ -1174,14 +1154,7 @@ async fn step_up_accepts_its_own_passkey_and_refuses_a_login_one() {
     );
 
     // The subject's own step-up passkey, user-verified: accepted.
-    let reply = call(
-        &state,
-        Via::Https,
-        &dana,
-        &t(STEP_UP_START),
-        json!({ "sessionId": session_id }),
-    )
-    .await;
+    let reply = super::harness::start_step_up(&state, &dana, &session_id).await;
     let request = ok(&reply, &t(STEP_UP_START))["approveRequest"].clone();
     let challenge = request["payload"]["challenge"]
         .as_str()
@@ -1500,14 +1473,7 @@ async fn revoke_authority_is_own_or_administrator_others_are_refused() {
 
 /// Open a step-up on `session_id` and return its approve-request payload.
 async fn step_up_payload(state: &AppState, subject: &Caller, session_id: &str) -> Value {
-    let reply = call(
-        state,
-        Via::Https,
-        subject,
-        &t(STEP_UP_START),
-        json!({ "sessionId": session_id }),
-    )
-    .await;
+    let reply = super::harness::start_step_up(state, subject, session_id).await;
     ok(&reply, &t(STEP_UP_START))["approveRequest"]["payload"].clone()
 }
 
@@ -1779,14 +1745,7 @@ async fn enrolling_a_step_up_passkey_revokes_a_prior_non_passkey_elevation() {
     assert_eq!(body["session"]["acr"], "aal2", "{body}");
 
     // Confirmed elevated: a further step-up start answers notNeeded.
-    let reply = call(
-        &state,
-        Via::Https,
-        &dana,
-        &t(STEP_UP_START),
-        json!({ "sessionId": session_id }),
-    )
-    .await;
+    let reply = super::harness::start_step_up(&state, &dana, &session_id).await;
     assert_eq!(code(&reply), "auth/step-up/start:notNeeded", "{reply}");
 
     // Dana enrols a step-up passkey.
@@ -1799,14 +1758,7 @@ async fn enrolling_a_step_up_passkey_revokes_a_prior_non_passkey_elevation() {
 
     // The old elevation is gone: the session needs a step-up again, and now
     // only its own passkey may satisfy it.
-    let reply = call(
-        &state,
-        Via::Https,
-        &dana,
-        &t(STEP_UP_START),
-        json!({ "sessionId": session_id }),
-    )
-    .await;
+    let reply = super::harness::start_step_up(&state, &dana, &session_id).await;
     conforms(&reply);
     let request = ok(&reply, &t(STEP_UP_START))["approveRequest"].clone();
     assert_eq!(
@@ -1855,7 +1807,8 @@ async fn login_start(state: &AppState, via: Via, from: &Caller, payload: Value) 
 /// that names a subject lists that subject's credentials, so a passkey
 /// enrolled as non-discoverable still signs in, and for a subject with no
 /// passkey lists stable decoys of the same shape, so the answer does not say
-/// who is enrolled. A named subject is held to its own passkey at finish.
+/// who is enrolled. A named subject is held to its own passkey at finish. A
+/// step-up, opened in someone else's session, is answered the same.
 #[tokio::test]
 async fn a_login_start_discloses_no_credentials_or_subjects() {
     let (state, _dir) = state().await;
@@ -1876,6 +1829,7 @@ async fn a_login_start_discloses_no_credentials_or_subjects() {
         &t(REDEEM_FINISH),
     );
 
+    let session = session_for(&state, &admin).await.session_id;
     for (i, via) in VIAS.into_iter().enumerate() {
         let browser = stranger(124 + i as u8);
         // Nothing named: no list.
@@ -1890,9 +1844,14 @@ async fn a_login_start_discloses_no_credentials_or_subjects() {
 
         let listed = |payload: Value| {
             let state = &state;
-            let browser = &browser;
+            let (browser, admin, session) = (&browser, &admin, &session);
             async move {
-                let reply = login_start(state, via, browser, payload).await;
+                let reply = if payload["purpose"] == "stepUp" {
+                    super::harness::in_session(state, admin, session, &t(LOGIN_START), payload)
+                        .await
+                } else {
+                    login_start(state, via, browser, payload).await
+                };
                 conforms(&reply);
                 ok(&reply, &t(LOGIN_START))["options"].clone()
             }
@@ -2001,11 +1960,14 @@ async fn the_subjects_own_session_gets_its_credential_list() {
     let claims = |did: &str| crate::auth::AuthClaims {
         did: did.to_string(),
         role: Role::Owner,
-        session_id: "sess-own".into(),
+        session_id: did.to_string(),
         session_pubkey_b58btc: None,
         amr: vec!["did".into()],
         acr: "aal1".into(),
     };
+    for who in [&dana, &admin] {
+        sign_in_by_did(state.clone(), who.did.clone(), "first").await;
+    }
     let start = |subject: &str| {
         let mut doc = request(
             &t(LOGIN_START),
@@ -3347,5 +3309,377 @@ async fn a_passkey_step_up_does_not_bring_back_a_session_signed_out_meanwhile() 
             "signed out at pause {pause}, and its token works again"
         );
         assert!(session_row(&state, &tokens.session_id).await.is_none());
+    }
+}
+
+/// Sign `who` in the way `auth/authenticate` does, under its DID as session
+/// id and over any session there is, pinned to the access token `token_id`.
+async fn sign_in_by_did(state: AppState, who: String, token_id: &'static str) {
+    use did_hosting_common::server::auth::session::{Session, now_epoch, store_session};
+    let session: Session = serde_json::from_value(json!({
+        "session_id": who,
+        "did": who,
+        "challenge": "",
+        "state": "Authenticated",
+        "created_at": now_epoch(),
+        "last_seen": now_epoch(),
+        "refresh_token": format!("refresh-{token_id}"),
+        "refresh_expires_at": now_epoch() + 3600,
+        "token_id": token_id,
+        "amr": ["did"],
+        "acr": "aal1",
+    }))
+    .unwrap();
+    store_session(&state.sessions_ks, &session).await.unwrap();
+}
+
+/// The ways a sign-in ends and another one takes its session id.
+async fn replace_sign_in(state: &AppState, who: &Caller, how: &str) {
+    use did_hosting_common::server::auth::session::{cleanup_expired_sessions, store_session};
+    match how {
+        "signed out" => assert!(sign_out(state.clone(), who.did.clone()).await),
+        "signed in over it" => {}
+        "expired" => {
+            let mut row = session_row(state, &who.did).await.unwrap();
+            row.refresh_expires_at = Some(1);
+            store_session(&state.sessions_ks, &row).await.unwrap();
+            cleanup_expired_sessions(&state.sessions_ks, 60)
+                .await
+                .unwrap();
+            assert!(session_row(state, &who.did).await.is_none());
+        }
+        other => panic!("{other}"),
+    }
+    sign_in_by_did(state.clone(), who.did.clone(), "second").await;
+}
+
+const REPLACED: [&str; 3] = ["signed out", "signed in over it", "expired"];
+
+/// The session of `who` is the sign-in `token_id`, at the base level.
+async fn assert_not_raised(state: &AppState, who: &Caller, token_id: &str, when: &str) {
+    let row = session_row(state, &who.did).await.unwrap();
+    assert_eq!(row.token_id.as_deref(), Some(token_id), "{when}");
+    assert_eq!(row.acr, "aal1", "{when}: raised");
+    assert_eq!(row.amr, ["did"], "{when}: raised");
+}
+
+/// `payload` as a `type_uri` request of `who`, in the session it is signed in
+/// with by its DID.
+async fn in_session(state: &AppState, who: &Caller, type_uri: &str, payload: Value) -> Value {
+    super::harness::in_session(state, who, &who.did, type_uri, payload).await
+}
+
+async fn approve(
+    state: &AppState,
+    who: &Caller,
+    payload: &Value,
+    evidence: Option<Value>,
+) -> Value {
+    let mut decision = json!({
+        "challenge": payload["challenge"],
+        "decision": "approved",
+        "subject": who.did,
+        "sessionId": payload["sessionId"],
+    });
+    if let Some(evidence) = evidence {
+        decision["evidence"] = evidence;
+    }
+    call(state, Via::Https, who, &t(STEP_UP_APPROVE), decision).await
+}
+
+/// Take the sign-in out of the stored records under `prefix`, as an earlier
+/// release wrote them.
+async fn as_written_before(state: &AppState, prefix: &str, member: &str) {
+    let rows = state
+        .sessions_ks
+        .prefix_iter_raw(prefix.to_string())
+        .await
+        .unwrap();
+    assert!(!rows.is_empty());
+    for (key, value) in rows {
+        let mut record: Value = serde_json::from_slice(&value).unwrap();
+        record.as_object_mut().unwrap().remove(member).unwrap();
+        state.sessions_ks.insert(key, &record).await.unwrap();
+    }
+}
+
+/// An approved step-up raises the sign-in it was opened in. One that has the
+/// same session id and came later keeps its level, and can be raised by a
+/// step-up of its own.
+#[tokio::test]
+async fn an_approval_raises_only_the_sign_in_it_was_asked_for_in() {
+    let (state, _dir) = state().await;
+    let dana = member(&state, 200, Role::Owner).await;
+    for how in REPLACED {
+        sign_in_by_did(state.clone(), dana.did.clone(), "first").await;
+        let payload = step_up_payload(&state, &dana, &dana.did).await;
+        replace_sign_in(&state, &dana, how).await;
+        let reply = approve(&state, &dana, &payload, None).await;
+        assert_eq!(
+            code(&reply),
+            "auth/step-up/approve-response:challengeUnknown",
+            "{how}: {reply}"
+        );
+        assert_not_raised(&state, &dana, "second", how).await;
+
+        let payload = step_up_payload(&state, &dana, &dana.did).await;
+        let reply = approve(&state, &dana, &payload, None).await;
+        assert_eq!(ok(&reply, &t(STEP_UP_APPROVE))["session"]["acr"], "aal2");
+    }
+}
+
+/// The same when the approval carries a step-up passkey's assertion.
+#[tokio::test]
+async fn a_passkey_approval_raises_only_the_sign_in_it_was_asked_for_in() {
+    let (state, _dir) = state().await;
+    let admin = member(&state, 201, Role::Admin).await;
+    let dana = member(&state, 202, Role::Owner).await;
+    let mut passkey = SoftPasskey::new();
+    let issued = issue(&state, &admin, &dana.did, "stepUp").await;
+    ok(
+        &redeem(
+            &state,
+            Via::Https,
+            &stranger(203),
+            &issued,
+            &mut passkey,
+            None,
+        )
+        .await,
+        &t(REDEEM_FINISH),
+    );
+    for how in REPLACED {
+        sign_in_by_did(state.clone(), dana.did.clone(), "first").await;
+        let payload = step_up_payload(&state, &dana, &dana.did).await;
+        replace_sign_in(&state, &dana, how).await;
+        let evidence = |passkey: &mut SoftPasskey, payload: &Value| json!({ "kind": "webauthn", "assertion": passkey.assert(&payload["webauthn"]) });
+        let touched = evidence(&mut passkey, &payload);
+        let reply = approve(&state, &dana, &payload, Some(touched)).await;
+        assert_eq!(
+            code(&reply),
+            "auth/step-up/approve-response:challengeUnknown",
+            "{how}: {reply}"
+        );
+        assert_not_raised(&state, &dana, "second", how).await;
+
+        let payload = step_up_payload(&state, &dana, &dana.did).await;
+        let touched = evidence(&mut passkey, &payload);
+        let reply = approve(&state, &dana, &payload, Some(touched)).await;
+        assert_eq!(ok(&reply, &t(STEP_UP_APPROVE))["session"]["acr"], "aal2");
+    }
+}
+
+/// A sign-in that lands at any moment of the approval keeps its level.
+#[tokio::test]
+async fn an_approval_does_not_raise_a_sign_in_made_meanwhile() {
+    let (state, _dir) = state().await;
+    let dana = member(&state, 204, Role::Owner).await;
+    for pause in 0.. {
+        sign_in_by_did(state.clone(), dana.did.clone(), "first").await;
+        let payload = step_up_payload(&state, &dana, &dana.did).await;
+        let (reply, signed_in) = crate::test_support::interleaved(
+            approve(&state, &dana, &payload, None),
+            pause,
+            sign_in_by_did(state.clone(), dana.did.clone(), "second"),
+        )
+        .await;
+        if signed_in.is_none() {
+            assert!(pause > 0, "the approval never waited");
+            assert_eq!(ok(&reply, &t(STEP_UP_APPROVE))["session"]["acr"], "aal2");
+            break;
+        }
+        assert_not_raised(&state, &dana, "second", &format!("pause {pause}")).await;
+    }
+}
+
+/// A step-up asked for with a session's own access token is for that sign-in,
+/// also when another one replaces it before the request is answered.
+#[tokio::test]
+async fn a_step_up_is_opened_in_the_sign_in_its_token_is_from() {
+    let (state, _dir) = state().await;
+    let dana = member(&state, 205, Role::Owner).await;
+    for pause in 0.. {
+        sign_in_by_did(state.clone(), dana.did.clone(), "first").await;
+        let (reply, signed_in) = crate::test_support::interleaved(
+            in_session(
+                &state,
+                &dana,
+                &t(STEP_UP_START),
+                json!({ "sessionId": dana.did }),
+            ),
+            pause,
+            sign_in_by_did(state.clone(), dana.did.clone(), "second"),
+        )
+        .await;
+        let payload = &reply["payload"]["approveRequest"]["payload"];
+        if signed_in.is_none() {
+            let reply = approve(&state, &dana, payload, None).await;
+            assert_eq!(ok(&reply, &t(STEP_UP_APPROVE))["session"]["acr"], "aal2");
+            break;
+        }
+        if payload.is_object() {
+            approve(&state, &dana, payload, None).await;
+        }
+        assert_not_raised(&state, &dana, "second", &format!("pause {pause}")).await;
+    }
+}
+
+/// A step-up made with a login passkey raises the sign-in it was opened in,
+/// whether another one replaces it before the finish or during it.
+#[tokio::test]
+async fn a_login_passkey_raises_only_the_sign_in_the_step_up_was_opened_in() {
+    let (state, _dir) = state().await;
+    let admin = member(&state, 206, Role::Admin).await;
+    let dana = member(&state, 207, Role::Owner).await;
+    let mut passkey = SoftPasskey::new();
+    let issued = issue(&state, &admin, &dana.did, "session").await;
+    ok(
+        &redeem(
+            &state,
+            Via::Https,
+            &stranger(208),
+            &issued,
+            &mut passkey,
+            None,
+        )
+        .await,
+        &t(REDEEM_FINISH),
+    );
+    let start = json!({ "purpose": "stepUp", "subject": dana.did });
+    let finish = |passkey: &mut SoftPasskey, started: &Value| {
+        let started = ok(started, &t(LOGIN_START));
+        json!({
+            "authId": started["authId"],
+            "credential": passkey.assert(&started["options"]),
+        })
+    };
+    let refused = "auth/passkey/login/finish:stepUpSessionNotFound";
+    for how in REPLACED {
+        sign_in_by_did(state.clone(), dana.did.clone(), "first").await;
+        let started = in_session(&state, &dana, &t(LOGIN_START), start.clone()).await;
+        replace_sign_in(&state, &dana, how).await;
+        let body = finish(&mut passkey, &started);
+        let reply = in_session(&state, &dana, &t(LOGIN_FINISH), body).await;
+        assert_eq!(code(&reply), refused, "{how}: {reply}");
+        assert_not_raised(&state, &dana, "second", how).await;
+    }
+    for pause in 0.. {
+        sign_in_by_did(state.clone(), dana.did.clone(), "first").await;
+        let started = in_session(&state, &dana, &t(LOGIN_START), start.clone()).await;
+        let body = finish(&mut passkey, &started);
+        let (reply, signed_in) = crate::test_support::interleaved(
+            in_session(&state, &dana, &t(LOGIN_FINISH), body),
+            pause,
+            sign_in_by_did(state.clone(), dana.did.clone(), "second"),
+        )
+        .await;
+        if signed_in.is_none() {
+            assert_eq!(ok(&reply, &t(LOGIN_FINISH))["session"]["acr"], "aal2");
+            break;
+        }
+        assert_not_raised(&state, &dana, "second", &format!("pause {pause}")).await;
+    }
+
+    // Opened by an earlier release: raises nothing.
+    sign_in_by_did(state.clone(), dana.did.clone(), "first").await;
+    for (key, _) in state
+        .sessions_ks
+        .prefix_iter_raw("pk_task_meta:")
+        .await
+        .unwrap()
+    {
+        state.sessions_ks.remove(key).await.unwrap();
+    }
+    let started = in_session(&state, &dana, &t(LOGIN_START), start).await;
+    as_written_before(&state, "pk_task_meta:", "sign_in").await;
+    let body = finish(&mut passkey, &started);
+    let reply = in_session(&state, &dana, &t(LOGIN_FINISH), body).await;
+    assert_eq!(code(&reply), refused, "{reply}");
+    assert_not_raised(&state, &dana, "first", "no sign-in recorded").await;
+}
+
+/// A step-up an earlier release stored names no sign-in, and raises none.
+#[tokio::test]
+async fn a_stored_step_up_without_its_sign_in_raises_nothing() {
+    let (state, _dir) = state().await;
+    let dana = member(&state, 209, Role::Owner).await;
+    sign_in_by_did(state.clone(), dana.did.clone(), "first").await;
+    let payload = step_up_payload(&state, &dana, &dana.did).await;
+    as_written_before(&state, "stepup-task:", "sign_ins").await;
+    let reply = approve(&state, &dana, &payload, None).await;
+    assert_eq!(
+        code(&reply),
+        "auth/step-up/approve-response:challengeUnknown",
+        "{reply}"
+    );
+    assert_not_raised(&state, &dana, "first", "no sign-in recorded").await;
+}
+
+/// A step-up is opened with the current access token of the session it is for.
+/// Without one, on any transport, or with the token of another session of the
+/// same subject, it is refused and nothing is left waiting.
+#[tokio::test]
+async fn a_step_up_start_needs_the_token_of_its_own_session() {
+    let (state, _dir) = state().await;
+    let dana = member(&state, 210, Role::Owner).await;
+    let other = session_for(&state, &dana).await.session_id;
+    sign_in_by_did(state.clone(), dana.did.clone(), "first").await;
+    let start = json!({ "sessionId": dana.did });
+    let step_up = json!({ "purpose": "stepUp", "subject": dana.did });
+    let unknown = "auth/step-up/start:sessionUnknown";
+    for via in [Via::Https, Via::Didcomm, Via::Tsp] {
+        let reply = call(&state, via, &dana, &t(STEP_UP_START), start.clone()).await;
+        assert_eq!(code(&reply), unknown, "{reply}");
+        let reply = call(&state, via, &dana, &t(LOGIN_START), step_up.clone()).await;
+        assert_eq!(code(&reply), "permissionDenied", "{reply}");
+    }
+    let reply =
+        super::harness::in_session(&state, &dana, &other, &t(STEP_UP_START), start.clone()).await;
+    assert_eq!(code(&reply), unknown, "{reply}");
+    for prefix in ["stepup-task:", "pk_task_meta:"] {
+        let waiting = state.sessions_ks.prefix_iter_raw(prefix).await.unwrap();
+        assert!(waiting.is_empty(), "{prefix}");
+    }
+    let reply = in_session(&state, &dana, &t(STEP_UP_START), start).await;
+    ok(&reply, &t(STEP_UP_START));
+}
+
+/// An approval that arrives at any moment of a refresh of its sign-in raises
+/// the session.
+#[tokio::test]
+async fn an_approval_during_a_refresh_raises_the_session() {
+    let (state, _dir) = state().await;
+    let dana = std::sync::Arc::new(member(&state, 211, Role::Owner).await);
+    for pause in 0.. {
+        let tokens = session_for(&state, &dana).await;
+        let payload = step_up_payload(&state, &dana, &tokens.session_id).await;
+        let approval = {
+            let (state, dana) = (state.clone(), dana.clone());
+            async move { approve(&state, &dana, &payload, None).await }
+        };
+        let (reply, approved) = crate::test_support::interleaved(
+            call(
+                &state,
+                Via::Https,
+                &dana,
+                &t("auth/refresh/0.2"),
+                json!({ "refreshToken": tokens.refresh_token }),
+            ),
+            pause,
+            approval,
+        )
+        .await;
+        ok(&reply, &t("auth/refresh/0.2"));
+        let Some(approved) = approved else {
+            assert!(pause > 0, "the refresh never waited");
+            break;
+        };
+        assert_eq!(
+            ok(&approved, &t(STEP_UP_APPROVE))["session"]["acr"],
+            "aal2",
+            "pause {pause}"
+        );
+        let row = session_row(&state, &tokens.session_id).await.unwrap();
+        assert_eq!(row.acr, "aal2", "pause {pause}");
     }
 }
