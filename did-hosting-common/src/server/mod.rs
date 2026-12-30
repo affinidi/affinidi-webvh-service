@@ -76,6 +76,9 @@ pub mod store;
 // Background work as data, and the supervisor that runs and stops it.
 #[cfg(feature = "server-core")]
 pub mod supervise;
+#[cfg(all(feature = "server-core", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub mod test_log;
 pub mod time;
 // The Trust Tasks framework integration: dispatch, proof verification,
 // the sender-bound gate and outbound sends.

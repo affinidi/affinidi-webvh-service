@@ -328,6 +328,7 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use did_hosting_common::server::test_log::CapturedLog;
     use std::io::Write as _;
 
     /// A minimal MaxMind DB writer — just enough of the format
@@ -515,27 +516,9 @@ pub(crate) mod tests {
 
     /// Run `f` with a subscriber capturing WARN and above, and return them.
     pub(crate) fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
-        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        (out, logs)
+        let (log, _guard) = CapturedLog::start(tracing::Level::WARN);
+        let out = f();
+        (out, log.text())
     }
 
     #[test]

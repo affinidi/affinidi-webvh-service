@@ -7,6 +7,7 @@ use super::*;
 use crate::server::config::StoreConfig;
 use crate::server::revocation;
 use crate::server::secret_store::OperatingKeyRole;
+use crate::server::test_log::CapturedLog;
 use std::sync::Mutex as StdMutex;
 
 const DID: &str = "did:webvh:example:alpha";
@@ -4389,35 +4390,6 @@ impl UnclearedFixture {
     }
 }
 
-/// What is logged on this thread while the guard lives.
-#[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Captured {
-    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
-        let log = Self::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        (log, tracing::subscriber::set_default(subscriber))
-    }
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
 /// An old entry's unreadable revocation, with every held key published by the
 /// latest entry: the service starts and signs, with one alert that names the
 /// methods and the way back; again after a restart; and it can still rotate.
@@ -4429,7 +4401,7 @@ async fn an_unreadable_revocation_leaves_the_cleared_keys_working() {
     let log = fx.append(&un.bad, &fx.v1_doc()).await;
     let store = fx.hosted_store(&log).await;
     let secrets = MockSecretStore::new(fx.level1_secrets());
-    let (logged, _guard) = Captured::start();
+    let (logged, _guard) = CapturedLog::start(tracing::Level::INFO);
     for when in ["first start", "restart"] {
         let identity = un.start(&store, &secrets).await.expect(when);
         let current = identity.current();
@@ -4496,7 +4468,7 @@ async fn an_uncleared_key_is_suspended_until_an_entry_publishes_it() {
     let secrets = MockSecretStore::new(held);
     let ks = store.keyspace(KS_IDENTITY).unwrap();
 
-    let (logged, _guard) = Captured::start();
+    let (logged, _guard) = CapturedLog::start(tracing::Level::INFO);
     let mut identity = un.start(&store, &secrets).await.expect("starts");
     for when in ["first start", "restart"] {
         assert!(identity.secret(&kid).is_none(), "{when}");
@@ -4557,7 +4529,7 @@ async fn with_every_key_uncleared_an_appended_entry_recovers_the_service() {
     assert!(running.secret(&running.current().signing_kid).is_none());
     assert!(!ServiceIdentity::healthy(Some(&running), true));
 
-    let (logged, _guard) = Captured::start();
+    let (logged, _guard) = CapturedLog::start(tracing::Level::INFO);
     for when in ["start", "restart"] {
         assert!(un.start(&store, &secrets).await.is_none(), "{when}");
     }
