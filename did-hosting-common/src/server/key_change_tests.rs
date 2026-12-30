@@ -359,21 +359,24 @@ async fn a_vta_that_asks_nothing_sees_nothing_new() {
 async fn a_notice_is_believed_only_from_the_vta_about_this_service() {
     let c = Change::new().await;
     let fetches = c.vta.fetches();
+    // All under the genuine one's id: one not believed does not stand in for it.
+    let id = json!("urn:uuid:5a0c6d1e-33f4-4b0e-9d5b-1f5f5a7c9b10");
     let edit = |edit: &dyn Fn(&mut Value)| {
         let mut body = c.body("deliver");
+        body["id"] = id.clone();
         edit(&mut body);
         body
     };
     let stranger = Secret::generate_ed25519(None, None);
     let mut refused = vec![
-        ("no proof", c.body("deliver")),
+        ("no proof", edit(&|_| {})),
         (
             "a proof for another purpose",
-            signed_by(&vta_secret(), c.body("deliver")).await,
+            signed_by(&vta_secret(), edit(&|_| {})).await,
         ),
         (
             "a stranger's proof under the VTA's name",
-            requested_by(&stranger, c.body("deliver")).await,
+            requested_by(&stranger, edit(&|_| {})).await,
         ),
         (
             "a stranger's own notice",
@@ -384,7 +387,8 @@ async fn a_notice_is_believed_only_from_the_vta_about_this_service() {
             .await,
         ),
     ];
-    let edits: [(&str, &dyn Fn(&mut Value)); 6] = [
+    type Edit<'a> = &'a dyn Fn(&mut Value);
+    let edits: [(&str, Edit); 7] = [
         ("no issuer", &|b| {
             b.as_object_mut().unwrap().remove("issuer");
         }),
@@ -396,18 +400,19 @@ async fn a_notice_is_believed_only_from_the_vta_about_this_service() {
         ("from the future", &|b| {
             b["issuedAt"] = json!(crate::server::time::rfc3339_at(c.now + 3600))
         }),
+        ("a day old", &|b| {
+            b["issuedAt"] = json!(crate::server::time::rfc3339_at(c.now - 86_401))
+        }),
         ("another task", &|b| b["type"] = json!(ADOPTED)),
     ];
     for (what, change) in edits {
         refused.push((what, requested_by(&vta_secret(), edit(change)).await));
     }
-    let mut altered = c.notice("deliver").await;
+    let genuine = requested_by(&vta_secret(), edit(&|_| {})).await;
+    let mut altered = genuine.clone();
     altered["payload"]["adoptBefore"] = json!(crate::server::time::rfc3339_at(c.now + 1));
     refused.push(("altered after it was signed", altered));
-    let genuine = c.notice("deliver").await;
-    for (what, mut notice) in refused {
-        // One not believed does not stand in for the genuine one.
-        notice["id"] = genuine["id"].clone();
+    for (what, notice) in refused {
         assert!(!c.hear(&notice).await, "{what}");
         assert!(c.row().await.is_none(), "{what}");
     }
