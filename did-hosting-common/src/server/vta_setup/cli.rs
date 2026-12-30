@@ -67,20 +67,9 @@ pub async fn run_offline_request_cli(
         "    1. Ferry {} to your VTA admin.",
         info.request_path.display()
     );
-    eprintln!("    2. Ask them to create the VTA context with this DID as admin");
-    eprintln!("       (skip if the context already exists), via either:");
     eprintln!(
-        "         pnm contexts create --context {} \\\n           --admin {}",
-        context_id, info.client_did
-    );
-    eprintln!("       or, on the VTA host directly:");
-    eprintln!(
-        "         vta contexts create --id {} \\\n           --admin-did {} --admin-expires 1h",
-        context_id, info.client_did
-    );
-    eprintln!("    3. Ask them to seal the response:");
-    eprintln!(
-        "         vta bootstrap provision-integration --request <request-file> \\\n           --out <bundle-file>"
+        "{}",
+        crate::server::operator_messages::offline_admin_steps(context_id)
     );
     eprintln!("    4. They send back an ASCII-armored sealed bundle + SHA-256 digest.");
     eprintln!("    5. Run:");
