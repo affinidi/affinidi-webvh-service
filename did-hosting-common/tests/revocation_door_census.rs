@@ -154,11 +154,10 @@ const EXEMPT: &[Exemption] = &[
         "compares ids: which keys the identity runs on, and which are still beside them",
     ),
     (
-        "did-hosting-common/src/server/key_change.rs::held_under",
-        "fn held_under(ctx:&PullContext<'_>,held:Option<&ServerSecrets>",
+        "did-hosting-common/src/server/key_change.rs::keys_under",
+        "fn keys_under(identity:&ServiceIdentity,held:Option<&ServerSecrets>",
         1,
-        "names the keys to destroy: destroy hands them to enforce_revocations and let_go \
-         to purge, and nothing uses one",
+        "reads the public halves, to name the keys to destroy; gives no private key out",
     ),
     (
         "did-hosting-common/src/server/key_change.rs::follow",

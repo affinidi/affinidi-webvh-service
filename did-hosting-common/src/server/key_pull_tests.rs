@@ -5111,6 +5111,7 @@ impl Rotation {
         use affinidi_tdk::secrets_resolver::secrets::KeyType;
         let kind = match key.get_key_type() {
             KeyType::Ed25519 => "ed25519",
+            KeyType::MlDsa65 => "mldsa65",
             _ => "x25519",
         };
         sealed_entry(
@@ -5120,6 +5121,19 @@ impl Rotation {
             state,
             None,
         )
+    }
+
+    /// The document gives `#key-2`, the key-agreement key, the key `next`.
+    async fn replace_key_agreement_in_place(&self, next: &Secret) {
+        let public = public_of(next);
+        self.publish(|doc, _| {
+            for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+                if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-2")) {
+                    vm["publicKeyMultibase"] = json!(public);
+                }
+            }
+        })
+        .await;
     }
 
     /// The document replaces `#key-2`, the key-agreement key, by `next` as

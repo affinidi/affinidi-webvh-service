@@ -1522,3 +1522,295 @@ async fn a_late_revocation_is_acted_on_beside_a_newer_change() {
     assert!(!c.fx.holds(&c.ka));
     assert_eq!(c.row().await, followed);
 }
+
+/// One key of the service and the key that takes its place.
+struct Swap {
+    old: (&'static str, Secret),
+    new: (&'static str, Secret),
+    /// The release as it is with the old key, without that key.
+    others: Vec<Value>,
+}
+
+const KINDS: [&str; 3] = ["key agreement", "Ed25519", "ML-DSA-65"];
+
+impl Swap {
+    /// A key of `kind` that the service runs on.
+    async fn of(c: &Change, kind: &str) -> Self {
+        let mut others = active(&c.fx);
+        let (old, new) = match kind {
+            "key agreement" => (("key-2", c.fx.new_ka.clone()), ("ka-3", c.ka.clone())),
+            "Ed25519" => (
+                ("key-0", c.fx.signing.clone()),
+                ("sig-3", c.signing.clone()),
+            ),
+            _ => {
+                let key = || Secret::generate_ml_dsa_65(None, None);
+                (("pq-1", key()), ("pq-2", key()))
+            }
+        };
+        let kid = c.kid(old.0);
+        others.retain(|e| e["keyId"] != json!(kid));
+        let swap = Self { old, new, others };
+        if kind == "ML-DSA-65" {
+            swap.list(c, &swap.old, None).await;
+            c.vta.releases(2, swap.with(c, &[&swap.old]));
+            c.pull.fetch_soon();
+            c.pull.tick_at(&c.fx.ctx(), c.now).await;
+            c.fx.reload().await;
+        } else {
+            c.vta.releases(2, swap.with(c, &[&swap.old]));
+        }
+        assert!(swap.uses(&c.fx, swap.old.0), "{kind}");
+        assert!(c.fx.holds(&swap.old.1), "{kind}");
+        swap
+    }
+
+    fn with(&self, c: &Change, keys: &[&(&str, Secret)]) -> Vec<Value> {
+        let mut all = self.others.clone();
+        all.extend(keys.iter().map(|(kid, key)| c.fx.entry(kid, key, "active")));
+        all
+    }
+
+    /// The document lists `key` first of its kind, and `gone` no more.
+    async fn list(&self, c: &Change, key: &(&str, Secret), gone: Option<&str>) {
+        use affinidi_tdk::secrets_resolver::secrets::KeyType;
+        if let Some(gone) = gone {
+            c.unpublish(gone).await;
+        }
+        // The Ed25519 key signs, so it is the first to authenticate with.
+        let (list, at) = match key.1.get_key_type() {
+            KeyType::X25519 => ("keyAgreement", 0),
+            KeyType::MlDsa65 => ("authentication", 1),
+            _ => ("authentication", 0),
+        };
+        let (kid, public) = (c.kid(key.0), public_of(&key.1));
+        c.fx.publish(|doc, did| {
+            let method = json!({ "id": kid, "type": "Multikey", "controller": did,
+                                 "publicKeyMultibase": public });
+            doc["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(method);
+            doc[list].as_array_mut().unwrap().insert(at, json!(kid));
+        })
+        .await;
+    }
+
+    /// Whether the service at `fx` signs with the key `fragment`, or is reached
+    /// at it.
+    fn uses(&self, fx: &Rotation, fragment: &str) -> bool {
+        let kid = format!("{}#{fragment}", fx.did);
+        let current = fx.identity.current();
+        fx.signs()
+            && (current.ka_kid == kid
+                || current.signing_kid == kid
+                || matches!(
+                    fx.identity.post_quantum_signing_key(),
+                    identity::PostQuantumSigningKey::Held(key) if key.id == kid
+                ))
+    }
+}
+
+/// A revocation goes on until its answer is recorded, and meanwhile the key
+/// that takes the revoked one's place arrives. That one stays, also where a node
+/// has not loaded it yet: its reload failed, or another node that shares the
+/// secret store fetched it. Every kind of key.
+#[tokio::test]
+async fn the_key_that_replaces_a_revoked_one_stays() {
+    for kind in KINDS {
+        for nodes in [1, 2] {
+            let c = match nodes {
+                1 => Change::new().await,
+                _ => on_a_shared_store().await,
+            };
+            let why = format!("{kind}, {nodes} node(s)");
+            let (swap, t) = (Swap::of(&c, kind).await, c.now);
+            let mut other = Node::beside(&c).await;
+            other.fx.secret_store = c.fx.secret_store.clone();
+            let other = (nodes == 2).then_some(other);
+
+            c.hears(c.later("revoke", &[], &[swap.old.0], t).await)
+                .await;
+            assert!(!c.fx.holds(&swap.old.1), "{why}");
+            swap.list(&c, &swap.new, Some(swap.old.0)).await;
+            c.vta.releases(3, swap.with(&c, &[&swap.new]));
+            let outcome = c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+            assert!(
+                matches!(outcome, PullOutcome::Installed { .. }),
+                "{why}: {outcome:?}"
+            );
+
+            // Nobody has loaded it yet.
+            for look in 1..4 {
+                if let Some(other) = &other {
+                    other.follow(t + look).await;
+                }
+                c.pull.follow_change(&c.fx.ctx(), t + look).await;
+                assert!(c.fx.holds(&swap.new.1), "{why}, look {look}");
+            }
+            let remembered = c.fx.remembered().await;
+            assert!(remembered.contains(&public_of(&swap.old.1)), "{why}");
+            assert!(!remembered.contains(&public_of(&swap.new.1)), "{why}");
+
+            for at in (t + 60..t + 400).step_by(60) {
+                for fx in other.iter().map(|o| &o.fx).chain([&c.fx]) {
+                    fx.reload().await;
+                }
+                if let Some(other) = &other {
+                    other.tick(at).await;
+                    assert!(swap.uses(&other.fx, swap.new.0), "{why}");
+                }
+                c.tick(at).await;
+                assert!(swap.uses(&c.fx, swap.new.0), "{why}");
+            }
+            assert_eq!(c.said().await, ["revoked"], "{why}");
+        }
+    }
+}
+
+/// What a revocation destroys is settled when it is first acted on. A key
+/// that later comes under the same id is another key and stays, also after a
+/// restart.
+#[tokio::test]
+async fn a_new_key_under_a_revoked_id_stays() {
+    let mut c = Change::new().await;
+    let t = c.now;
+    c.hears(c.later("revoke", &[], &["key-2"], t).await).await;
+    c.fx.replace_key_agreement_in_place(&c.ka).await;
+    let signing = c.fx.entry("key-0", &c.fx.signing, "active");
+    let entries = vec![signing, c.fx.entry("key-2", &c.ka, "active")];
+    c.vta.releases(3, entries);
+    for restarted in [false, true] {
+        if restarted {
+            c.restart().await;
+        }
+        for at in [t + 1, t + 60] {
+            c.tick(at).await;
+        }
+        assert!(c.fx.holds(&c.ka), "restarted: {restarted}");
+        assert!(c.fx.decrypts(&c.kid("key-2")).await);
+        assert!(!c.fx.holds(&c.fx.new_ka));
+    }
+    assert!(c.vta.answers().is_empty(), "the VTA still gives the id");
+}
+
+/// A revoked key the secret store holds and the service has not loaded yet is
+/// known from the document, and destroyed.
+#[tokio::test]
+async fn a_revoked_key_that_is_stored_and_not_loaded_is_destroyed() {
+    let c = Change::new().await;
+    let swap = Swap::of(&c, "key agreement").await;
+    swap.list(&c, &swap.new, Some("key-2")).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new]));
+    c.pull.fetch_soon();
+    c.pull.tick_at(&c.fx.ctx(), c.now).await;
+    assert!(c.fx.holds(&c.ka) && !c.fx.decrypts(&c.kid("ka-3")).await);
+    c.hears(c.later("revoke", &[], &["ka-3"], c.now).await)
+        .await;
+    assert!(!c.fx.holds(&c.ka));
+    assert!(c.fx.remembered().await.contains(&public_of(&c.ka)));
+}
+
+/// `retired` is said once the old key is out of use in the running process,
+/// not only out of the secret store. Every kind of key.
+#[tokio::test]
+async fn a_key_still_in_use_is_not_said_to_be_retired() {
+    for kind in KINDS {
+        let c = Change::new().await;
+        let (swap, t) = (Swap::of(&c, kind).await, c.now);
+        swap.list(&c, &swap.new, Some(swap.old.0)).await;
+        c.vta.releases(3, swap.with(&c, &[&swap.new]));
+        c.hears(c.later("retire", &[swap.new.0], &[swap.old.0], t).await)
+            .await;
+        c.pull.tick_at(&c.fx.ctx(), t).await;
+        assert_eq!(
+            c.pull.follow_change(&c.fx.ctx(), t).await,
+            Follow::Reload,
+            "{kind}"
+        );
+        // The reload fails.
+        c.pull.follow_change(&c.fx.ctx(), t).await;
+        assert!(swap.uses(&c.fx, swap.old.0), "{kind}");
+        assert!(c.vta.answers().is_empty(), "{kind}");
+        c.fx.reload().await;
+        c.tick(t + 600).await;
+        assert_eq!(c.said().await, ["retired"], "{kind}");
+        assert_eq!(c.fx.holds(&swap.old.1), kind == "key agreement", "{kind}");
+    }
+}
+
+/// A second post-quantum key that is loaded beside the one in use signs too, so
+/// it is not retired before it is out of memory.
+#[tokio::test]
+async fn a_signing_key_still_loaded_is_not_said_to_be_retired() {
+    let c = Change::new().await;
+    let (swap, t) = (Swap::of(&c, "ML-DSA-65").await, c.now);
+    swap.list(&c, &swap.new, None).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new, &swap.old]));
+    c.pull.fetch_soon();
+    c.pull.tick_at(&c.fx.ctx(), t).await;
+    c.fx.reload().await;
+    assert!(swap.uses(&c.fx, "pq-2"));
+    assert!(c.fx.identity.secret(&c.kid("pq-1")).is_some());
+
+    c.unpublish("pq-1").await;
+    // The VTA still gives it: it is kept, and nothing is said.
+    c.hears(c.later("retire", &["pq-2"], &["pq-1"], t).await)
+        .await;
+    c.tick(t).await;
+    assert!(c.fx.holds(&swap.old.1));
+    assert!(c.vta.answers().is_empty());
+
+    // It is given no more, and is still loaded.
+    c.vta.releases(4, swap.with(&c, &[&swap.new]));
+    let notice = c.later("retire", &["pq-2"], &["pq-1"], t + 1).await;
+    c.hears(notice).await;
+    c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    for _ in 0..2 {
+        c.pull.follow_change(&c.fx.ctx(), t + 1).await;
+        assert!(c.fx.identity.secret(&c.kid("pq-1")).is_some());
+        assert!(c.vta.answers().is_empty());
+    }
+    c.fx.reload().await;
+    c.tick(t + 600).await;
+    assert!(c.fx.identity.secret(&c.kid("pq-1")).is_none());
+    assert_eq!(c.said().await, ["retired"]);
+}
+
+/// A node that has yet to fetch the new keys keeps the old one in its secret
+/// store, though another node has them already: it would not start without.
+#[tokio::test]
+async fn a_node_keeps_the_key_it_runs_on_until_it_has_the_next() {
+    let c = on_a_shared_store().await;
+    let (swap, t) = (Swap::of(&c, "Ed25519").await, c.now);
+    let mut other = Node::beside(&c).await;
+    c.publish(&["sig-3"]).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new]));
+    c.hears(c.later("retire", &["sig-3"], &["key-0"], t).await)
+        .await;
+    c.tick(t).await;
+    other.follow(t).await;
+    assert!(other.fx.holds(&swap.old.1));
+    other.fx.restart().await;
+    assert!(other.fx.signs());
+}
+
+/// A service that stops after the order of its keys is recorded and before the
+/// new ones are stored starts again on the old ones, and fetches the new ones.
+#[tokio::test]
+async fn a_start_before_the_new_keys_are_stored_uses_the_old_ones() {
+    let mut c = Change::new().await;
+    let (old, t) = (c.uses(), c.now);
+    c.publish(&[]).await;
+    c.switch(3);
+    c.fx.secret_store.failing_sets.store(1, Ordering::SeqCst);
+    c.pull.fetch_soon();
+    let outcome = c.pull.tick_at(&c.fx.ctx(), t).await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    c.restart().await;
+    assert_eq!(c.uses(), old);
+    c.pull.fetch_soon();
+    c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    c.fx.reload().await;
+    assert_eq!(c.uses(), [c.kid("sig-3"), c.kid("ka-3")]);
+}
