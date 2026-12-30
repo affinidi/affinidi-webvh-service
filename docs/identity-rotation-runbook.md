@@ -1098,6 +1098,11 @@ before it publishes them. It does so only to a credential that holds
 `context-secrets-release` **and not** `key-export`: a credential with
 `key-export` is answered under that right, and gets no waiting keys.
 
+This is only for a service that reaches its VTA over TSP or DIDComm. **Do not run
+it for one that reaches its VTA over REST only**: such a service fetches its keys
+by `key-export`, and could not fetch them any more. An unrestricted administrator
+of the VTA runs it:
+
 ```bash
 pnm acl update <credential did> \
   --contexts <context id> \
@@ -1105,16 +1110,22 @@ pnm acl update <credential did> \
 ```
 
 `--capabilities` replaces the credential's rights. This list is all an
-administrator has except `key-export`; a service that only fetches its keys can
-do with fewer. An online setup prints this command, filled in. It cannot ask for the
+administrator has except `key-export`. If you narrowed the credential's rights,
+do not widen them with it: give the rights it has now, without `key-export` and
+with `context-secrets-release`. An online setup prints this command, filled in. It cannot ask for the
 right itself: the VTA does not hand it on from the setup key. Then restart the
 service. From its next fetch on it follows the VTA's key changes by itself (see
 "When the VTA changes the keys itself" above).
 
-**Do not use that credential from another
-process at the same time** (a `pnm` run with it, or a second node given the
-same secrets): the mediator allows one connection per DID, so the two sessions
-would evict each other. Give each node its own credential.
+**Do not use that credential in another program or for another service at the same
+time**, such as a `pnm` run with it: the mediator allows one connection per DID, so
+the two sessions would end each other.
+
+Nodes that share one store are one service and use **one** credential, the same on
+every node. To the VTA they are one holder, and one of them listens for all. When
+several fetch their keys at once, they can end each other's connection to the
+mediator for a short time; each tries again by itself. Do not give such nodes a
+credential each.
 
 ---
 

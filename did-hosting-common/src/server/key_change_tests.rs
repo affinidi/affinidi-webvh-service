@@ -1880,3 +1880,43 @@ async fn a_start_before_the_new_keys_are_stored_uses_the_old_ones() {
     c.fx.reload().await;
     assert_eq!(c.uses(), [c.kid("sig-3"), c.kid("ka-3")]);
 }
+
+/// A change of the post-quantum signing key is answered to its end: `switched`
+/// when it is the one that signs, `retired` when the old one is out of memory.
+#[tokio::test]
+async fn a_change_of_the_post_quantum_key_is_answered_to_its_end() {
+    let c = Change::new().await;
+    let (swap, t) = (Swap::of(&c, "ML-DSA-65").await, c.now);
+    let mut entries = swap.with(&c, &[&swap.old]);
+    entries.push(c.fx.entry("pq-2", &swap.new.1, "staged"));
+    c.vta.releases(3, entries);
+    c.hears(c.later("deliver", &["pq-2"], &[], t).await).await;
+    c.tick(t).await;
+    assert_eq!(c.said().await, ["loaded"]);
+
+    // Published behind the old one.
+    swap.list(&c, &swap.new, None).await;
+    c.fx.publish(|doc, _| doc["authentication"].as_array_mut().unwrap().swap(1, 2))
+        .await;
+    c.fx.reload().await;
+    assert!(swap.uses(&c.fx, "pq-1"));
+    c.vta.releases(4, swap.with(&c, &[&swap.new]));
+    c.hears(c.later("switch", &["pq-2"], &[], t + 1).await)
+        .await;
+    c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    for _ in 0..2 {
+        c.pull.follow_change(&c.fx.ctx(), t + 1).await;
+        assert!(swap.uses(&c.fx, "pq-1"));
+        assert_eq!(c.vta.answers().len(), 1, "the old one still signs");
+    }
+    c.fx.reload().await;
+    c.tick(t + 600).await;
+    assert!(swap.uses(&c.fx, "pq-2"));
+    assert_eq!(c.said().await, ["loaded", "switched"]);
+
+    c.hears(c.later("retire", &["pq-2"], &["pq-1"], t + 601).await)
+        .await;
+    c.tick(t + 601).await;
+    assert_eq!(c.said().await, ["loaded", "switched", "retired"]);
+    assert!(!c.fx.holds(&swap.old.1));
+}

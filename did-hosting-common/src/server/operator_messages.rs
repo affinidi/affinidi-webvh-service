@@ -85,18 +85,21 @@ fn key_change_rights() -> String {
 /// holds it, and never moves it from the setup key to the credential.
 pub fn key_change_grant(context_id: &str, credential_did: &str) -> String {
     format!(
-        "  OPTIONAL: with the right `context-secrets-release` the service receives the new
-  keys of its own DID before they are in use. Without it, a change of the DID's
-  keys needs an administrator, and the service has the new keys only once they
-  are in use. To grant it, an administrator of the VTA runs:
+        "  OPTIONAL, and only for a service that reaches its VTA over TSP or DIDComm:
+  with the right `context-secrets-release` it receives the new keys of its own
+  DID before they are in use. Without it, a change of the DID's keys needs an
+  administrator, and the service has the new keys only once they are in use.
+  To grant it, an unrestricted administrator of the VTA runs:
 
     pnm acl update {credential_did} \\
       --contexts {context_id} \\
       --capabilities {}
 
-  The list replaces the credential's rights. It names all an administrator
-  has except `key-export`, which would keep the VTA from giving keys early. A VTA of the
-  Fig release does not have this right and refuses the command.",
+  The list replaces the credential's rights. It names all an administrator has
+  except `key-export`, which would keep the VTA from giving keys early. Do not
+  run it for a service that reaches its VTA over REST only: that one fetches its
+  keys by `key-export` and could not fetch them any more. A VTA of the Fig
+  release does not have this right and refuses the command.",
         key_change_rights()
     )
 }
@@ -260,7 +263,13 @@ mod tests {
         assert!(vta_sdk::acl::ADDITIVE_CAPABILITIES.contains(&"context-secrets-release"));
         assert_eq!(rights.last(), Some(&"context-secrets-release"));
         assert_eq!(rights.len(), admin.len());
-        for says in ["receives the new", "Without it", "replaces"] {
+        for says in [
+            "only for a service that reaches its VTA over TSP or DIDComm",
+            "an unrestricted administrator",
+            "Without it",
+            "replaces",
+            "Do not\n  run it for a service that reaches its VTA over REST only",
+        ] {
             assert!(text.contains(says), "{says}");
         }
     }
