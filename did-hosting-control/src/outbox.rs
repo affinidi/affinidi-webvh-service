@@ -73,6 +73,11 @@
 //!   enqueue order, one in flight at a time; the head blocks the rest
 //!   (head-of-line) until it settles or is dropped. Targets are independent
 //!   and are serviced concurrently ([`MAX_CONCURRENT_TARGETS`]).
+//! - **One exception: the target's own DID.** While the head is deferred, a
+//!   queued sync of the target's own DID is sent ahead of it, unless an
+//!   earlier row must reach the target first (an assign, unassign or purge of
+//!   the DID's domain). What is sent later for that DID is never older: every
+//!   sync reads the slot when it is sent. No row loses its turn to it.
 //! - **Restart-safe.** Queue state lives in the store and survives control
 //!   plane restarts. The worker resumes on boot.
 //!
@@ -106,8 +111,10 @@ use std::time::Duration;
 use affinidi_messaging_didcomm_service::DIDCommService;
 use did_hosting_common::did_ops::{self, DidRecord};
 use did_hosting_common::didcomm_types::*;
+use did_hosting_common::server::did_index::record_domain;
 use did_hosting_common::server::didcomm_profile::{PeerTransport, TransportFallback};
 use did_hosting_common::server::error::AppError;
+use did_hosting_common::server::identity::mnemonic_from_did;
 use did_hosting_common::server::path_locks::{PathGuard, PathLocks};
 use did_hosting_common::server::store::{KS_OUTBOUND_QUEUE, KeyspaceHandle, Store, WriteBatch};
 use did_hosting_common::server::trust_tasks::send::{
@@ -152,6 +159,11 @@ pub const ACK_TIMEOUT_SECS: u64 = 60;
 
 /// Cap on the wait for an acknowledgement.
 pub const MAX_ACK_WAIT_SECS: u64 = 60 * 60;
+
+/// What a row sent ahead of its turn keeps of its counters: enough for the
+/// longest wait ([`MAX_BACKOFF_SECS`], [`MAX_ACK_WAIT_SECS`]).
+const AHEAD_ATTEMPTS: u32 = 9;
+const AHEAD_UNACKED: u32 = 6;
 
 /// How many of an entry's most recent sends an acknowledgement may answer.
 pub const MAX_TRACKED_SENDS: usize = 16;
@@ -1440,8 +1452,23 @@ pub async fn run_tick(state: &AppState) -> TickReport {
     report
 }
 
+/// What [`service_row`] did with a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Serviced {
+    /// The row is no longer queued: dropped, retired, or settled meanwhile.
+    Gone,
+    /// Handed to the transport. The next row goes once this one is
+    /// acknowledged ([`acknowledge`] wakes the worker).
+    Sent,
+    /// Still queued: backing off, awaiting its ack, or its delivery failed.
+    Deferred,
+    /// The store failed; leave the target until the next tick.
+    Stopped,
+}
+
 /// Service one target's queue: drop or skip what is due to go, then send the
-/// head if it is due.
+/// head if it is due. When the head is deferred, a queued sync of the
+/// target's own DID goes ahead of its turn ([`own_did_row_ahead`]).
 async fn process_target(state: &AppState, ctx: &SendCtx, target: &str) -> TickReport {
     let mut report = TickReport::default();
     let now = now_epoch();
@@ -1460,186 +1487,25 @@ async fn process_target(state: &AppState, ctx: &SendCtx, target: &str) -> TickRe
                 break;
             }
         };
-        // Poison-pill / age-out checks first, ahead of next_attempt_at, so the
-        // queue stays bounded even when a target has been dead for days.
-        if entry.attempts >= MAX_ATTEMPTS
-            || entry.unacked >= MAX_UNACKED && head_action(&entry, now) == HeadAction::Send
-            || now.saturating_sub(entry.enqueued_at) >= MAX_AGE_SECS
-        {
-            warn!(
-                target_did = %target,
-                msg_type = %entry.msg_type,
-                attempts = entry.attempts,
-                unacked = entry.unacked,
-                age_secs = now.saturating_sub(entry.enqueued_at),
-                last_error = entry.last_error.as_deref().unwrap_or(""),
-                "outbox: dropping entry past its retry budget; an edge converges on its next registration, a watcher when the DID is published again"
-            );
-            metric::dropped();
-            if let Err(e) = retire_locked(state, &key, &entry).await {
-                metric::record_failure();
-                warn!(target_did = %target, error = %e, "outbox: failed to drop an entry");
-                break;
+        match service_row(state, ctx, target, &key, &entry, now, &mut report).await {
+            Serviced::Gone => continue,
+            Serviced::Sent | Serviced::Stopped => break,
+            Serviced::Deferred => {}
+        }
+        match own_did_row_ahead(state, target, &key, now).await {
+            Ok(Some((key, entry))) => {
+                debug!(target_did = %target, "outbox: the head is deferred; the target's own DID goes first");
+                let mut own = TickReport::default();
+                service_row(state, ctx, target, &key, &entry, now, &mut own).await;
+                // The target is already counted as deferred, for its head.
+                own.deferred = 0;
+                report.add(own);
             }
-            report.dropped += 1;
-            continue;
-        }
-        if head_action(&entry, now) == HeadAction::Wait {
-            // Head-of-line is backing off or awaiting its ack — stop here so
-            // the order holds.
-            report.deferred += 1;
-            break;
-        }
-        if entry.awaiting_ack.is_some() {
-            metric::unacked_resend();
-            debug!(
-                target_did = %target,
-                msg_type = %entry.msg_type,
-                unacked = entry.unacked,
-                "outbox: no acknowledgement within the wait; re-sending"
-            );
-        }
-
-        let prepared = match prepare(state, &entry).await {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                debug!(target_did = %target, subject = ?entry.subject, "outbox: nothing left to send; retiring");
-                if let Err(e) = retire_locked(state, &key, &entry).await {
-                    metric::record_failure();
-                    warn!(target_did = %target, error = %e, "outbox: failed to retire an entry");
-                    break;
-                }
-                report.skipped += 1;
-                continue;
-            }
+            Ok(None) => {}
             Err(e) => {
-                fail(state, &key, &entry, &format!("reading what to send: {e}")).await;
-                report.deferred += 1;
-                break;
-            }
-        };
-        for mnemonic in &prepared.overflow {
-            if let Err(e) = enqueue_ref(
-                state,
-                target,
-                Subject::Did {
-                    mnemonic: mnemonic.clone(),
-                },
-            )
-            .await
-            {
-                note_enqueue_failure(target, "batch overflow", &e);
+                warn!(target_did = %target, error = %e, "outbox tick: looking for the target's own DID failed")
             }
         }
-
-        let doc = match signed_document(&ctx.control_did, target, &prepared, &ctx.signer).await {
-            Ok(doc) => doc,
-            Err(e) => {
-                fail(state, &key, &prepared.entry, &format!("signing: {e}")).await;
-                report.deferred += 1;
-                break;
-            }
-        };
-        let sent = match record_sending(
-            &state.store,
-            &key,
-            &prepared.entry,
-            &doc.id,
-            prepared.fingerprint.clone(),
-            doc.proof.as_ref().is_some_and(|p| p.is_set()),
-        )
-        .await
-        {
-            Ok(Some(sent)) => sent,
-            // Retired while we prepared it (acknowledged, or superseded).
-            Ok(None) => continue,
-            Err(e) => {
-                // Not recorded, so not sent: an ack could not find the row.
-                metric::record_failure();
-                warn!(target_did = %target, error = %e, "outbox: failed to record a send; not sending");
-                break;
-            }
-        };
-
-        match send_trust_task(
-            &ctx.svc,
-            "control",
-            &ctx.control_did,
-            target,
-            &doc,
-            &ctx.fallback,
-            Peers::new(
-                state.did_resolver.as_ref(),
-                state.trust_tasks_verifier.as_deref(),
-            ),
-        )
-        .await
-        {
-            Ok(transport) => {
-                debug!(
-                    target_did = %target,
-                    msg_type = %prepared.msg_type,
-                    unacked = sent.unacked,
-                    doc_id = %doc.id,
-                    ?transport,
-                    "outbox: sent; awaiting acknowledgement"
-                );
-                report.sent += 1;
-                // HTTPS carries its own ack: `send_trust_task` already
-                // verified the reply is signed by the target, addressed back
-                // to us, and threaded to this exact document before returning
-                // `Ok`. There is no later ack to wait for, so settle now.
-                if transport == PeerTransport::Https {
-                    match acknowledge(state, target, &doc.id).await {
-                        Ok(true) => {
-                            debug!(target_did = %target, doc_id = %doc.id, "outbox: HTTPS send self-acknowledged")
-                        }
-                        Ok(false) => warn!(
-                            target_did = %target,
-                            doc_id = %doc.id,
-                            "outbox: HTTPS send succeeded but found no matching row to settle"
-                        ),
-                        Err(e) => {
-                            metric::record_failure();
-                            warn!(target_did = %target, doc_id = %doc.id, error = %e, "outbox: failed to self-acknowledge HTTPS send");
-                        }
-                    }
-                }
-            }
-            // Delivered over HTTPS, and refused by the target in its reply:
-            // handled as a refusal that arrives as a message is
-            // (`settle_peer_error`), except that one to be sent again backs off.
-            Err(e) if refused_for_good(&e) => {
-                warn!(target_did = %target, doc_id = %doc.id, error = %e, "outbox: refused by the target");
-                if let Err(e) = acknowledge(state, target, &doc.id).await {
-                    metric::record_failure();
-                    warn!(target_did = %target, doc_id = %doc.id, error = %e, "outbox: failed to settle a refused entry");
-                }
-            }
-            Err(e) => {
-                if refused_proof(&e) {
-                    let refusal = rearm_with_proof_set(state, target, &doc.id)
-                        .await
-                        .unwrap_or(ProofRefusal::Waits);
-                    warn_refused_proof(target, &doc.id, refusal);
-                    if refusal == ProofRefusal::Rearmed {
-                        state.outbox_notify.notify_one();
-                        report.deferred += 1;
-                        break;
-                    }
-                }
-                // A refused frame is a hard failure, not an unacknowledged
-                // send.
-                let undone = OutboxEntry {
-                    unacked: sent.unacked.saturating_sub(1),
-                    ..sent
-                };
-                fail(state, &key, &undone, &e.to_string()).await;
-                report.deferred += 1;
-            }
-        }
-        // One in flight per target: the next entry goes once this one is
-        // acknowledged (`acknowledge` wakes the worker).
         break;
     }
     report
@@ -1656,6 +1522,285 @@ fn refused_for_good(e: &SendError) -> bool {
 
 fn refused_proof(e: &SendError) -> bool {
     refusal_of(e).is_some_and(|r| r.proof)
+}
+
+/// The queued sync of `target`'s own DID, when it is due and may be sent
+/// ahead of the deferred head `head_key`; `None` otherwise.
+///
+/// While the target publishes an outdated document for its own DID, nothing
+/// else may reach it, so the update that corrects it must not wait behind a
+/// row that cannot be delivered. It takes no other row's turn: the head is
+/// serviced first whenever it is due.
+///
+/// Only a slot published as exactly `target` counts: a path names a slot, not
+/// a DID, and a delete corrects nothing. No row it overtakes may be one whose
+/// order with it matters ([`must_precede`]). A `sync/batch` that names the
+/// slot is not such a row: like the DID's own row it carries the slot as it
+/// is when sent, so what is sent later is never older.
+async fn own_did_row_ahead(
+    state: &AppState,
+    target: &str,
+    head_key: &[u8],
+    now: u64,
+) -> Result<Option<(Vec<u8>, OutboxEntry)>, AppError> {
+    let Some(mnemonic) = mnemonic_from_did(target) else {
+        return Ok(None);
+    };
+    let ks = outbox_ks(&state.store)?;
+    let suffix = Subject::Did {
+        mnemonic: mnemonic.clone(),
+    }
+    .coalesce_key()
+    .unwrap_or_default();
+    let Some(index) = ks.get::<RefIndex>(ref_key(target, &suffix)).await? else {
+        return Ok(None);
+    };
+    let key = index.row.into_bytes();
+    if key == head_key {
+        return Ok(None);
+    }
+    let Some(mut entry) = ks.get::<OutboxEntry>(key.clone()).await? else {
+        return Ok(None);
+    };
+    if head_action(&entry, now) == HeadAction::Wait {
+        return Ok(None);
+    }
+    let Some(record) = state
+        .dids_ks
+        .get::<DidRecord>(did_ops::did_key(&mnemonic))
+        .await?
+        .filter(|r| r.version_count > 0 && r.did_id.as_deref() == Some(target))
+    else {
+        return Ok(None);
+    };
+    let domain = record_domain(&record);
+    for (earlier, row) in list_pending_for_target(&state.store, target).await? {
+        if earlier >= key {
+            break;
+        }
+        if must_precede(&row, domain.as_deref()) {
+            return Ok(None);
+        }
+    }
+    // Tries made ahead of its turn keep the longest wait but do not use up
+    // the budget the row has once it is the head.
+    entry.attempts = entry.attempts.min(AHEAD_ATTEMPTS);
+    entry.unacked = entry.unacked.min(AHEAD_UNACKED);
+    Ok(Some((key, entry)))
+}
+
+/// Whether the queued `row` must reach the target before a sync of a DID
+/// hosted under `domain`. An assign, unassign or purge of that domain must:
+/// the target takes a DID only for a domain it serves, and a purge deletes
+/// it. So must any other literal row: a sync queued by an earlier version
+/// carries the log as it was then, which must not follow a newer one.
+fn must_precede(row: &OutboxEntry, domain: Option<&str>) -> bool {
+    if row.subject.is_some() {
+        return false;
+    }
+    let domain_op = [
+        MSG_REPLICA_DOMAIN_ASSIGN,
+        MSG_REPLICA_DOMAIN_UNASSIGN,
+        MSG_REPLICA_DOMAIN_PURGE,
+    ]
+    .contains(&row.msg_type.as_str());
+    let host = |d: &str| d.split('/').next().unwrap_or(d).to_ascii_lowercase();
+    match (row.body.get("domain").and_then(Value::as_str), domain) {
+        (Some(op), Some(own)) if domain_op => host(op) == host(own),
+        _ => true,
+    }
+}
+
+/// Service one row: drop it when its budget is spent, leave it when it is not
+/// due, retire it when it has nothing left to send, and send it otherwise.
+async fn service_row(
+    state: &AppState,
+    ctx: &SendCtx,
+    target: &str,
+    key: &[u8],
+    entry: &OutboxEntry,
+    now: u64,
+    report: &mut TickReport,
+) -> Serviced {
+    // Poison-pill / age-out checks first, ahead of next_attempt_at, so the
+    // queue stays bounded even when a target has been dead for days.
+    if entry.attempts >= MAX_ATTEMPTS
+        || entry.unacked >= MAX_UNACKED && head_action(entry, now) == HeadAction::Send
+        || now.saturating_sub(entry.enqueued_at) >= MAX_AGE_SECS
+    {
+        warn!(
+            target_did = %target,
+            msg_type = %entry.msg_type,
+            attempts = entry.attempts,
+            unacked = entry.unacked,
+            age_secs = now.saturating_sub(entry.enqueued_at),
+            last_error = entry.last_error.as_deref().unwrap_or(""),
+            "outbox: dropping entry past its retry budget; an edge converges on its next registration, a watcher when the DID is published again"
+        );
+        metric::dropped();
+        if let Err(e) = retire_locked(state, key, entry).await {
+            metric::record_failure();
+            warn!(target_did = %target, error = %e, "outbox: failed to drop an entry");
+            return Serviced::Stopped;
+        }
+        report.dropped += 1;
+        return Serviced::Gone;
+    }
+    if head_action(entry, now) == HeadAction::Wait {
+        report.deferred += 1;
+        return Serviced::Deferred;
+    }
+    if entry.awaiting_ack.is_some() {
+        metric::unacked_resend();
+        debug!(
+            target_did = %target,
+            msg_type = %entry.msg_type,
+            unacked = entry.unacked,
+            "outbox: no acknowledgement within the wait; re-sending"
+        );
+    }
+
+    let prepared = match prepare(state, entry).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            debug!(target_did = %target, subject = ?entry.subject, "outbox: nothing left to send; retiring");
+            if let Err(e) = retire_locked(state, key, entry).await {
+                metric::record_failure();
+                warn!(target_did = %target, error = %e, "outbox: failed to retire an entry");
+                return Serviced::Stopped;
+            }
+            report.skipped += 1;
+            return Serviced::Gone;
+        }
+        Err(e) => {
+            fail(state, key, entry, &format!("reading what to send: {e}")).await;
+            report.deferred += 1;
+            return Serviced::Deferred;
+        }
+    };
+    for mnemonic in &prepared.overflow {
+        if let Err(e) = enqueue_ref(
+            state,
+            target,
+            Subject::Did {
+                mnemonic: mnemonic.clone(),
+            },
+        )
+        .await
+        {
+            note_enqueue_failure(target, "batch overflow", &e);
+        }
+    }
+
+    let doc = match signed_document(&ctx.control_did, target, &prepared, &ctx.signer).await {
+        Ok(doc) => doc,
+        Err(e) => {
+            fail(state, key, &prepared.entry, &format!("signing: {e}")).await;
+            report.deferred += 1;
+            return Serviced::Deferred;
+        }
+    };
+    let sent = match record_sending(
+        &state.store,
+        key,
+        &prepared.entry,
+        &doc.id,
+        prepared.fingerprint.clone(),
+        doc.proof.as_ref().is_some_and(|p| p.is_set()),
+    )
+    .await
+    {
+        Ok(Some(sent)) => sent,
+        // Retired while we prepared it (acknowledged, or superseded).
+        Ok(None) => return Serviced::Gone,
+        Err(e) => {
+            // Not recorded, so not sent: an ack could not find the row.
+            metric::record_failure();
+            warn!(target_did = %target, error = %e, "outbox: failed to record a send; not sending");
+            return Serviced::Stopped;
+        }
+    };
+
+    match send_trust_task(
+        &ctx.svc,
+        "control",
+        &ctx.control_did,
+        target,
+        &doc,
+        &ctx.fallback,
+        Peers::new(
+            state.did_resolver.as_ref(),
+            state.trust_tasks_verifier.as_deref(),
+        ),
+    )
+    .await
+    {
+        Ok(transport) => {
+            debug!(
+                target_did = %target,
+                msg_type = %prepared.msg_type,
+                unacked = sent.unacked,
+                doc_id = %doc.id,
+                ?transport,
+                "outbox: sent; awaiting acknowledgement"
+            );
+            report.sent += 1;
+            // HTTPS carries its own ack: `send_trust_task` already
+            // verified the reply is signed by the target, addressed back
+            // to us, and threaded to this exact document before returning
+            // `Ok`. There is no later ack to wait for, so settle now.
+            if transport == PeerTransport::Https {
+                match acknowledge(state, target, &doc.id).await {
+                    Ok(true) => {
+                        debug!(target_did = %target, doc_id = %doc.id, "outbox: HTTPS send self-acknowledged")
+                    }
+                    Ok(false) => warn!(
+                        target_did = %target,
+                        doc_id = %doc.id,
+                        "outbox: HTTPS send succeeded but found no matching row to settle"
+                    ),
+                    Err(e) => {
+                        metric::record_failure();
+                        warn!(target_did = %target, doc_id = %doc.id, error = %e, "outbox: failed to self-acknowledge HTTPS send");
+                    }
+                }
+            }
+            Serviced::Sent
+        }
+        // Delivered over HTTPS, and refused by the target in its reply:
+        // handled as a refusal that arrives as a message is
+        // (`settle_peer_error`), except that one to be sent again backs off.
+        Err(e) if refused_for_good(&e) => {
+            warn!(target_did = %target, doc_id = %doc.id, error = %e, "outbox: refused by the target");
+            if let Err(e) = acknowledge(state, target, &doc.id).await {
+                metric::record_failure();
+                warn!(target_did = %target, doc_id = %doc.id, error = %e, "outbox: failed to settle a refused entry");
+            }
+            Serviced::Sent
+        }
+        Err(e) => {
+            if refused_proof(&e) {
+                let refusal = rearm_with_proof_set(state, target, &doc.id)
+                    .await
+                    .unwrap_or(ProofRefusal::Waits);
+                warn_refused_proof(target, &doc.id, refusal);
+                if refusal == ProofRefusal::Rearmed {
+                    state.outbox_notify.notify_one();
+                    report.deferred += 1;
+                    return Serviced::Stopped;
+                }
+            }
+            // A refused frame is a hard failure, not an unacknowledged
+            // send.
+            let undone = OutboxEntry {
+                unacked: sent.unacked.saturating_sub(1),
+                ..sent
+            };
+            fail(state, key, &undone, &e.to_string()).await;
+            report.deferred += 1;
+            Serviced::Deferred
+        }
+    }
 }
 
 /// Record a hard failure, logging (and counting) one that could not be.

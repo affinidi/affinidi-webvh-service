@@ -1,7 +1,9 @@
 //! Bringing a (re-)registering server up to date: what it reports holding
 //! (`preloaded_dids`), and the DIDs — after its domains — it is then queued.
 
-use did_hosting_common::did_ops::DidRecord;
+use did_hosting_common::did_ops::{DidRecord, did_key};
+use did_hosting_common::server::error::AppError;
+use did_hosting_common::server::identity::mnemonic_from_did;
 use tracing::{debug, info, warn};
 
 use super::sync_all_domains_now;
@@ -158,6 +160,29 @@ impl BatchBuilder {
 /// is queued.
 const RESYNC_BATCH_REF: &str = "resync-batch";
 
+/// Queue `server_did`'s own DID to it, when this control plane publishes it
+/// and the server does not hold it as it is now. Returns whether a row was
+/// queued (`false` too when one already was).
+async fn queue_own_did(
+    state: &AppState,
+    server_did: &str,
+    reported: &std::collections::HashMap<String, ReportedDid>,
+) -> Result<bool, AppError> {
+    let Some(mnemonic) = mnemonic_from_did(server_did) else {
+        return Ok(false);
+    };
+    let current = match state.dids_ks.get::<DidRecord>(did_key(&mnemonic)).await? {
+        Some(r) if r.version_count > 0 && r.did_id.as_deref() == Some(server_did) => {
+            edge_is_current(&r, reported.get(&mnemonic))
+        }
+        _ => return Ok(false),
+    };
+    if current {
+        return Ok(false);
+    }
+    crate::outbox::enqueue_ref(state, server_did, crate::outbox::Subject::Did { mnemonic }).await
+}
+
 /// Queue to one server the published DIDs it does not already hold, as the
 /// same DID at the current version ([`edge_is_current`]), then deletes for
 /// slots it reports that the control plane no longer publishes.
@@ -170,7 +195,7 @@ const RESYNC_BATCH_REF: &str = "resync-batch";
 /// slot when it sends, and a slot already queued for this server is not queued
 /// again, so a server that registers while its queue is still draining does
 /// not have the same delta appended each time. A batch-capable server gets the
-/// slots in `sync/batch` rows; while one from an earlier resync is still
+/// slots in `sync/batch` rows, its own DID excepted; while one from an earlier resync is still
 /// queued, the next resync leaves the DIDs to it (and to the per-DID rows a
 /// later change adds) and only re-checks once it has drained. The scan pages
 /// through the records rather than reading them all at once.
@@ -190,7 +215,19 @@ pub async fn sync_all_dids_now(
         .ok()
         .flatten()
         .is_some_and(|inst| inst.sync_batch_capable);
+    let mut own_queued = 0u64;
     if batch_capable {
+        // The server's own DID goes in a row of its own, never in a batch:
+        // the outbox can send that row ahead of one the server cannot take
+        // (`outbox`, "One exception").
+        match queue_own_did(state, server_did, &reported).await {
+            Ok(true) => {
+                own_queued = 1;
+                state.outbox_notify.notify_one();
+            }
+            Ok(false) => {}
+            Err(e) => crate::outbox::note_enqueue_failure(server_did, "resync", &e),
+        }
         match crate::outbox::resync_batch_queued(&state.store, server_did, RESYNC_BATCH_REF).await {
             Ok(true) => {
                 info!(
@@ -207,8 +244,8 @@ pub async fn sync_all_dids_now(
         }
     }
 
-    let mut count = 0u64; // DIDs queued
-    let mut frames = 0u64; // outbox rows enqueued
+    let mut count = own_queued; // DIDs queued
+    let mut frames = own_queued; // outbox rows enqueued
     // Mnemonics this control plane publishes; whatever the server reports
     // beyond these it should no longer serve (a delete it missed).
     let mut published: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -265,6 +302,10 @@ pub async fn sync_all_dids_now(
                     Ok(false) => {}
                     Err(e) => crate::outbox::note_enqueue_failure(server_did, "resync", &e),
                 }
+                continue;
+            }
+            // Queued above, in a row of its own.
+            if record.did_id.as_deref() == Some(server_did) {
                 continue;
             }
             let content = record.content_size as usize;
