@@ -125,6 +125,21 @@ async fn post(state: &AppState, doc: &Value, origin: Option<&str>) -> (u16, Head
     post_from(state, "198.51.100.4", doc, origin).await
 }
 
+/// The refresh token a `redeem` answer set as a cookie, beside the access one.
+fn refresh_cookie(h: &HeaderMap) -> String {
+    let set: Vec<&str> = h
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(set.len(), 2, "{set:?}");
+    set[1]
+        .strip_prefix("__Host-did-hosting-refresh=")
+        .and_then(|c| c.split(';').next())
+        .expect("the refresh cookie")
+        .to_string()
+}
+
 /// The code's last segment: `auth/oob:notAuthorized` → `notAuthorized`.
 fn code(body: &Value) -> &str {
     let c = body["payload"]["code"].as_str().unwrap_or("");
@@ -365,7 +380,7 @@ impl World {
             Some(rid),
         )
         .await;
-        post(&self.state, &redeem, None).await
+        post(&self.state, &redeem, Some(PORTAL)).await
     }
 
     /// A whole sign-in with `ex`, returning the `redeem` response.
@@ -404,10 +419,12 @@ impl World {
         assert_eq!(p["subject"], self.member.did);
         assert_eq!(p["displayName"], self.member.did, "no ACL label: the DID");
         assert_eq!(p["amr"], json!(["did", "oob", "uv"]));
-        let refresh = p["ext"][super::http::SESSION_EXT_NAMESPACE]["tokens"]["refreshToken"]
-            .as_str()
-            .expect("bearer tokens under ext");
-        let sid = get_session_by_refresh(&self.state.sessions_ks, refresh)
+        let ext = &p["ext"][super::http::SESSION_EXT_NAMESPACE];
+        assert_eq!(ext["session"]["subject"], self.member.did, "{body}");
+        let refresh = refresh_cookie(h);
+        assert!(!body.to_string().contains(&refresh), "{body}");
+        assert!(!body.to_string().contains("oken"), "{body}");
+        let sid = get_session_by_refresh(&self.state.sessions_ks, &refresh)
             .await
             .unwrap()
             .unwrap();
@@ -982,7 +999,7 @@ fn assert_signed_without_tokens(body: &Value) {
     assert!(!body.to_string().contains("refreshToken"), "{body}");
 }
 
-/// `redeem/0.7` completes a sign-in as 0.2 does, tokens included, once.
+/// `redeem/0.7` completes a sign-in as 0.2 does, once.
 #[tokio::test]
 async fn redeem_0_7_issues_a_console_session_once() {
     let w = world(true).await;
@@ -996,14 +1013,22 @@ async fn redeem_0_7_issues_a_console_session_once() {
     assert_eq!(code(&body), "requestExpired", "{body}");
 }
 
-/// The console's `redeem`: its tokens are in cookies, and the signed answer
-/// says who signed in. Only from the console's origin, and only as `issue`.
+/// A `redeem` puts the tokens into cookies, and the signed answer says who
+/// signed in. With `X-Console-Session: issue` or without the header; only from
+/// the console's origin, and beside no other credential.
 #[tokio::test]
-async fn a_console_redeem_puts_the_session_into_cookies() {
+async fn a_redeem_puts_the_session_into_cookies() {
     let w = world(true).await;
-    for version in [REDEEM_TYPE, REDEEM_V0_7_TYPE] {
+    for (version, console) in [
+        (REDEEM_TYPE, Some("issue")),
+        (REDEEM_TYPE, None),
+        (REDEEM_V0_7_TYPE, Some("issue")),
+        (REDEEM_V0_7_TYPE, None),
+    ] {
         let rid = w.approved(Exchange::Operational).await;
-        let redeem = async |console: &'static str, origin: Option<&str>| {
+        let redeem = async |console: Option<&'static str>,
+                            origin: Option<&str>,
+                            bearer: Option<&'static str>| {
             let doc = doc(
                 &w.starter,
                 version,
@@ -1013,45 +1038,33 @@ async fn a_console_redeem_puts_the_session_into_cookies() {
             )
             .await;
             let mut headers = HeaderMap::new();
-            headers.insert("x-console-session", HeaderValue::from_static(console));
+            if let Some(mode) = console {
+                headers.insert("x-console-session", HeaderValue::from_static(mode));
+            }
             if let Some(o) = origin {
                 headers.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+            }
+            if let Some(b) = bearer {
+                headers.insert(header::AUTHORIZATION, HeaderValue::from_static(b));
             }
             post_with(&w.state, "198.51.100.4", &doc, headers).await
         };
         for origin in [None, Some("null"), Some("https://evil.example")] {
-            let (status, h, _) = redeem("issue", origin).await;
+            let (status, h, _) = redeem(console, origin, None).await;
             assert_eq!(status, 403, "{origin:?}");
             assert!(h.get(header::SET_COOKIE).is_none());
         }
-        let (status, h, body) = redeem("current", Some(PORTAL)).await;
-        assert_eq!(status, 400, "{body}");
-        assert!(h.get(header::SET_COOKIE).is_none());
+        for (console, bearer) in [(Some("current"), None), (console, Some("Bearer x"))] {
+            let (status, h, body) = redeem(console, Some(PORTAL), bearer).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(h.get(header::SET_COOKIE).is_none());
+        }
 
         // None of those spent the approval.
-        let (status, h, body) = redeem("issue", Some(PORTAL)).await;
+        let (status, h, body) = redeem(console, Some(PORTAL), None).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["proof"]["proofPurpose"], "authentication", "{body}");
-        let set: Vec<&str> = h
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .map(|v| v.to_str().unwrap())
-            .collect();
-        assert_eq!(set.len(), 2, "{set:?}");
-        let refresh = set[1]
-            .strip_prefix("__Host-did-hosting-refresh=")
-            .and_then(|c| c.split(';').next())
-            .unwrap();
-        assert!(
-            get_session_by_refresh(&w.state.sessions_ks, refresh)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        let ext = &body["payload"]["ext"][super::http::SESSION_EXT_NAMESPACE];
-        assert!(ext.get("tokens").is_none(), "{body}");
-        assert_eq!(ext["session"]["subject"], w.member.did, "{body}");
-        assert!(!body.to_string().contains(refresh), "{body}");
+        w.assert_console_session(&h, &body).await;
     }
 }
 
@@ -1208,12 +1221,8 @@ async fn a_wallet_session_lasts_at_most_eight_hours() {
     .await;
     let (status, _, body) = post(&w.state, &respond, None).await;
     assert_eq!(status, 200, "{body}");
-    let (_, _, body) = w.redeem(&rid).await;
-    let refresh =
-        body["payload"]["ext"][super::http::SESSION_EXT_NAMESPACE]["tokens"]["refreshToken"]
-            .as_str()
-            .expect("tokens");
-    let sid = get_session_by_refresh(&w.state.sessions_ks, refresh)
+    let (_, h, _) = w.redeem(&rid).await;
+    let sid = get_session_by_refresh(&w.state.sessions_ks, &refresh_cookie(&h))
         .await
         .unwrap()
         .unwrap();

@@ -46,8 +46,8 @@
 //!    client's block), as every per-address limit here does. Then
 //!    [`vti_oob_server::precheck`] (T21) and [`vti_oob_server::dispatch`],
 //!    with the connection's facts in an [`HttpContext`]. A completed
-//!    `redeem` gets the console session's bearer tokens under `ext`
-//!    ([`SESSION_EXT_NAMESPACE`]); `redeem/0.7`'s `{ state }` answer to a
+//!    `redeem` puts the console session into cookies (`crate::console`) and
+//!    describes it under `ext` ([`SESSION_EXT_NAMESPACE`]); `redeem/0.7`'s `{ state }` answer to a
 //!    declined or cancelled request gets none. What `vti_oob_server` left
 //!    unsigned (`request`, `redeem`, and `redeem/0.7`'s 202 "not yet") is
 //!    signed for `authentication`, as every reply of this service is. A
@@ -81,12 +81,20 @@ use crate::messaging::HttpsFacts;
 use crate::server::AppState;
 
 /// The `ext` namespace a sign-in's response carries the console
-/// session under. For a request with `X-Console-Session: issue` that is who
-/// signed in and until when; the tokens are in `HttpOnly` cookies
-/// (`crate::console`). Any other request still gets the tokens here, which
-/// deviates from the specification of every version served, 0.2 and 0.7
-/// (service item 5): over HTTPS it wants cookies and no tokens in the body.
+/// session under: who signed in and until when. The tokens are in `HttpOnly`
+/// cookies (`crate::console`), never in a `redeem` answer (service item 5 of
+/// its specification).
 pub const SESSION_EXT_NAMESPACE: &str = "com.affinidi.did-hosting";
+
+/// Whether `type_uri` is a served version of `redeem`: each is a poll, and may
+/// complete a sign-in.
+pub(crate) fn is_redeem(type_uri: &str) -> bool {
+    [
+        vti_oob_server::types::REDEEM_TYPE,
+        vti_oob_server::types::REDEEM_V0_7_TYPE,
+    ]
+    .contains(&type_uri)
+}
 
 /// The proof purposes a starter's or wallet's key may sign an outer document
 /// for: this console's starter signs for `authentication`, the reference
@@ -918,12 +926,7 @@ pub(crate) async fn exchange(
         Ok(console) => console,
         Err(e) => return refusal(&doc, "notAuthorized", &e.to_string(), 400),
     };
-    // Every served version of `redeem` is a poll, and may complete a sign-in.
-    let is_redeem = [
-        vti_oob_server::types::REDEEM_TYPE,
-        vti_oob_server::types::REDEEM_V0_7_TYPE,
-    ]
-    .contains(&type_uri.as_str());
+    let is_redeem = is_redeem(&type_uri);
     if is_request {
         match records.request_rows().await {
             Ok(n) if n < MAX_OPEN_REQUESTS => {}
@@ -1071,19 +1074,22 @@ pub(crate) async fn exchange(
         if let Some(session) = issued.take() {
             match completed_sign_in(*status, body) {
                 Some(payload) => {
-                    let ext = match console {
-                        Some(console) => match console.keep(state, &session.tokens).await {
-                            Ok(ext) => ext,
-                            Err(e) => {
-                                tracing::error!(error = %e, "auth/oob: could not set the console's cookies");
-                                end_session(state, &session.session_id).await;
-                                return SealedReply::Unavailable(
-                                    "this service could not deliver the session",
-                                );
-                            }
-                        },
-                        None => {
-                            serde_json::json!({ SESSION_EXT_NAMESPACE: { "tokens": session.tokens } })
+                    // The route opens an exchange for every `redeem`. Without
+                    // one there is nowhere to put the tokens.
+                    let kept = match console {
+                        Some(console) => console.keep(state, &session.tokens).await,
+                        None => Err(did_hosting_common::server::error::AppError::Internal(
+                            "no cookie exchange is open".into(),
+                        )),
+                    };
+                    let ext = match kept {
+                        Ok(ext) => ext,
+                        Err(e) => {
+                            tracing::error!(error = %e, "auth/oob: could not set the console's cookies");
+                            end_session(state, &session.session_id).await;
+                            return SealedReply::Unavailable(
+                                "this service could not deliver the session",
+                            );
                         }
                     };
                     payload.insert("ext".into(), ext);
@@ -1095,8 +1101,7 @@ pub(crate) async fn exchange(
         // Every answer this service sends is signed, "not yet" (a 202) as much
         // as a success. The steps are signed by `vti_oob_server` through the
         // host; the rest (`request`, `redeem`) are signed here, for
-        // `authentication`, as every other reply is (VTI-KEY-081) —
-        // `redeem`'s session tokens included.
+        // `authentication`, as every other reply is (VTI-KEY-081).
         if body.get("proof").is_none()
             && let Err(e) = vti_oob_server::OobHost::sign_step(
                 &host,
@@ -1106,7 +1111,7 @@ pub(crate) async fn exchange(
             .await
         {
             tracing::error!(error = %e, "auth/oob: could not sign a reply");
-            // The tokens never leave: end the session they belong to, so
+            // The cookies are never set: end the session they are for, so
             // none is left behind that nobody holds.
             if let Some(issued) = &issued {
                 end_session(state, &issued.session_id).await;
@@ -1120,8 +1125,8 @@ pub(crate) async fn exchange(
     reply
 }
 
-/// The payload of a `redeem` answer that completes a sign-in, and may carry
-/// its session's tokens. `None` for every other one: `redeem/0.7` also answers
+/// The payload of a `redeem` answer that completes a sign-in, and says whose
+/// session its cookies are. `None` for every other one: `redeem/0.7` also answers
 /// a declined or cancelled request with a 200, whose payload is its `state`.
 fn completed_sign_in(status: u16, body: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
     body.get_mut("payload")
@@ -1146,7 +1151,7 @@ async fn end_session(state: &AppState, session_id: &str) {
 
 #[cfg(test)]
 #[test]
-fn only_a_completed_sign_in_may_carry_tokens() {
+fn only_a_completed_sign_in_hands_over_a_session() {
     let completes = |status, payload: Value| {
         completed_sign_in(status, &mut serde_json::json!({ "payload": payload })).is_some()
     };

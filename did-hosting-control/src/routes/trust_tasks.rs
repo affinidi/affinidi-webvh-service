@@ -318,6 +318,15 @@ pub async fn dispatch_trust_task(
         }
     };
 
+    // A wallet sign-in is handed over in cookies whoever asks, so its poll is
+    // held to the console's rules with or without the header.
+    let console = match console {
+        None if crate::oob::http::is_redeem(&doc.type_uri.to_string()) => {
+            Some(crate::console::ConsoleExchange::sign_in(&state, headers)?)
+        }
+        console => console,
+    };
+
     // Replay protection runs inside `dispatch_trust_task_doc`, keyed on the
     // proven issuer and the document id, after the proof has been verified.
 
@@ -469,7 +478,7 @@ pub async fn dispatch_trust_task(
 
 /// A bound-key row's reply (`RoutedReply::Sealed`), with the status its
 /// family assigned. Never cached and never sent as a referrer: these replies
-/// carry one-time numbers and, from `redeem`, session tokens.
+/// carry one-time numbers and, from `redeem`, session cookies.
 fn sealed_response(sealed: crate::control_tasks::SealedReply) -> Response {
     use axum::http::{HeaderValue, header};
     let mut resp = match sealed {

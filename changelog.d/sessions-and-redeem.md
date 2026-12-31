@@ -2,13 +2,8 @@
 
 - The control plane serves `auth/oob/redeem/0.7` beside 0.2. It answers "not
   yet" with a signed next step (HTTP 202), and a declined or cancelled sign-in
-  with its state. Only a completed sign-in carries session tokens. The console
-  goes on sending 0.2.
-- As with 0.2, a completed 0.7 sign-in carries the console's bearer tokens in the
-  answer's `ext`, not as `HttpOnly` cookies. The specification asks for cookies
-  and no tokens in the body (service item 5). Only a request that asks for
-  cookies gets them ("console sessions in cookies"), so for every other this is
-  a known deviation, in both versions.
+  with its state. Only a completed sign-in opens a session. The console goes on
+  sending 0.2.
 
 ### Changed — a refresh judges a session again when it changed
 

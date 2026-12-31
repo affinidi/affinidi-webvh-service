@@ -20,7 +20,7 @@ use tracing::{error, info, warn};
 use did_hosting_common::epoch_to_rfc3339;
 use did_hosting_common::server::auth::console_session::{
     ACCESS_COOKIE_REFERENCE, ConsoleMode, ConsoleOrigin, IssuedTokens, REFRESH_COOKIE_REFERENCE,
-    console_request,
+    console_request, console_sign_in,
 };
 use did_hosting_common::server::auth::extractor::AuthState;
 use did_hosting_common::server::auth::session::{
@@ -57,6 +57,18 @@ impl ConsoleExchange {
             mode,
             issued: OnceLock::new(),
         }))
+    }
+
+    /// For `auth/oob/redeem`, which hands a session over in cookies only: a
+    /// request without the header is read as `issue`, under the same rules.
+    pub(crate) fn sign_in(state: &AppState, headers: &HeaderMap) -> Result<Self, AppError> {
+        let origin = state.console_origin();
+        console_sign_in(headers, origin.as_ref())?;
+        Ok(Self {
+            origin: origin.ok_or(AppError::ConsoleOrigin { console: None })?,
+            mode: ConsoleMode::Issue,
+            issued: OnceLock::new(),
+        })
     }
 
     /// Keep `tokens` (a Trust Task's `TokenResponse`) for the cookies, and
@@ -262,21 +274,35 @@ async fn end_cookie_sessions(
     Ok(())
 }
 
-/// At start-up: say so when `public_url` rules the console's cookies out or
-/// weakens them.
-pub(crate) fn warn_about_public_url(state: &AppState) {
-    let Some(url) = state.config.public_url.as_deref() else {
-        return;
-    };
-    match state.console_origin() {
-        None => warn!(
-            "public_url is neither https nor http on this machine: console sessions in cookies are refused"
+/// At start-up: say at which address the console works, or that nobody can
+/// sign in to it and why. It is one address only, so an operator who opens
+/// another finds the reason here.
+pub(crate) fn log_console_address(state: &AppState) {
+    match console_address(state.config.public_url.as_deref()) {
+        Ok((origin, true)) => {
+            info!(console = %origin, "the console works only at this address (public_url)");
+        }
+        Ok((origin, false)) => warn!(
+            console = %origin,
+            "the console works only at this address (public_url), and over plain http its session \
+             cookies are not `Secure`: for local development only"
         ),
-        Some(_) if !url.to_ascii_lowercase().starts_with("https:") => warn!(
-            "public_url is plain http: console session cookies are not `Secure`. For local development only"
-        ),
-        Some(_) => {}
+        Err(reason) => {
+            warn!("nobody can sign in to the console: {reason}. API clients are not affected");
+        }
     }
+}
+
+/// The console's origin and whether its cookies are `Secure`, or why no
+/// console session is possible. The reason does not repeat the value, which
+/// may be anything.
+fn console_address(public_url: Option<&str>) -> Result<(String, bool), &'static str> {
+    let url = public_url.ok_or("public_url is not set")?;
+    let origin = ConsoleOrigin::from_public_url(url).ok_or(
+        "public_url is neither an https address nor http on this machine (such as http://localhost)",
+    )?;
+    let secure = origin.as_str().starts_with("https:");
+    Ok((origin.as_str().to_string(), secure))
 }
 
 #[cfg(test)]
@@ -318,6 +344,28 @@ mod tests {
 
     async fn is_live(state: &AppState, id: &str) -> bool {
         get_session(&state.sessions_ks, id).await.unwrap().is_some()
+    }
+
+    #[test]
+    fn the_start_up_log_names_the_address_or_the_reason() {
+        let at = |url| console_address(Some(url));
+        // As a browser writes it: no path, no default port.
+        assert_eq!(
+            at("HTTPS://Dids.Example.org:443/x/"),
+            Ok(("https://dids.example.org".into(), true))
+        );
+        assert_eq!(
+            at("https://dids.example.org:8443"),
+            Ok(("https://dids.example.org:8443".into(), true))
+        );
+        assert_eq!(
+            at("http://localhost:8534"),
+            Ok(("http://localhost:8534".into(), false))
+        );
+        assert!(console_address(None).unwrap_err().contains("not set"));
+        for url in ["http://dids.example.org", "dids.example.org", ""] {
+            assert!(at(url).unwrap_err().contains("neither"), "{url}");
+        }
     }
 
     #[tokio::test]

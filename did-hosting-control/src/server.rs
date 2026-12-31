@@ -519,13 +519,14 @@ pub mod tasks {
 /// - The service-badge backfill and the DID index build (`M-02`, `M-03`;
 ///   marker-gated, so a no-op once applied — the daemon has already run them
 ///   with the rest of its migrations).
+/// - Log the one address the console works at, or why nobody can sign in.
 /// - Seed the registry from `[[registry.instances]]`.
 /// - Seed self-registration terms from `[[hosting.guest_register]]`, for
 ///   domains with none stored.
 /// - Check, in the background, that the service's DID lists the services
 ///   wallet sign-in needs; warn once with the fix if not. Never blocks.
 pub async fn startup(state: &AppState) -> Result<(), AppError> {
-    crate::console::warn_about_public_url(state);
+    crate::console::log_console_address(state);
     state
         .pending_challenges
         .seed_from_sessions_or_warn(&state.sessions_ks)

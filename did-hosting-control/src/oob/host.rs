@@ -21,8 +21,8 @@
 //!   approver's own console sessions is refused in every version
 //!   (VTI-KEY-235).
 //! - **What `redeem` issues**: an ordinary console session with `K_b` as its
-//!   session key, its bearer tokens handed back under `ext`
-//!   ([`super::http::SESSION_EXT_NAMESPACE`]). `redeem` re-checks the ACL
+//!   session key, its tokens handed back in cookies only
+//!   (`crate::console`). `redeem` re-checks the ACL
 //!   but **not** the approver's deactivation, which `respond` read fresh from
 //!   the log: a deactivation landing between the two is not seen. The window
 //!   is bounded by the exchange's decision window
@@ -67,8 +67,8 @@ pub const WALLET_SESSION_MAX_SECS: u64 = 8 * 3600;
 /// `expiresAt` may shorten this, never lengthen it.
 pub const OOB_DOCUMENT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The console session [`OobHost::complete`] created: its bearer tokens for the
-/// `redeem` response, and its id, to end it if that response cannot be sent.
+/// The console session [`OobHost::complete`] created: its tokens for the
+/// cookies of the `redeem` response, and its id, to end it if that response cannot be sent.
 pub(crate) struct Issued {
     pub tokens: Value,
     pub session_id: String,

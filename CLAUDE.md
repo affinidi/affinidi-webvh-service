@@ -289,7 +289,8 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   typed with `did_hosting_common::tasks::auth::oob`. Their issuers are fresh
   Ed25519 `did:key`s the exchange binds (`K_a`, `K_b`), never in the ACL, so
   `ProofRule::BoundKey` differs from the other rules in exactly these ways,
-  and no others: HTTPS only; any bearer session is ignored; the family's
+  and no others: HTTPS only; any bearer session is ignored (a `redeem` beside an
+  `Authorization` header is refused: it sets a cookie session); the family's
   admission (size, per-address and global limits, the portal `Origin` on
   `request`) runs before any proof work; the proof must be by the issuer's
   own key for a purpose the row lists, verified locally
@@ -355,8 +356,9 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   records are opened eagerly at startup under a per-data-directory lock
   (one control-plane process per data directory) and swept by the
   `auth-oob-sweep` periodic task. A wallet session lasts at most eight hours;
-  a `redeem` whose reply cannot be signed ends the session it created. Session
-  tokens go only into a completed sign-in: `redeem/0.7` also answers 200 for a
+  a `redeem` whose reply cannot be signed ends the session it created. Its
+  tokens go only into cookies (`ConsoleExchange::sign_in`, header or not), and
+  only for a completed sign-in: `redeem/0.7` also answers 200 for a
   declined or cancelled request, and 202 for "not yet", both signed without
   tokens.
 - **Two passkey stores.** Login (`purpose: session`) passkeys live in
