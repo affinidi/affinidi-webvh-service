@@ -276,7 +276,12 @@ pub enum IdentityCommand {
 /// it is, because the key was given to another service or removed, confirm that
 /// here. The service then destroys the key at its next fetch, for good. Do it
 /// only when the VTA's administrator has confirmed it: messages encrypted to
-/// that key can no longer be read.
+/// that key can no longer be read. If it is the only signing or key-agreement
+/// key, the service stops signing or receiving until the VTA gives another.
+///
+/// The service also refuses this key from then on. If the VTA releases it again
+/// later, the service installs nothing from that release until you take the
+/// confirmation back with `--undo`.
 ///
 /// The service must be STOPPED: a local (fjall) store is locked while it
 /// runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop
@@ -286,6 +291,16 @@ pub struct ConfirmWithdrawnArgs {
     /// The public key (`publicKeyMultibase`) that is withdrawn.
     #[arg(long, value_name = "MULTIKEY")]
     pub key: Option<String>,
+    /// Take the confirmation of this public key back: the service uses the key
+    /// again when the VTA releases it. A key that was destroyed does not come
+    /// back before that.
+    #[arg(long, value_name = "MULTIKEY", conflicts_with = "key")]
+    pub undo: Option<String>,
+    /// Take it back even when the DID's current document cannot be read, with a
+    /// warning. If that document marks the key revoked, the service refuses it
+    /// again.
+    #[arg(long, requires = "undo")]
+    pub offline: bool,
 }
 
 impl ConfirmWithdrawnArgs {
@@ -295,6 +310,10 @@ impl ConfirmWithdrawnArgs {
         // Its security alert must reach a log: subcommands do not set
         // tracing up otherwise.
         super::config::init_tracing(&super::config::LogConfig::default());
+        if let Some(key) = &self.undo {
+            return super::cli_identity::run_undo_withdrawn(store, server_did, key, self.offline)
+                .await;
+        }
         super::cli_identity::run_confirm_withdrawn(store, server_did, self.key.as_deref()).await
     }
 }

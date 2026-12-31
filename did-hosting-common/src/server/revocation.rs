@@ -791,6 +791,43 @@ pub(crate) async fn settle_uncleared(
     Ok(())
 }
 
+/// Forget that `key` (any encoding) is revoked, for a key an operator gave up
+/// and takes back ([`super::key_pull::undo_confirmation`], which alone knows
+/// that it was). Durable. Refused when it is refused on any other ground: a
+/// document or log that revokes it, a halt, or a suspension.
+pub(super) async fn forget_revoked(
+    store: &Store,
+    did: &str,
+    document: Option<&serde_json::Value>,
+    key: &str,
+) -> Result<(), AppError> {
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let remembered = remembered(&identity_ks).await?;
+    let canonical_key = canonical(key);
+    let log = hosted_log(store, did).await?;
+    let stated = RevokedSet::stated(Some(did), document, log.as_deref())?;
+    if stated.contains(&canonical_key)
+        || remembered.halted.contains(&canonical_key)
+        || remembered.suspended.contains(&canonical_key)
+    {
+        return Err(AppError::Config(format!(
+            "{key}: the service refuses this key on other grounds too (its DID revokes it, or it \
+             was halted or suspended). Nothing is changed"
+        )));
+    }
+    identity_ks
+        .remove(format!("{REVOKED_PREFIX}{canonical_key}").into_bytes())
+        .await?;
+    warn!(
+        did = did,
+        security_alert = true,
+        key = %canonical_key,
+        "an operator took back that this key is withdrawn: the service takes it again when the \
+         VTA releases it"
+    );
+    store.persist().await
+}
+
 /// Lift the suspension of `key` (any encoding), on an operator's word. The
 /// caller makes the removal durable.
 ///

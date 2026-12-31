@@ -192,6 +192,11 @@ struct OpenChange {
     /// The keys to retire or to destroy.
     #[serde(default)]
     remove: Vec<String>,
+    /// The public signing keys held when the VTA first said to switch, without
+    /// the new ones: the notice does not name those it replaces. `None` while
+    /// they could not be read.
+    #[serde(default)]
+    replaces: Option<BTreeSet<String>>,
     /// The public keys a revocation destroys, by the id it names them by. Read
     /// once and then kept: an id can come to stand for another key, a public
     /// key cannot.
@@ -526,14 +531,68 @@ pub(super) async fn note_release(
     .await
 }
 
-/// The keys the VTA's last verified notice had the service switch to; none while
-/// it only delivered them, or revoked others.
-pub(super) async fn switched_to(store: &Store, did: &str) -> Result<Vec<String>, String> {
-    let change = load(store, did).await?;
-    Ok(change
-        .filter(|c| matches!(c.phase, Phase::Switch | Phase::Retire))
-        .map(|c| c.add)
-        .unwrap_or_default())
+/// What the VTA's last verified notice had the service switch to and from. Empty
+/// while it only delivered keys, or revoked others.
+#[derive(Debug, Default)]
+pub(super) struct Switched {
+    /// The ids of the keys to use.
+    pub(super) to: Vec<String>,
+    /// The ids of the keys that retire, while that is not answered.
+    retires: Vec<String>,
+    /// The public keys a switch replaces.
+    replaces: BTreeSet<String>,
+}
+
+impl Switched {
+    /// Whether the notice replaces the signing key `public`, held as `kid`.
+    pub(super) fn replaces(&self, kid: &str, public: &str) -> bool {
+        let mut noted = self.replaces.iter();
+        self.retires.iter().any(|k| k == kid) || noted.any(|p| revocation::same_multikey(p, public))
+    }
+}
+
+pub(super) async fn switched(store: &Store, did: &str) -> Result<Switched, String> {
+    let Some(change) = load(store, did).await? else {
+        return Ok(Switched::default());
+    };
+    Ok(match change.phase {
+        Phase::Switch => Switched {
+            to: change.add,
+            retires: Vec::new(),
+            replaces: change.replaces.unwrap_or_default(),
+        },
+        Phase::Retire if !change.settled => Switched {
+            to: change.add,
+            retires: change.remove,
+            replaces: BTreeSet::new(),
+        },
+        _ => Switched::default(),
+    })
+}
+
+/// The public signing keys in use in `held`, without those under the ids `new`.
+/// A slot says no id, so a key there is new when it is known under one of them.
+fn signing_keys_but(
+    identity: &ServiceIdentity,
+    held: &ServerSecrets,
+    new: &[String],
+) -> BTreeSet<String> {
+    let known = known_keys(identity, Some(held));
+    let is_new = |public: &str| {
+        let mut new = known.iter().filter(|k| !k.filed && new.contains(&k.kid));
+        new.any(|k| revocation::same_multikey(&k.public, public))
+    };
+    let slot = Secret::from_multibase(&held.signing_key, None).ok();
+    let others = held
+        .operating_keys
+        .iter()
+        .filter_map(|k| k.to_secret().ok());
+    slot.into_iter()
+        .chain(others)
+        .filter(is_signing)
+        .filter_map(|key| key.get_public_keymultibase().ok())
+        .filter(|public| !is_new(public))
+        .collect()
 }
 
 /// Why a notice changes nothing.
@@ -701,6 +760,21 @@ impl KeyPull {
                         "the VTA changes the keys of this service's DID; fetching them"
                     );
                 }
+                if change.phase == Phase::Switch && change.replaces.is_none() {
+                    match ctx.secret_store.get().await {
+                        Ok(held) => {
+                            change.replaces = held
+                                .as_ref()
+                                .map(|held| signing_keys_but(ctx.identity, held, &change.add));
+                        }
+                        // The VTA repeats the notice, and until then the old
+                        // key is kept.
+                        Err(e) => warn!(
+                            "the held secrets cannot be read ({e}), so it is not known yet which \
+                             signing key the VTA replaces"
+                        ),
+                    }
+                }
                 let revokes = change.phase == Phase::Revoke;
                 // One that comes late destroys keys and does not take the place
                 // of the newer change. The VTA repeats it for its answer.
@@ -845,6 +919,9 @@ impl KeyPull {
                 Phase::Revoke => notice.revoke,
                 Phase::Deliver | Phase::Switch => Vec::new(),
             },
+            replaces: same
+                .filter(|c| c.phase == Phase::Switch)
+                .and_then(|c| c.replaces.clone()),
             revoked: same.map(|c| c.revoked.clone()).unwrap_or_default(),
             hold_until,
             carried: notice.carried,
@@ -1134,6 +1211,8 @@ impl KeyPull {
                 .map_err(|e| e.to_string())?;
             ctx.store.persist().await.map_err(|e| e.to_string())
         };
+        // The VTA's word now, which no operator takes back.
+        super::key_pull::forget_confirmed(ctx.store, &ctx.identity.did, &change.remove).await?;
         refuse(&change.revoked_keys()).await?;
         // One this process has not loaded yet, though it may be stored: the
         // document says which it is.
@@ -1790,6 +1869,7 @@ mod tests {
             phase: Phase::Deliver,
             add: add.iter().map(|k| kid(k)).collect(),
             remove: Vec::new(),
+            replaces: None,
             revoked: BTreeMap::new(),
             hold_until: None,
             carried: carried.map(|c| c.iter().map(|k| kid(k)).collect()),

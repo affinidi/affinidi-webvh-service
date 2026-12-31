@@ -2478,6 +2478,7 @@ pub async fn state_rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, 
         BUNDLE_VERSION_PREFIX,
         STAGED_PREFIX,
         BEHIND_PREFIX,
+        GIVEN_UP_PREFIX,
     ] {
         rows.extend(
             identity_ks
@@ -2536,7 +2537,8 @@ pub fn check_state_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
 /// - A staged row (which held keys are staged) is written where the store has
 ///   none and it parses.
 /// - So is the row of the listed keys that are not to be used
-///   (`key_order`).
+///   (`key_order`), and that of the keys an operator gave up, which are
+///   restored as revoked beside it.
 /// - A `bundleVersion` is written where the store has none or a lower one:
 ///   only ever raised, so a restore never lets an older bundle in.
 /// - A record that does not parse is refused ([`check_state_rows`]).
@@ -2558,7 +2560,7 @@ pub async fn restore_state_rows(
         } else if name.starts_with(STAGED_PREFIX) {
             serde_json::from_slice::<Vec<String>>(value).is_ok()
                 && identity_ks.get_raw(key.clone()).await?.is_none()
-        } else if name.starts_with(BEHIND_PREFIX) {
+        } else if name.starts_with(BEHIND_PREFIX) || name.starts_with(GIVEN_UP_PREFIX) {
             serde_json::from_slice::<Vec<MethodRef>>(value).is_ok()
                 && identity_ks.get_raw(key.clone()).await?.is_none()
         } else if name.starts_with(BUNDLE_VERSION_PREFIX) {
@@ -3279,8 +3281,11 @@ fn holder_of_record(entries: &[ReleasedEntry]) -> bool {
 /// signed stays good.
 ///
 /// - One the document lists no more, that is not staged.
-/// - One it still lists, when the VTA's verified notice had the service switch
-///   to another key of its type (`switched`), and the release gives that one.
+/// - One it still lists, when the VTA's verified notice replaces it
+///   (`switched`) by another key of its type, and the release gives that one.
+///   A `retire` notice names the keys it replaces. A `switch` names only the
+///   new ones, so it replaces the signing keys that were held when it came. A
+///   key got later is not among them, and a finished change replaces none.
 ///
 /// The second is a deliberate departure from the definition of an incomplete
 /// bundle, by which such a key is missing. The VTA releases no signing key past
@@ -3293,7 +3298,7 @@ fn replaced_keys(
     keys: &[HeldKey],
     document: &Value,
     entries: &[ReleasedEntry],
-    switched: &[String],
+    switched: &key_change::Switched,
 ) -> RevokedSet {
     let listed = listed_methods(did, document);
     let is_listed = |public: &str| {
@@ -3303,12 +3308,14 @@ fn replaced_keys(
         })
     };
     let taken_over = |key: &HeldKey| {
-        entries.iter().any(|e| {
-            matches!(e.state, ReleasedKeyState::Active)
-                && e.key.key_type == key.key.key_type
-                && switched.contains(&e.key.kid)
-                && is_listed(&e.public)
-        })
+        let replaced = switched.replaces(&key.key.kid, &key.public);
+        replaced
+            && entries.iter().any(|e| {
+                matches!(e.state, ReleasedKeyState::Active)
+                    && e.key.key_type == key.key.key_type
+                    && switched.to.contains(&e.key.kid)
+                    && is_listed(&e.public)
+            })
     };
     let left_out = keys
         .iter()
@@ -3585,6 +3592,11 @@ fn missing_keys(
 const MISSING_PREFIX: &str = "key-pull:missing:";
 const CONFIRMED_PREFIX: &str = "key-pull:confirmed:";
 
+/// The confirmed keys that were destroyed, and are refused from then on
+/// (`key-pull:given-up:<did>` → their [`MethodRef`]s). What an operator may take
+/// back ([`undo_confirmation`]) is known from here alone.
+const GIVEN_UP_PREFIX: &str = "key-pull:given-up:";
+
 async fn method_row(store: &Store, prefix: &str, did: &str) -> Result<Vec<MethodRef>, String> {
     let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
     ks.get::<Vec<MethodRef>>(format!("{prefix}{did}").into_bytes())
@@ -3624,16 +3636,11 @@ pub async fn keys_the_release_lacks(store: &Store, did: &str) -> Result<Vec<Meth
 /// fetch, unless the release then carries it. Returns its key id.
 pub async fn confirm_withdrawn(store: &Store, did: &str, public: &str) -> Result<String, String> {
     let mut missing = method_row(store, MISSING_PREFIX, did).await?;
-    let same = |m: &MethodRef| {
-        let key = m.public_multibase.as_deref();
-        key.is_some_and(|p| revocation::same_multikey(p, public))
-    };
-    let Some(at) = missing.iter().position(same) else {
+    let Some(key) = without(&mut missing, public) else {
         return Err(format!(
             "{public} is not a key the VTA's last release lacked; nothing is confirmed"
         ));
     };
-    let key = missing.remove(at);
     let kid = key.kid.clone();
     let mut confirmed = method_row(store, CONFIRMED_PREFIX, did).await?;
     if !confirmed.contains(&key) {
@@ -3649,6 +3656,71 @@ pub async fn confirm_withdrawn(store: &Store, did: &str, public: &str) -> Result
          destroys it at its next fetch"
     );
     Ok(kid)
+}
+
+/// The keys the operator confirmed as withdrawn: those the next fetch destroys,
+/// and those destroyed and refused since.
+pub async fn confirmed_keys(
+    store: &Store,
+    did: &str,
+) -> Result<(Vec<MethodRef>, Vec<MethodRef>), String> {
+    Ok((
+        method_row(store, CONFIRMED_PREFIX, did).await?,
+        method_row(store, GIVEN_UP_PREFIX, did).await?,
+    ))
+}
+
+fn without(keys: &mut Vec<MethodRef>, public: &str) -> Option<MethodRef> {
+    let at = keys.iter().position(|m| {
+        let key = m.public_multibase.as_deref();
+        key.is_some_and(|p| revocation::same_multikey(p, public))
+    })?;
+    Some(keys.remove(at))
+}
+
+/// Take back the operator's word that `public` is withdrawn: the service takes
+/// the key again when a release gives it. A destroyed key does not come back by
+/// this. `document` is the DID's current one when its log is not hosted here
+/// ([`revocation::current_document`]). Refused for a key that is refused on any
+/// other ground too. Returns its key id. For a stopped service.
+pub async fn undo_confirmation(
+    store: &Store,
+    did: &str,
+    document: Option<&Value>,
+    public: &str,
+) -> Result<String, String> {
+    let (mut confirmed, mut given_up) = confirmed_keys(store, did).await?;
+    // Not carried out yet.
+    if let Some(key) = without(&mut confirmed, public) {
+        set_method_row(store, CONFIRMED_PREFIX, did, &confirmed).await?;
+        let kid = key.kid.clone();
+        // Destroyed all the same when the service stopped in between.
+        if !given_up.contains(&key) {
+            return Ok(kid);
+        }
+    }
+    let Some(key) = without(&mut given_up, public) else {
+        return Err(format!(
+            "{public} is not a key confirmed as withdrawn; nothing is changed"
+        ));
+    };
+    revocation::forget_revoked(store, did, document, public)
+        .await
+        .map_err(|e| e.to_string())?;
+    set_method_row(store, GIVEN_UP_PREFIX, did, &given_up).await?;
+    Ok(key.kid)
+}
+
+/// The keys `kids` are revoked on other grounds than an operator's word, so
+/// that word cannot be taken back any more.
+pub(super) async fn forget_confirmed(
+    store: &Store,
+    did: &str,
+    kids: &[String],
+) -> Result<(), String> {
+    let mut given_up = method_row(store, GIVEN_UP_PREFIX, did).await?;
+    given_up.retain(|m| !kids.contains(&m.kid));
+    set_method_row(store, GIVEN_UP_PREFIX, did, &given_up).await
 }
 
 /// What to do about the keys a release lacks.
@@ -3668,6 +3740,15 @@ async fn settle_missing(ctx: &PullContext<'_>, missing: Vec<MethodRef>) -> Resul
     let confirmed = method_row(ctx.store, CONFIRMED_PREFIX, did).await?;
     let gone: Vec<&MethodRef> = missing.iter().filter(|m| confirmed.contains(m)).collect();
     if !gone.is_empty() {
+        // First: a key that is refused and not noted here could never be used
+        // again.
+        let mut given_up = method_row(ctx.store, GIVEN_UP_PREFIX, did).await?;
+        for key in &gone {
+            if !given_up.contains(key) {
+                given_up.push((*key).clone());
+            }
+        }
+        set_method_row(ctx.store, GIVEN_UP_PREFIX, did, &given_up).await?;
         let keys = gone.iter().filter_map(|m| m.public_multibase.as_deref());
         super::identity::enforce_revocations(
             ctx.identity,
@@ -4070,6 +4151,26 @@ async fn install_release(
         ));
     }
     if !refused_keys.is_empty() {
+        let given_up = match method_row(ctx.store, GIVEN_UP_PREFIX, &identity.did).await {
+            Ok(keys) => keys,
+            Err(reason) => return Ok(PullOutcome::Failed { reason }),
+        };
+        let taken_back: Vec<&str> = given_up
+            .iter()
+            .filter_map(|m| m.public_multibase.as_deref())
+            .filter(|p| {
+                let mut given = entries.iter();
+                revoked.contains(p) && given.any(|e| revocation::same_multikey(&e.public, p))
+            })
+            .collect();
+        if !taken_back.is_empty() {
+            return refused(format!(
+                "the release carries keys that an operator confirmed as withdrawn ({}). Nothing \
+                 is installed until that is taken back, with the service stopped: \
+                 `identity-confirm-withdrawn --undo <key>`",
+                taken_back.join(", ")
+            ));
+        }
         return refused(format!(
             "the release carries keys this service refuses for good — revoked, or refused when \
              it halted ({}); a refused key is never used, so nothing is installed",
@@ -4093,8 +4194,8 @@ async fn install_release(
         .as_ref()
         .map(|held| keys_held(identity, held, Some(&document), &staged_before))
         .unwrap_or_default();
-    let switched = match key_change::switched_to(ctx.store, &identity.did).await {
-        Ok(kids) => kids,
+    let switched = match key_change::switched(ctx.store, &identity.did).await {
+        Ok(switched) => switched,
         Err(reason) => return Ok(PullOutcome::Failed { reason }),
     };
 
@@ -4517,6 +4618,15 @@ async fn without_document(
             reason: format!("{why}; nothing is installed{reason}"),
         })
     };
+    match stored_bundle_version(ctx.store, &identity.did).await {
+        Ok(Some(held)) if release.bundle_version() < held => {
+            return failed(format!(
+                ", and the release is older than the {held} installed"
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return failed(format!(" ({e})")),
+    }
     let (Ok(entries), Ok(Some(held)), Ok(staged)) = (
         released_entries(release),
         ctx.secret_store.get().await,

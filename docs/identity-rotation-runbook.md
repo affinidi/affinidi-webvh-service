@@ -969,7 +969,8 @@ the one it just minted; otherwise it says what to do. A service set up by an
 earlier version has no `context_id`, and logs `the runtime key pull is off` at
 start. To turn the pull on, compare `pnm contexts get <id>` with `server_did`, set
 `context_id`, and restart. A service set up offline has no VTA credential and
-fetches nothing; bring its keys with `import-sealed`.
+fetches nothing; bring its keys with `import-sealed`. A self-managed
+daemon needs no `context_id`.
 
 A 1.0 reply is believed only if its proof verifies and is the VTA's own, it is
 addressed to the credential's DID, it was issued within 5 minutes of now, and
@@ -1157,7 +1158,9 @@ part-way through changing the DID's keys: finish that change there.
 If the release is right as it is, because such a key was given to another
 service or removed, either revoke the key in the DID document, or confirm it on
 the service's own host. **Ask the VTA's administrator first**: the service then
-destroys the key for good, and cannot read what was encrypted to it.
+destroys the key for good, and cannot read what was encrypted to it. If it is
+the only signing or key-agreement key, the service stops signing or receiving
+until the VTA gives another.
 
 ```sh
 # Service STOPPED:
@@ -1171,9 +1174,25 @@ confirmation no longer counts. If the service cannot read its DID document, it
 cannot tell whether a key is still in use: it then keeps every key and installs
 nothing.
 
+The service also refuses a confirmed key from then on. If the VTA releases it
+again later, for example because a role came back to this service, the service
+installs nothing from that release, and the log names the key. To have the
+service use it again, take the confirmation back:
+
+```sh
+# Service STOPPED:
+$BIN --config config.toml identity-confirm-withdrawn --undo <multikey>
+# Start the service: it takes the key from the VTA's release.
+```
+
+This is refused for a key that is revoked in the DID document's history, or by a
+notice from the VTA.
+
 A signing key that the VTA has told the service to replace is not counted as
 missing, though the document lists it until the change ends: the VTA does not
-release such a key any more.
+release such a key any more. These are the keys that a `retire` notice names,
+or the signing keys that the service held when a `switch` notice came. A signing
+key that the service got later counts as missing.
 
 ---
 

@@ -13,4 +13,6 @@
 
 Lists the keys that the VTA's last release lacked. With `--key` the operator
 confirms that one is withdrawn, and the service destroys it at its next fetch.
-Every service has the command, and it is run with the service stopped.
+The service refuses the key from then on; `--undo` has it take the key again when
+the VTA releases it. Every service has the command, and it is run with the
+service stopped.

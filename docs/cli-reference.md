@@ -410,7 +410,9 @@ Options:
 ```text
 List the keys the VTA's last release lacked, or confirm that one is withdrawn.
 
-The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read.
+The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read. If it is the only signing or key-agreement key, the service stops signing or receiving until the VTA gives another.
+
+The service also refuses this key from then on. If the VTA releases it again later, the service installs nothing from that release until you take the confirmation back with `--undo`.
 
 The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first.
 
@@ -422,6 +424,12 @@ Options:
 
       --key <MULTIKEY>
           The public key (`publicKeyMultibase`) that is withdrawn
+
+      --undo <MULTIKEY>
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
+
+      --offline
+          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
 
   -h, --help
           Print help (see a summary with '-h')
@@ -1513,7 +1521,9 @@ Options:
 ```text
 List the keys the VTA's last release lacked, or confirm that one is withdrawn.
 
-The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read.
+The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read. If it is the only signing or key-agreement key, the service stops signing or receiving until the VTA gives another.
+
+The service also refuses this key from then on. If the VTA releases it again later, the service installs nothing from that release until you take the confirmation back with `--undo`.
 
 The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first.
 
@@ -1525,6 +1535,12 @@ Options:
 
       --key <MULTIKEY>
           The public key (`publicKeyMultibase`) that is withdrawn
+
+      --undo <MULTIKEY>
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
+
+      --offline
+          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
 
   -h, --help
           Print help (see a summary with '-h')
@@ -2503,7 +2519,9 @@ Options:
 ```text
 List the keys the VTA's last release lacked, or confirm that one is withdrawn.
 
-The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read.
+The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read. If it is the only signing or key-agreement key, the service stops signing or receiving until the VTA gives another.
+
+The service also refuses this key from then on. If the VTA releases it again later, the service installs nothing from that release until you take the confirmation back with `--undo`.
 
 The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first.
 
@@ -2515,6 +2533,12 @@ Options:
 
       --key <MULTIKEY>
           The public key (`publicKeyMultibase`) that is withdrawn
+
+      --undo <MULTIKEY>
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
+
+      --offline
+          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
 
   -h, --help
           Print help (see a summary with '-h')
@@ -3181,7 +3205,9 @@ Options:
 ```text
 List the keys the VTA's last release lacked, or confirm that one is withdrawn.
 
-The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read.
+The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read. If it is the only signing or key-agreement key, the service stops signing or receiving until the VTA gives another.
+
+The service also refuses this key from then on. If the VTA releases it again later, the service installs nothing from that release until you take the confirmation back with `--undo`.
 
 The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first.
 
@@ -3193,6 +3219,12 @@ Options:
 
       --key <MULTIKEY>
           The public key (`publicKeyMultibase`) that is withdrawn
+
+      --undo <MULTIKEY>
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
+
+      --offline
+          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
 
   -h, --help
           Print help (see a summary with '-h')
@@ -3722,7 +3754,9 @@ Options:
 ```text
 List the keys the VTA's last release lacked, or confirm that one is withdrawn.
 
-The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read.
+The service keeps a key that the VTA's release does not carry for as long as the DID document lists it, and asks the VTA again. If the release is right as it is, because the key was given to another service or removed, confirm that here. The service then destroys the key at its next fetch, for good. Do it only when the VTA's administrator has confirmed it: messages encrypted to that key can no longer be read. If it is the only signing or key-agreement key, the service stops signing or receiving until the VTA gives another.
+
+The service also refuses this key from then on. If the VTA releases it again later, the service installs nothing from that release until you take the confirmation back with `--undo`.
 
 The service must be STOPPED: a local (fjall) store is locked while it runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop every process using it first.
 
@@ -3734,6 +3768,12 @@ Options:
 
       --key <MULTIKEY>
           The public key (`publicKeyMultibase`) that is withdrawn
+
+      --undo <MULTIKEY>
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
+
+      --offline
+          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
 
   -h, --help
           Print help (see a summary with '-h')
