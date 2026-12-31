@@ -99,6 +99,7 @@ The rows of the control plane's Trust Task table (`did-hosting-control/src/contr
 | `auth/oob/respond` | 0.4 | `BoundKey(authentication, assertionMethod)` | `K_a`, carrying the member's `grant` (HTTPS only) |
 | `auth/oob/respond` | 0.5 | `BoundKey(authentication, assertionMethod)` | `K_a`, carrying the member's operational `grant/0.5` (HTTPS only) |
 | `auth/oob/redeem` | 0.2 | `BoundKey(authentication, assertionMethod)` | `K_b` (HTTPS only) |
+| `auth/oob/redeem` | 0.7 | `BoundKey(authentication, assertionMethod)` | `K_b` (HTTPS only) |
 | `auth/oob/cancel` | 0.1 | `BoundKey(authentication, assertionMethod)` | `K_a` or `K_b` (HTTPS only) |
 
 ## ACL and discovery

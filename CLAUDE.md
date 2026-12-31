@@ -346,7 +346,10 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   records are opened eagerly at startup under a per-data-directory lock
   (one control-plane process per data directory) and swept by the
   `auth-oob-sweep` periodic task. A wallet session lasts at most eight hours;
-  a `redeem` whose reply cannot be signed ends the session it created.
+  a `redeem` whose reply cannot be signed ends the session it created. Session
+  tokens go only into a completed sign-in: `redeem/0.7` also answers 200 for a
+  declined or cancelled request, and 202 for "not yet", both signed without
+  tokens.
 - **Two passkey stores.** Login (`purpose: session`) passkeys live in
   `KS_SESSIONS`; step-up-only passkeys in `KS_PASSKEY_STEP_UP`. The login
   ceremony reads `KS_SESSIONS` only — never make it read both. Enrolment

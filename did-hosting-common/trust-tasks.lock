@@ -108,7 +108,13 @@ digest = "sha256:8c964f0e79c8973f29736108ae7d23fc8b32f3b60bcb0010c40e44b7ec9aae6
 slug = "auth/oob/redeem"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.2"
-digest = "sha256:5705e149f7e659dcfb576f7bee7c8944b2c534244bfba53877029fd44d160904"
+digest = "sha256:a8df5085f042034e5782cef4df2161ba9b56e0ed56cad873a163a380e42a3023"
+
+[[task]]
+slug = "auth/oob/redeem"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.7"
+digest = "sha256:b3f9df1840f60dba32996aaa6e8a09824cb7d1c2f9d8c86def61278e39cca699"
 
 [[task]]
 slug = "auth/oob/request"

@@ -323,12 +323,10 @@ control_tasks! {
     // assurance level 1, VTI-KEY-087) and the operational one (`claim/0.4`,
     // `prove/0.6`, `respond/0.4`, and `respond/0.5`, whose `grant/0.5` a
     // member at key assurance level 2 signs for `authentication`,
-    // VTI-KEY-089). `redeem/0.7` is left out: only this service's own console
-    // sends `redeem`, as 0.2, and 0.7 answers "not yet" with a 202 and a
-    // decline with a 200, while `oob::http` limits polls for 0.2 only and
-    // signs, and hands session tokens to, a 200. Any other version is refused
-    // `unsupportedType` (`messaging::proof_rule`), which is what a wallet falls
-    // back on.
+    // VTI-KEY-089). `redeem/0.7` answers "not yet" with a 202 and a decline
+    // with a 200; this service's own console still sends 0.2. Any other
+    // version is refused `unsupportedType` (`messaging::proof_rule`), which is
+    // what a wallet falls back on.
     @bound_key(crate::oob::http) {
         tt_oob::request::v0_2 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
         tt_oob::claim::v0_2 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
@@ -339,6 +337,7 @@ control_tasks! {
         tt_oob::respond::v0_4 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
         tt_oob::respond::v0_5 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
         tt_oob::redeem::v0_2 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
+        tt_oob::redeem::v0_7 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
         tt_oob::cancel::v0_1 => crate::oob::http::KEY_PURPOSES, crate::oob::http::exchange;
     }
 }
