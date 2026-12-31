@@ -14,19 +14,17 @@ import {
   installControlPlane,
   rejection,
   seal,
-  stubStorage,
-  tokenFor,
+  seedSession,
   type Sent,
 } from "./fake-control-plane";
 
 const SUBJECT = "did:webvh:QmAdmin:example.com:admin";
-const TOKEN = tokenFor(SUBJECT, { session_id: "sess-1" });
 
 const tasks = (sent: Sent[]) => sent.filter((s) => s.doc.type !== SERVER_INFO);
 
 beforeEach(async () => {
   resetServiceInfo();
-  stubStorage({ webvh_token: TOKEN, webvh_auth_method: "passkey" });
+  seedSession(SUBJECT);
   await generateSessionKeypair();
 });
 
@@ -50,7 +48,7 @@ describe("background requests", () => {
     const sentTasks = tasks(sent);
     for (const s of sentTasks) {
       expect(s.background, s.doc.type).toBe(true);
-      expect(s.bearer).toBe(`Bearer ${TOKEN}`);
+      expect(s.console).toBe("current");
     }
   });
 

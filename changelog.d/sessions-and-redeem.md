@@ -6,8 +6,9 @@
   goes on sending 0.2.
 - As with 0.2, a completed 0.7 sign-in carries the console's bearer tokens in the
   answer's `ext`, not as `HttpOnly` cookies. The specification asks for cookies
-  and no tokens in the body (service item 5). This service has no cookie session
-  yet, so this is a known deviation, in both versions.
+  and no tokens in the body (service item 5). Only a request that asks for
+  cookies gets them ("console sessions in cookies"), so for every other this is
+  a known deviation, in both versions.
 
 ### Changed — a refresh judges a session again when it changed
 

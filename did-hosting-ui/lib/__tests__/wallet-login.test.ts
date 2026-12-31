@@ -7,14 +7,17 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { hasSessionKeypair, signEnvelope } from "../session-key";
+import { getSessionDidKey, hasSessionKeypair, signEnvelope } from "../session-key";
 import { resetServiceInfo } from "../trust-task";
 import {
   SERVICE_DID,
   installControlPlane,
   rejection,
   seal,
-  stubStorage,
+  seedSession,
+  inCookies,
+  type Doc,
+  type Sent,
 } from "./fake-control-plane";
 import {
   authenticateIdTokenBindingSessionKey,
@@ -30,11 +33,51 @@ const TOKENS = {
   holderDid: "did:peer:2.holder",
 };
 
+const REFRESH = "https://trusttasks.org/spec/auth/refresh/0.2";
+const HOLDER = { id: "sess-1", subject: "did:peer:2.holder" };
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
 describe("wallet login", () => {
+  let sent: Sent[];
+  beforeEach(() => {
+    resetServiceInfo();
+    seedSession(null);
+    sent = installControlPlane((req) =>
+      req.type === REFRESH ? seal(req, inCookies(HOLDER)) : undefined,
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("exchanges the tokens the wallet hands over for cookies at once", async () => {
+    const wallet = {
+      login: async (p: VtaWalletLoginParams) => ({ ...TOKENS, sessionKey: p.sessionKey }),
+    };
+
+    const session = await loginBindingSessionKey(wallet, PARAMS);
+
+    const refresh = sent.filter((s) => s.doc.type === REFRESH);
+    expect(refresh).toHaveLength(1);
+    expect(refresh[0]!.console).toBe("issue");
+    expect(refresh[0]!.doc.payload).toEqual({ refreshToken: "RT" });
+    // Neither token is in what the console goes on with.
+    expect(JSON.stringify(session)).not.toMatch(/"(AT|RT)"/);
+    expect(session).toMatchObject({ ...HOLDER, authMethod: "wallet" });
+  });
+
+  it("fails, and drops the key, when the exchange is refused", async () => {
+    installControlPlane(() => rejection("permissionDenied"));
+    const wallet = {
+      login: async (p: VtaWalletLoginParams) => ({ ...TOKENS, sessionKey: p.sessionKey }),
+    };
+    await expect(loginBindingSessionKey(wallet, PARAMS)).rejects.toThrow(/permissionDenied/);
+    expect(hasSessionKeypair()).toBe(false);
+  });
+
   it("asks the wallet to bind a fresh non-extractable did:key and keeps it", async () => {
     let asked: VtaWalletLoginParams | undefined;
     const wallet = {
@@ -48,7 +91,8 @@ describe("wallet login", () => {
 
     expect(asked).toMatchObject(PARAMS);
     expect(asked!.sessionKey).toMatch(/^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]+$/);
-    expect(result.sessionKey).toBe(asked!.sessionKey);
+    expect(result.id).toBe("sess-1");
+    expect(getSessionDidKey()).toBe(asked!.sessionKey);
     expect(hasSessionKeypair()).toBe(true);
   });
 
@@ -90,19 +134,19 @@ describe("wallet proxy login", () => {
     challenge: "the-challenge-nonce",
     principalDid: "did:webvh:QmP:example.com:persona",
   };
-  const OK_PAYLOAD = {
+  const OK_PAYLOAD: Doc = {
     session: {
       id: "sess-1",
       subject: "did:webvh:QmP:example.com:persona",
       issuedAt: "",
       expiresAt: "",
     },
-    tokens: { accessToken: "AT", refreshToken: "RT", tokenType: "Bearer", expiresIn: 900 },
+    ...inCookies({ id: "sess-1", subject: "did:webvh:QmP:example.com:persona" }),
   };
 
   beforeEach(() => {
     resetServiceInfo();
-    stubStorage({});
+    seedSession(null);
   });
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -118,8 +162,8 @@ describe("wallet proxy login", () => {
     const response = await authenticateIdTokenBindingSessionKey(ARGS);
 
     const doc = sent.find((s) => s.doc.type === AUTHENTICATE)!;
-    // No bearer: the document's own proof is the credential.
-    expect(doc.bearer).toBeUndefined();
+    // The document's own proof is the credential, not a session held before.
+    expect(doc.console).toBe("issue");
     expect(doc.doc.recipient).toBe(SERVICE_DID);
     expect(doc.doc.payload).toMatchObject({
       challenge: ARGS.challenge,
@@ -140,7 +184,11 @@ describe("wallet proxy login", () => {
     expect((signed.proof as { verificationMethod: string }).verificationMethod).toBe(
       `${didKey}#${didKey.slice("did:key:".length)}`,
     );
-    expect(response.tokens.accessToken).toBe("AT");
+    expect(response).toMatchObject({
+      id: "sess-1",
+      subject: ARGS.principalDid,
+      authMethod: "wallet",
+    });
   });
 
   it("refuses, and drops the key, when the reply is not the service's signed answer", async () => {
@@ -160,11 +208,15 @@ describe("wallet proxy login", () => {
     expect(hasSessionKeypair()).toBe(false);
   });
 
-  it("drops the key when the reply carries no token", async () => {
+  it("drops the key when the reply says no cookies were set", async () => {
     installControlPlane((req) =>
-      req.type === AUTHENTICATE ? seal(req, { session: OK_PAYLOAD.session }) : undefined,
+      req.type === AUTHENTICATE
+        ? seal(req, { session: OK_PAYLOAD.session, tokens: OK_PAYLOAD.tokens })
+        : undefined,
     );
-    await expect(authenticateIdTokenBindingSessionKey(ARGS)).rejects.toThrow(/no access token/);
+    await expect(authenticateIdTokenBindingSessionKey(ARGS)).rejects.toThrow(
+      /without setting the session/,
+    );
     expect(hasSessionKeypair()).toBe(false);
   });
 

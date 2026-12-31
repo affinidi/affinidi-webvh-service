@@ -37,6 +37,7 @@
 import { clearSessionKeypair, generateSessionKeypair } from "./session-key";
 import { T } from "./task-types";
 import { trustTask } from "./trust-task";
+import { adoptHandedSession, sessionFromReply, type ConsoleSession } from "./session";
 import type {
   Payload as AuthenticatePayload,
   Response as AuthenticateResponse,
@@ -65,13 +66,17 @@ export interface SessionKeyLoginWallet {
 /**
  * Sign in through `wallet`, binding a fresh session key to the new session.
  *
+ * The extension signs in by itself and hands this page the session's tokens.
+ * They are exchanged for cookies at once and kept nowhere
+ * ({@link adoptHandedSession}).
+ *
  * On any failure the key pair is dropped, so a key no session was bound to
  * cannot linger and be used to sign later calls.
  */
 export async function loginBindingSessionKey(
   wallet: SessionKeyLoginWallet,
   params: { rpDid: string; baseUrl: string },
-): Promise<VtaWalletLoginResult> {
+): Promise<ConsoleSession> {
   const { didKey } = await generateSessionKeypair();
   try {
     const result = await wallet.login({ ...params, sessionKey: didKey });
@@ -80,16 +85,12 @@ export async function loginBindingSessionKey(
         "The wallet signed in without binding this browser's session key. Update the VTI Wallet extension and sign in again.",
       );
     }
-    return result;
+    return await adoptHandedSession(result.refreshToken, "wallet");
   } catch (err) {
     clearSessionKeypair();
     throw err;
   }
 }
-
-/** The `auth/authenticate/0.3` response payload: `{ session, tokens }`, both
- *  camelCase. */
-export type IdTokenAuthResponse = AuthenticateResponse;
 
 const AUTH_AUTHENTICATE_V0_3 = T.authenticate;
 
@@ -108,10 +109,10 @@ const AUTH_AUTHENTICATE_V0_3 = T.authenticate;
  * document, checks its `nonce` against this same `challenge`, and only then
  * honors `principal`.
  *
- * Going through `trustTask` (signer `"session-key"`, no bearer) means the
+ * Going through `trustTask` (signer `"session-key"`) means the
  * reply is checked like every other: the service's own signed answer to this
  * request, addressed back to the key that asked. A reply that is not is
- * refused before its tokens are used.
+ * refused.
  *
  * The persona's own key lives at the VTA, so without a session key every call
  * the session makes would be signed through the wallet's `signTrustTask` —
@@ -125,7 +126,7 @@ export async function authenticateIdTokenBindingSessionKey(args: {
   sessionId: string;
   challenge: string;
   principalDid: string;
-}): Promise<IdTokenAuthResponse> {
+}): Promise<ConsoleSession> {
   const { didKey } = await generateSessionKeypair();
   try {
     const response = await trustTask<AuthenticatePayload, AuthenticateResponse>(
@@ -140,12 +141,9 @@ export async function authenticateIdTokenBindingSessionKey(args: {
         },
         sessionKey: didKey,
       },
-      { signer: "session-key", anonymous: true },
+      { signer: "session-key", issuesSession: "sign-in" },
     );
-    if (!response?.tokens?.accessToken) {
-      throw new Error("auth/authenticate/0.3: the reply carries no access token");
-    }
-    return response;
+    return sessionFromReply(response, "wallet");
   } catch (err) {
     clearSessionKeypair();
     throw err;

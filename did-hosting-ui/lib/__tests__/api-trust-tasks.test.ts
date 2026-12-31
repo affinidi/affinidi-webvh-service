@@ -16,16 +16,18 @@ import {
   resetServiceInfo,
   splitAgentName,
 } from "../api";
+import { type ConsoleSession, getSession, startSession } from "../session";
 import { generateSessionKeypair } from "../session-key";
 import { domainFromWire, logMetadataFromEntries } from "../wire";
 import {
   SERVICE_DID,
   SERVER_INFO,
+  inCookies,
   installControlPlane,
   rejection,
   seal,
-  stubStorage,
-  tokenFor,
+  seedSession,
+  signOuts,
   type Doc,
   type Sent,
 } from "./fake-control-plane";
@@ -33,7 +35,6 @@ import {
 const SUBJECT = "did:webvh:QmAdmin:example.com:admin";
 const DM = "https://trusttasks.org/spec/did-management/";
 const TT = "https://trusttasks.org/spec/";
-const TOKEN = tokenFor(SUBJECT, { session_id: "sess-1" });
 
 beforeEach(() => {
   resetServiceInfo();
@@ -44,6 +45,16 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** A session of `SUBJECT` other than the seeded one. */
+const session = (id: string): ConsoleSession => ({
+  id,
+  subject: SUBJECT,
+  role: "admin",
+  expiresAt: Math.floor(Date.now() / 1000) + 900,
+  renewableUntil: null,
+  authMethod: "wallet",
+});
+
 /** Only the documents that are not the `server/info` bootstrap. */
 const tasks = (sent: Sent[]) => sent.filter((s) => s.doc.type !== SERVER_INFO);
 
@@ -51,10 +62,10 @@ const tasks = (sent: Sent[]) => sent.filter((s) => s.doc.type !== SERVER_INFO);
 
 describe("server/info", () => {
   beforeEach(() => {
-    stubStorage({ webvh_token: TOKEN });
+    seedSession(SUBJECT);
   });
 
-  it("is sent anonymously — no bearer, no proof, no issuer — and cached", async () => {
+  it("is sent anonymously — no session, no proof, no issuer — and cached", async () => {
     const sent = installControlPlane(() => undefined);
 
     const info = await api.serverInfo();
@@ -62,8 +73,8 @@ describe("server/info", () => {
 
     expect(info.serviceDid).toBe(SERVICE_DID);
     expect(sent).toHaveLength(1);
-    const { doc, bearer } = sent[0]!;
-    expect(bearer).toBeUndefined();
+    const { doc, console } = sent[0]!;
+    expect(console).toBeUndefined();
     expect(doc.proof).toBeUndefined();
     expect(doc.issuer).toBeUndefined();
     expect(doc.recipient).toBeUndefined();
@@ -175,7 +186,7 @@ describe("management calls (passkey session)", () => {
   let didKey: string;
 
   beforeEach(async () => {
-    stubStorage({ webvh_token: TOKEN, webvh_auth_method: "passkey" });
+    seedSession(SUBJECT);
     ({ didKey } = await generateSessionKeypair());
   });
 
@@ -219,7 +230,7 @@ describe("management calls (passkey session)", () => {
         verificationMethod: expect.stringMatching(new RegExp(`^${didKey}#`)),
       },
     });
-    expect(first!.bearer).toBe(`Bearer ${TOKEN}`);
+    expect(first!.console).toBe("current");
     expect(second!.doc.payload).toEqual({ limit: 1000, cursor: "page-2" });
   });
 
@@ -577,7 +588,7 @@ describe("looksLikeAgentName / splitAgentName", () => {
 
 describe("resolveAclSubject / createAcl (agent names)", () => {
   beforeEach(async () => {
-    stubStorage({ webvh_token: TOKEN, webvh_auth_method: "passkey" });
+    seedSession(SUBJECT);
     await generateSessionKeypair();
   });
 
@@ -874,7 +885,6 @@ describe("step-up (wallet session)", () => {
   const APPROVE_RESPONSE = `${TT}auth/step-up/approve-response/0.7`;
   const REFRESH = `${TT}auth/refresh/0.2`;
   const CHALLENGE = "c".repeat(64);
-  const ELEVATED = tokenFor(SUBJECT, { session_id: "sess-1", acr: "aal2" });
 
   /** The control plane's signed approve-request for `sess-1`. */
   const approveRequest = (over: Doc = {}): Doc => ({
@@ -966,14 +976,7 @@ describe("step-up (wallet session)", () => {
             },
           );
         case REFRESH:
-          return seal(req, {
-            tokens: {
-              accessToken: ELEVATED,
-              refreshToken: "refresh-2",
-              tokenType: "Bearer",
-              expiresIn: 900,
-            },
-          });
+          return seal(req, inCookies({ id: "sess-1", subject: SUBJECT }));
         default:
           return undefined;
       }
@@ -984,11 +987,8 @@ describe("step-up (wallet session)", () => {
   const purged = (req: Doc) => seal(req, { name: "old.example", purgedAt: "2026-01-01T00:00:00Z" });
 
   it("opens the step-up with the session key, hands the wallet only the approve-request, and renews here", async () => {
-    const store = stubStorage({
-      webvh_token: TOKEN,
-      webvh_refresh_token: "refresh-1",
-      webvh_auth_method: "wallet",
-    });
+    seedSession(SUBJECT, { authMethod: "wallet" });
+    const before = getSession();
     const { didKey } = await generateSessionKeypair();
     let decision: Doc | undefined;
     const approve = stubWallet(
@@ -1016,42 +1016,37 @@ describe("step-up (wallet session)", () => {
     expect(start!.doc.proof.verificationMethod).toBe(
       `${didKey}#${didKey.slice("did:key:".length)}`,
     );
-    expect(start!.bearer).toBe(`Bearer ${TOKEN}`);
+    expect(start!.console).toBe("current");
 
     // 2. The wallet gets the service's signed approve-request and nothing
-    //    else: no access token, no refresh token, no session id of its own.
+    //    else: no session id of its own, and no word of the cookies.
     expect(approve).toHaveBeenCalledTimes(1);
     const params = approve.mock.calls[0]![0] as Record<string, unknown>;
     expect(Object.keys(params).sort()).toEqual(["approveRequest", "rpDid"]);
     expect(params.rpDid).toBe(SERVICE_DID);
     expect((params.approveRequest as Doc).type).toBe(APPROVE_REQUEST);
     const handed = JSON.stringify(params);
-    expect(handed).not.toContain(TOKEN);
-    expect(handed).not.toContain("refresh-1");
+    expect(handed).not.toContain("cookie:");
 
     // 3. The wallet's decision is sent exactly as it signed it.
     expect(answer!.doc).toEqual(decision);
 
-    // 4. The console renews with its own session key and refresh token.
+    // 4. The console renews with its own session key, naming the cookie.
     expect(refresh!.doc.issuer).toBe(didKey);
-    expect(refresh!.doc.payload).toEqual({ refreshToken: "refresh-1" });
+    expect(refresh!.doc.payload).toEqual({ refreshToken: "cookie:did-hosting-refresh" });
     expect(refresh!.doc.proof.verificationMethod).toBe(
       `${didKey}#${didKey.slice("did:key:".length)}`,
     );
-    expect(refresh!.bearer).toBeUndefined();
+    expect(refresh!.console).toBe("issue");
 
-    expect(store.get("webvh_token")).toBe(ELEVATED);
-    expect(store.get("webvh_refresh_token")).toBe("refresh-2");
+    expect(getSession()).not.toBe(before);
+    expect(getSession()).toMatchObject({ id: "sess-1", authMethod: "wallet" });
     // The retried purge carries the stepped-up session.
-    expect(retried!.bearer).toBe(`Bearer ${ELEVATED}`);
+    expect(retried!.console).toBe("current");
   });
 
   it("steps up when an invite is refused as step_up_required, then issues it", async () => {
-    stubStorage({
-      webvh_token: TOKEN,
-      webvh_refresh_token: "refresh-1",
-      webvh_auth_method: "wallet",
-    });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     const approve = stubWallet(
       vi.fn(async ({ approveRequest: request }: { approveRequest: Doc }) => ({
@@ -1081,15 +1076,11 @@ describe("step-up (wallet session)", () => {
     expect(issued.claimCode).toBe("ABCD-EFGH-IJKL");
     const all = tasks(sent);
     expect(all.map((s) => s.doc.type)).toEqual([INVITE, START, APPROVE_RESPONSE, REFRESH, INVITE]);
-    expect(all[4]!.bearer).toBe(`Bearer ${ELEVATED}`);
+    expect(all[4]!.console).toBe("current");
   });
 
   it("steps up when a DID delete is refused as step_up_required, then deletes it", async () => {
-    stubStorage({
-      webvh_token: TOKEN,
-      webvh_refresh_token: "refresh-1",
-      webvh_auth_method: "wallet",
-    });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     const approve = stubWallet(
       vi.fn(async ({ approveRequest: request }: { approveRequest: Doc }) => ({
@@ -1122,15 +1113,11 @@ describe("step-up (wallet session)", () => {
     const all = tasks(sent);
     expect(all.map((s) => s.doc.type)).toEqual([DELETE, START, APPROVE_RESPONSE, REFRESH, DELETE]);
     expect(all[4]!.doc.payload).toEqual({ mnemonic: "alpha" });
-    expect(all[4]!.bearer).toBe(`Bearer ${ELEVATED}`);
+    expect(all[4]!.console).toBe("current");
   });
 
   it("steps up when granting an administrator is refused as step_up_required", async () => {
-    stubStorage({
-      webvh_token: TOKEN,
-      webvh_refresh_token: "refresh-1",
-      webvh_auth_method: "wallet",
-    });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     const approve = stubWallet(
       vi.fn(async ({ approveRequest: request }: { approveRequest: Doc }) => ({
@@ -1153,15 +1140,11 @@ describe("step-up (wallet session)", () => {
     expect(entry.role).toBe("admin");
     const all = tasks(sent);
     expect(all.map((s) => s.doc.type)).toEqual([GRANT, START, APPROVE_RESPONSE, REFRESH, GRANT]);
-    expect(all[4]!.bearer).toBe(`Bearer ${ELEVATED}`);
+    expect(all[4]!.console).toBe("current");
   });
 
   it("sends nothing on when the wallet answers a different challenge", async () => {
-    const store = stubStorage({
-      webvh_token: TOKEN,
-      webvh_refresh_token: "refresh-1",
-      webvh_auth_method: "wallet",
-    });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     stubWallet(
       vi.fn(async ({ approveRequest: request }: { approveRequest: Doc }) => ({
@@ -1172,15 +1155,11 @@ describe("step-up (wallet session)", () => {
 
     await expect(api.deleteDomain("old.example")).rejects.toThrow(/did not answer this step-up/);
     expect(tasks(sent).map((s) => s.doc.type)).toEqual([PURGE, START]);
-    expect(store.get("webvh_token")).toBe(TOKEN);
+    expect(getSession()).toMatchObject({ id: "sess-1" });
   });
 
   it("sends nothing on when the wallet declines", async () => {
-    stubStorage({
-      webvh_token: TOKEN,
-      webvh_refresh_token: "refresh-1",
-      webvh_auth_method: "wallet",
-    });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     stubWallet(vi.fn().mockRejectedValue(new Error("step-up denied by user")));
     const sent = controlPlane(PURGE, rejection("stepUpRequired"), purged);
@@ -1190,11 +1169,7 @@ describe("step-up (wallet session)", () => {
   });
 
   it("does not hand the wallet an approve-request for another session", async () => {
-    stubStorage({
-      webvh_token: TOKEN,
-      webvh_refresh_token: "refresh-1",
-      webvh_auth_method: "wallet",
-    });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     const approve = stubWallet(vi.fn());
     const other = approveRequest();
@@ -1206,11 +1181,7 @@ describe("step-up (wallet session)", () => {
   });
 
   it("does not renew when the control plane does not raise the session", async () => {
-    const store = stubStorage({
-      webvh_token: TOKEN,
-      webvh_refresh_token: "refresh-1",
-      webvh_auth_method: "wallet",
-    });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     stubWallet(
       vi.fn(async ({ approveRequest: request }: { approveRequest: Doc }) => ({
@@ -1223,11 +1194,10 @@ describe("step-up (wallet session)", () => {
 
     await expect(api.deleteDomain("old.example")).rejects.toThrow(/did not raise the session/);
     expect(tasks(sent).map((s) => s.doc.type)).toEqual([PURGE, START, APPROVE_RESPONSE]);
-    expect(store.get("webvh_refresh_token")).toBe("refresh-1");
   });
 
   it("does not step up for any other permissionDenied", async () => {
-    stubStorage({ webvh_token: TOKEN, webvh_refresh_token: "r", webvh_auth_method: "wallet" });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     const approve = stubWallet(vi.fn());
     installControlPlane(() => rejection("permissionDenied"));
@@ -1236,7 +1206,7 @@ describe("step-up (wallet session)", () => {
   });
 
   it("never hands tokens to a wallet that only offers the older token-carrying step-up", async () => {
-    stubStorage({ webvh_token: TOKEN, webvh_refresh_token: "r", webvh_auth_method: "wallet" });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     const stepUpVta = vi.fn();
     vi.stubGlobal("window", {
@@ -1273,7 +1243,7 @@ describe("management calls (wallet session)", () => {
   }
 
   it("signs with the session key the wallet login bound, without asking the wallet", async () => {
-    stubStorage({ webvh_token: TOKEN, webvh_auth_method: "wallet" });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     const { didKey } = await generateSessionKeypair();
     const signTrustTask = stubWallet();
     const sent = installControlPlane((req) => seal(req, { entries: [], truncated: false }));
@@ -1281,7 +1251,7 @@ describe("management calls (wallet session)", () => {
     await api.listAcl();
 
     expect(signTrustTask).not.toHaveBeenCalled();
-    const { doc, bearer } = tasks(sent)[0]!;
+    const { doc, console } = tasks(sent)[0]!;
     expect(doc).toMatchObject({
       issuer: SUBJECT,
       proof: {
@@ -1289,61 +1259,67 @@ describe("management calls (wallet session)", () => {
         verificationMethod: `${didKey}#${didKey.slice("did:key:".length)}`,
       },
     });
-    expect(bearer).toBe(`Bearer ${TOKEN}`);
+    expect(console).toBe("current");
   });
 
-  it("signs out by revoking the session with the session key, then forgets it", async () => {
-    const store = stubStorage({ webvh_token: TOKEN, webvh_auth_method: "wallet" });
-    const { didKey } = await generateSessionKeypair();
+  it("signs out through the control plane, which clears the cookies, and forgets the session", async () => {
+    seedSession(SUBJECT, { authMethod: "wallet" });
+    await generateSessionKeypair();
     const signTrustTask = stubWallet();
-    const sent = installControlPlane((req) => seal(req, { revokedCount: 1 }));
+    const sent = installControlPlane(() => undefined);
 
     await api.logout();
 
     expect(signTrustTask).not.toHaveBeenCalled();
-    const { doc, bearer } = tasks(sent)[0]!;
-    expect(doc).toMatchObject({
-      type: "https://trusttasks.org/spec/auth/revoke-session/0.2",
-      payload: { sessionId: "sess-1", reason: "logout" },
-      proof: { verificationMethod: expect.stringMatching(new RegExp(`^${didKey}#`)) },
+    expect(tasks(sent)).toHaveLength(0);
+    expect(signOuts).toHaveLength(1);
+    expect(signOuts[0]).toMatchObject({
+      method: "POST",
+      headers: { "X-Console-Session": "current" },
+      credentials: "same-origin",
     });
-    expect(bearer).toBe(`Bearer ${TOKEN}`);
-    expect(store.get("webvh_token")).toBeUndefined();
+    expect(signOuts[0]!.body).toBeUndefined();
+    expect(getSession()).toBeNull();
     const sessionKey = await import("../session-key");
     expect(sessionKey.hasSessionKeypair()).toBe(false);
   });
 
-  it("still signs out locally when the revoke fails", async () => {
-    const store = stubStorage({ webvh_token: TOKEN, webvh_auth_method: "wallet" });
+  it("still signs out here when the control plane cannot be reached", async () => {
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     stubWallet();
-    installControlPlane(() => rejection("internalError"));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new TypeError("Failed to fetch");
+      }),
+    );
 
     await api.logout();
 
-    expect(store.get("webvh_token")).toBeUndefined();
+    expect(getSession()).toBeNull();
   });
 
-  it("leaves a session that replaced this one during the revoke alone", async () => {
-    const store = stubStorage({ webvh_token: TOKEN, webvh_auth_method: "wallet" });
+  it("leaves a session that replaced this one during the sign-out alone", async () => {
+    seedSession(SUBJECT, { authMethod: "wallet" });
     await generateSessionKeypair();
     stubWallet();
-    installControlPlane((req) => {
-      // A new sign-in lands while the revoke is in flight.
-      store.set("webvh_token", "newer-token");
-      return seal(req, { revokedCount: 1 });
-    });
+    installControlPlane(() => undefined);
 
-    await api.logout();
+    const out = api.logout();
+    const next = { ...session("sess-2") };
+    startSession(next);
+    await out;
 
-    expect(store.get("webvh_token")).toBe("newer-token");
+    expect(getSession()).toBe(next);
   });
 
   it("ends the session, and never asks the wallet, when the session key is gone", async () => {
     // Falling back to the wallet's `signTrustTask` would prompt for every
     // call — one approval window per request — and switch what each request
     // rests on without saying so. Signing in again is the honest signal.
-    const store = stubStorage({ webvh_token: TOKEN, webvh_auth_method: "wallet" });
+    seedSession(SUBJECT, { authMethod: "wallet" });
     const sessionKey = await import("../session-key");
     sessionKey.clearSessionKeypair();
     vi.spyOn(sessionKey, "restoreSessionKeypair").mockResolvedValue();
@@ -1354,7 +1330,9 @@ describe("management calls (wallet session)", () => {
 
     expect(signTrustTask).not.toHaveBeenCalled();
     expect(tasks(sent)).toHaveLength(0);
-    expect(store.get("webvh_token")).toBeUndefined();
+    expect(getSession()).toBeNull();
+    // The cookies outlive the key, so the control plane is asked to end them.
+    expect(signOuts).toHaveLength(1);
   });
 });
 
@@ -1362,7 +1340,7 @@ describe("management calls (wallet session)", () => {
 
 describe("passkey login", () => {
   beforeEach(() => {
-    stubStorage({});
+    seedSession(null);
   });
 
   it("opens the ceremony anonymously and unsigned", async () => {
@@ -1371,11 +1349,11 @@ describe("passkey login", () => {
     );
     const start = await api.passkeyLoginStart();
     expect(start).toEqual({ authId: "auth-1", options: { challenge: "Y2hhbGxlbmdl" } });
-    const { doc, bearer } = tasks(sent)[0]!;
+    const { doc, console } = tasks(sent)[0]!;
     expect(doc).toMatchObject({ payload: { purpose: "login" }, recipient: SERVICE_DID });
     expect(doc.proof).toBeUndefined();
     expect(doc.issuer).toBeUndefined();
-    expect(bearer).toBeUndefined();
+    expect(console).toBeUndefined();
   });
 
   it("names a subject when one is given, so its credentials are listed", async () => {
@@ -1389,8 +1367,8 @@ describe("passkey login", () => {
     });
   });
 
-  it("finishes signed by a fresh session did:key as its own issuer, with no bearer", async () => {
-    stubStorage({ webvh_token: tokenFor("did:web:previous.example") });
+  it("finishes signed by a fresh session did:key as its own issuer, outside the old session", async () => {
+    seedSession("did:web:previous.example");
     const sent = installControlPlane((req) =>
       seal(req, {
         purpose: "login",
@@ -1400,7 +1378,7 @@ describe("passkey login", () => {
           issuedAt: "2026-01-01T00:00:00Z",
           expiresAt: "2026-01-02T00:00:00Z",
         },
-        tokens: { accessToken: "a", refreshToken: "r", tokenType: "Bearer", expiresIn: 900 },
+        ...inCookies({ id: "s", subject: SUBJECT, role: "owner" }),
       }),
     );
     const credential = {
@@ -1410,11 +1388,18 @@ describe("passkey login", () => {
       response: { clientDataJSON: "c", authenticatorData: "a", signature: "s" },
     };
 
-    const tokens = await api.passkeyLoginFinish("auth-1", credential);
+    const session = await api.passkeyLoginFinish("auth-1", credential);
 
-    expect(tokens).toEqual({ accessToken: "a", refreshToken: "r" });
-    const { doc, bearer } = tasks(sent)[0]!;
-    expect(bearer).toBeUndefined();
+    expect(session).toEqual({
+      id: "s",
+      subject: SUBJECT,
+      role: "owner",
+      expiresAt: expect.any(Number),
+      renewableUntil: expect.any(Number),
+      authMethod: "passkey",
+    });
+    const { doc, console } = tasks(sent)[0]!;
+    expect(console).toBe("issue");
     expect(doc.issuer).toMatch(/^did:key:z6Mk/);
     expect(doc.proof.verificationMethod).toBe(
       `${doc.issuer}#${String(doc.issuer).slice("did:key:".length)}`,

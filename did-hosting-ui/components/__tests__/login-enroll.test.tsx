@@ -39,6 +39,7 @@ vi.mock("../../lib/wallet", () => ({
   resolveProxyEntry: vi.fn(),
 }));
 
+const SESSION = { id: "s-1", subject: "did:example:me" };
 const passkeyLoginStart = vi.fn();
 const passkeyLoginFinish = vi.fn();
 vi.mock("../../lib/api", () => ({
@@ -50,8 +51,6 @@ vi.mock("../../lib/api", () => ({
     passkeyLoginStart: (...a: unknown[]) => passkeyLoginStart(...a),
     passkeyLoginFinish: (...a: unknown[]) => passkeyLoginFinish(...a),
   },
-  setAuthMethod: vi.fn(),
-  setRefreshToken: vi.fn(),
 }));
 
 const getPasskeyCredential = vi.fn();
@@ -76,6 +75,7 @@ vi.mock("../../lib/address-bar", () => ({
 
 import Enroll from "../../app/enroll";
 import Login from "../../app/login";
+import { fetchSignInReadiness } from "../../lib/sign-in-readiness";
 
 beforeEach(() => {
   searchParams = {};
@@ -138,7 +138,7 @@ describe("login", () => {
     searchParams = { next: "/dids/alice" };
     passkeyLoginStart.mockResolvedValue({ authId: "a1", options: {} });
     getPasskeyCredential.mockResolvedValue({ id: "c" });
-    passkeyLoginFinish.mockResolvedValue({ accessToken: "AT", refreshToken: "RT" });
+    passkeyLoginFinish.mockResolvedValue(SESSION);
     await act(async () => {
       render(<Login />);
     });
@@ -152,7 +152,7 @@ describe("login", () => {
     searchParams = { next: "//evil.example/steal" };
     passkeyLoginStart.mockResolvedValue({ authId: "a1", options: {} });
     getPasskeyCredential.mockResolvedValue({ id: "c" });
-    passkeyLoginFinish.mockResolvedValue({ accessToken: "AT", refreshToken: "RT" });
+    passkeyLoginFinish.mockResolvedValue(SESSION);
     await act(async () => {
       render(<Login />);
     });
@@ -162,10 +162,23 @@ describe("login", () => {
     expect(replace).toHaveBeenCalledWith("/");
   });
 
+  it("offers no sign-in at an address the server does not take, and says which it does", async () => {
+    vi.mocked(fetchSignInReadiness).mockResolvedValueOnce({
+      walletSignIn: "unknown",
+      wrongAddress: "This console works only at https://right.example.",
+    });
+    await act(async () => {
+      render(<Login />);
+    });
+    expect(screen.getByRole("alert").textContent).toContain("https://right.example");
+    expect(screen.queryByText("wallet sign-in")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Sign in with a passkey" })).toBeNull();
+  });
+
   it("starts a passkey login from Enter in the DID field", async () => {
     passkeyLoginStart.mockResolvedValue({ authId: "a1", options: {} });
     getPasskeyCredential.mockResolvedValue({ id: "c" });
-    passkeyLoginFinish.mockResolvedValue({ accessToken: "AT", refreshToken: "RT" });
+    passkeyLoginFinish.mockResolvedValue(SESSION);
     await act(async () => {
       render(<Login />);
     });
@@ -177,7 +190,7 @@ describe("login", () => {
       pressEnter(field);
     });
     expect(passkeyLoginStart).toHaveBeenCalledWith("did:example:me");
-    expect(login).toHaveBeenCalledWith("AT");
+    expect(login).toHaveBeenCalledWith(SESSION);
     expect(replace).toHaveBeenCalledWith("/");
   });
 });

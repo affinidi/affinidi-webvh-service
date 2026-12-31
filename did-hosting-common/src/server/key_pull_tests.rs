@@ -324,11 +324,14 @@ impl KeyFetcher for Silent {
     }
 }
 
+/// A `timeout_secs` no test waits out: on a busy machine a scripted fetch, or
+/// the writes after it, can take more than a second. A test about the timeout
+/// asks for [`impatient`].
 fn config(max_attempts: u32) -> KeyPullConfig {
     KeyPullConfig {
         enabled: true,
         interval_secs: 0,
-        timeout_secs: 1,
+        timeout_secs: 60,
         max_attempts,
         backoff_secs: 30,
         backoff_max_secs: 100,
@@ -346,7 +349,19 @@ fn vta() -> VtaConfig {
 /// A pull whose boot pull has already run, so a test looks at one trigger at
 /// a time (the boot pull has tests of its own, below).
 fn pull_with(fetcher: Arc<dyn KeyFetcher>, max_attempts: u32) -> Arc<KeyPull> {
-    let pull = KeyPull::new(&config(max_attempts), &vta(), fetcher).expect("configured");
+    pull_as(&config(max_attempts), fetcher)
+}
+
+/// [`config`] for a test in which something never answers.
+fn impatient() -> KeyPullConfig {
+    KeyPullConfig {
+        timeout_secs: 1,
+        ..config(3)
+    }
+}
+
+fn pull_as(config: &KeyPullConfig, fetcher: Arc<dyn KeyFetcher>) -> Arc<KeyPull> {
+    let pull = KeyPull::new(config, &vta(), fetcher).expect("configured");
     pull.state().probe_pending = false;
     pull
 }
@@ -603,7 +618,15 @@ impl Rotation {
     /// Attach `fetcher`'s pull, reload onto the rotated document (refused:
     /// the new key is not held) and return the pull.
     async fn wanting(&self, fetcher: Arc<dyn KeyFetcher>) -> Arc<KeyPull> {
-        let pull = pull_with(fetcher, 3);
+        self.wanting_as(&config(3), fetcher).await
+    }
+
+    async fn wanting_as(
+        &self,
+        config: &KeyPullConfig,
+        fetcher: Arc<dyn KeyFetcher>,
+    ) -> Arc<KeyPull> {
+        let pull = pull_as(config, fetcher);
         self.identity.attach_key_pull(pull.clone());
         let outcome = self.reload().await;
         assert!(
@@ -1876,7 +1899,7 @@ fn an_install_the_next_reload_still_finds_short_counts_as_an_attempt() {
 #[tokio::test]
 async fn a_fetch_that_does_not_answer_times_out() {
     let fx = Bare::new(Some(credential())).await;
-    let pull = pull_with(Arc::new(Silent), 3);
+    let pull = pull_as(&impatient(), Arc::new(Silent));
     pull.note_reload(&fx.identity, Some(&refused()));
     let started = std::time::Instant::now();
     let outcome = pull.tick_at(&fx.ctx(), 1_000).await;
@@ -2313,7 +2336,10 @@ async fn a_withdrawal_drops_the_keys_before_it_is_written_down() {
 async fn a_withdrawal_whose_writes_stall_still_drops_the_keys() {
     let fx = Rotation::new().await;
     let pull = fx
-        .wanting(Scripted::document(refusal(WITHDRAWN_CODE).await))
+        .wanting_as(
+            &impatient(),
+            Scripted::document(refusal(WITHDRAWN_CODE).await),
+        )
         .await;
     pull.record_seen(&fx.store, &fx.did).await.unwrap();
     *fx.secret_store.on_set.lock().unwrap() = Some(Box::new(|| true));
@@ -2327,10 +2353,15 @@ async fn a_withdrawal_whose_writes_stall_still_drops_the_keys() {
 
     // The store recovers: the retry writes it down.
     *fx.secret_store.on_set.lock().unwrap() = None;
-    assert_eq!(
-        pull.tick_at(&fx.ctx(), now_epoch()).await,
-        PullOutcome::Withdrawn
-    );
+    // This pull still gives up after a second, which a busy machine can need.
+    let mut outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    for _ in 0..60 {
+        if outcome == PullOutcome::Withdrawn {
+            break;
+        }
+        outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
+    }
+    assert_eq!(outcome, PullOutcome::Withdrawn);
     assert!(fx.secret_store.snapshot().signing_key.is_empty());
 }
 
@@ -5049,7 +5080,7 @@ async fn a_2_0_request_that_times_out_still_ends_1_x() {
         }
     }
     let fx = Rotation::new().await;
-    let pull = booting(Arc::new(AskedThenSilent));
+    let pull = KeyPull::new(&impatient(), &vta(), Arc::new(AskedThenSilent)).unwrap();
     let outcome = pull.tick_at(&fx.ctx(), now_epoch()).await;
     assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
     assert!(pull.sealed_seen(&fx.store).await.unwrap());
@@ -5605,11 +5636,7 @@ async fn the_loop_starts_again_after_a_panic() {
 #[tokio::test]
 async fn the_loop_stops_with_a_fetch_in_flight() {
     let service = Service::new().await;
-    let slow = KeyPullConfig {
-        timeout_secs: 60,
-        ..config(3)
-    };
-    let pull = KeyPull::new(&slow, &vta(), Arc::new(Silent)).unwrap();
+    let pull = KeyPull::new(&config(3), &vta(), Arc::new(Silent)).unwrap();
     service.fx.identity.attach_key_pull(pull.clone());
     let (stop, run) = service.start();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

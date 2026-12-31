@@ -8,6 +8,7 @@ use std::time::Duration;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_didcomm_service::DIDCommService;
 use affinidi_tdk::secrets_resolver::ThreadedSecretsResolver;
+use did_hosting_common::server::auth::console_session::ConsoleOrigin;
 use did_hosting_common::server::auth::extractor::AuthState;
 use did_hosting_common::server::identity::{self, ServiceIdentity};
 use did_hosting_common::server::init;
@@ -418,6 +419,10 @@ impl AuthState for AppState {
         &self.sessions_ks
     }
 
+    fn console_origin(&self) -> Option<ConsoleOrigin> {
+        ConsoleOrigin::from_public_url(self.config.public_url.as_deref()?)
+    }
+
     /// Whether `did` holds at least one step-up-only passkey credential —
     /// backs the extractor's TOCTOU close (#190): an `aal2` session whose
     /// `amr` lacks `"passkey"` is only ever downgraded back to `aal1` when
@@ -520,6 +525,7 @@ pub mod tasks {
 /// - Check, in the background, that the service's DID lists the services
 ///   wallet sign-in needs; warn once with the fix if not. Never blocks.
 pub async fn startup(state: &AppState) -> Result<(), AppError> {
+    crate::console::warn_about_public_url(state);
     state
         .pending_challenges
         .seed_from_sessions_or_warn(&state.sessions_ks)

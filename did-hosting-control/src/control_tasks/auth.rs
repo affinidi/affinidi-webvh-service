@@ -1120,6 +1120,7 @@ pub(crate) async fn login_finish(
     }
 
     // A login: the session is bound to the key that signed this document.
+    let console = cx.console_delivery()?;
     let session_key = cx
         .caller()?
         .strip_prefix("did:key:")
@@ -1155,12 +1156,13 @@ pub(crate) async fn login_finish(
     {
         tokens.as_object_mut().map(|t| t.remove("scope"));
     }
-    typed(
-        json!({
-            "purpose": "login",
-            "session": serde_json::to_value(&canonical.session)?,
-            "tokens": tokens,
-        }),
-        "login finish response",
-    )
+    let session = serde_json::to_value(&canonical.session)?;
+    let answer = match console {
+        Some(console) => {
+            let ext = console.keep(state, &tokens).await?;
+            json!({ "purpose": "login", "session": session, "ext": ext })
+        }
+        None => json!({ "purpose": "login", "session": session, "tokens": tokens }),
+    };
+    typed(answer, "login finish response")
 }

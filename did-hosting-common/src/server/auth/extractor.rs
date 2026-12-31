@@ -1,16 +1,15 @@
 //! Axum extractors for an authenticated request ([`AuthClaims`] and the
-//! role-gated wrappers), backed by the bearer session.
+//! role-gated wrappers), backed by the session of a bearer token or, on a
+//! service with a console, of the console's cookie ([`console_session`]).
 
 use std::sync::Arc;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use axum_extra::TypedHeader;
-use axum_extra::headers::Authorization;
-use axum_extra::headers::authorization::Bearer;
 use tracing::{debug, info, warn};
 
 use crate::server::acl::Role;
+use crate::server::auth::console_session::{self, ConsoleOrigin};
 use crate::server::auth::jwt::JwtKeys;
 use crate::server::auth::session::{SessionState, get_session, now_epoch, touch_last_seen};
 use crate::server::error::AppError;
@@ -34,6 +33,13 @@ pub trait AuthState: Clone + Send + Sync + 'static {
     fn jwt_keys(&self) -> Option<&Arc<JwtKeys>>;
     fn sessions_ks(&self) -> &KeyspaceHandle;
 
+    /// The address this service's console is served at, for the console's
+    /// cookie sessions ([`console_session`]). `None`, the default, takes
+    /// bearer tokens alone.
+    fn console_origin(&self) -> Option<ConsoleOrigin> {
+        None
+    }
+
     /// Whether `did` holds at least one step-up-only passkey credential
     /// (`KS_PASSKEY_STEP_UP`).
     ///
@@ -48,7 +54,8 @@ pub trait AuthState: Clone + Send + Sync + 'static {
     fn has_step_up_passkey(&self, did: &str) -> impl std::future::Future<Output = bool> + Send;
 }
 
-/// Extracted from a valid JWT Bearer token on protected routes.
+/// Extracted from a valid access token on protected routes: a bearer token, or
+/// the console's cookie ([`console_session::session_token`]).
 ///
 /// Add this as a handler parameter to require authentication:
 /// ```ignore
@@ -86,23 +93,19 @@ impl<S: AuthState> FromRequestParts<S> for AuthClaims {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        // Extract Bearer token from Authorization header
-        let TypedHeader(auth) =
-            TypedHeader::<Authorization<Bearer>>::from_request_parts(parts, state)
-                .await
-                .map_err(|_| {
-                    warn!("auth rejected: missing or invalid Authorization header");
+        let token =
+            console_session::session_token(&parts.headers, state.console_origin().as_ref())?
+                .ok_or_else(|| {
+                    warn!("auth rejected: the request presents no session");
                     AppError::Unauthorized("missing or invalid Authorization header".into())
                 })?;
-
-        let token = auth.token();
 
         // Decode and validate JWT
         let jwt_keys = state
             .jwt_keys()
             .ok_or_else(|| AppError::Unauthorized("auth not configured".into()))?;
 
-        let claims = jwt_keys.decode(token)?;
+        let claims = jwt_keys.decode(&token)?;
 
         // Verify session exists and is authenticated
         let session = get_session(state.sessions_ks(), &claims.session_id)
@@ -189,10 +192,9 @@ impl<S: AuthState> FromRequestParts<S> for AuthClaims {
 
         // Record the activity the idle timeout is measured against.
         //
-        // Every client here is a bearer client, so unlike a cookie-session
-        // console there is no token source to tell a browser from a service
-        // integration apart by — the throttle inside `touch_last_seen` is
-        // what keeps this from becoming a store write per request.
+        // Bearer and console sessions alike: the throttle inside
+        // `touch_last_seen` is what keeps this from becoming a store write
+        // per request.
         //
         // The renewal endpoint deliberately does not pass through this
         // extractor, so a client's refresh timer cannot keep its own session
@@ -228,10 +230,11 @@ impl<S: AuthState> FromRequestParts<S> for AuthClaims {
     }
 }
 
-/// An optional bearer session: `None` when the request carries no
-/// `Authorization` header at all, the authenticated claims when it carries a
-/// valid one — and a refusal, exactly as [`AuthClaims`] refuses, when it
-/// carries one that does not authenticate. A bad credential is never quietly
+/// An optional session: `None` when the request presents none (no
+/// `Authorization` header, and not the console acting in its current
+/// session), the authenticated claims when it presents a valid one — and a
+/// refusal, exactly as [`AuthClaims`] refuses, when it presents one that does
+/// not authenticate. A bad credential is never quietly
 /// treated as none.
 ///
 /// For the one route that authorises on something other than a bearer
@@ -244,10 +247,8 @@ impl<S: AuthState> axum::extract::OptionalFromRequestParts<S> for AuthClaims {
         parts: &mut Parts,
         state: &S,
     ) -> Result<Option<Self>, Self::Rejection> {
-        if !parts
-            .headers
-            .contains_key(axum::http::header::AUTHORIZATION)
-        {
+        let console = state.console_origin();
+        if console_session::session_token(&parts.headers, console.as_ref())?.is_none() {
             return Ok(None);
         }
         <AuthClaims as FromRequestParts<S>>::from_request_parts(parts, state)

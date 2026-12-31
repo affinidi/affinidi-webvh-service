@@ -150,6 +150,31 @@ for a `request` or a document about one that exists, and the accepted-id
 record, open requests and open `redeem` polls each have a global ceiling that
 refuses rather than grows. A wallet session lasts at most eight hours.
 
+**Console sessions in cookies.** A sign-in or renewal
+(`auth/oob/redeem`, `auth/passkey/login/finish`, `auth/authenticate`,
+`auth/refresh`) sent with `X-Console-Session: issue` gets its tokens as
+`Secure; HttpOnly; SameSite=Lax` cookies, and an answer that holds none: its
+`ext["com.affinidi.did-hosting"].session` says who signed in and until when.
+A request with `X-Console-Session: current` acts in the cookie's session, and
+`POST /api/auth/sign-out` ends it and clears the cookies. The console signs in
+only this way: its page never holds a token, and stores only who is signed in
+and until when, with the key it signs with. Every other client
+sends no such header, gets its tokens in the answer and presents one in
+`Authorization`; its cookies are never read.
+
+- A request with the header needs exactly one `Origin`, equal to the origin of
+  `public_url`, and `Sec-Fetch-Site: same-origin` when the browser sends one;
+  anything else is `403`, before a cookie is read. So another site can neither
+  act in a session nor sign a browser in.
+- The header beside `Authorization`, or with another value, is `400`. A cookie
+  sent twice is `401`.
+- The cookies replace the token, never the proof: each action, and each
+  renewal, is still signed by the key the session is bound to. A session with
+  no such key cannot be a console's.
+- `auth/refresh/0.2` requires a token in its request and its answer. The console
+  sends `cookie:did-hosting-refresh` there, which means the cookie, and is
+  answered with the same kind of reference.
+
 Signers outside the ACL (anyone can mint a `did:key`) are kept away from
 what ACL members depend on: they never fill the shared replay cache, and
 their proofs are checked under strict resolution and rate bounds.

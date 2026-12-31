@@ -14,7 +14,6 @@ import { Dialog } from "./Dialog";
 import { Field } from "./Field";
 import { Heading } from "./Heading";
 import { WalletSignIn } from "./WalletSignIn";
-import { setAuthMethod, setRefreshToken } from "../lib/api";
 import { useApi } from "./ApiProvider";
 import { errorMessage } from "../lib/errors";
 import { getPasskeyCredential } from "../lib/passkey";
@@ -64,10 +63,15 @@ export function SignInPanel({ onSignedIn }: SignInPanelProps) {
   // used", so say why and fall back the same way. Anything but a clear
   // "not set up" (including a failed check) keeps the sign-in offered.
   const [oobNote, setOobNote] = useState<string | null>(null);
+  // Opened at another address than the server's own: no sign-in can succeed
+  // here, so say where one can instead of offering any.
+  const [wrongAddress, setWrongAddress] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     void fetchSignInReadiness().then((r) => {
-      if (cancelled || offersWalletSignIn(r)) return;
+      if (cancelled) return;
+      if (r.wrongAddress) setWrongAddress(r.wrongAddress);
+      if (offersWalletSignIn(r)) return;
       setOobNote(notSetUpNote(r));
       onOobUnavailable();
     });
@@ -115,12 +119,7 @@ export function SignInPanel({ onSignedIn }: SignInPanelProps) {
     try {
       const { authId, options } = await api.passkeyLoginStart(passkeySubject.trim() || undefined);
       const credential = await getPasskeyCredential({ publicKey: options });
-      const result = await api.passkeyLoginFinish(authId, credential);
-      setAuthMethod("passkey");
-      // Keep the renewal credential, so the session can be renewed rather
-      // than dying on a fixed timer.
-      setRefreshToken(result.refreshToken);
-      login(result.accessToken);
+      login(await api.passkeyLoginFinish(authId, credential));
       onSignedIn();
     } catch (err: unknown) {
       setPasskeyError(
@@ -134,16 +133,13 @@ export function SignInPanel({ onSignedIn }: SignInPanelProps) {
     }
   };
 
-  // The wallet's `login()` returns the same server-issued token the passkey
-  // path produces, and binds this browser's session key (`wallet-login.ts`).
+  // Binds this browser's session key, as the passkey path does
+  // (`wallet-login.ts`).
   const handleWalletLogin = async () => {
     setWalletLoading(true);
     setWalletError(null);
     try {
-      const result = await loginWithWallet();
-      setAuthMethod("wallet");
-      setRefreshToken(result.refreshToken || null);
-      login(result.accessToken);
+      login(await loginWithWallet());
       onSignedIn();
     } catch (err: unknown) {
       setWalletError(errorMessage(err, "Wallet sign-in failed."));
@@ -200,10 +196,7 @@ export function SignInPanel({ onSignedIn }: SignInPanelProps) {
     setProxyError(null);
     setProxyPicking(false);
     try {
-      const result = await loginWithWalletProxy(entry);
-      setAuthMethod("wallet");
-      setRefreshToken(result.refreshToken || null);
-      login(result.accessToken);
+      login(await loginWithWalletProxy(entry));
       onSignedIn();
     } catch (err: unknown) {
       const base = errorMessage(err, "Signing in through your VTA failed.");
@@ -240,6 +233,14 @@ export function SignInPanel({ onSignedIn }: SignInPanelProps) {
     </View>
   ) : null;
 
+  if (wrongAddress) {
+    return (
+      <Text role="alert" style={styles.hint}>
+        {wrongAddress}
+      </Text>
+    );
+  }
+
   return (
     <View>
       <Heading level={2} style={styles.sectionTitle}>
@@ -252,8 +253,8 @@ export function SignInPanel({ onSignedIn }: SignInPanelProps) {
       ) : (
         <WalletSignIn
           serviceDid={serverDid}
-          onSignedIn={(accessToken) => {
-            login(accessToken);
+          onSignedIn={(session) => {
+            login(session);
             onSignedIn();
           }}
           onUnavailable={onOobUnavailable}
