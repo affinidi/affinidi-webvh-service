@@ -9,53 +9,31 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-  SessionEndedError,
-  getRefreshToken,
-  getToken,
-  renewIfNeeded,
-  renewSessionNow,
-} from "../session";
+import { SessionEndedError, getSession, renewIfNeeded, renewSessionNow } from "../session";
 import { generateSessionKeypair } from "../session-key";
 import { isSessionFailure, errorMessage, SESSION_ENDED } from "../errors";
 import { resetServiceInfo, trustTask } from "../trust-task";
 import {
   type Doc,
   type Sent,
+  inCookies,
   installControlPlane,
   rejection,
   seal,
-  stubStorage,
-  tokenFor,
+  seedSession,
+  signOuts,
 } from "./fake-control-plane";
 
 const REFRESH = "https://trusttasks.org/spec/auth/refresh/0.2";
 const SUBJECT = "did:webvh:QmAdmin:example.com:admin";
-const CHANNEL = "did-hosting-ui-session";
+const CHANNEL = "did-hosting-console";
 const T0 = Date.parse("2026-11-16T10:00:00Z");
-
-/** An access token with `secs` left to live, so a renewal is due. */
-function expiringToken(secs = 30): string {
-  return tokenFor(SUBJECT, { session_id: "sess-1", exp: Math.floor(Date.now() / 1000) + secs });
-}
 
 function refreshes(sent: Sent[]): Sent[] {
   return sent.filter((s) => s.doc.type === REFRESH);
 }
 
-function renewed(req: Doc): Doc {
-  return seal(req, {
-    tokens: {
-      accessToken: tokenFor(SUBJECT, {
-        session_id: "sess-1",
-        exp: Math.floor(Date.now() / 1000) + 900,
-      }),
-      refreshToken: "refresh-2",
-      tokenType: "Bearer",
-      expiresIn: 900,
-    },
-  });
-}
+const renewed = (req: Doc): Doc => seal(req, inCookies({ id: "sess-1", subject: SUBJECT }));
 
 /** Let queued channel messages arrive. */
 async function settle(): Promise<void> {
@@ -70,11 +48,7 @@ beforeEach(async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(T0);
   resetServiceInfo();
-  stubStorage({
-    webvh_token: expiringToken(),
-    webvh_refresh_token: "refresh-1",
-    webvh_auth_method: "passkey",
-  });
+  seedSession(SUBJECT, { expiresAt: Math.floor(Date.now() / 1000) + 30 });
   await generateSessionKeypair();
   unauthorized = vi.fn<() => void>();
   // The node test environment has no `window`; the session module only
@@ -106,8 +80,9 @@ describe("a terminal refresh refusal", () => {
     await renewIfNeeded();
 
     expect(refreshes(sent)).toHaveLength(1);
-    expect(getToken()).toBeNull();
-    expect(getRefreshToken()).toBeNull();
+    expect(getSession()).toBeNull();
+    // The cookies are ended with it.
+    expect(signOuts).toHaveLength(1);
     expect(unauthorized).toHaveBeenCalledOnce();
 
     // The other tabs holding the session are told, so they stop too.
@@ -130,7 +105,7 @@ describe("a terminal refresh refusal", () => {
     );
 
     await expect(renewSessionNow()).rejects.toBeInstanceOf(SessionEndedError);
-    expect(getToken()).toBeNull();
+    expect(getSession()).toBeNull();
     expect(unauthorized).toHaveBeenCalledOnce();
   });
 });
@@ -138,7 +113,7 @@ describe("a terminal refresh refusal", () => {
 describe("a request whose renewal is refused for good", () => {
   it("is not sent bare: it fails as the session ending, not as a bad proof", async () => {
     // The request is signed as the session's subject, then its renewal ends
-    // the session. Sent without the bearer, the control plane could only
+    // the session. Sent without the session, the control plane could only
     // answer `proofInvalid` ("proof verification failed"), which a panel
     // would print under the "session expired" prompt.
     const LIST = "https://trusttasks.org/spec/did-management/did/list/0.2";
@@ -162,13 +137,13 @@ describe("a transient refresh failure", () => {
       if (req.type !== REFRESH) return undefined;
       return fail ? rejection("unavailable", true) : renewed(req);
     });
-    const before = getToken();
+    const before = getSession();
 
     await renewIfNeeded();
     // The Trust Task client re-issues an `unavailable` once on its own.
     const afterFirst = refreshes(sent).length;
     expect(afterFirst).toBeGreaterThanOrEqual(1);
-    expect(getToken()).toBe(before);
+    expect(getSession()).toBe(before);
     expect(unauthorized).not.toHaveBeenCalled();
 
     // Inside the backoff window: nothing is sent.
@@ -189,8 +164,8 @@ describe("a transient refresh failure", () => {
     fail = false;
     vi.setSystemTime(Date.now() + 5_000);
     await renewIfNeeded();
-    expect(getRefreshToken()).toBe("refresh-2");
-    expect(getToken()).not.toBe(before);
+    expect(getSession()).not.toBe(before);
+    expect(getSession()).toMatchObject({ id: "sess-1" });
     expect(unauthorized).not.toHaveBeenCalled();
   });
 
@@ -206,13 +181,13 @@ describe("a transient refresh failure", () => {
 
     await renewIfNeeded();
     expect(calls).toBeGreaterThanOrEqual(1);
-    expect(getRefreshToken()).toBe("refresh-1");
+    expect(getSession()).toMatchObject({ id: "sess-1" });
     expect(unauthorized).not.toHaveBeenCalled();
 
     const before = calls;
     vi.setSystemTime(Date.now() + 6_000);
     await renewIfNeeded();
     expect(calls).toBeGreaterThan(before);
-    expect(getRefreshToken()).toBe("refresh-1");
+    expect(getSession()).toMatchObject({ id: "sess-1" });
   });
 });

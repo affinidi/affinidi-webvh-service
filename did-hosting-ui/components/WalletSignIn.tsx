@@ -27,8 +27,13 @@ import { Platform, StyleSheet, Text, View } from "react-native";
 import { Button } from "./Button";
 import { Countdown } from "./Countdown";
 
-import { setAuthMethod, setRefreshToken, setToken } from "../lib/api";
-import { useApi } from "./ApiProvider";
+import {
+  CONSOLE_SESSION_HEADER,
+  sessionFromReply,
+  signOutAtServer,
+  signOutSettled,
+  type ConsoleSession,
+} from "../lib/api";
 import { getApiBase } from "../lib/api-base";
 import {
   configuredLinkHost,
@@ -45,22 +50,8 @@ import {
 import { defaultQrEncoder } from "../lib/qr-encoder";
 import { colors, fonts, radii, spacing } from "../lib/theme";
 
-/** The `ext` namespace the control plane puts this console's tokens under. */
-const SESSION_EXT = "com.affinidi.did-hosting";
-
 /** Where the identity this browser last continued as is kept. */
 const KNOWN_SUBJECT_KEY = "did-hosting-wallet-signin-known";
-
-interface Tokens {
-  accessToken: string;
-  refreshToken?: string;
-}
-
-function tokensOf(payload: Record<string, unknown>): Tokens | null {
-  const ext = payload.ext as Record<string, { tokens?: Tokens }> | undefined;
-  const t = ext?.[SESSION_EXT]?.tokens;
-  return t && typeof t.accessToken === "string" ? t : null;
-}
 
 export function WalletSignIn({
   serviceDid,
@@ -68,18 +59,18 @@ export function WalletSignIn({
   onUnavailable,
 }: {
   serviceDid: string | null;
-  /** Called with the access token after "Continue". */
-  onSignedIn: (accessToken: string) => void;
+  /** Called with the session after "Continue". */
+  onSignedIn: (session: ConsoleSession) => void;
   /** Called when this server does not offer the sign-in ({@link isUnavailable}),
    *  so the page can fall back to its other login methods. */
   onUnavailable?: () => void;
 }) {
-  const api = useApi();
   const [state, setState] = useState<SignInState>({ status: "idle" });
   // State, not a ref: creating the controller must re-render, or the
   // buttons that need it stay disabled.
   const [c, setController] = useState<SignInController | null>(null);
-  const tokens = useRef<Tokens | null>(null);
+  // Redeemed, and its cookies are set, but not yet continued with.
+  const redeemed = useRef<ConsoleSession | null>(null);
 
   useEffect(() => {
     if (Platform.OS !== "web" || !serviceDid) return;
@@ -90,15 +81,25 @@ export function WalletSignIn({
       knownSubject: localStorageKnownSubject(KNOWN_SUBJECT_KEY),
       onStateChange: setState,
       onRedeemed: (p) => {
-        tokens.current = tokensOf(p);
+        redeemed.current = sessionFromReply(p, "wallet");
       },
+      headers: { [CONSOLE_SESSION_HEADER]: "issue" },
       renew: true,
     });
     setController(c);
-    c.startWhenVisible();
+    let left = false;
+    void signOutSettled().then(() => {
+      if (!left) c.startWhenVisible();
+    });
     return () => {
+      left = true;
       c.destroy();
       setController(null);
+      // Left without an answer to "Continue as …?": nobody is signed in.
+      if (redeemed.current) {
+        redeemed.current = null;
+        void signOutAtServer();
+      }
     };
   }, [serviceDid]);
 
@@ -107,32 +108,26 @@ export function WalletSignIn({
   }, [state, onUnavailable]);
 
   // Signed in, by "Continue" or straight from the redeem for a known
-  // identity: hand the tokens over once.
+  // identity: hand the session over once.
   useEffect(() => {
     if (state.status !== "signedIn") return;
-    const t = tokens.current;
-    if (!t) return;
-    tokens.current = null;
-    setAuthMethod("wallet");
-    setRefreshToken(t.refreshToken ?? null);
-    onSignedIn(t.accessToken);
+    const session = redeemed.current;
+    if (!session) return;
+    redeemed.current = null;
+    onSignedIn(session);
   }, [state, onSignedIn]);
 
   if (Platform.OS !== "web") return null;
 
   const onContinue = () => {
-    if (tokens.current) c?.confirm();
+    if (redeemed.current) c?.confirm();
   };
 
-  // "Not me": end the session at once. `api.logout` revokes it with the
-  // session key before the key is dropped.
+  // "Not me": end the session at once.
   const onNotMe = async () => {
-    const t = tokens.current;
-    tokens.current = null;
-    if (t) {
-      setToken(t.accessToken);
-      setRefreshToken(t.refreshToken ?? null);
-      await api.logout();
+    if (redeemed.current) {
+      redeemed.current = null;
+      await signOutAtServer();
     }
     await c?.notMe();
     c?.startWhenVisible();

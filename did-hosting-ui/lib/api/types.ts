@@ -318,11 +318,6 @@ export interface LoginStartResponse {
   options: LoginStart.Response["options"];
 }
 
-export interface LoginTokens {
-  accessToken: string;
-  refreshToken: string | null;
-}
-
 /** What a credential enrolled by invite may do: sign in (`session`), or only
  *  confirm a step-up for one operation (`stepUp`), never sign in. */
 export type InvitePurpose = "session" | "stepUp";

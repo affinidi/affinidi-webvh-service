@@ -156,7 +156,9 @@ refuses rather than grows. A wallet session lasts at most eight hours.
 `Secure; HttpOnly; SameSite=Lax` cookies, and an answer that holds none: its
 `ext["com.affinidi.did-hosting"].session` says who signed in and until when.
 A request with `X-Console-Session: current` acts in the cookie's session, and
-`POST /api/auth/sign-out` ends it and clears the cookies. Every other client
+`POST /api/auth/sign-out` ends it and clears the cookies. The console signs in
+only this way: its page never holds a token, and stores only who is signed in
+and until when, with the key it signs with. Every other client
 sends no such header, gets its tokens in the answer and presents one in
 `Authorization`; its cookies are never read.
 

@@ -31,7 +31,7 @@
  *
  * Storage scope: per-origin (the standard IndexedDB scope). Multiple
  * tabs on the same origin share the same persisted keypair, as they
- * share the session tokens `session.ts` mirrors to IndexedDB. Logout
+ * share the session `session.ts` mirrors to IndexedDB. Logout
  * (`clearSessionKeypair()`) wipes the IDB entry; clearing site data
  * via the browser's settings does the same.
  */

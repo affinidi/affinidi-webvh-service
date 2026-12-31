@@ -5,11 +5,10 @@
  * wrapper that asks the wallet to log into THIS did-hosting server.
  *
  * The wallet signs in with `auth/challenge/0.1` then `auth/authenticate/0.2`,
- * sent to `${baseUrl}/trust-tasks`, and returns a server-issued bearer token.
- * That token is fed into `AuthProvider.login(...)` identically to the passkey
- * path; both yield the same JWT shape. Like the passkey path, the login binds
- * this browser's session key, so later calls are signed without the wallet
- * (see `wallet-login.ts`).
+ * sent to `${baseUrl}/trust-tasks`, and hands over the tokens it was given,
+ * which `wallet-login.ts` exchanges for the session's cookies at once. Like the
+ * passkey path, the login binds this browser's session key, so later calls are
+ * signed without the wallet.
  *
  * Native (iOS / Android) builds never see `window.vtaWallet`; the helper
  * degrades gracefully via `isWalletAvailable()`.
@@ -18,6 +17,7 @@
 import { Platform } from "react-native";
 
 import { getApiBase } from "./api-base";
+import type { ConsoleSession } from "./session";
 import { clearSessionKeypair } from "./session-key";
 import { getServiceInfo } from "./trust-task";
 import { WEBS_DIDS_UPDATE_0_1 } from "./webs-edit";
@@ -184,15 +184,14 @@ export async function getRpDid(): Promise<string> {
 export { getApiBase };
 
 /** Sign in through the wallet, binding this browser's session key to the new
- *  session. Resolves to the result containing the server-issued access token
- *  (suitable for `AuthProvider.login`). Rejects if the wallet isn't
+ *  session. Resolves to the session, for `AuthProvider.login`. Rejects if the wallet isn't
  *  available, the user denies the consent prompt, the control plane refuses
  *  the login, or the key was not bound. *
  * @deprecated Contract C7: SIOPv2 / extension login is legacy. Use wallet
  * sign-in with a trigger link (`oob-sign-in.ts`); kept, behind "Using an
  * older wallet?", until a removal date is set.
  */
-export async function loginWithWallet(): Promise<VtaWalletLoginResult> {
+export async function loginWithWallet(): Promise<ConsoleSession> {
   if (!isWalletAvailable()) {
     throw new Error(
       "VTA wallet extension is not installed (or this isn't running in a web browser).",
@@ -283,7 +282,7 @@ export async function resolveProxyEntry(): Promise<{
 //      the challenge as nonce via `vtaWallet.proxyLogin({...})`.
 //   3. Post the id_token, wrapped as an `auth/authenticate/0.3` proxied
 //      authenticate, to /trust-tasks — the server verifies and returns
-//      the session's tokens.
+//      the session, in cookies.
 
 /** Strip "Bearer " prefix from an Authorization header value and return
  *  the trimmed token. Returns null if the value doesn't look like a
@@ -318,7 +317,7 @@ export async function listProxyCandidates(): Promise<ProxyVaultEntry[]> {
  * sign-in with a trigger link (`oob-sign-in.ts`); kept, behind "Using an
  * older wallet?", until a removal date is set.
  */
-export async function loginWithWalletProxy(entry: ProxyVaultEntry): Promise<VtaWalletLoginResult> {
+export async function loginWithWalletProxy(entry: ProxyVaultEntry): Promise<ConsoleSession> {
   if (!isWalletProxyAvailable()) {
     throw new Error("VTI Wallet doesn't expose proxy-login APIs (extension may be out of date).");
   }
@@ -380,22 +379,15 @@ export async function loginWithWalletProxy(entry: ProxyVaultEntry): Promise<VtaW
   //            delegate), then independently verifies the id_token itself as
   //            `delegationEvidence` — signature, nonce against this same
   //            challenge, aud, iat/exp — before honoring `principal`. Success
-  //            issues access tokens for a session bound to that same fresh
+  //            sets the cookies of a session bound to that same fresh
   //            key, so the session's calls are signed without a wallet
   //            prompt each.
-  const tokenResp = await authenticateIdTokenBindingSessionKey({
+  return authenticateIdTokenBindingSessionKey({
     idToken: idTokenCompact,
     sessionId: chJson.sessionId,
     challenge: chJson.challenge,
     principalDid: entry.principalDid,
   });
-
-  return {
-    accessToken: tokenResp.tokens.accessToken,
-    refreshToken: tokenResp.tokens.refreshToken ?? "",
-    sessionId: tokenResp.session.id,
-    holderDid: entry.principalDid,
-  };
 }
 
 // ─── Delegated task execution (requestTask) ───────────────────────────

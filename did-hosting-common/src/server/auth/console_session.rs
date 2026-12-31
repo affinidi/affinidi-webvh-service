@@ -92,6 +92,11 @@ impl ConsoleOrigin {
         })
     }
 
+    /// The origin, as a browser writes it.
+    pub fn as_str(&self) -> &str {
+        &self.origin
+    }
+
     fn cookie_name(&self, name: &str) -> String {
         // `__Host-`: a browser takes the cookie only when it is `Secure`,
         // `Path=/` and names no domain, so no other host can plant one.

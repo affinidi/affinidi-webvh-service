@@ -25,6 +25,7 @@
 
 import { clearSessionKeypair, generateSessionKeypair, signEnvelope } from "./session-key";
 import { scidHost } from "./did-scid";
+import { wrongAddress } from "./http";
 import type * as OobRequest from "./trust-tasks/auth/oob/request/0.2/payload";
 import type * as OobRedeem from "./trust-tasks/auth/oob/redeem/0.2/payload";
 import type * as OobCancel from "./trust-tasks/auth/oob/cancel/0.1/payload";
@@ -300,10 +301,12 @@ export interface SignInOptions {
   linkHost?: string;
   linkPath?: string;
   onStateChange?: (state: SignInState) => void;
+  /** Extra headers for every document sent. Addition to the reference API:
+   *  this service sets its session's cookies only when asked to. */
+  headers?: Record<string, string>;
   /**
    * The raw successful `redeem` payload, before the "Continue as …?" step.
-   * Addition to the reference API: this service's session needs it (C9
-   * conflict, see the control plane's `oob::http`).
+   * Addition to the reference API: it says which session the cookies hold.
    */
   onRedeemed?: (payload: Record<string, unknown>) => void;
   /**
@@ -546,7 +549,11 @@ export class SignInController {
         const sessionEnds = epochSecondsOf(body.sessionEndsAt);
         this.clearTimers();
         this.requestId = null;
-        this.opts.onRedeemed?.(body);
+        try {
+          this.opts.onRedeemed?.(body);
+        } catch (e) {
+          return this.fail(e);
+        }
         const known = this.opts.knownSubject?.get();
         this.set({
           status: known && known === body.subject ? "signedIn" : "confirm",
@@ -694,7 +701,11 @@ export class SignInController {
     try {
       const res = await f(this.opts.endpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          ...this.opts.headers,
+        },
         credentials: "same-origin",
         cache: "no-store",
         referrerPolicy: "no-referrer",
@@ -718,7 +729,10 @@ export class SignInController {
               ? "rateLimited"
               : `http${res.status}`,
         message:
-          typeof p.message === "string" ? p.message : `${res.status} from the sign-in service`,
+          typeof p.message === "string"
+            ? p.message
+            : (wrongAddress(res.status, JSON.stringify(body)) ??
+              `${res.status} from the sign-in service`),
         ...(p.details && typeof p.details === "object"
           ? { details: p.details as Record<string, unknown> }
           : {}),

@@ -722,3 +722,24 @@ async fn a_step_up_is_opened_with_the_cookies_token() {
     let (_, _, body) = post(&h, &headers, &doc().await).await;
     assert_ne!(body["payload"]["code"], unknown, "{body}");
 }
+
+#[tokio::test]
+async fn the_login_page_learns_where_the_console_works() {
+    async fn console(h: &TestServer) -> Value {
+        let request = Request::get("/api/sign-in/readiness")
+            .body(Body::empty())
+            .unwrap();
+        let resp = h.router().oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        // Present either way: absent means a control plane without cookies.
+        body.get("console").expect("console").clone()
+    }
+
+    let mut h = harness().await;
+    assert_eq!(console(&h).await, json!(HOME));
+
+    Arc::make_mut(&mut h.state.config).public_url = Some("http://control.test".into());
+    assert_eq!(console(&h).await, Value::Null);
+}

@@ -18,7 +18,7 @@
  */
 
 import { ApiError, request } from "./http";
-import { clearToken, getSessionSubjectDid, restoreSession } from "./session";
+import { endSession, getSession, getSessionSubjectDid, restoreSession } from "./session";
 import {
   generateSessionKeypair,
   getSessionDidKey,
@@ -423,9 +423,12 @@ export type Signer =
 
 export interface TrustTaskOptions {
   signer?: Signer;
-  /** Send no bearer token. A document signed by a key the session does not
-   *  have yet (`fresh-session-key`) must not carry the old session's. */
+  /** Take no part in the session, whatever is held. */
   anonymous?: boolean;
+  /** The task signs in or renews: its answer sets the session's cookies. A
+   *  document signed by a key the session does not have yet
+   *  (`fresh-session-key`) must not go out in the old session. */
+  issuesSession?: "sign-in" | "renewal";
   /** Sent by a timer rather than by the operator, so it must not count as
    *  session activity (see `BACKGROUND_REQUEST_HEADER` in `http.ts`). */
   background?: boolean;
@@ -455,7 +458,7 @@ async function sign(
     return doc;
   }
 
-  // The token cache lives in memory, restored from IndexedDB lazily — a
+  // The session cache lives in memory, restored from IndexedDB lazily — a
   // trust task signed before anything else has read the session (a page
   // whose own mount effect fires ahead of `AuthProvider`'s) must still see
   // it. No-op after the first restore.
@@ -490,10 +493,7 @@ async function sign(
     await restoreSessionKeypair();
   }
   if (!hasSessionKeypair()) {
-    clearToken();
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new Event("webvh:unauthorized"));
-    }
+    endSession(getSession());
     throw new ApiError(401, "This browser no longer holds the session key — sign in again.");
   }
   await signEnvelope(doc);
@@ -507,7 +507,12 @@ async function sign(
  */
 async function post<Resp>(
   doc: TrustTaskDocument<unknown>,
-  opts: { anonymous?: boolean; background?: boolean; requireSession?: boolean } = {},
+  opts: {
+    anonymous?: boolean;
+    issuesSession?: "sign-in" | "renewal";
+    background?: boolean;
+    requireSession?: boolean;
+  } = {},
 ): Promise<TrustTaskDocument<Resp>> {
   let reply: TrustTaskDocument<Resp | TrustTaskErrorPayload>;
   try {
@@ -516,6 +521,7 @@ async function post<Resp>(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(doc),
       anonymous: opts.anonymous,
+      issuesSession: opts.issuesSession,
       background: opts.background,
       requireSession: opts.requireSession,
     });
@@ -559,13 +565,14 @@ async function sendOnce<Req, Resp>(
   };
   const signer = opts.signer ?? "session";
   const doc = await sign(unsigned, signer);
-  // Signed as the session's subject: only the session's bearer makes that
-  // proof acceptable, so it is never sent without one (see `requireSession`).
-  const asSubject = signer === "session" && !opts.anonymous;
+  // Signed as the session's subject: only the session makes that
+  // proof acceptable, so it is never sent without it (see `requireSession`).
+  const asSubject = signer === "session" && !opts.anonymous && !opts.issuesSession;
   let reply: TrustTaskDocument<Resp>;
   try {
     reply = await post<Resp>(doc, {
       anonymous: opts.anonymous,
+      issuesSession: opts.issuesSession,
       background: opts.background,
       requireSession: asSubject,
     });
@@ -593,7 +600,7 @@ const SESSION_PROOF_CODES = new Set<string>(["proofInvalid", "proofRequired", "i
  * and return the checked reply payload.
  *
  * Sent once, never re-issued: this side cannot re-sign it, and a bit-for-bit
- * resend would be refused as a replay. The bearer goes with it as context
+ * resend would be refused as a replay. The session goes with it as context
  * only; the document's own proof is what the control plane authorises.
  */
 export async function sendSignedTrustTask<Resp>(doc: TrustTaskDocument<unknown>): Promise<Resp> {

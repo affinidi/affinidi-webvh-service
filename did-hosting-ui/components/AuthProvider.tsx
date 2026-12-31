@@ -9,16 +9,15 @@ import React, {
 } from "react";
 import {
   api,
-  decodeJwtPayload,
-  getToken,
-  listenForSignOut,
+  getSession,
+  listenForSession,
   restoreSession,
-  setToken as storeToken,
+  startSession,
+  type ConsoleSession,
 } from "../lib/api";
 import { clearQueryCache, invalidateQueries } from "../lib/query";
 
 interface AuthState {
-  token: string | null;
   role: "admin" | "owner" | null;
   did: string | null;
   isAuthenticated: boolean;
@@ -29,20 +28,17 @@ interface AuthState {
    *  than by signing out: the screen stays mounted under a sign-in prompt so
    *  unsaved work is not thrown away. */
   sessionExpired: boolean;
-  login: (token: string) => void;
+  login: (session: ConsoleSession) => void;
   logout: () => void;
 }
 
-/** Decode the JWT payload (no verification) to extract claims. */
-function decodeJwtClaims(token: string): { role: "admin" | "owner" | null; did: string | null } {
-  const claims = decodeJwtPayload(token);
-  const role = claims?.role === "admin" || claims?.role === "owner" ? claims.role : null;
-  const did = typeof claims?.sub === "string" ? claims.sub : null;
-  return { role, did };
+/** Who the session is for, as the screens show it. */
+function claimsOf(session: ConsoleSession): { role: "admin" | "owner" | null; did: string } {
+  const role = session.role === "admin" || session.role === "owner" ? session.role : null;
+  return { role, did: session.subject };
 }
 
 const AuthContext = createContext<AuthState>({
-  token: null,
   role: null,
   did: null,
   isAuthenticated: false,
@@ -53,18 +49,18 @@ const AuthContext = createContext<AuthState>({
 });
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [token, setTokenState] = useState<string | null>(null);
+  const [session, setSession] = useState<ConsoleSession | null>(null);
   const [restored, setRestored] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
   const sessionExpiredRef = useRef(false);
   sessionExpiredRef.current = sessionExpired;
   // The subject whose reads the cache holds (see the effect on `claims.did`).
   const lastSubject = useRef<string | null>(null);
-  // The token as of the last change, for handlers registered once.
-  const tokenRef = useRef<string | null>(null);
+  // Whether a session is held, for handlers registered once.
+  const signedIn = useRef(false);
 
   useEffect(() => {
-    // The token cache lives in memory, restored from IndexedDB — on a fresh
+    // The session cache lives in memory, restored from IndexedDB — on a fresh
     // page load nothing has populated it yet.
     let cancelled = false;
     void (async () => {
@@ -72,10 +68,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await restoreSession();
       } finally {
         if (!cancelled) {
-          const saved = getToken();
+          const saved = getSession();
           if (saved) {
-            tokenRef.current = saved;
-            setTokenState(saved);
+            signedIn.current = true;
+            setSession(saved);
           }
           setRestored(true);
         }
@@ -86,18 +82,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // Only a session that was held can expire; a refused anonymous read says
     // nothing about one.
     const onUnauthorized = () => {
-      if (tokenRef.current) setSessionExpired(true);
-      tokenRef.current = null;
-      setTokenState(null);
+      if (signedIn.current) setSessionExpired(true);
+      signedIn.current = false;
+      setSession(null);
     };
     window.addEventListener("webvh:unauthorized", onUnauthorized);
     // Another tab signed this session out: that was deliberate, so this tab
     // signs out too rather than offering to sign back in.
-    const stopListening = listenForSignOut(() => {
-      tokenRef.current = null;
-      setTokenState(null);
-      setSessionExpired(false);
-      clearQueryCache();
+    const stopListening = listenForSession({
+      onSignedOut: () => {
+        signedIn.current = false;
+        setSession(null);
+        setSessionExpired(false);
+        clearQueryCache();
+      },
+      // Another tab signed in: the browser has one session, so this tab is in
+      // it too. A different subject clears the cache (below).
+      onSignedIn: (next) => {
+        signedIn.current = true;
+        setSession(next);
+        setSessionExpired(false);
+      },
     });
     return () => {
       cancelled = true;
@@ -106,16 +111,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const login = useCallback((t: string) => {
-    storeToken(t);
-    tokenRef.current = t;
-    setTokenState(t);
+  const login = useCallback((next: ConsoleSession) => {
+    startSession(next);
+    signedIn.current = true;
+    setSession(next);
     setSessionExpired(false);
     // Back from an expired session as the same operator: the panels under
     // the prompt kept their data, but the reads that failed as the session
     // ended hold nothing to show (`ErrorWithRetry` hid them). Read again.
     // A different subject's sign-in clears the cache instead (below).
-    if (sessionExpiredRef.current && decodeJwtClaims(t).did === lastSubject.current) {
+    if (sessionExpiredRef.current && next.subject === lastSubject.current) {
       void invalidateQueries([]);
     }
   }, []);
@@ -123,15 +128,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // While a session has expired, the screen under the sign-in prompt keeps
   // rendering as it did — an admin page must not flip to its "admins only"
   // view and drop what was typed — so the last session's claims stay.
-  // Nothing is sent with them: there is no token.
-  const lastClaims = useRef<ReturnType<typeof decodeJwtClaims>>({ role: null, did: null });
+  // Nothing is sent with them: there is no session.
+  const lastClaims = useRef<{ role: "admin" | "owner" | null; did: string | null }>({
+    role: null,
+    did: null,
+  });
   const claims = useMemo(() => {
-    if (token) {
-      lastClaims.current = decodeJwtClaims(token);
+    if (session) {
+      lastClaims.current = claimsOf(session);
       return lastClaims.current;
     }
     return sessionExpired ? lastClaims.current : { role: null, did: null };
-  }, [token, sessionExpired]);
+  }, [session, sessionExpired]);
 
   // Reads are cached per key, not per session: when a different subject signs
   // in, drop what the last one loaded so it is never painted for the next.
@@ -144,10 +152,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [claims.did]);
 
   const logout = useCallback(() => {
-    // Revoke at the control plane before the session key is dropped: the
-    // revoke is signed with it. The screen signs out at once either way.
-    tokenRef.current = null;
-    setTokenState(null);
+    // The screen signs out at once, whether or not the control plane answers.
+    signedIn.current = false;
+    setSession(null);
     setSessionExpired(false);
     clearQueryCache();
     lastSubject.current = null;
@@ -157,9 +164,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   return (
     <AuthContext.Provider
       value={{
-        token,
         ...claims,
-        isAuthenticated: !!token,
+        isAuthenticated: session !== null,
         restored,
         sessionExpired,
         login,

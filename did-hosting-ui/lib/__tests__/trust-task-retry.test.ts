@@ -12,18 +12,17 @@
  *
  * `acl/list` drives the end-to-end layer. Like every envelope but discovery it
  * is signed, so the session-key module is stubbed to attach a placeholder
- * proof — the fetch stub never verifies it — and a bearer token supplies the
+ * proof — the fetch stub never verifies it — and the seeded session supplies the
  * subject DID the envelope's `issuer` is taken from.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError, T, TrustTaskRejection, api, resetServiceInfo, retryDelayMs } from "../api";
-import { resetSessionCacheForTests, setToken } from "../session";
 import {
   SERVER_INFO,
   installControlPlane,
-  tokenFor,
+  seedSession,
   jsonResponse,
   rejection,
   seal,
@@ -179,8 +178,7 @@ describe("trustTask — re-issue behaviour", () => {
     // fake timers keep the suite instant.
     vi.useFakeTimers();
     resetServiceInfo();
-    resetSessionCacheForTests();
-    setToken(tokenFor(SUBJECT));
+    seedSession(SUBJECT);
   });
 
   it("signs an ACL read and names the session subject as its issuer", async () => {

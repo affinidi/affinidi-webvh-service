@@ -271,7 +271,9 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
 - **Console sessions in cookies** (`did_hosting_common::server::auth::console_session`,
   `did-hosting-control/src/console.rs`). A cookie is read, or set, only for a
   request with `X-Console-Session` that passed `console_request` (its `Origin`
-  is `public_url`'s); never as a fallback for a bearer. A new task that issues
+  is `public_url`'s); never as a fallback for a bearer. The console
+  (`did-hosting-ui/lib/session.ts`) uses nothing else: never give its page a
+  token to hold. A new task that issues
   tokens asks `console::delivery` before it spends anything, and keeps the
   tokens out of the answer with `ConsoleExchange::keep` or `withhold`: replies
   are signed, so nothing can take them out later.

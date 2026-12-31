@@ -13,8 +13,7 @@ import {
   installControlPlane,
   rejection,
   seal,
-  stubStorage,
-  tokenFor,
+  seedSession,
   type Sent,
 } from "./fake-control-plane";
 
@@ -45,7 +44,7 @@ function start(extra: Record<string, unknown> = {}) {
 
 beforeEach(async () => {
   resetServiceInfo();
-  stubStorage({ webvh_token: tokenFor(CALLER, { session_id: "s" }), webvh_auth_method: "passkey" });
+  seedSession(CALLER);
   await generateSessionKeypair();
 });
 
