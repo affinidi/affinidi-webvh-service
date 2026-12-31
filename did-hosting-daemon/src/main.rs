@@ -315,10 +315,14 @@ async fn main() {
             bundle,
             expect_digest,
             state,
-        }) => cli::exit_on_error(
-            "Setup error",
-            setup::run_setup_offline_complete(bundle, expect_digest, state).await,
-        ),
+        }) => {
+            if let Err(e) = setup::run_setup_offline_complete(bundle, expect_digest, state).await {
+                eprintln!("Setup error: {e}");
+                std::process::exit(did_hosting_common::server::setup_recipe::wizard_exit_code(
+                    &e,
+                ));
+            }
+        }
         Some(Command::Health { strict }) => {
             let code = did_hosting_common::server::health::finish(
                 run_health(config_path.clone()).await,

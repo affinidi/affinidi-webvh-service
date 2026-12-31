@@ -548,6 +548,9 @@ enum AdminChoice {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct PendingWitnessSetupState {
     config_output: PathBuf,
+    /// Preparation was told that a service's keys may be replaced.
+    #[serde(default)]
+    force_reprovision: bool,
     enable_didcomm: bool,
     enable_http_listener: bool,
     did_hosting_url: String,
@@ -752,6 +755,7 @@ pub async fn run_setup_offline_prepare(
 
     let state = PendingWitnessSetupState {
         config_output: config_output.clone(),
+        force_reprovision,
         enable_didcomm,
         enable_http_listener,
         did_hosting_url,
@@ -822,6 +826,13 @@ pub async fn run_setup_offline_complete(
         .await?
         .ok_or("bootstrap seed missing from secret store — phase 1 may not have run")?;
     let result = vta_setup::open_offline_bootstrap_response(&armor, &expect_digest, &seed)?;
+    did_hosting_common::server::setup_recipe::check_before_completing(
+        &state.secrets,
+        &state.config_output,
+        &result.signing_key_multibase,
+        state.force_reprovision,
+    )
+    .await?;
 
     eprintln!("  Sealed response opened.");
     eprintln!("  DID:          {}", result.did);

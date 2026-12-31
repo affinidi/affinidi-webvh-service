@@ -359,10 +359,14 @@ async fn main() {
             bundle,
             expect_digest,
             state,
-        }) => or_exit(
-            "Setup error",
-            setup::run_setup_offline_complete(bundle, expect_digest, state).await,
-        ),
+        }) => {
+            if let Err(e) = setup::run_setup_offline_complete(bundle, expect_digest, state).await {
+                eprintln!("Setup error: {e}");
+                std::process::exit(did_hosting_common::server::setup_recipe::wizard_exit_code(
+                    &e,
+                ));
+            }
+        }
         Some(Command::Keys(cmd)) => {
             let load = || AppConfig::load(config).map_err(Into::into);
             or_exit("Error", cmd.run(SERVICE, Box::new(load)).await);
