@@ -58,10 +58,20 @@ so take a fresh backup after upgrading.
 did-hosting-server --config config.toml backup --output edge-backup.json
 ```
 
-An edge backup (format v3) carries its config and the `dids`, `stats`,
-`domains`, `assignments`, `pending_purges`, `registry`, `timeseries`, `meta` and
-`witnesses` keyspaces. It is rarely needed: the control plane can resync an
-edge from scratch.
+An edge backup (format v5) carries:
+
+- its config, and the `dids`, `stats`, `domains`, `assignments`,
+  `pending_purges`, `registry`, `timeseries`, `meta` and `witnesses` keyspaces;
+- which keys of its own identity it refuses: revoked, suspended, or refused when
+  the service stopped;
+- the record that it stopped because its VTA withdrew its keys, and what it
+  knows about the keys fetched from there. Not the keys themselves.
+
+`restore` reads every older format, and refuses a newer one: 0.12 writes v3 and
+cannot restore a backup from 0.13. The last two items are only ever added to
+what the store holds, so a service that stopped stays stopped after a restore.
+
+A backup is rarely needed: the control plane can resync an edge from scratch.
 
 Both commands write the file with mode `0600`. It still holds DID logs, the
 configuration and (for the daemon) the ACL and passkey credentials unencrypted:
@@ -119,14 +129,15 @@ changes the store format, a minor release may. Before a minor upgrade:
    `<new-binary> --config config.toml health`. Configs are parsed strictly — an
    unknown key stops the service — and `health` names the offending key; it
    exits non-zero on a failed check (`--strict` also fails on warnings).
-   A setting the new version retired does not stop it: a harmless one is
-   commented out of the file at startup (`<new-binary> --config config.toml
-   config-migrate --dry-run` shows which), and one that cannot be dropped
-   safely is refused with the fix
-   ([retired settings](configuration.md#retired-settings)).
+   A setting that an edge, control plane or daemon has retired does not stop it:
+   a harmless one is commented out of the file at startup (`<new-binary> --config
+   config.toml config-migrate --dry-run` shows which), and one that cannot be
+   dropped safely is refused with the fix ([retired
+   settings](configuration.md#retired-settings)). Keep your own copy of the file:
+   the service keeps none when a line it removes held a secret.
 4. **Upgrade.** For a distributed deployment upgrade the control plane and its
    edges in one window. Store migrations run automatically at startup (M-01,
-   M-02, the statistics-tier fold, the outbox re-key, and the per-backend steps
+   M-02, M-03, the statistics-tier fold, the outbox re-key, and the per-backend steps
    below); a migration that has to defer records stays pending and retries on
    the next start rather than being marked done.
 5. **Verify**: `/api/health` on each node, resolve a known DID, and check the
@@ -145,14 +156,67 @@ changes the store format, a minor release may. Before a minor upgrade:
 | Tiered statistics | Automatic: legacy `ts:` rows are folded into the new rows a flush at a time, and deleted after 30 days (`stats-purge-legacy` deletes them at once). |
 | Daemon backup format | Take a fresh `did-hosting-daemon backup` after upgrading. |
 | Refresh tokens stored hashed | Existing sessions keep working. |
-| **Breaking:** stats sync and health pings follow their pinned specs (#469) | **Upgrade the control plane before its edges.** A 0.12 control plane still reads a 0.11 edge's sync and pong (until 0.13); a 0.11 control plane refuses a 0.12 edge's, so its stats go uncounted and it ages to `Unreachable`. |
+| **Breaking:** stats sync and health pings follow their pinned specs (#469) | **Upgrade the control plane before its edges.** A 0.12 control plane still reads a 0.11 edge's sync and pong (as 0.13 does); a 0.11 control plane refuses a 0.12 edge's, so its stats go uncounted and it ages to `Unreachable`. |
 | DID record indexes (`m03_index_did_records`) | Automatic: the control plane and daemon build the per-domain index and per-owner `usage:` rows at first boot; a control plane that cannot run the migration does not start. **Upgrade control-plane replicas that share a store together**: an old replica writes records without updating these rows. |
+
+### Upgrading to 0.13
+
+Install `0.13.1` or later. There is no store migration from 0.12. What changes
+is how a service gets its own keys and its mediator, and some defaults.
+
+**Check before the upgrade:**
+
+| Change | What to do |
+|---|---|
+| **The service fetches its own keys from its VTA** while it runs, if it holds a VTA credential and `[vta] context_id` is set (`[identity.key_pull]`, on by default). | Compare the DID that `pnm contexts get <id>` shows with the service's `server_did`. If they match, set `context_id`; without it the service warns once at start and fetches nothing. Never set the context of another service. To go on importing keys by hand, set `[identity.key_pull] enabled = false`. |
+| **A witness or watcher whose config already has `[vta] context_id`** did not use it before, and does now. | Check that the context's DID is the service's own, is active, and that its keys are not withdrawn. Otherwise the service can stop and refuse its current keys for good. To put this off, set `[identity.key_pull] enabled = false` before you upgrade. |
+| **Breaking:** `features.didcomm` and `features.tsp`, when left out, follow the service's DID document. | A service that left both out starts messaging if its document lists a transport. Set `false` to keep one off. A service with `tsp = false` whose document lists TSP used to take it anyway and now refuses it: remove the line to go on. |
+| **Breaking:** `[identity] rotation_grace_period` may be 90 days at most. | Lower a longer one, or the service does not start. |
+| **Wallet sign-in keeps its open requests** in `<store.data_dir>/oob-sign-in` (control plane and daemon). | Give each replica a data directory of its own, on local storage. Replicas that share one no longer start. |
+| **Breaking:** an offline setup records which kind of sealed bundle it asked for. | Finish an offline setup with the binary that began it. 0.12 cannot use a request that 0.13 made. |
+
+**Check after the upgrade:**
+
+| Change | What to do |
+|---|---|
+| **The mediator can come from the DID document.** A `mediator_did` in the config still wins. | Optional, not for a `did:web`: check with `health` that the document lists the mediator in use, delete the line (and `<PREFIX>_MEDIATOR_DID`), restart once. From then on the service moves with its document, without a restart. |
+| **A replaced key-agreement key is kept about eight days** when `rotation_grace_period` is left out, not one hour. | Nothing. A value in the config still applies. |
+| **Breaking:** `/readyz` says `ready`, `notReady` or `degraded`, and no longer which check failed. A service that hosts DIDs answers `200` with `degraded` when its own identity is out of order; a standalone control plane or witness that cannot sign answers `503`. | Have probes use the status code. The reason is in the log. |
+| **Breaking:** `did-management/server/info` is served at 0.2 only. | Update clients that ask for 0.1. |
+| **A self-managed daemon adds missing sign-in services to its own DID document**, as a new log entry. | Set `[identity] auto_publish_sign_in_services = false` before the upgrade if you do not want that. |
+| **Self-registration** is new, and closed. | Nothing. `[[hosting.guest_register]]` opens it. |
+| **Public resolution without a limit** is named in a warning at start. | Set `[server.resolve_rate_limit]`, or ignore it if a proxy limits requests. |
+| **`remove-acl` keeps the last admin.** | Scripts that remove it need `--force`. |
+| **Breaking:** edge backup format v5. | Take a fresh backup. |
+
+Before you go back to 0.12, read [the rollback
+playbook](rollback.md): 0.12 refuses the new settings, and does not know
+suspended or post-quantum keys.
+
+### What is different on 0.14
+
+0.14 is in development on `main`. So far it changes neither the store format nor
+the settings. Two things need an order:
+
+- **Trust Tasks signed with two keys.** Nothing changes while no node's DID
+  document lists an ML-DSA key. Before one does, upgrade every node, the control
+  plane first, and the VTAs, wallets and other clients of that node: from then on
+  it signs its replies with both keys, and 0.13 refuses those. The VTAs and the
+  browser plugin at `VTI-Fig` cannot read them either. Set the document to
+  `cryptoPosture: hybrid` last.
+- **Key changes by the VTA.** The service follows them by itself, over TSP or
+  DIDComm. Upgrade all nodes that share one store before the VTA changes keys.
+  After upgrading the VTA, restart the service: otherwise it can take a day to
+  notice that the VTA supports this. To let the service take new keys before they
+  are in use, its credential needs a right that the VTA's administrator grants
+  ([the runbook](identity-rotation-runbook.md#7-fetching-the-keys-from-the-vta-at-runtime)).
 
 ### Older upgrades
 
 Upgrading from v0.6 to v0.7 is covered by the
-[archived migration guide](archive/migrations/v0.6.0-to-v0.7.0.md). Releases
-before 0.10 are end of life: upgrade to a supported release first.
+[archived migration guide](archive/migrations/v0.6.0-to-v0.7.0.md). 0.11 and
+earlier are end of life ([RELEASES.md](../RELEASES.md#schedule)): upgrade to a
+supported release first.
 
 ## Which store backends are production-ready
 
