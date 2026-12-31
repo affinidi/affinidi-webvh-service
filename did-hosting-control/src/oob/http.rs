@@ -46,7 +46,7 @@
 //!    client's block), as every per-address limit here does. Then
 //!    [`vti_oob_server::precheck`] (T21) and [`vti_oob_server::dispatch`],
 //!    with the connection's facts in an [`HttpContext`]. A completed
-//!    `redeem` puts the console session into cookies ([`crate::console`]) and
+//!    `redeem` puts the console session into cookies (`crate::console`) and
 //!    describes it under `ext` ([`SESSION_EXT_NAMESPACE`]); `redeem/0.7`'s `{ state }` answer to a
 //!    declined or cancelled request gets none. What `vti_oob_server` left
 //!    unsigned (`request`, `redeem`, and `redeem/0.7`'s 202 "not yet") is

@@ -22,7 +22,7 @@
 //!   (VTI-KEY-235).
 //! - **What `redeem` issues**: an ordinary console session with `K_b` as its
 //!   session key, its tokens handed back in cookies only
-//!   ([`crate::console`]). `redeem` re-checks the ACL
+//!   (`crate::console`). `redeem` re-checks the ACL
 //!   but **not** the approver's deactivation, which `respond` read fresh from
 //!   the log: a deactivation landing between the two is not seen. The window
 //!   is bounded by the exchange's decision window
