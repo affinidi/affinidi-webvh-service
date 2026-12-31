@@ -570,14 +570,18 @@ pub(super) async fn switched(store: &Store, did: &str) -> Result<Switched, Strin
     })
 }
 
-/// The public signing keys in use in `held`, without those under the ids `new`.
-/// A slot says no id, so a key there is new when it is known under one of them.
-fn signing_keys_but(
-    identity: &ServiceIdentity,
-    held: &ServerSecrets,
+/// The public signing keys in use, without those under the ids `new`. A slot of
+/// the secret store says no id, so a key there is new when it is known under one
+/// of them.
+async fn signing_keys_but(
+    ctx: &PullContext<'_>,
     new: &[String],
-) -> BTreeSet<String> {
-    let known = known_keys(identity, Some(held));
+) -> Result<BTreeSet<String>, String> {
+    let held = ctx.secret_store.get().await.map_err(|e| e.to_string())?;
+    let Some(held) = held else {
+        return Ok(BTreeSet::new());
+    };
+    let known = known_keys(ctx.identity, Some(&held));
     let is_new = |public: &str| {
         let mut new = known.iter().filter(|k| !k.filed && new.contains(&k.kid));
         new.any(|k| revocation::same_multikey(&k.public, public))
@@ -587,12 +591,11 @@ fn signing_keys_but(
         .operating_keys
         .iter()
         .filter_map(|k| k.to_secret().ok());
-    slot.into_iter()
-        .chain(others)
-        .filter(is_signing)
+    let keys = slot.into_iter().chain(others).filter(is_signing);
+    Ok(keys
         .filter_map(|key| key.get_public_keymultibase().ok())
         .filter(|public| !is_new(public))
-        .collect()
+        .collect())
 }
 
 /// Why a notice changes nothing.
@@ -761,12 +764,8 @@ impl KeyPull {
                     );
                 }
                 if change.phase == Phase::Switch && change.replaces.is_none() {
-                    match ctx.secret_store.get().await {
-                        Ok(held) => {
-                            change.replaces = held
-                                .as_ref()
-                                .map(|held| signing_keys_but(ctx.identity, held, &change.add));
-                        }
+                    match signing_keys_but(ctx, &change.add).await {
+                        Ok(keys) => change.replaces = Some(keys),
                         // The VTA repeats the notice, and until then the old
                         // key is kept.
                         Err(e) => warn!(

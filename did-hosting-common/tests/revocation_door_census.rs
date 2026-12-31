@@ -545,6 +545,12 @@ const EXEMPT: &[Exemption] = &[
          of them, keep_held stores after a purge",
     ),
     (
+        "did-hosting-common/src/server/key_change.rs::signing_keys_but",
+        "fn signing_keys_but(ctx:&PullContext<'_>,new:&[String]",
+        1,
+        "notes the public keys that a switch replaces; uses no key",
+    ),
+    (
         "did-hosting-common/src/server/key_pull.rs::hold_retiring",
         "fn hold_retiring(secrets:&mut ServerSecrets",
         1,
