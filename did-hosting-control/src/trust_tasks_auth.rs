@@ -149,8 +149,11 @@ pub fn owns(type_uri: &str) -> bool {
 }
 
 /// Handle an auth trust task. Returns the serialised response document.
-pub async fn dispatch<V>(
+/// `https` is what the HTTPS binding knows of the request: a console's session
+/// goes into cookies (`crate::console`).
+pub(crate) async fn dispatch<V>(
     state: &AppState,
+    https: Option<&crate::messaging::HttpsFacts<'_>>,
     transport: &(impl TransportHandler + Sync),
     policy: ProofPolicy<'_, V>,
     doc: TrustTask<Value>,
@@ -175,23 +178,21 @@ where
             )
             .await
         }
-        TypedAuth::Authenticate(d) => {
-            run_pipeline(
-                transport,
-                policy,
-                *d,
-                my_vid(state)?,
-                |doc, parties| async move { authenticate_v3_arm(state, doc, &parties).await },
-            )
-            .await
-        }
+        TypedAuth::Authenticate(d) => run_pipeline(
+            transport,
+            policy,
+            *d,
+            my_vid(state)?,
+            |doc, parties| async move { authenticate_v3_arm(state, https, doc, &parties).await },
+        )
+        .await,
         TypedAuth::Refresh(d) => {
             run_pipeline(
                 transport,
                 policy,
                 *d,
                 my_vid(state)?,
-                |doc, parties| async move { refresh_v2_arm(state, doc, &parties).await },
+                |doc, parties| async move { refresh_v2_arm(state, https, doc, &parties).await },
             )
             .await
         }
@@ -255,6 +256,14 @@ fn denied<P>(doc: &TrustTask<P>, what: &str, err: impl std::fmt::Display) -> Err
     doc.reject_with(
         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         ErrorPayload::new(StandardCode::PermissionDenied).with_message("authentication refused"),
+    )
+}
+
+/// A request whose shape rules it out before anything is looked up or spent.
+fn malformed<P>(doc: &TrustTask<P>, reason: impl std::fmt::Display) -> ErrorResponse {
+    doc.reject_with(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        ErrorPayload::new(StandardCode::MalformedRequest).with_message(reason.to_string()),
     )
 }
 
@@ -735,10 +744,22 @@ pub(crate) async fn settle_subject_sessions(
 #[allow(clippy::result_large_err)]
 async fn authenticate_v3_arm(
     state: &AppState,
+    https: Option<&crate::messaging::HttpsFacts<'_>>,
     doc: TrustTask<authenticate::Payload>,
     parties: &ResolvedParties,
 ) -> Result<TrustTask<authenticate::Response>, ErrorResponse> {
     let signer_did = caller(&doc, parties)?;
+
+    // A session in cookies always has a key bound: the cookie alone, which a
+    // browser attaches by itself, renews nothing. Refused here, before the
+    // challenge is spent.
+    let console = crate::console::delivery(https).map_err(|e| malformed(&doc, e))?;
+    if console.is_some() && doc.payload.session_key.is_none() {
+        return Err(malformed(
+            &doc,
+            "the console signs in with a sessionKey to bind its session to",
+        ));
+    }
 
     // Refused before the challenge is touched, so the producer can retry the
     // same challenge without the key. It is never quietly dropped: a login the
@@ -888,6 +909,12 @@ async fn authenticate_v3_arm(
             .map_err(|e| denied(&doc, "authenticate/meta", e))?;
     }
     value["session"]["absoluteExpiresAt"] = Value::String(epoch_to_rfc3339(absolute_expires_at));
+    if let Some(console) = console {
+        console
+            .withhold(state, &mut value)
+            .await
+            .map_err(|e| denied(&doc, "authenticate/console", e))?;
+    }
     let payload: authenticate::Response =
         serde_json::from_value(value).map_err(|e| denied(&doc, "authenticate/response", e))?;
 
@@ -997,6 +1024,7 @@ fn cap_access_token(
 #[allow(clippy::result_large_err)]
 async fn refresh_v2_arm(
     state: &AppState,
+    https: Option<&crate::messaging::HttpsFacts<'_>>,
     doc: TrustTask<refresh::Payload>,
     parties: &ResolvedParties,
 ) -> Result<TrustTask<refresh::Response>, ErrorResponse> {
@@ -1008,7 +1036,10 @@ async fn refresh_v2_arm(
     // against the *session's own record* rather than against this value, is
     // the only additional binding this version adds.
     let signer_did = parties.issuer.clone();
-    let refresh_token = doc.payload.refresh_token.to_string();
+    let console = crate::console::delivery(https).map_err(|e| malformed(&doc, e))?;
+    let refresh_token =
+        crate::console::presented_refresh_token(https, doc.payload.refresh_token.as_str())
+            .map_err(|e| denied(&doc, "refresh/cookie", e))?;
 
     // Pre-checks against the *presented* token's session, non-consuming
     // (`get_session_by_refresh` peeks the index; `handle_refresh`'s own
@@ -1061,6 +1092,14 @@ async fn refresh_v2_arm(
                 )
             })?;
         bound_key_verified = session.session_pubkey_b58btc.is_some();
+        if console.is_some() && !bound_key_verified {
+            warn!(session_id = %session_id, "console refresh refused: the session has no bound key");
+            return Err(doc.reject_with(
+                format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                ErrorPayload::from(refresh::error_codes::SESSION_KEY_PROOF_REQUIRED)
+                    .with_message("a console session is bound to a key; sign in again"),
+            ));
+        }
         read_token_id = session.token_id.clone();
 
         // Reached means the clock has reached the ceiling — not that the
@@ -1202,6 +1241,13 @@ async fn refresh_v2_arm(
         if let Some(actor) = meta.actor {
             value["session"]["actor"] = Value::String(actor);
         }
+    }
+
+    if let Some(console) = console {
+        console
+            .withhold(state, &mut value)
+            .await
+            .map_err(|e| denied(&doc, "refresh/console", e))?;
     }
 
     let payload: refresh::Response =

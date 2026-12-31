@@ -76,6 +76,28 @@ leaves the host.
   20-second header deadline, a 60-second idle timeout, a 30-second body
   deadline on Trust Task posts) are a backstop, not a replacement.
 
+## The console's address
+
+The console can hold its session in cookies that no script can read. They work
+at one address, the control plane's (or daemon's) `public_url`:
+
+- `public_url` must be exactly what operators type into the browser: scheme,
+  host and port. A console opened at any other name or address of the same
+  server is refused with `403` `console_origin`, which names the right address.
+  The proxy's own address inside your network does not matter, but the proxy
+  must pass `Origin`, `Cookie` and `Set-Cookie` through unchanged.
+- With an `https` `public_url` the cookies are `__Host-did-hosting-access` and
+  `__Host-did-hosting-refresh`, `Secure; HttpOnly; SameSite=Lax`. With
+  `http://localhost` (or another loopback address) they have no `__Host-` and no
+  `Secure`: for local development only, and the service warns at start. With
+  any other `http` address, or none, cookie sessions are refused.
+- **Give the console a host name of its own.** Browsers do not separate cookies
+  by port: a service on another port of the same host receives the console's
+  session cookies, and can overwrite them. Nothing the control plane sends can
+  prevent that. Two consoles on one host do keep separate sessions, because a
+  port that is not the default is part of the cookies' names, but each still
+  receives the other's.
+
 ## Two proxy lists
 
 Behind a proxy, two separate `[server]` lists tell a service which peers to
@@ -112,6 +134,7 @@ client's address identify it in every per-address limit.
   control plane. Nothing else is served.
 - **Control plane**: the console (any non-API path),
   `POST /api/trust-tasks`, `POST /api/auth/challenge`,
+  `POST /api/auth/sign-out`,
   `GET /api/sign-in/readiness`, `GET /api/health`, `GET /livez`,
   `GET /readyz`. The control plane is the
   single most sensitive endpoint in the system and is deliberately not

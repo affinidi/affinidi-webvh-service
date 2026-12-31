@@ -10,7 +10,7 @@ use did_hosting_common::server::passkey::{invite, store as pk};
 use did_hosting_common::server::store::KS_PASSKEY_STEP_UP;
 
 use super::harness::{
-    Caller, VIAS, Via, code, conforms, member, ok, request, session_for, state, stranger,
+    Caller, VIAS, Via, code, conforms, member, ok, request, session_for, signed, state, stranger,
 };
 use super::soft_passkey::SoftPasskey;
 use crate::server::AppState;
@@ -139,6 +139,91 @@ async fn login(state: &AppState, via: Via, passkey: &mut SoftPasskey, seed: u8) 
         json!({ "authId": start["authId"], "credential": assertion }),
     )
     .await
+}
+
+/// A passkey sign-in by the console: the tokens are in cookies alone. Sent as
+/// `current` it is refused, and makes no session.
+#[tokio::test]
+async fn a_console_passkey_login_puts_the_session_into_cookies() {
+    use axum::http::{HeaderMap, HeaderValue, header};
+    use http_body_util::BodyExt;
+
+    let (state, _dir) = state().await;
+    let admin = member(&state, 1, Role::Admin).await;
+    let issued = issue(&state, &admin, "did:example:carol", "session").await;
+    let mut passkey = SoftPasskey::new();
+    ok(
+        &redeem(
+            &state,
+            Via::Https,
+            &stranger(60),
+            &issued,
+            &mut passkey,
+            None,
+        )
+        .await,
+        &t(REDEEM_FINISH),
+    );
+    let browser = stranger(61);
+    for (mode, signs_in) in [("current", false), ("issue", true)] {
+        let reply = unsigned(&state, Via::Https, &browser, LOGIN_START, json!({})).await;
+        let start = ok(&reply, &t(LOGIN_START));
+        let finish = signed(
+            request(
+                &t(LOGIN_FINISH),
+                &browser.did,
+                json!({
+                    "authId": start["authId"],
+                    "credential": passkey.assert(&start["options"]),
+                }),
+            ),
+            &browser.key,
+        )
+        .await;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-console-session", HeaderValue::from_static(mode));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://control.test"),
+        );
+        let response = Box::pin(crate::routes::trust_tasks::dispatch_trust_task(
+            None,
+            axum::extract::State(state.clone()),
+            None,
+            &headers,
+            axum::body::Bytes::from(serde_json::to_vec(&finish).unwrap()),
+        ))
+        .await
+        .unwrap();
+        let set: Vec<String> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let sessions = state
+            .sessions_ks
+            .prefix_iter_raw("session:")
+            .await
+            .unwrap()
+            .len();
+        assert!(body["payload"].get("tokens").is_none(), "{body}");
+        if !signs_in {
+            assert_eq!(code(&body), "malformedRequest", "{body}");
+            assert!(set.is_empty());
+            assert_eq!(sessions, 0);
+            continue;
+        }
+        let answer = ok(&body, &t(LOGIN_FINISH));
+        assert_eq!(set.len(), 2, "{body}");
+        assert!(set[0].starts_with("__Host-did-hosting-access="));
+        assert!(set[1].starts_with("__Host-did-hosting-refresh="));
+        let session = &answer["ext"]["com.affinidi.did-hosting"]["session"];
+        assert_eq!(session["subject"], answer["session"]["subject"], "{body}");
+        assert_eq!(sessions, 1);
+    }
 }
 
 async fn store_text(state: &AppState) -> String {

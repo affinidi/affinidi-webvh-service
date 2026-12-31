@@ -80,12 +80,12 @@ use crate::geoip::GeoIp;
 use crate::messaging::HttpsFacts;
 use crate::server::AppState;
 
-/// The `ext` namespace the `redeem` response carries the console session's
-/// tokens under. This service's session is bearer tokens, not cookies (the
-/// C9 conflict, base design §10): the console reads them from here. That
+/// The `ext` namespace a sign-in's response carries the console
+/// session under. For a request with `X-Console-Session: issue` that is who
+/// signed in and until when; the tokens are in `HttpOnly` cookies
+/// (`crate::console`). Any other request still gets the tokens here, which
 /// deviates from the specification of every version served, 0.2 and 0.7
-/// (service item 5): over HTTPS it wants the session as `HttpOnly` cookies and
-/// no tokens in the body.
+/// (service item 5): over HTTPS it wants cookies and no tokens in the body.
 pub const SESSION_EXT_NAMESPACE: &str = "com.affinidi.did-hosting";
 
 /// The proof purposes a starter's or wallet's key may sign an outer document
@@ -913,6 +913,11 @@ pub(crate) async fn exchange(
         return refusal(&doc, "notAuthorized", "the document is not fresh", 403);
     }
     let is_request = type_uri == vti_oob_server::types::REQUEST_TYPE;
+    // A console sign-in is told apart before its poll takes or spends anything.
+    let console = match crate::console::delivery(Some(https)) {
+        Ok(console) => console,
+        Err(e) => return refusal(&doc, "notAuthorized", &e.to_string(), 400),
+    };
     // Every served version of `redeem` is a poll, and may complete a sign-in.
     let is_redeem = [
         vti_oob_server::types::REDEEM_TYPE,
@@ -1066,10 +1071,22 @@ pub(crate) async fn exchange(
         if let Some(session) = issued.take() {
             match completed_sign_in(*status, body) {
                 Some(payload) => {
-                    payload.insert(
-                        "ext".into(),
-                        serde_json::json!({ SESSION_EXT_NAMESPACE: { "tokens": session.tokens } }),
-                    );
+                    let ext = match console {
+                        Some(console) => match console.keep(state, &session.tokens).await {
+                            Ok(ext) => ext,
+                            Err(e) => {
+                                tracing::error!(error = %e, "auth/oob: could not set the console's cookies");
+                                end_session(state, &session.session_id).await;
+                                return SealedReply::Unavailable(
+                                    "this service could not deliver the session",
+                                );
+                            }
+                        },
+                        None => {
+                            serde_json::json!({ SESSION_EXT_NAMESPACE: { "tokens": session.tokens } })
+                        }
+                    };
+                    payload.insert("ext".into(), ext);
                     issued = Some(session);
                 }
                 None => end_session(state, &session.session_id).await,

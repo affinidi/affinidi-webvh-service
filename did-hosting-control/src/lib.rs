@@ -14,6 +14,7 @@ pub(crate) mod account_register;
 pub mod auth;
 pub mod cli;
 pub mod config;
+pub(crate) mod console;
 pub(crate) mod control_tasks;
 pub mod did_ops;
 #[cfg(feature = "ui")]

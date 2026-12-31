@@ -150,6 +150,7 @@ async fn the_trust_task_binding_and_sign_in_routes_are_served() {
         ("POST", "/api/trust-tasks"),
         ("GET", "/api/health"),
         ("POST", "/api/auth/challenge"),
+        ("POST", "/api/auth/sign-out"),
     ] {
         let got = status(h.router(), method, path).await;
         assert_ne!(got, StatusCode::NOT_FOUND, "{method} {path} must be served");
