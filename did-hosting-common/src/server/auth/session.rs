@@ -2163,8 +2163,12 @@ mod demotion_index_tests {
         ks.insert_raw(session_did_key("did:example:dana", "odd"), vec![0xff])
             .await
             .unwrap();
-        // A session that lost its entry gets it back.
-        ks.remove(session_did_key(&live.did, &live.session_id))
+        // A session that lost its entry gets it back, with no other entry
+        // pointing at it.
+        let mut lost = session("did:example:gina", "s-gina-1", "aal1", vec!["did".into()]);
+        lost.refresh_expires_at = Some(now_epoch() + 3600);
+        store_session(&ks, &lost).await.unwrap();
+        ks.remove(session_did_key(&lost.did, &lost.session_id))
             .await
             .unwrap();
         // One that cannot be read keeps its entries, and the sweep goes on.
@@ -2198,6 +2202,7 @@ mod demotion_index_tests {
                 session_did_key(&live.did, &live.session_id),
                 session_did_key(&challenge.did, &challenge.session_id),
                 session_did_key("did:example:frank", "s-bad"),
+                session_did_key(&lost.did, &lost.session_id),
             ]
             .map(String::into_bytes)
         );
