@@ -513,6 +513,96 @@ async fn bound_key_rows_do_not_touch_the_shared_replay_cache() {
     );
 }
 
+/// A member learns by signature why its new request was not taken: there is no
+/// room to remember it. Each document is signed for once, and a copy of one
+/// already answered not at all.
+#[tokio::test]
+async fn a_member_gets_a_signed_refusal_when_the_record_is_full() {
+    use did_hosting_common::server::config::ReplayConfig;
+    use did_hosting_common::server::replay::ReplayCache;
+
+    let (mut state, _dir) = state().await;
+    state.replay_cache = std::sync::Arc::new(
+        ReplayCache::with_config(ReplayConfig {
+            max_entries: 100,
+            max_entries_per_signer: 1,
+        })
+        .unwrap(),
+    );
+    let admin = member(&state, 74, Role::Admin).await;
+    for via in VIAS {
+        let _ =
+            state
+                .replay_cache
+                .check(&admin.did, "an earlier request", Some(affinidi_time::now()));
+        let doc = signed(
+            request(&t("auth/challenge/0.1"), &admin.did, json!({})),
+            &admin.key,
+        )
+        .await;
+        let refused = send(&state, via, &admin, doc.clone()).await;
+        assert_eq!(code(&refused), "unavailable", "{via:?}");
+        assert_eq!(refused["proof"]["proofPurpose"], "authentication");
+        assert_eq!(refused["recipient"], admin.did.as_str());
+        let copy = send(&state, via, &admin, doc).await;
+        assert_eq!(code(&copy), "unavailable", "{via:?}");
+        assert!(copy.get("proof").is_none(), "{via:?}: {copy}");
+    }
+
+    state.replay_cache = Default::default();
+    let doc = signed(
+        request(&t("auth/challenge/0.1"), &admin.did, json!({})),
+        &admin.key,
+    )
+    .await;
+    send(&state, Via::Tsp, &admin, doc.clone()).await;
+    let copy = send(&state, Via::Tsp, &admin, doc).await;
+    assert_eq!(code(&copy), "idConflict");
+    assert!(copy.get("proof").is_none(), "{copy}");
+}
+
+/// A sign-in task's refusal is signed for a key the ACL lists, once for each
+/// document, and for nobody else.
+#[tokio::test]
+async fn a_sign_in_refusal_is_signed_for_a_known_key_only() {
+    let (state, _dir) = state().await;
+    let known = member(&state, 75, Role::Admin).await;
+    let doc = redeem_doc(&known, NO_SUCH_REQUEST, "authentication").await;
+    let refused = https(&state, None, doc.clone()).await;
+    assert_eq!(code(&refused), "auth/oob:requestNotFound", "{refused}");
+    assert_eq!(refused["proof"]["proofPurpose"], "authentication");
+    let copy = https(&state, None, doc).await;
+    assert_eq!(code(&copy), "auth/oob:requestNotFound", "{copy}");
+    assert!(copy.get("proof").is_none(), "{copy}");
+    // Its proof does not verify: refused before the row.
+    let mut changed = redeem_doc(&known, NO_SUCH_REQUEST, "authentication").await;
+    changed["id"] = json!(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+    let refused = https(&state, None, changed).await;
+    assert_eq!(code(&refused), "auth/oob:notAuthorized", "{refused}");
+    assert!(refused.get("proof").is_none(), "{refused}");
+
+    let starter = stranger(76);
+    let doc = redeem_doc(&starter, NO_SUCH_REQUEST, "authentication").await;
+    let refused = https(&state, None, doc).await;
+    assert_eq!(code(&refused), "auth/oob:requestNotFound", "{refused}");
+    assert!(refused.get("proof").is_none(), "{refused}");
+    assert!(state.unlisted_signers.member_refusals.len() == 1);
+}
+
+/// What the ACL lists does not make a copy cost more than its first answer:
+/// past the bound on documents that cannot be remembered, none is signed for.
+#[test]
+fn refusals_that_cannot_be_remembered_are_signed_within_a_bound() {
+    use crate::unlisted_signers::{MEMBER_REFUSALS_PER_WINDOW, UnlistedSigners};
+    let signers = UnlistedSigners::default();
+    let old = Some(affinidi_time::now() - std::time::Duration::from_secs(3600));
+    let signed = (0..MEMBER_REFUSALS_PER_WINDOW * 2)
+        .filter(|_| signers.signs_member_refusal("did:key:known", "one document", old))
+        .count();
+    assert_eq!(signed as u64, MEMBER_REFUSALS_PER_WINDOW);
+    assert!(signers.signs_member_refusal("did:key:other", "one document", old));
+}
+
 /// A bound-key row is not behind the ACL pre-filter: its parties are keys
 /// the ACL never lists, so neither a stranger's key nor an ACL store that
 /// cannot be read stops the document reaching its row.

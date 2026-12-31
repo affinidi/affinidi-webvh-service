@@ -360,8 +360,8 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
 - **Replies are signed** (`seal_reply` on both sides) — every non-error
   trust-task response, every transport. A `trust-task-error` is signed when the
   request verified: an edge signs those to its control plane, and the control
-  plane those to ACL members (and admitted watchers). To anyone else it stays
-  unsigned, except the refusal for want of a post-quantum proof, which is signed
+  plane those to ACL members (and admitted watchers), sign-in tasks included, but
+  not again for a copy of the document. To anyone else it stays unsigned, except the refusal for want of a post-quantum proof, which is signed
   once per document and within a per-source limit.
   No signing identity → the control plane refuses to start
   (`signing::require_signing_identity`, called by both `server::run` and the

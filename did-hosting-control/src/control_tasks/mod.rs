@@ -202,7 +202,8 @@ macro_rules! control_tasks {
 /// A reply a bound-key row produced whole (`messaging::RoutedReply::Sealed`).
 #[derive(Debug)]
 pub(crate) enum SealedReply {
-    /// A signed success, or an unsigned `trust-task-error`, with the HTTPS
+    /// A signed success, or a `trust-task-error` the family leaves unsigned
+    /// (`messaging::reply::seal_reply` signs it for a known signer), with the HTTPS
     /// status its family assigns.
     Document { status: u16, body: Value },
     /// The family is not configured on this deployment: a plain-text `503`,

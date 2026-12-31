@@ -36,10 +36,11 @@ pub(crate) enum RoutedReply {
     /// A reply a bound-key row (`ProofRule::BoundKey`) produced whole: a
     /// success its task signed under its own specification's rule (wallet
     /// sign-in's step 1 and step 2 for `assertionMethod`, and a step 2 whose
-    /// signed bytes the member's grant is bound to), or an unsigned
-    /// `trust-task-error` in its family's documented shape. [`seal_reply`]
-    /// passes it through untouched — re-signing would break exactly that
-    /// binding — and HTTPS answers with its status, never cached.
+    /// signed bytes the member's grant is bound to), or a `trust-task-error`
+    /// in its family's documented shape. [`seal_reply`] passes a success
+    /// through untouched — re-signing would break exactly that binding — and
+    /// signs an error only for a [`Requester::Member`]. HTTPS answers with its
+    /// status, never cached.
     Sealed(crate::control_tasks::SealedReply),
 }
 
@@ -62,6 +63,16 @@ impl RoutedReply {
             }
             RoutedReply::Terminal | RoutedReply::Sealed(_) => false,
         }
+    }
+
+    /// Whether a bound-key row refused the document, in an error that
+    /// [`seal_reply`] may still sign.
+    pub(super) fn is_unsigned_refusal(&self) -> bool {
+        matches!(
+            self,
+            RoutedReply::Sealed(crate::control_tasks::SealedReply::Document { body, .. })
+                if is_unsigned_error(body)
+        )
     }
 
     /// Whether the document was itself an answer, so nothing is sent back
@@ -105,8 +116,10 @@ impl RoutedReply {
 /// [`Requester::Member`]. An error repeats text of the document it answers, so
 /// one that answers anybody else stays unsigned: nobody gets this service's
 /// signature over words of their own by sending a document it refuses, nor a
-/// proof set of several kilobytes for a few bytes. The one exception is a
-/// fixed text, once for each document ([`Requester::AskedForASet`]). An error
+/// proof set of several kilobytes for a few bytes. Nor is one signed twice for
+/// the same document, which anybody who saw it pass can send again. A sign-in
+/// row's error ([`RoutedReply::Sealed`]) follows the same rule. The one
+/// exception is a fixed text, once for each document ([`Requester::AskedForASet`]). An error
 /// that cannot be signed goes unsigned.
 ///
 /// A control plane that cannot sign does not start, and
@@ -158,8 +171,25 @@ pub(super) async fn seal_reply(
             }
         }
         RoutedReply::Terminal => RoutedReply::Terminal,
+        RoutedReply::Sealed(crate::control_tasks::SealedReply::Document { status, body })
+            if standing == Requester::Member && is_unsigned_error(&body) =>
+        {
+            RoutedReply::Sealed(crate::control_tasks::SealedReply::Document {
+                status,
+                body: sign_error(state, secret, requester, body).await,
+            })
+        }
         sealed @ RoutedReply::Sealed(_) => sealed,
     }
+}
+
+/// Whether `body` is a `trust-task-error` without a proof.
+fn is_unsigned_error(body: &Value) -> bool {
+    body.get("proof").is_none()
+        && body
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with(vta_sdk::inbound::TRUST_TASK_ERROR_PREFIX))
 }
 
 /// Sign the `trust-task-error` `err`, addressed to `requester`; as it is when

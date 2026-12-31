@@ -68,7 +68,7 @@ use trust_tasks_rs::{RejectReason, TrustTask};
 use did_hosting_common::server::config::ReplayConfig;
 use did_hosting_common::server::error::AppError;
 use did_hosting_common::server::rate_limit::KeyedRateLimiter;
-use did_hosting_common::server::replay::ReplayCache;
+use did_hosting_common::server::replay::{ReplayCache, ReplayError};
 use did_hosting_common::server::trust_tasks::verifier::controller_did;
 use did_hosting_common::server::trust_tasks::{
     BoundError, TransportBoundVerifier, precheck_sender_bound, verify_sender_bound,
@@ -111,6 +111,13 @@ pub const SIGNED_REFUSALS_WINDOW_SECS: u64 = 60;
 
 /// The limiter that counts them.
 pub const SIGNED_REFUSALS_LIMITER_NAME: &str = "unlisted-signed-refusal-per-source";
+
+/// Refusals signed for an ACL member per [`SIGNED_REFUSALS_WINDOW_SECS`], where
+/// a copy of the document cannot be told from a new one.
+pub const MEMBER_REFUSALS_PER_WINDOW: u64 = 30;
+
+/// The limiter that counts them.
+pub const MEMBER_REFUSALS_LIMITER_NAME: &str = "member-signed-refusal";
 
 /// Network DID resolutions for unlisted signers in flight at once.
 pub const RESOLUTION_CONCURRENCY: usize = 16;
@@ -159,6 +166,9 @@ pub struct UnlistedSigners {
     /// Refusals signed for unlisted signers, by document. Not a replay cache:
     /// no document it names was accepted.
     pub refusals: ReplayCache,
+    /// The same for ACL members ([`Self::signs_member_refusal`]).
+    pub member_refusals: ReplayCache,
+    member_refusal_rate: KeyedRateLimiter<String>,
     sign_in_sources: KeyedRateLimiter<String>,
     refusal_sources: KeyedRateLimiter<String>,
     resolutions: Arc<Semaphore>,
@@ -190,6 +200,12 @@ impl UnlistedSigners {
             sign_in: cache(SIGN_IN_MAX_ENTRIES, SIGN_IN_MAX_ENTRIES_PER_SIGNER),
             other: cache(OTHER_MAX_ENTRIES, OTHER_MAX_ENTRIES_PER_SIGNER),
             refusals: cache(REFUSALS_MAX_ENTRIES, REFUSALS_MAX_ENTRIES_PER_SIGNER),
+            member_refusals: cache(REFUSALS_MAX_ENTRIES, REFUSALS_MAX_ENTRIES_PER_SIGNER),
+            member_refusal_rate: KeyedRateLimiter::new(
+                MEMBER_REFUSALS_LIMITER_NAME,
+                MEMBER_REFUSALS_PER_WINDOW,
+                SIGNED_REFUSALS_WINDOW_SECS,
+            ),
             sign_in_sources: KeyedRateLimiter::new(
                 SIGN_IN_LIMITER_NAME,
                 SIGN_IN_PER_SOURCE,
@@ -207,6 +223,27 @@ impl UnlistedSigners {
                 RESOLUTION_WINDOW_SECS,
             ),
             timeout,
+        }
+    }
+
+    /// Whether to sign the refusal of the document `id` that `member`, whom the
+    /// ACL lists, signed, where the document itself is not recorded: once for
+    /// each document, since whoever saw it pass can send a copy. A document too
+    /// old to remember, or one there is no room for, is signed for within
+    /// [`MEMBER_REFUSALS_PER_WINDOW`].
+    pub fn signs_member_refusal(
+        &self,
+        member: &str,
+        id: &str,
+        issued_at: Option<std::time::SystemTime>,
+    ) -> bool {
+        match self.member_refusals.check(member, id, issued_at) {
+            Ok(()) => true,
+            Err(ReplayError::Duplicate) => false,
+            Err(ReplayError::Full | ReplayError::Stale) => self
+                .member_refusal_rate
+                .try_consume(member.to_string())
+                .is_ok(),
         }
     }
 
