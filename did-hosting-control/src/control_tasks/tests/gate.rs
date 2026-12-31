@@ -738,6 +738,32 @@ async fn a_throttled_acl_read_after_the_gate_asks_for_a_retry() {
     }
 }
 
+/// A document refused for want of capacity may be sent again and is carried out
+/// then. Until then it is signed for once, however often it comes.
+#[tokio::test]
+async fn a_request_refused_as_too_busy_is_signed_for_once() {
+    let (state, _dir) = state().await;
+    let admin = member(&state, 77, Role::Admin).await;
+    let list = t("did-management/domain/list/0.1");
+    for via in VIAS {
+        let doc = signed(request(&list, &admin.did, json!({})), &admin.key).await;
+        for signs in [true, false, false] {
+            let mut busy = state.clone();
+            // One read for the gate, then throttled.
+            busy.acl_ks = state.acl_ks.failing_reads_after(
+                1,
+                did_hosting_common::server::error::AppError::store_throttled,
+            );
+            let refused = send(&busy, via, &admin, doc.clone()).await;
+            assert_eq!(code(&refused), "unavailable", "{via:?}: {refused}");
+            assert_eq!(refused.get("proof").is_some(), signs, "{via:?}: {refused}");
+        }
+        let done = send(&state, via, &admin, doc).await;
+        assert!(done["payload"].get("code").is_none(), "{via:?}: {done}");
+        assert!(done.get("proof").is_some(), "{via:?}: {done}");
+    }
+}
+
 /// A lookup that fails for any other reason is the maintainer's fault, not a
 /// refusal of the sender: `internalError`, which names nothing internal.
 #[tokio::test]

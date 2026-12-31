@@ -361,8 +361,9 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   trust-task response, every transport. A `trust-task-error` is signed when the
   request verified: an edge signs those to its control plane, and the control
   plane those to ACL members (and admitted watchers), sign-in tasks included, but
-  not again for a copy of the document. To anyone else it stays unsigned, except the refusal for want of a post-quantum proof, which is signed
-  once per document and within a per-source limit.
+  not again for a copy of the document. To anyone else it stays unsigned, except
+  the refusal for want of a post-quantum proof, which is signed once per document
+  and within a per-source limit.
   No signing identity → the control plane refuses to start
   (`signing::require_signing_identity`, called by both `server::run` and the
   daemon's `build_control`); the dispatch path also refuses at request time.

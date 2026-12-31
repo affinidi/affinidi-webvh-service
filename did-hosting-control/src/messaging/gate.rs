@@ -230,7 +230,13 @@ pub(super) async fn route_trust_task_doc(
         Err((refused, Refused::Copy)) => return Ok((refused, Requester::Unproven)),
         // A new one, which is not recorded: a full record, or too old for it.
         Err((refused, Refused::New)) => {
-            let requester = signed_once(state, requester, &verified.principal, &doc);
+            let requester = signed_once(
+                state,
+                requester,
+                &verified.principal,
+                &doc.id,
+                doc.issued_at.as_ref().map(|t| t.system_time()),
+            );
             return Ok((refused, requester));
         }
     };
@@ -242,13 +248,11 @@ pub(super) async fn route_trust_task_doc(
         )
     });
 
-    // A bound-key row keeps its own record of ids, so a copy gets this far.
-    let bound_doc = matches!(gate.rule, ProofRule::BoundKey(_)).then(|| {
-        (
-            doc.id.clone(),
-            doc.issued_at.as_ref().map(|t| t.system_time()),
-        )
-    });
+    let bound_key = matches!(gate.rule, ProofRule::BoundKey(_));
+    let (doc_id, doc_issued_at) = (
+        doc.id.clone(),
+        doc.issued_at.as_ref().map(|t| t.system_time()),
+    );
 
     let (reply, wrote) = did_hosting_common::server::store::track_writes(Box::pin(
         gate.route(bearer, transport, signed, &verified, doc),
@@ -260,27 +264,28 @@ pub(super) async fn route_trust_task_doc(
     // retry: forget its record, or the resend would be refused as a replay.
     // One that attempted a write may have applied part of it, so its record
     // stays and a retry must be a new document.
+    let mut released = false;
     if let Some((signer, id, issued_at)) = &recorded
         && let Some(replay_cache) = replay_cache
         && !wrote
         && matches!(&reply, Ok(r) if r.is_unavailable())
     {
         replay_cache.release(signer, id, *issued_at);
+        released = true;
     }
     let reply = reply?;
-    let requester = match bound_doc {
-        Some((id, issued_at))
-            if requester == Requester::Member
-                && reply.is_unsigned_refusal()
-                && !state.unlisted_signers.signs_member_refusal(
-                    &verified.principal,
-                    &id,
-                    issued_at,
-                ) =>
-        {
-            Requester::Unproven
-        }
-        _ => requester,
+    // A copy of a released document gets this far, and so does one for a
+    // bound-key row, which keeps its own record of ids.
+    let requester = if released || (bound_key && reply.is_unsigned_refusal()) {
+        signed_once(
+            state,
+            requester,
+            &verified.principal,
+            &doc_id,
+            doc_issued_at,
+        )
+    } else {
+        requester
     };
     Ok((reply, requester))
 }
@@ -295,19 +300,18 @@ enum Refused {
 }
 
 /// `requester`, or [`Requester::Unproven`] for a member already sent a signed
-/// refusal of `doc`.
+/// refusal of the document `id`.
 fn signed_once(
     state: &AppState,
     requester: Requester,
     principal: &str,
-    doc: &trust_tasks_rs::TrustTask<Value>,
+    id: &str,
+    issued_at: Option<std::time::SystemTime>,
 ) -> Requester {
     if requester == Requester::Member
-        && !state.unlisted_signers.signs_member_refusal(
-            principal,
-            &doc.id,
-            doc.issued_at.as_ref().map(|t| t.system_time()),
-        )
+        && !state
+            .unlisted_signers
+            .signs_member_refusal(principal, id, issued_at)
     {
         return Requester::Unproven;
     }

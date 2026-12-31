@@ -286,6 +286,7 @@ impl UnlistedSigners {
     pub fn spawn_rate_limit_gc(&self, shutdown: &CancellationToken) {
         self.sign_in_sources.spawn_gc(shutdown.clone());
         self.refusal_sources.spawn_gc(shutdown.clone());
+        self.member_refusal_rate.spawn_gc(shutdown.clone());
     }
 
     /// The bound on a delegation evidence check

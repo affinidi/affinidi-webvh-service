@@ -7,4 +7,6 @@
 - An error of the wallet sign-in tasks (`auth/oob/*`) is signed when the key that
   signed the request is in the ACL. Codes and HTTP statuses are unchanged.
 - Each document gets at most one such signature. A copy gets the same error
-  unsigned, as does a sender outside the ACL.
+  unsigned, as does a sender outside the ACL. This also applies to a member who
+  sends the same document again after the control plane was too busy or its record
+  full: the second refusal is unsigned. A new document gets a signed one.
