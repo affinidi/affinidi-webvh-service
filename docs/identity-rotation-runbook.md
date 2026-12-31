@@ -1189,7 +1189,8 @@ $BIN --config config.toml identity-confirm-withdrawn --undo <multikey>
 service has seen the key revoked by the DID's document or history, or by the VTA,
 if the service was halted or withdrawn since, and while the DID document cannot
 be read. Such a key does not come back: rotate the DID's keys through the VTA,
-and the service gets a new one.
+and the service gets a new one. Only for a key that is suspended, run
+`identity-lift-suspension` first, then `--undo`.
 
 After restoring an older backup, or if the service was stopped for a time, ask
 the VTA's administrator before `--undo`: a revocation from that time may be
