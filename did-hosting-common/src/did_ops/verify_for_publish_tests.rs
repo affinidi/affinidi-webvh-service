@@ -522,3 +522,100 @@ async fn witness_proof_for_version_rejects_a_malformed_proof_shape() {
         .expect_err("a malformed proof shape must be refused");
     assert!(err.contains("invalid witness proof shape"), "{err}");
 }
+
+// ---- The length of a proof's members ----
+
+/// A signed one-entry log naming a witness, that witness's key, and the
+/// entry's versionId.
+async fn witnessed_log() -> (String, Secret, String) {
+    let key = signing_key();
+    let (witness_key, witness_did) = witness_identity();
+    let mut state = DIDWebVHState::default();
+    state
+        .create_log_entry(
+            None,
+            &doc_with_key("did:webvh:{SCID}:example.com", &key),
+            &witnessed_genesis_params(&key, &witness_did, 1),
+            &key,
+        )
+        .await
+        .expect("genesis entry");
+    let version_id = state.log_entries()[0].get_version_id().to_string();
+    (to_jsonl(&state), witness_key, version_id)
+}
+
+/// `length` characters of base58btc multibase that decode to no signature.
+fn text_of(length: usize) -> String {
+    format!("z{}", "2".repeat(length - 1))
+}
+
+/// A log entry's proof is held to the length limit by every verifier, before
+/// it is decoded: a member at the limit is read and does not verify, one
+/// character more is refused as too long.
+#[tokio::test]
+async fn a_log_entry_proof_is_held_to_the_length_limit() {
+    let (log, ..) = witnessed_log().await;
+    let limit = super::MAX_PROOF_TEXT_CHARS;
+    for member in ["proofValue", "verificationMethod"] {
+        let with = |length: usize| {
+            let mut entry: serde_json::Value = serde_json::from_str(&log).unwrap();
+            entry["proof"][0][member] = match member {
+                "proofValue" => json!(text_of(length)),
+                _ => json!(format!("did:key:{}", text_of(length - "did:key:".len()))),
+            };
+            entry.to_string()
+        };
+        let at = with(limit);
+        validate_did_jsonl(&at).expect("at the limit the log is read");
+        let error = verify_did_log_for_publish(&at, None, 0).unwrap_err();
+        assert!(!error.contains("characters long"), "{member}: {error}");
+
+        let above = with(limit + 1);
+        let too_long = format!("a proof's {member} is {} characters long", limit + 1);
+        for error in [
+            validate_did_jsonl(&above).unwrap_err(),
+            verify_did_log_for_publish(&above, None, 0).unwrap_err(),
+            super::verify_did_log_and_witness_proofs(&above, None).unwrap_err(),
+        ] {
+            assert!(error.contains(&too_long), "{member}: {error}");
+        }
+    }
+}
+
+/// So is every witness proof of a witness file.
+#[tokio::test]
+async fn a_witness_file_is_held_to_the_length_limit() {
+    let (log, witness_key, version_id) = witnessed_log().await;
+    let proof = sign_witness_proof(&witness_key, &version_id).await;
+    super::verify_did_log_and_witness_proofs(&log, Some(&witness_file(&version_id, &proof)))
+        .expect("the genuine proof meets the threshold");
+
+    let limit = super::MAX_PROOF_TEXT_CHARS;
+    for (length, too_long) in [(limit, false), (limit + 1, true)] {
+        let mut proof = proof.clone();
+        proof.proof_value = Some(text_of(length));
+        let file = witness_file(&version_id, &proof);
+        for error in [
+            super::verify_did_log_and_witness_proofs(&log, Some(&file)).unwrap_err(),
+            verify_did_log_for_publish(&log, Some(&file), 1).unwrap_err(),
+        ] {
+            assert_eq!(error.contains("characters long"), too_long, "{error}");
+        }
+        assert_eq!(super::servable_did_log(&log, Some(&file)), None);
+    }
+}
+
+/// And a single witness proof on its way into the store.
+#[cfg(feature = "server-core")]
+#[tokio::test]
+async fn a_witness_proof_for_a_version_is_held_to_the_length_limit() {
+    let (log, witness_key, version_id) = witnessed_log().await;
+    let proof = sign_witness_proof(&witness_key, &version_id).await;
+    let limit = super::MAX_PROOF_TEXT_CHARS;
+    for (length, too_long) in [(limit, false), (limit + 1, true)] {
+        let mut proof = serde_json::to_value(&proof).unwrap();
+        proof["proofValue"] = json!(text_of(length));
+        let error = super::verify_witness_proof_for_version(&log, &version_id, &proof).unwrap_err();
+        assert_eq!(error.contains("characters long"), too_long, "{error}");
+    }
+}

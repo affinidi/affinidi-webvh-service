@@ -629,6 +629,49 @@ async fn a_trusted_communitys_voucher_admits_once() {
     assert_eq!(reason(&reply), "voucherInvalid");
 }
 
+/// Present a voucher of `vtc` whose `proofValue` is `length` characters, and
+/// give the refusal's message.
+async fn voucher_with_proof_value_of(length: usize) -> String {
+    let (vtc, vtc_key) = crate::signing::test_util::did_key_signer(&[9; 32]);
+    let (state, _dir, _admin) = guest_state(&vtc).await;
+    let r = registrant("agents/member").await;
+    let mut v = voucher(&vtc, &vtc_key, &r.did, CONTROL).await;
+    v["proof"]["proofValue"] = json!(format!("z{}", "2".repeat(length - 1)));
+    let payload = register_payload(&r, json!({ "voucher": v }));
+    let started = std::time::Instant::now();
+    let reply = call(&state, Via::Https, &r.caller(), REGISTER, payload).await;
+    println!("{length} characters: answered in {:?}", started.elapsed());
+    assert_eq!(reason(&reply), "voucherInvalid", "{length}: {reply}");
+    reply["payload"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A voucher's `proofValue` is held to the length its cryptosuite allows
+/// before it is decoded: 128 bytes in base58btc, 176 characters with the
+/// prefix. At the limit it is read, and does not verify.
+#[tokio::test]
+async fn a_vouchers_proof_is_held_to_its_suites_length() {
+    let at = voucher_with_proof_value_of(176).await;
+    assert!(!at.contains("longer than"), "{at}");
+    let above = voucher_with_proof_value_of(177).await;
+    assert!(
+        above.contains("176 characters, longer than the 175"),
+        "{above}"
+    );
+}
+
+/// How long a registration takes whose voucher's `proofValue` fills the
+/// document. A measurement; run it with `--ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn how_long_a_voucher_with_a_long_proof_takes() {
+    for length in [176, 8_192, 60_000] {
+        voucher_with_proof_value_of(length).await;
+    }
+}
+
 #[tokio::test]
 async fn a_self_registered_account_holds_no_agent_names() {
     let (vtc, _) = crate::signing::test_util::did_key_signer(&[9; 32]);
