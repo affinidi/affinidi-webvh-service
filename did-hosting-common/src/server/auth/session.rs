@@ -416,6 +416,21 @@ pub async fn get_session(
     sessions.get(session_key(session_id)).await
 }
 
+/// [`get_session`] for the sweep: `Err` is the store's own failure, and
+/// `Ok(Err(()))` a row that cannot be read, which stays, with what points at
+/// it, and does not keep the sweep from the rest.
+async fn get_session_to_sweep(
+    sessions: &KeyspaceHandle,
+    session_id: &str,
+) -> Result<Result<Option<Session>, ()>, AppError> {
+    let Some(raw) = sessions.get_raw(session_key(session_id)).await? else {
+        return Ok(Ok(None));
+    };
+    Ok(serde_json::from_slice(&raw)
+        .map(Some)
+        .map_err(|e| warn!("the sweep leaves a malformed session record: {e}")))
+}
+
 /// Store a reverse index from refresh token to session_id.
 pub async fn store_refresh_index(
     sessions: &KeyspaceHandle,
@@ -1106,8 +1121,8 @@ pub async fn cleanup_expired_sessions(
     let mut walk = sessions.walk("session:", CLEANUP_PAGE_ROWS);
     let now = now_epoch();
     let mut removed = 0u64;
-    // Every live keyed row is (re-)indexed, so a row that came without its
-    // index row (written before the index existed, by an older release
+    // Every live row is (re-)indexed, so a row that came without its index
+    // rows (written before the index existed, by an older release
     // sharing the store, or by a restore) is found by the index after this
     // sweep; the marker is set once a sweep has walked every row.
     // Each remaining session's stored refresh token, for the index sweep below.
@@ -1137,9 +1152,12 @@ pub async fn cleanup_expired_sessions(
                     removed += 1;
                 }
             } else {
-                if let Some(index) = session_pubkey_index(&session)
-                    && !sessions.contains_key(index.clone()).await?
-                {
+                let by_subject = session_did_key(&session.did, &session.session_id);
+                let by_key = session_pubkey_index(&session);
+                for index in std::iter::once(by_subject).chain(by_key) {
+                    if sessions.contains_key(index.clone()).await? {
+                        continue;
+                    }
                     sessions
                         .insert_raw(index, session.session_id.as_bytes().to_vec())
                         .await?;
@@ -1163,9 +1181,10 @@ pub async fn cleanup_expired_sessions(
     while let Some(rows) = key_walk.next_page().await? {
         for (key, value) in rows {
             let current = match String::from_utf8(value) {
-                Ok(session_id) => get_session(sessions, &session_id)
-                    .await?
-                    .and_then(|s| session_pubkey_index(&s)),
+                Ok(session_id) => match get_session_to_sweep(sessions, &session_id).await? {
+                    Ok(session) => session.and_then(|s| session_pubkey_index(&s)),
+                    Err(()) => continue,
+                },
                 Err(_) => None,
             };
             if current.as_deref().map(str::as_bytes) != Some(key.as_slice()) {
@@ -1184,18 +1203,19 @@ pub async fn cleanup_expired_sessions(
                 removed += 1;
                 continue;
             };
-            let indexes = |s: &Session| session_did_key(&s.did, &s.session_id).into_bytes() == key;
-            if get_session(sessions, &session_id)
-                .await?
-                .is_some_and(|s| indexes(&s))
-            {
+            // An unreadable session keeps its entry.
+            let stays = |read: Result<Option<Session>, ()>| {
+                read.map_or(true, |session| {
+                    session.is_some_and(|s| {
+                        session_did_key(&s.did, &s.session_id).as_bytes() == key.as_slice()
+                    })
+                })
+            };
+            if stays(get_session_to_sweep(sessions, &session_id).await?) {
                 continue;
             }
             let _row = lock_session(&session_id).await;
-            if get_session(sessions, &session_id)
-                .await?
-                .is_some_and(|s| indexes(&s))
-            {
+            if stays(get_session_to_sweep(sessions, &session_id).await?) {
                 continue;
             }
             sessions.remove(key.clone()).await?;
@@ -1239,9 +1259,10 @@ pub async fn cleanup_expired_sessions(
             // A refresh and a step-up write the index before the row, under
             // this lock.
             let _row = lock_session(&session_id).await;
-            let current = get_session(sessions, &session_id)
-                .await?
-                .and_then(|row| row.refresh_token);
+            let Ok(current) = get_session_to_sweep(sessions, &session_id).await? else {
+                continue;
+            };
+            let current = current.and_then(|row| row.refresh_token);
             if current.is_some_and(|stored| index_matches_row(indexed, &stored)) {
                 continue;
             }
@@ -2142,14 +2163,43 @@ mod demotion_index_tests {
         ks.insert_raw(session_did_key("did:example:dana", "odd"), vec![0xff])
             .await
             .unwrap();
+        // A session that lost its entry gets it back.
+        ks.remove(session_did_key(&live.did, &live.session_id))
+            .await
+            .unwrap();
+        // One that cannot be read keeps its entries, and the sweep goes on.
+        ks.insert_raw(session_key("s-bad"), b"{".to_vec())
+            .await
+            .unwrap();
+        let unreadable = [
+            session_did_key("did:example:frank", "s-bad"),
+            session_pubkey_key("z6Mkfrank", "did:example:frank", "s-bad"),
+            refresh_key("frank"),
+        ];
+        for key in &unreadable {
+            ks.insert_raw(key.clone(), b"s-bad".to_vec()).await.unwrap();
+        }
+        ks.insert_raw(refresh_key("gone"), b"s-gone".to_vec())
+            .await
+            .unwrap();
 
         cleanup_expired_sessions(&ks, 300).await.unwrap();
+
+        for key in unreadable {
+            assert!(ks.contains_key(key.clone()).await.unwrap(), "{key}");
+        }
+        assert!(!ks.contains_key(refresh_key("gone")).await.unwrap());
 
         let mut left = ks.prefix_keys_raw(SESSION_DID_INDEX_PREFIX).await.unwrap();
         left.sort();
         assert_eq!(
             left,
-            [&live, &challenge].map(|s| session_did_key(&s.did, &s.session_id).into_bytes())
+            [
+                session_did_key(&live.did, &live.session_id),
+                session_did_key(&challenge.did, &challenge.session_id),
+                session_did_key("did:example:frank", "s-bad"),
+            ]
+            .map(String::into_bytes)
         );
     }
 
