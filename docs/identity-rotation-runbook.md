@@ -969,7 +969,8 @@ the one it just minted; otherwise it says what to do. A service set up by an
 earlier version has no `context_id`, and logs `the runtime key pull is off` at
 start. To turn the pull on, compare `pnm contexts get <id>` with `server_did`, set
 `context_id`, and restart. A service set up offline has no VTA credential and
-fetches nothing; bring its keys with `import-sealed`.
+fetches nothing; bring its keys with `import-sealed`. A self-managed
+daemon needs no `context_id`.
 
 A 1.0 reply is believed only if its proof verifies and is the VTA's own, it is
 addressed to the credential's DID, it was issued within 5 minutes of now, and
@@ -983,7 +984,7 @@ the service reads it. What the service does with the answer:
 | A bundle of classical keys (Ed25519, X25519, P-256) | Installs it through the same path as `import-secrets --vta-bundle` (checked against the current document and the hosted log, revoked keys refused, the document no older than the version the service follows), then reloads. Look for `keys fetched from the VTA and installed`, then `service identity rotated`. It also remembers that this context holds the service's DID. |
 | A bundle with nothing the service lacks | Counted as an attempt and backed off like a failure: a VTA that will not release a key is asked at most `max_attempts` times. |
 | A 1.0 bundle with **any** post-quantum key | Installs nothing, and logs a security alert. 1.0 carries keys in the clear, so post-quantum keys come offline: `import-sealed` (§6), or upgrade the VTA to serve `vta/contexts/secrets/2.0`. Health stays degraded while the document advertises keys the service does not hold. |
-| A 2.0 release | Installed whole or not at all, under the rotation lock. It must match the DID document, read fresh (every `active` key listed in it, every key it lists with its public key), and its `bundleVersion` must be no lower than the highest installed (`a lower bundleVersion`: refused with a security alert). Any key in it that the service has revoked, or refused when it halted, or that is suspended until an operator decides (`identity-lift-suspension`), refuses the whole release. A `staged` or `retiring` key that is only [not cleared](#an-unreadable-revocation) is stored, suspended until an entry publishes it. `active` keys are installed through the same path as an import; `staged` keys the document does not list yet are installed to decrypt only (they never sign); `retiring` key-agreement keys are kept to decrypt only until their `holdUntil` (a later one extends it), and a retiring signing key is not kept. Where the release gives another signing key as `active` than the one the document lists first, the service signs with that one, and a signing key it leaves out leaves the secret store without counting as revoked. A release that would leave the service without a key its document lists for it (a signing key, the key-agreement key, or a held post-quantum key peers rely on) is **incomplete**, an empty one above all: nothing is installed or withdrawn, every held key stays, the `bundleVersion` is not recorded, and the VTA is asked again at the backoff with no limit on the attempts (look for `sealed release is incomplete`). Usually the VTA is part-way through a change of the DID's keys: finish it there. A key the DID log revokes is refused and destroyed all the same. Otherwise, on a **higher** `bundleVersion`, held keys the release omits are withdrawn: remembered revoked and destroyed at once (look for `no longer carries`). Which ones depends on the release itself: one that carries any `staged` or `retiring` key was made to the holder of record and withdraws every held key it omits; any other (all `active`, or empty) withdraws only the held active keys it omits, and never a staged key, a key still held to decrypt before its `holdUntil`, or, for a DID whose history can be verified, a key the document has moved on from (a did:web document cannot be verified, so there an omitted signing or key-agreement key is withdrawn whatever the document says). A release that cannot be installed withdraws nothing. When a withdrawn key is the current key-agreement or signing key, signing stops until the reload has moved on to the keys that replace it, all held; no restart is needed. If the secret store cannot be written, the withdrawn keys leave memory at once and the next attempt deletes them. For a did:web DID, an omitted operating key that only the document shows to be active is suspended, not destroyed. A higher `bundleVersion` with the same keys is normal. The first 2.0 release after a 1.0 pull or an offline import has no version to compare with, and destroys nothing. Then the service reloads: post-quantum keys reach the messaging profile and the TSP decryption keys as at boot, and `/health` clears its coverage gap. To withdraw all of a DID's keys the VTA answers `failedPrecondition` (below), never an empty release. |
+| A 2.0 release | Installed whole or not at all, under the rotation lock. It must match the DID document, read fresh (every `active` key listed in it, every key it lists with its public key), and its `bundleVersion` must be no lower than the highest installed (`a lower bundleVersion`: refused with a security alert). Any key in it that the service has revoked, or refused when it halted, or that is suspended until an operator decides (`identity-lift-suspension`), refuses the whole release. A `staged` or `retiring` key that is only [not cleared](#an-unreadable-revocation) is stored, suspended until an entry publishes it. `active` keys are installed through the same path as an import; `staged` keys the document does not list yet are installed to decrypt only (they never sign); `retiring` key-agreement keys are kept to decrypt only until their `holdUntil` (a later one extends it), and a retiring signing key is not kept. Where the release gives another signing key as `active` than the one the document lists first, the service signs with that one, and a signing key it leaves out leaves the secret store without counting as revoked. A release that carries, in no state, a key the service holds as active and its document still lists is **incomplete**, an empty one above all: nothing is withdrawn, every held key stays, the `bundleVersion` is not recorded, and the VTA is asked again at the backoff with no limit on the attempts (look for `sealed release is incomplete`). The `active` keys it brings are installed beside the held ones. See [A release that lacks a key](#a-release-that-lacks-a-key). A key the DID log revokes is refused and destroyed all the same. Otherwise, on a **higher** `bundleVersion`, held keys the release omits are withdrawn: remembered revoked and destroyed at once (look for `no longer carries`). Which ones depends on the release itself: one that carries any `staged` or `retiring` key was made to the holder of record and withdraws every held key it omits; any other (all `active`, or empty) withdraws only the held active keys it omits, and never a staged key, a key still held to decrypt before its `holdUntil`, or, for a DID whose history can be verified, a key the document has moved on from (a did:web document cannot be verified, so there an omitted signing or key-agreement key is withdrawn whatever the document says). A release that cannot be installed withdraws nothing. When a withdrawn key is the current key-agreement or signing key, signing stops until the reload has moved on to the keys that replace it, all held; no restart is needed. If the secret store cannot be written, the withdrawn keys leave memory at once and the next attempt deletes them. For a did:web DID, an omitted operating key that only the document shows to be active is suspended, not destroyed. A higher `bundleVersion` with the same keys is normal. The first 2.0 release after a 1.0 pull or an offline import has no version to compare with, and destroys nothing. Then the service reloads: post-quantum keys reach the messaging profile and the TSP decryption keys as at boot, and `/health` clears its coverage gap. To withdraw all of a DID's keys the VTA answers `failedPrecondition` (below), never an empty release. |
 | 2.0 `unavailable` | Nothing changes. The VTA has not finished a change of the DID, and releases the keys when it has. Asked again at the backoff, with no limit on the attempts. |
 | 2.0 `notReleasable`, `notFound`, `permissionDenied` | Nothing changes. Retried after the backoff, at most `max_attempts` times. |
 | 2.0 answer with key material outside the seal (`KeysExposed`) | Installs nothing, and logs a security alert: treat the keys as exposed and **rotate the DID's keys through the VTA**. |
@@ -1122,13 +1123,17 @@ of the VTA runs it:
 ```bash
 pnm acl update <credential did> \
   --contexts <context id> \
-  --capabilities vault-read,vault-write,credential-write,memory-read,memory-write,room-present,room-open,proxy-login,fill-release,policy-admin,device-admin,sign,sign-sshsig,sign-jws,sign-csr,sign-document,sign-http-message,sign-trust-task,key-mint,external-accounts-manage,external-auth-use,pcs-vetter,pcs-applicant,pcs-voter,pcs-trustee,witness-request,credential-present,sign-attestation,context-secrets-release
+  --capabilities memory-read,context-secrets-release
 ```
 
-`--capabilities` replaces the credential's rights. This list is all an
-administrator has except `key-export`. If you narrowed the credential's rights,
-do not widen them with it: give the rights it has now, without `key-export` and
-with `context-secrets-release`. An online setup prints this command, filled in. It cannot ask for the
+`--capabilities` replaces the credential's rights. A service uses one of them,
+`context-secrets-release`, to fetch its keys; reading its context and answering
+the VTA need none. `memory-read` is in the list because the VTA leaves an
+administrator every right, `key-export` included, when the list names no ordinary
+one. It is the least of them: it only reads what is stored in the service's own
+context. If you use the credential for other work too, such as creating keys or
+signing, give that work a credential of its own. The credential stays an
+administrator of its context. An online setup prints this command, filled in. It cannot ask for the
 right itself: the VTA does not hand it on from the setup key. Then restart the
 service. From its next fetch on it follows the VTA's key changes by itself (see
 "When the VTA changes the keys itself" above).
@@ -1142,6 +1147,60 @@ every node. To the VTA they are one holder, and one of them listens for all. Whe
 several fetch their keys at once, they can end each other's connection to the
 mediator for a short time; each tries again by itself. Do not give such nodes a
 credential each.
+
+### A release that lacks a key
+
+The log says `sealed release is incomplete` and names each key that the VTA's
+release lacks and the DID document still lists. The service keeps and uses these
+keys, and asks the VTA again until a release carries them. Usually the VTA is
+part-way through changing the DID's keys: finish that change there.
+
+If the release is right as it is, because such a key was given to another
+service or removed, either revoke the key in the DID document, or confirm it on
+the service's own host. **Ask the VTA's administrator first**: the service then
+destroys the key for good, and cannot read what was encrypted to it. If it is
+the only signing or key-agreement key, the service stops signing or receiving
+until the VTA gives another.
+
+```sh
+# Service STOPPED:
+$BIN --config config.toml identity-confirm-withdrawn                  # list
+$BIN --config config.toml identity-confirm-withdrawn --key <multikey> # confirm one
+# Start the service: it destroys the key at its next fetch.
+```
+
+If the VTA gives the key again at that fetch, the service keeps it, and the
+confirmation no longer counts. If the service cannot read its DID document, it
+cannot tell whether a key is still in use: it then keeps every key and installs
+nothing.
+
+The service also refuses a confirmed key from then on. If the VTA releases it
+again later, for example because a role came back to this service, the service
+installs nothing from that release, and the log names the key. To have the
+service use it again, take the confirmation back:
+
+```sh
+# Service STOPPED:
+$BIN --config config.toml identity-confirm-withdrawn --undo <multikey>
+# Start the service: it takes the key from the VTA's release.
+```
+
+`--undo` takes back only what an operator confirmed. It is refused if this
+service has seen the key revoked by the DID's document or history, or by the VTA,
+if the service was halted or withdrawn since, and while the DID document cannot
+be read. Such a key does not come back: rotate the DID's keys through the VTA,
+and the service gets a new one. Only for a key that is suspended, run
+`identity-lift-suspension` first, then `--undo`.
+
+After restoring an older backup, or if the service was stopped for a time, ask
+the VTA's administrator before `--undo`: a revocation from that time may be
+unknown here.
+
+A signing key that the VTA has told the service to replace is not counted as
+missing, though the document lists it until the change ends: the VTA does not
+release such a key any more. These are the keys that a `retire` notice names,
+or the signing keys that the service held when a `switch` notice came. A signing
+key that the service got later counts as missing.
 
 ---
 

@@ -237,6 +237,7 @@ pub enum IdentityCommand {
     },
     IdentityClearWithdrawal(ClearWithdrawalArgs),
     IdentityLiftSuspension(LiftSuspensionArgs),
+    IdentityConfirmWithdrawn(ConfirmWithdrawnArgs),
     /// List the DIDs known to accept a Trust Task signed with a proof set, or
     /// forget one.
     ///
@@ -266,6 +267,51 @@ pub enum IdentityCommand {
         #[arg(long)]
         generation: u64,
     },
+}
+
+/// List the keys the VTA's last release lacked, or confirm that one is withdrawn.
+///
+/// The service keeps a key that the VTA's release does not carry for as long as
+/// the DID document lists it, and asks the VTA again. If the release is right as
+/// it is, because the key was given to another service or removed, confirm that
+/// here. The service then destroys the key at its next fetch, for good. Do it
+/// only when the VTA's administrator has confirmed it: messages encrypted to
+/// that key can no longer be read. If it is the only signing or key-agreement
+/// key, the service stops signing or receiving until the VTA gives another.
+///
+/// The service also refuses this key from then on. If the VTA releases it again
+/// later, the service installs nothing from that release until you take the
+/// confirmation back with `--undo`.
+///
+/// The service must be STOPPED: a local (fjall) store is locked while it
+/// runs; on a remote store (Redis, DynamoDB, Firestore, Cosmos DB) stop
+/// every process using it first.
+#[derive(Debug, clap::Args)]
+pub struct ConfirmWithdrawnArgs {
+    /// The public key (`publicKeyMultibase`) that is withdrawn.
+    #[arg(long, value_name = "MULTIKEY")]
+    pub key: Option<String>,
+    /// Take the confirmation of this public key back: the service uses the key
+    /// again when the VTA releases it. A key that was destroyed does not come
+    /// back before that. Refused if this service has seen the key revoked by
+    /// the DID's document or history, or by the VTA, and while the DID document
+    /// cannot be read.
+    #[arg(long, value_name = "MULTIKEY", conflicts_with = "key")]
+    pub undo: Option<String>,
+}
+
+impl ConfirmWithdrawnArgs {
+    /// Run against the service's own store. Local only: it opens the store
+    /// directly, and no transport reaches it.
+    pub async fn run(&self, store: &StoreConfig, server_did: Option<&str>) -> CliResult {
+        // Its security alert must reach a log: subcommands do not set
+        // tracing up otherwise.
+        super::config::init_tracing(&super::config::LogConfig::default());
+        if let Some(key) = &self.undo {
+            return super::cli_identity::run_undo_withdrawn(store, server_did, key).await;
+        }
+        super::cli_identity::run_confirm_withdrawn(store, server_did, self.key.as_deref()).await
+    }
 }
 
 /// List the service's suspended keys, or lift one's suspension.
@@ -405,6 +451,9 @@ impl IdentityCommand {
             }
             Self::IdentityClearWithdrawal(args) => args.run(&config).await,
             Self::IdentityLiftSuspension(args) => {
+                args.run(config.store(), config.server_did()).await
+            }
+            Self::IdentityConfirmWithdrawn(args) => {
                 args.run(config.store(), config.server_did()).await
             }
             Self::IdentityProofSets { forget } => {

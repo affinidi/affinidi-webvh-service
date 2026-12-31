@@ -69,16 +69,16 @@ pub fn offline_admin_steps(context_id: &str) -> String {
     )
 }
 
-/// The rights of a service's credential that follows changes of its DID's keys:
-/// an administrator's, with the right to keys that wait, and without
-/// `key-export`, under which the VTA gives no key before it is in use.
-fn key_change_rights() -> String {
-    let admin = vta_sdk::acl::role_capability_ceiling("admin").unwrap_or_default();
-    let mut rights: Vec<&str> = admin.to_vec();
-    rights.retain(|right| *right != "key-export");
-    rights.push("context-secrets-release");
-    rights.join(",")
-}
+/// The rights of a service's credential that follows changes of its DID's keys.
+///
+/// The service uses one: `context-secrets-release`, to fetch its keys. Reading
+/// its context and answering a notice need no named right. `key-export` is left
+/// out: under it the VTA gives no key before it is in use. The VTA reads a list
+/// of additive rights alone as "every right of the role, and these", which
+/// brings `key-export` back, so the list needs one ordinary right to be a limit.
+/// `memory-read` is the least: it reads what is stored in the service's own
+/// context, and changes, signs and exports nothing.
+const KEY_CHANGE_RIGHTS: &str = "memory-read,context-secrets-release";
 
 /// How the VTA's administrator lets the service follow a change of its DID's
 /// keys. Setup cannot ask for this: the VTA binds the right to the entry that
@@ -93,14 +93,17 @@ pub fn key_change_grant(context_id: &str, credential_did: &str) -> String {
 
     pnm acl update {credential_did} \\
       --contexts {context_id} \\
-      --capabilities {}
+      --capabilities {KEY_CHANGE_RIGHTS}
 
-  The list replaces the credential's rights. It names all an administrator has
-  except `key-export`, which would keep the VTA from giving keys early. Do not
-  run it for a service that reaches its VTA over REST only: that one fetches its
-  keys by `key-export` and could not fetch them any more. A VTA of the Fig
-  release does not have this right and refuses the command.",
-        key_change_rights()
+  The list replaces the credential's rights by what this service uses. If you
+  use the credential for other work too, such as creating keys or signing, give
+  that work a credential of its own. `key-export` must not be in the list: it
+  would keep the VTA from giving keys early. `memory-read` is there because the
+  VTA leaves an administrator every right when the list names no ordinary one.
+  The credential stays an administrator of its context. Do not run the command
+  for a service that reaches its VTA over REST only: that one fetches its keys
+  by `key-export` and could not fetch them any more. A VTA of the Fig release
+  does not have this right and refuses the command."
     )
 }
 
@@ -244,31 +247,33 @@ mod tests {
         assert!(fig.ends_with("--contexts ctx --expires 1h --handoff"));
     }
 
-    /// The command names this service's own context and credential. Its list
-    /// replaces the rights held, so it names every one but `key-export`.
+    /// The command names this service's own context and credential, and only
+    /// the rights it uses. One is an ordinary right, without which the VTA
+    /// would leave the credential all of them, `key-export` included.
     #[test]
-    fn the_key_change_grant_keeps_every_other_right() {
+    fn the_key_change_grant_names_only_what_the_service_uses() {
         let text = key_change_grant("ctx", "did:key:z6MkA");
         let (_, command) = text.split_once("    pnm ").unwrap();
         let (command, _) = command.split_once("\n\n").unwrap();
         let args: Vec<&str> = command.split_whitespace().filter(|a| *a != "\\").collect();
-        let (list, rest) = args.split_last().unwrap();
-        let expected = "acl update did:key:z6MkA --contexts ctx --capabilities";
-        assert_eq!(rest.join(" "), expected);
-        let rights: Vec<&str> = list.split(',').collect();
+        let expected = "acl update did:key:z6MkA --contexts ctx --capabilities \
+                        memory-read,context-secrets-release";
+        assert_eq!(args.join(" "), expected);
+        let additive = vta_sdk::acl::ADDITIVE_CAPABILITIES;
+        assert!(additive.contains(&"context-secrets-release"));
+        assert!(!additive.contains(&"memory-read"));
         let admin = vta_sdk::acl::role_capability_ceiling("admin").unwrap();
-        for right in admin {
-            assert_eq!(rights.contains(right), *right != "key-export", "{right}");
-        }
-        assert!(vta_sdk::acl::ADDITIVE_CAPABILITIES.contains(&"context-secrets-release"));
-        assert_eq!(rights.last(), Some(&"context-secrets-release"));
-        assert_eq!(rights.len(), admin.len());
+        assert!(
+            admin.contains(&"memory-read"),
+            "or the VTA refuses the list"
+        );
         for says in [
             "only for a service that reaches its VTA over TSP or DIDComm",
             "an unrestricted administrator",
             "Without it",
             "replaces",
-            "Do not\n  run it for a service that reaches its VTA over REST only",
+            "a credential of its own",
+            "Do not run the command\n  for a service that reaches its VTA over REST only",
         ] {
             assert!(text.contains(says), "{says}");
         }
@@ -282,7 +287,7 @@ mod tests {
             "/../docs/identity-rotation-runbook.md"
         );
         let runbook = std::fs::read_to_string(path).unwrap();
-        assert!(runbook.contains(&format!("--capabilities {}\n", key_change_rights())));
+        assert!(runbook.contains(&format!("--capabilities {KEY_CHANGE_RIGHTS}\n")));
     }
 
     /// Offline, the administrator provisions: the request's key gets no entry.

@@ -4724,11 +4724,12 @@ async fn sealed_pull_at(ctx: &PullContext<'_>, r: ContextSecretsRelease, at: u64
 }
 
 /// A newer release that brings a new key but leaves out the signing key the
-/// document lists cannot be installed, so it withdraws nothing either: the
-/// service still signs, also after a reload, and takes the next good release.
+/// document lists is incomplete: the new key is installed and nothing is
+/// withdrawn. The service still signs, also after a reload, and takes the next
+/// good release.
 #[cfg(feature = "store-fjall")]
 #[tokio::test]
-async fn a_release_that_cannot_be_installed_withdraws_nothing() {
+async fn an_incomplete_release_withdraws_nothing_and_brings_its_new_key() {
     let fx = Hybrid::new().await;
     let all = fx.active();
     let kem = fx.kid("kem");
@@ -4746,13 +4747,20 @@ async fn a_release_that_cannot_be_installed_withdraws_nothing() {
     let _ = fx.reload().await;
 
     let before = fx.secret_store.snapshot();
-    for _ in 0..2 {
-        let v2 = release(&fx.did, 2, all[1..].to_vec()).await;
+    for first in [true, false] {
+        // Of its keys only the new one, and the held key-agreement key.
+        let some = [&kem, &fx.kid("key-1")];
+        let some = all
+            .iter()
+            .filter(|e| some.iter().any(|k| e["keyId"] == k.as_str()));
+        let v2 = release(&fx.did, 2, some.cloned().collect()).await;
         let outcome = sealed_pull_at(&fx.ctx(), v2, now_epoch()).await;
-        assert!(
-            matches!(&outcome, PullOutcome::Failed { reason } if reason.contains("no key is withdrawn")),
-            "{outcome:?}"
-        );
+        let expected = match &outcome {
+            PullOutcome::Installed { .. } => first,
+            PullOutcome::Failed { reason } => !first && reason.contains("No key is withdrawn"),
+            _ => false,
+        };
+        assert!(expected, "{outcome:?}");
         let known = RevokedSet::load_for(&fx.store, Some(&fx.did), None)
             .await
             .unwrap();
@@ -4762,9 +4770,17 @@ async fn a_release_that_cannot_be_installed_withdraws_nothing() {
             before.signing_key,
             "nor destroyed"
         );
+        let kept = fx.secret_store.snapshot();
+        assert!(before.operating_keys.len() >= 2);
+        for key in before.operating_keys.iter() {
+            let same = |k: &OperatingKey| k.kid == key.kid && k.private == key.private;
+            assert!(kept.operating_keys.iter().any(same), "{}", key.kid);
+        }
+        assert!(kept.retired.is_empty(), "none is moved to the retired ones");
         let _ = fx.reload().await;
         assert!(fx.resolves(&fx.kid("key-0")).await);
         assert!(fx.identity.signing_suspension().is_none(), "still signs");
+        assert!(fx.resolves(&kem).await);
     }
     assert_eq!(
         stored_bundle_version(&fx.store, &fx.did).await.unwrap(),
@@ -4773,10 +4789,7 @@ async fn a_release_that_cannot_be_installed_withdraws_nothing() {
 
     let v3 = release(&fx.did, 3, all).await;
     let outcome = sealed_pull_at(&fx.ctx(), v3, now_epoch()).await;
-    assert!(
-        matches!(outcome, PullOutcome::Installed { .. }),
-        "{outcome:?}"
-    );
+    assert!(matches!(outcome, PullOutcome::NothingNew), "{outcome:?}");
 }
 
 /// The same for a held post-quantum key peers rely on: a newer release

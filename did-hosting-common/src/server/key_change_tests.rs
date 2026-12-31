@@ -1210,25 +1210,458 @@ async fn the_new_keys_are_used_from_the_switch_on() {
 }
 
 /// A release that leaves out the old key-agreement key, and does not say that
-/// it retires, moves nothing: peers may still use it.
+/// it retires, is incomplete: the service uses the new keys and keeps the old
+/// ones, also after a restart, and does not say that it loaded the release.
 #[tokio::test]
-async fn a_key_agreement_key_left_out_is_not_replaced() {
-    let c = Change::new().await;
+async fn a_key_agreement_key_left_out_is_kept_beside_the_new_one() {
+    let mut c = Change::new().await;
     assert!(c.hear(&c.notice("deliver").await).await);
     c.tick(c.now).await;
     c.publish(&[]).await;
     c.fx.reload().await;
+    let (t, said) = (c.now, c.vta.answers().len());
     let entries = vec![
         c.fx.entry("sig-3", &c.signing, "active"),
         c.fx.entry("ka-3", &c.ka, "active"),
     ];
     c.vta.releases(3, entries);
     assert!(c.hear(&c.notice("switch").await).await);
-    let outcome = c.pull.tick_at(&c.fx.ctx(), c.now).await;
-    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    c.tick(t).await;
+    for restarted in [false, true] {
+        if restarted {
+            c.restart().await;
+        }
+        assert_eq!(c.uses(), [c.kid("sig-3"), c.kid("ka-3")]);
+        assert!(c.fx.decrypts(&c.kid("key-2")).await);
+        // As keys in use, not as replaced ones that a grace period ends.
+        let held = c.fx.secret_store.snapshot();
+        for old in ["key-0", "key-2"] {
+            let old = c.kid(old);
+            assert!(held.operating_keys.iter().any(|k| k.kid == old), "{old}");
+        }
+    }
+    assert_eq!(c.vta.answers().len(), said);
+    assert_eq!(lacked(&c).await, [c.kid("key-2")]);
+
+    // Complete, it is loaded, and says so.
+    c.switch(4);
+    let fetches = c.vta.fetches();
+    c.pull.fetch_soon();
+    c.tick(t + 600).await;
+    assert!(c.vta.fetches() > fetches);
+    assert!(!c.fx.holds(&c.fx.signing));
+    assert!(lacked(&c).await.is_empty());
+}
+
+/// A signing key left out counts as replaced only when the VTA's notice had the
+/// service switch to another. Delivery alone does not say so.
+#[tokio::test]
+async fn a_signing_key_left_out_is_replaced_only_after_the_switch() {
+    let c = Change::new().await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    c.publish(&[]).await;
     c.fx.reload().await;
-    assert_eq!(c.uses(), [c.kid("key-0"), c.kid("key-2")]);
-    assert!(c.fx.holds(&c.fx.new_ka) && c.fx.holds(&c.fx.signing));
+    c.switch(3);
+    c.pull.fetch_soon();
+    c.tick(c.now + 1).await;
+    assert_eq!(lacked(&c).await, [c.kid("key-0")]);
+    assert!(c.fx.holds(&c.fx.signing));
+
+    assert!(c.hear(&c.notice("switch").await).await);
+    let row = c.row().await.unwrap();
+    // Not the new one, which is held too.
+    assert_eq!(row["replaces"], json!([public_of(&c.fx.signing)]));
+    c.tick(c.now + 2).await;
+    assert!(lacked(&c).await.is_empty());
+    assert!(!c.fx.holds(&c.fx.signing));
+
+    // A repeated notice does not count the keys again. A retirement replaces
+    // the keys it names until it is answered.
+    let again = c.later("switch", &["sig-3", "ka-3"], &[], c.now + 3).await;
+    c.hears(again).await;
+    assert_eq!(c.row().await.unwrap()["replaces"], row["replaces"]);
+    let (old, new) = (public_of(&c.fx.signing), public_of(&c.signing));
+    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+    for (phase, settled, replaced) in [
+        ("switch", true, true),
+        ("retire", false, true),
+        ("retire", true, false),
+        ("deliver", false, false),
+        ("revoke", false, false),
+    ] {
+        let mut row = row.clone();
+        row["phase"] = json!(phase);
+        row["settled"] = json!(settled);
+        row["remove"] = json!([c.kid("key-0")]);
+        let key = format!("key-pull:change:{}", c.fx.did).into_bytes();
+        ks.insert(key, &row).await.unwrap();
+        let switched = crate::server::key_change::switched(&c.fx.store, &c.fx.did).await;
+        let switched = switched.unwrap();
+        assert_eq!(
+            switched.replaces(&c.kid("key-0"), &old),
+            replaced,
+            "{phase}"
+        );
+        assert!(!switched.replaces(&c.kid("sig-3"), &new), "{phase}");
+    }
+}
+
+/// A switch replaces the signing keys held when it came, and a retirement those
+/// it names. One got later, with no notice, is lacked by a release that leaves
+/// it out, though the release gives the key of the last notice. So it is once
+/// that change is finished.
+#[tokio::test]
+async fn a_finished_change_replaces_no_later_signing_key() {
+    for retired in [false, true] {
+        let c = Change::new().await;
+        let t = c.now;
+        assert!(c.hear(&c.notice("deliver").await).await);
+        c.tick(t).await;
+        c.publish(&[]).await;
+        c.unpublish("key-2").await;
+        c.fx.reload().await;
+        c.switch(3);
+        let new = ["sig-3", "ka-3"];
+        c.hears(c.later("switch", &new, &[], t + 1).await).await;
+        c.tick(t + 1).await;
+        assert!(lacked(&c).await.is_empty(), "the switch replaces it");
+        c.unpublish("key-0").await;
+        c.fx.reload().await;
+        if retired {
+            let old = ["key-0", "key-2"];
+            c.hears(c.later("retire", &new, &old, t + 2).await).await;
+            c.tick(t + 2).await;
+        }
+        assert_eq!(c.row().await.unwrap()["settled"], true);
+
+        let next = Secret::generate_ed25519(None, None);
+        let swap = Swap {
+            old: ("sig-3", c.signing.clone()),
+            new: ("sig-4", next.clone()),
+            others: vec![c.old_retiring(), c.fx.entry("ka-3", &c.ka, "active")],
+        };
+        swap.list(&c, &swap.new, None).await;
+        c.vta.releases(4, swap.with(&c, &[&swap.old, &swap.new]));
+        c.pull.fetch_soon();
+        c.tick(t + 3).await;
+        assert!(c.fx.holds(&next));
+        assert!(lacked(&c).await.is_empty());
+
+        c.vta.releases(5, swap.with(&c, &[&swap.old]));
+        c.pull.fetch_soon();
+        c.tick(t + 4).await;
+        assert_eq!(lacked(&c).await, [c.kid("sig-4")], "retired: {retired}");
+        assert!(c.fx.holds(&next), "retired: {retired}");
+        let version = stored_bundle_version(&c.fx.store, &c.fx.did).await;
+        assert_eq!(version.unwrap(), Some(4));
+    }
+}
+
+/// An incomplete release changes the state of no key: one that the document
+/// lists no more stays in the secret store as it was, until a complete one.
+#[tokio::test]
+async fn an_incomplete_release_leaves_a_key_the_document_dropped() {
+    let c = Change::new().await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    c.publish(&[]).await;
+    c.unpublish("key-0").await;
+    let entries = vec![
+        c.fx.entry("sig-3", &c.signing, "active"),
+        c.fx.entry("ka-3", &c.ka, "active"),
+    ];
+    c.vta.releases(3, entries);
+    c.pull.fetch_soon();
+    c.tick(c.now + 1).await;
+    assert_eq!(lacked(&c).await, [c.kid("key-2")]);
+    assert!(c.fx.holds(&c.fx.signing));
+
+    c.switch(4);
+    c.pull.fetch_soon();
+    c.tick(c.now + 600).await;
+    assert!(lacked(&c).await.is_empty());
+    assert!(!c.fx.holds(&c.fx.signing));
+}
+
+/// The ids of the keys the last release lacked.
+async fn lacked(c: &Change) -> Vec<String> {
+    let keys = keys_the_release_lacks(&c.fx.store, &c.fx.did).await;
+    keys.unwrap().into_iter().map(|m| m.kid).collect()
+}
+
+/// A replacement for a revoked key is installed though the release lacks
+/// another key, which stays.
+#[tokio::test]
+async fn a_replacement_is_installed_from_an_incomplete_release() {
+    let c = Change::new().await;
+    let (swap, t) = (Swap::of(&c, "Ed25519").await, c.now);
+    c.hears(c.later("revoke", &[], &["key-0"], t).await).await;
+    assert!(!c.fx.signs());
+    swap.list(&c, &swap.new, Some("key-0")).await;
+    c.vta
+        .releases(3, vec![c.fx.entry("sig-3", &c.signing, "active")]);
+    c.tick(t + 1).await;
+    assert!(swap.uses(&c.fx, "sig-3"));
+    assert!(c.fx.decrypts(&c.kid("key-2")).await);
+    assert!(!c.fx.holds(&c.fx.signing), "a revoked key is never kept");
+    assert_eq!(lacked(&c).await, [c.kid("key-2")]);
+    assert!(c.vta.answers().is_empty());
+
+    // It asks again, without a limit, until it gets all.
+    let mut at = t + 1;
+    for _ in 0..5 {
+        at += 100_000;
+        let fetches = c.vta.fetches();
+        c.tick(at).await;
+        assert!(c.vta.fetches() > fetches);
+        assert!(c.fx.decrypts(&c.kid("key-2")).await);
+    }
+    c.vta.releases(4, swap.with(&c, &[&swap.new]));
+    c.tick(at + 100_000).await;
+    assert!(lacked(&c).await.is_empty());
+}
+
+/// Only the operator's word withdraws a key that a release lacks and the
+/// document lists. It holds for that key and until a release settles it.
+#[tokio::test]
+async fn the_operator_confirms_that_a_lacking_key_is_withdrawn() {
+    let c = Change::new().await;
+    let (t, public) = (c.now, public_of(&c.fx.new_ka));
+    let confirm = async |public: &str| confirm_withdrawn(&c.fx.store, &c.fx.did, public).await;
+    let sole = vec![c.fx.entry("key-0", &c.fx.signing, "active")];
+    assert!(confirm(&public).await.is_err(), "no release lacks it");
+    c.vta.releases(3, sole.clone());
+    c.pull.fetch_soon();
+    c.tick(t).await;
+    assert_eq!(lacked(&c).await, [c.kid("key-2")]);
+    assert!(confirm(&public_of(&c.fx.signing)).await.is_err());
+
+    // Confirmed, and then the VTA gives it again: the word is void.
+    assert_eq!(confirm(&public).await.unwrap(), c.kid("key-2"));
+    c.vta.releases(4, active(&c.fx));
+    c.pull.fetch_soon();
+    c.tick(t + 1).await;
+    c.vta.releases(5, sole);
+    c.pull.fetch_soon();
+    c.tick(t + 2).await;
+    assert!(c.fx.decrypts(&c.kid("key-2")).await);
+    assert_eq!(lacked(&c).await, [c.kid("key-2")]);
+
+    confirm(&public).await.unwrap();
+    assert!(c.fx.holds(&c.fx.new_ka), "at the next fetch");
+    c.pull.fetch_soon();
+    c.tick(t + 3).await;
+    assert!(!c.fx.holds(&c.fx.new_ka));
+    assert!(!c.fx.decrypts(&c.kid("key-2")).await);
+    assert!(c.fx.remembered().await.contains(&public));
+    assert!(lacked(&c).await.is_empty());
+    let version = stored_bundle_version(&c.fx.store, &c.fx.did).await;
+    assert_eq!(version.unwrap(), Some(5));
+
+    // The VTA gives it again: refused until the operator takes his word back.
+    let fetch = async |at| {
+        c.pull.fetch_soon();
+        c.pull.tick_at(&c.fx.ctx(), at).await
+    };
+    c.vta.releases(6, active(&c.fx));
+    let outcome = fetch(t + 4).await;
+    assert!(
+        matches!(&outcome, PullOutcome::Refused { reason } if reason.contains("--undo")),
+        "{outcome:?}"
+    );
+    let undo = async |key: &str| undo_confirmation(&c.fx.store, &c.fx.did, None, key).await;
+    assert!(undo(&public_of(&c.fx.signing)).await.is_err());
+    assert_eq!(undo(&public).await.unwrap(), c.kid("key-2"));
+    assert!(undo(&public).await.is_err(), "once");
+    c.tick(t + 1000).await;
+    assert!(c.fx.decrypts(&c.kid("key-2")).await);
+}
+
+/// Taking back a confirmation that no fetch carried out leaves the key as it
+/// is. One the VTA revokes by a notice of its own is never taken back.
+#[tokio::test]
+async fn a_confirmation_is_taken_back_unless_the_key_is_revoked() {
+    let c = Change::new().await;
+    let (t, public) = (c.now, public_of(&c.fx.new_ka));
+    let sole = vec![c.fx.entry("key-0", &c.fx.signing, "active")];
+    c.vta.releases(3, sole);
+    for (at, undone) in [(1, true), (2, false)] {
+        c.pull.fetch_soon();
+        c.tick(t + at).await;
+        confirm_withdrawn(&c.fx.store, &c.fx.did, &public)
+            .await
+            .unwrap();
+        if undone {
+            let kid = undo_confirmation(&c.fx.store, &c.fx.did, None, &public).await;
+            assert_eq!(kid.unwrap(), c.kid("key-2"));
+        }
+    }
+    assert!(c.fx.holds(&c.fx.new_ka));
+    c.pull.fetch_soon();
+    c.tick(t + 3).await;
+    assert!(!c.fx.holds(&c.fx.new_ka));
+
+    // Its id is all that is known of it by then.
+    c.unpublish("key-2").await;
+    c.hears(c.later("revoke", &[], &["key-2"], t + 4).await)
+        .await;
+    let undone = undo_confirmation(&c.fx.store, &c.fx.did, None, &public).await;
+    assert!(undone.is_err());
+    assert!(c.fx.remembered().await.contains(&public));
+}
+
+/// Only the operator's own word is taken back: once the key is revoked on any
+/// other ground, or was before, it stays refused.
+#[tokio::test]
+async fn a_confirmation_is_not_taken_back_once_there_is_another_ground() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Ground {
+        None,
+        Before,
+        Document,
+        Withdrawal,
+        Halt,
+        Suspended,
+    }
+    use Ground::*;
+    for ground in [None, Before, Document, Withdrawal, Halt, Suspended] {
+        let c = Change::new().await;
+        let (t, public, did) = (c.now, public_of(&c.fx.new_ka), c.fx.did.as_str());
+        let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+        let sole = vec![c.fx.entry("key-0", &c.fx.signing, "active")];
+        c.vta.releases(3, sole);
+        c.pull.fetch_soon();
+        c.tick(t).await;
+        confirm_withdrawn(&c.fx.store, did, &public).await.unwrap();
+        if ground == Before {
+            let seen = RevokedSet::from_keys([&public]);
+            revocation::remember(&ks, &seen).await.unwrap();
+        }
+        c.pull.fetch_soon();
+        c.tick(t + 1).await;
+        assert!(!c.fx.holds(&c.fx.new_ka), "{ground:?}");
+
+        // The document as it is again later: it lists the key no more.
+        let document = json!({ "id": did });
+        let revokes = json!({ "id": did, "verificationMethod": [{
+            "id": c.kid("key-2"), "type": "Multikey", "controller": did,
+            "publicKeyMultibase": public, "revoked": "2026-01-01T00:00:00Z",
+        }]});
+        match ground {
+            None | Before => {}
+            Document => {
+                let stated = RevokedSet::in_document(Some(did), Some(&revokes));
+                assert_eq!(stated.keys(), std::slice::from_ref(&public));
+                let secrets = &c.fx.secret_store;
+                identity::enforce_revocations(&c.fx.identity, &c.fx.store, secrets, &stated)
+                    .await
+                    .unwrap();
+            }
+            Withdrawal | Halt => {
+                let destroy = ground == Withdrawal;
+                c.pull.stop(&c.fx.identity, destroy, "test".into()).await;
+                c.pull.persist_withdrawal(&c.fx.ctx(), t + 2).await;
+            }
+            Suspended => {
+                let stated = RevokedSet::in_document(Some("did:web:example.com"), Some(&revokes));
+                revocation::remember(&ks, &stated).await.unwrap();
+            }
+        }
+        let undone = undo_confirmation(&c.fx.store, did, Some(&document), &public).await;
+        assert_eq!(undone.is_ok(), ground == None, "{ground:?}: {undone:?}");
+        let refused = c.fx.remembered().await.contains(&public);
+        assert_eq!(refused, ground != None, "{ground:?}");
+    }
+}
+
+/// While the document cannot be read, a release older than the one installed
+/// says nothing about the keys held.
+#[tokio::test]
+async fn an_older_release_records_no_missing_key_without_a_document() {
+    let c = Change::new().await;
+    c.vta.releases(3, active(&c.fx));
+    c.pull.fetch_soon();
+    c.tick(c.now).await;
+    let sole = vec![c.fx.entry("key-0", &c.fx.signing, "active")];
+    for (version, missing) in [(2, vec![]), (3, vec![c.kid("key-2")])] {
+        let release = release(&c.fx.did, version, sole.clone()).await;
+        let _ = without_document(&c.fx.ctx(), &release, "unreadable").await;
+        assert_eq!(lacked(&c).await, missing, "bundleVersion {version}");
+    }
+    assert!(c.fx.holds(&c.fx.new_ka));
+}
+
+/// The test for an incomplete release: a key is the same by id and public key,
+/// one never held is not asked for, one held only to decrypt counts when the
+/// release would withdraw it, and without a document each held one counts.
+#[tokio::test]
+async fn which_keys_make_a_release_incomplete() {
+    let c = Change::new().await;
+    let did = c.fx.did.clone();
+    let key = |fragment: &str, secret: &Secret, slot: bool, active: bool| HeldKey {
+        key: OperatingKey {
+            kid: format!("{did}#{fragment}"),
+            role: OperatingKeyRole::Messaging,
+            key_type: vta_sdk::keys::KeyType::X25519,
+            private: private_of(secret),
+        },
+        public: public_of(secret),
+        slot,
+        active,
+    };
+    let method = |fragment: &str, secret: &Secret| {
+        json!({ "id": format!("#{fragment}"), "type": "Multikey", "controller": did,
+                "publicKeyMultibase": public_of(secret) })
+    };
+    let (one, two) = (&c.fx.new_ka, &c.ka);
+    let document = json!({ "id": did, "keyAgreement": [method("one", one), method("two", two)] });
+    let carried = |fragment: &str, secret: &Secret| ReleasedEntry {
+        key: key(fragment, secret, false, true).key,
+        public: public_of(secret),
+        state: ReleasedKeyState::Staged,
+    };
+    let none = RevokedSet::default();
+    let is_one = RevokedSet::from_keys([public_of(one)]);
+    let lacks = |held: HeldKey, document: Option<&Value>, entries: &[ReleasedEntry]| {
+        !missing_keys(&did, &[held], document, entries, &none, &none, &none).is_empty()
+    };
+    let doc = Some(&document);
+    // `two` is listed and not held: never asked for.
+    assert!(lacks(key("one", one, false, true), doc, &[]));
+    assert!(!lacks(
+        key("one", one, false, true),
+        doc,
+        &[carried("one", one)]
+    ));
+    assert!(lacks(
+        key("one", one, false, true),
+        doc,
+        &[carried("two", one)]
+    ));
+    assert!(lacks(
+        key("one", one, false, true),
+        doc,
+        &[carried("one", two)]
+    ));
+    assert!(
+        !lacks(key("two", one, false, true), doc, &[]),
+        "listed as another"
+    );
+    assert!(
+        lacks(key("old", one, true, true), doc, &[]),
+        "a slot has no id"
+    );
+    assert!(!lacks(key("gone", &c.signing, false, true), doc, &[]));
+    assert!(lacks(key("gone", &c.signing, false, true), None, &[]));
+    assert!(!lacks(key("one", one, false, false), doc, &[]));
+    let retiring = || [key("one", one, false, false)];
+    let missing = |revoked: &RevokedSet, replaced: &RevokedSet| {
+        missing_keys(&did, &retiring(), doc, &[], revoked, replaced, &is_one).len()
+    };
+    assert_eq!(missing(&none, &none), 1, "it would be withdrawn");
+    assert_eq!(missing(&is_one, &none), 0);
+    assert_eq!(missing(&none, &is_one), 0);
 }
 
 /// The later phases of a change.
@@ -1372,8 +1805,11 @@ async fn an_old_signing_key_still_held_is_destroyed_when_it_is_retired() {
     let entries = entries.map(|(kid, key)| c.fx.entry(kid, key, "active"));
     c.vta.releases(3, entries.to_vec());
     c.hears(c.later("retire", &new, &old, t + 1).await).await;
+    let before = c.fx.secret_store.snapshot();
     c.pull.tick_at(&c.fx.ctx(), t + 1).await;
-    assert!(c.fx.holds(&c.fx.signing), "the fetch leaves it");
+    assert!(!c.fx.holds(&c.fx.signing), "the release leaves it out");
+    // Put back by another writer.
+    c.fx.secret_store.set(&before).await.unwrap();
     c.pull.follow_change(&c.fx.ctx(), t + 1).await;
     assert!(!c.fx.holds(&c.fx.signing));
     assert!(c.fx.decrypts(&c.kid("key-2")).await);

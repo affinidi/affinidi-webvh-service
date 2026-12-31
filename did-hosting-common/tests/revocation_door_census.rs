@@ -538,11 +538,17 @@ const EXEMPT: &[Exemption] = &[
          for it to withdraw or suspend; uses no key",
     ),
     (
-        "did-hosting-common/src/server/key_pull.rs::missing_listed_keys",
-        "fn missing_listed_keys(did:&str",
+        "did-hosting-common/src/server/key_pull.rs::keys_held",
+        "fn keys_held(identity:&ServiceIdentity,held:&ServerSecrets",
         1,
-        "names the listed keys a release would leave the service without, given the \
-         RevokedSet install_release loaded, for it to refuse the release; uses no key",
+        "lists the held keys for the test whether a release is incomplete; what is kept \
+         of them, keep_held stores after a purge",
+    ),
+    (
+        "did-hosting-common/src/server/key_change.rs::signing_keys_but",
+        "fn signing_keys_but(ctx:&PullContext<'_>,new:&[String]",
+        1,
+        "notes the public keys that a switch replaces; uses no key",
     ),
     (
         "did-hosting-common/src/server/key_pull.rs::hold_retiring",
