@@ -1026,6 +1026,22 @@ proved that it holds them. The service follows such a change by itself:
 keys it names at once, before anything is fetched. When a signing key is among
 them, signing stops until the keys that replace it are loaded.
 
+The service looks for the public key behind each id in what it has loaded and
+stored, then in its DID document. If it finds none and holds a key without a
+known id, it does not answer: the log says `it is not known which key` and names
+the keys in question. This is rare: such a key was stored and never used. Compare
+them with the revoked key at the VTA. To delete a revoked one, let the service
+load the keys that replace it, stop it, and run `identity-list` and
+`identity-retire-now --generation <id>` for the generation before the current
+one. If no generation has it, import the new key set again once
+`rotation_grace_period` has passed: an import leaves out old keys whose time is
+over. Start the service again, and it answers.
+
+**With a did:web DID** the service never takes the key from the document, since
+whoever serves that could have any key destroyed. There the steps above are the
+way for a key the service does not know by its id. A revoked key that it knows is
+destroyed as with any other DID.
+
 **An administrator still confirms** what the service can't answer:
 `pnm did-mgmt key-changes list`, then `advance`. The log says why:
 

@@ -1123,7 +1123,7 @@ impl ServiceIdentity {
 
     /// The kids of every key the current generation signs with: its signing
     /// key and its post-quantum operational keys.
-    fn signing_kids(&self) -> Vec<String> {
+    pub(super) fn signing_kids(&self) -> Vec<String> {
         let live = self.live.read().expect("identity lock");
         std::iter::once(live.generations[0].signing_kid.clone())
             .chain(live.signing_extra.iter().cloned())
