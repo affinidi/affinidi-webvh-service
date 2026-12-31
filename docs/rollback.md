@@ -65,7 +65,7 @@ revoked keys to refuse it by.
 |---|---|
 | **New settings:** `[identity.key_pull]`, `[identity] auto_publish_sign_in_services`, `[[hosting.guest_register]]`. | 0.12 refuses unknown settings and does not start. Use the 0.12 config file. |
 | **Messaging follows the DID document.** With `features.didcomm`, `features.tsp` and `mediator_did` left out, 0.13 takes them from the service's DID document. | 0.12 reads them from the config only, and has no messaging without them. Use the 0.12 config file. For a service set up on 0.13, set `mediator_did` and `true` for each transport. |
-| **Retired settings** are commented out of the config at start. | The original is beside it as `<file>.bak-<date>`. |
+| **Retired settings** are commented out of the config at start (edge, control plane, daemon). | Use the copy you made before the upgrade. The original is beside the config as `<file>.bak-<date>`, but no copy is kept when a removed line held a secret. |
 | **Keys fetched from the VTA** while the service runs. | 0.12 never fetches keys. After a key change at the VTA, bring them with `import-secrets`. |
 | **Self-registered accounts** (`did-management/account/*`). | Each has an ordinary owner entry in the ACL. 0.12 does not know its terms: no path rules and no quotas of the domain, no expiry. Remove the entries you do not want to keep under those conditions. The terms apply again after an upgrade. |
 | **Wallet sign-in** serves newer versions (`auth/oob/claim/0.4`, `prove/0.6`, `respond/0.4` and `0.5`). | 0.12 serves the older ones only. A member whose VTA is at key assurance level 2 cannot sign in with the wallet. |
