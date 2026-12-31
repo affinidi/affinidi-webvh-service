@@ -88,7 +88,8 @@
 //! that fails against a cached document is retried **once** against a freshly
 //! resolved one before it is refused. The forced refresh is rate-limited per
 //! DID ([`FORCED_REFRESH_INTERVAL`]) so a stream of bad proofs cannot turn into
-//! a stream of outbound resolutions.
+//! a stream of outbound resolutions. The cached document stays until the new one
+//! has been read.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -294,7 +295,7 @@ struct SessionDelegate {
     verification_method: String,
 }
 
-/// Forces the next lookup of a DID to resolve it fresh. Returns whether it did,
+/// Resolves a DID afresh, for the next lookup to find. Returns whether it did,
 /// i.e. whether a retry could see a different document.
 #[async_trait]
 trait StaleKeyRefresh: Send + Sync {
@@ -337,12 +338,41 @@ impl RefreshLimiter {
     }
 }
 
-/// Evicts a DID from the shared DID cache (and its deactivation verdict),
-/// rate-limited per DID.
+/// Replaces a DID's document in the shared DID cache with a freshly resolved
+/// one, and drops its deactivation verdict; rate-limited per DID. When it cannot
+/// be resolved, both stay, unless the reason is that the DID is deactivated.
 struct CacheRefresher {
     client: DIDCacheClient,
     limiter: RefreshLimiter,
     deactivation: Arc<DeactivationCache>,
+}
+
+/// The reading behind [`CacheRefresher::refresh`]. Returns whether the cached
+/// document was replaced, or dropped with a deactivated DID.
+async fn read_again(client: DIDCacheClient, deactivation: &DeactivationCache, did: &str) -> bool {
+    let Err(error) = client.refresh(did).await else {
+        deactivation.forget(canonical_did(did));
+        return true;
+    };
+    // The resolver refuses a deactivated DID. That is final, and the cached
+    // document ends with it. For did:webs the error says so. For the others the
+    // log is asked, which the cached document names for a bare did:scid.
+    // Nothing says so for a did:web, or for a did:scid whose log is not known:
+    // there the cached document stays until it expires.
+    let key = DIDCacheClient::hash_did(&crate::scid::strip_scid_src(did));
+    let cached = client.get_cache().get(&key).await;
+    let cached = cached.and_then(|document| serde_json::to_value(document).ok());
+    let deactivated = error.to_string().ends_with(" is deactivated")
+        || match crate::scid::webvh_log_did(did, cached.as_ref()) {
+            Some(log_did) => matches!(deactivation.is_deactivated(&log_did, false).await, Ok(true)),
+            None => false,
+        };
+    if deactivated {
+        client.remove(did).await;
+        return true;
+    }
+    tracing::debug!(did, %error, "cannot read the DID document again; keeping the cached one");
+    false
 }
 
 #[async_trait]
@@ -351,9 +381,13 @@ impl StaleKeyRefresh for CacheRefresher {
         if !self.limiter.allow(did, Instant::now()) {
             return false;
         }
-        self.client.remove(did).await;
-        self.deactivation.forget(canonical_did(did));
-        true
+        // In a task of its own, so that it is finished also when the request that
+        // asked for it is not: the allowance is spent.
+        let (client, deactivation) = (self.client.clone(), self.deactivation.clone());
+        let did = did.to_owned();
+        tokio::spawn(async move { read_again(client, &deactivation, &did).await })
+            .await
+            .unwrap_or(false)
     }
 }
 
