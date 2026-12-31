@@ -76,18 +76,28 @@ pub async fn run_health(config_path: Option<PathBuf>) -> Result<HealthReport, Bo
         }
     }
 
+    let own_did = match (&store, config.server_did.as_deref()) {
+        (Some(store), Some(did)) => match store.keyspace(KS_DIDS) {
+            Ok(dids_ks) => health::own_did_stored(&dids_ks, did).await,
+            Err(_) => health::OwnDidStored::No,
+        },
+        _ => health::OwnDidStored::No,
+    };
+
     // ── DID Resolution ─────────────────────────────────────────────
     if let Some(ref did) = config.server_did {
         health::section("DID Resolution");
-        health::check_did_resolution(&mut report, "Server DID resolves", did).await;
-        did_hosting_common::server::own_messaging::check_health(
+        health::check_own_did(
             &mut report,
             did,
+            own_did,
+            (&config.server.host, config.server.port),
             &config.features,
             config.mediator_did.as_deref(),
         )
         .await;
     }
+    health::check_key_pull(&mut report, &config.identity, &config.vta);
 
     // ── Control Plane ──────────────────────────────────────────────
     health::section("Control Plane");

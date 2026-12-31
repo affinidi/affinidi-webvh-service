@@ -50,6 +50,7 @@ pub async fn run_health(config_path: Option<PathBuf>) -> Result<HealthReport, Bo
         )
         .await;
     }
+    health::check_key_pull(&mut report, &config.identity, &config.vta);
 
     Ok(report)
 }

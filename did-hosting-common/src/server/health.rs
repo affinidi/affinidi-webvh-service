@@ -373,20 +373,23 @@ pub fn active_store_backend() -> &'static str {
 // DID resolution check
 // ---------------------------------------------------------------------------
 
-/// Resolve a DID using the default cache client.
-pub async fn check_did_resolution(report: &mut HealthReport, label: &str, did: &str) -> bool {
+async fn resolve(did: &str) -> Result<(), String> {
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
 
-    let client = match DIDCacheClient::new(DIDCacheConfigBuilder::default().build()).await {
-        Ok(c) => c,
-        Err(e) => {
-            report.fail(&format!("{label}: DID resolver init failed: {e}"));
-            return false;
-        }
-    };
+    let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .map_err(|e| format!("DID resolver init failed: {e}"))?;
+    client
+        .resolve(did)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
 
-    match client.resolve(did).await {
-        Ok(_) => {
+/// Resolve a DID using the default cache client.
+pub async fn check_did_resolution(report: &mut HealthReport, label: &str, did: &str) -> bool {
+    match resolve(did).await {
+        Ok(()) => {
             report.pass(&format!("{label}: {did}"));
             true
         }
@@ -394,6 +397,117 @@ pub async fn check_did_resolution(report: &mut HealthReport, label: &str, did: &
             report.fail(&format!("{label}: {did} — {e}"));
             false
         }
+    }
+}
+
+/// What this service's store holds of the service's own DID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnDidStored {
+    /// Nothing: the DID is served elsewhere, or the store could not be read.
+    No,
+    /// The record and its log, ready to be served.
+    Servable,
+    /// A record that would not be served: disabled, deleted or without a log.
+    Broken,
+}
+
+/// Look `did` up in this service's store of hosted DIDs.
+pub async fn own_did_stored(
+    dids_ks: &crate::server::store::KeyspaceHandle,
+    did: &str,
+) -> OwnDidStored {
+    let Some(mnemonic) = crate::server::identity::mnemonic_from_did(did) else {
+        return OwnDidStored::No;
+    };
+    let record = dids_ks
+        .get::<crate::did_ops::DidRecord>(crate::did_ops::did_key(&mnemonic))
+        .await;
+    match record {
+        Ok(Some(r)) if r.did_id.as_deref() == Some(did) => {
+            let log = dids_ks
+                .get_raw(crate::did_ops::content_log_key(&mnemonic))
+                .await;
+            if r.disabled || r.deleted_at.is_some() || !matches!(log, Ok(Some(_))) {
+                OwnDidStored::Broken
+            } else {
+                OwnDidStored::Servable
+            }
+        }
+        _ => OwnDidStored::No,
+    }
+}
+
+/// Whether something answers on the address the service listens on.
+async fn listens(host: &str, port: u16) -> bool {
+    let host = match host.trim_matches(['[', ']']) {
+        "" | "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        host => host,
+    };
+    let connect = tokio::net::TcpStream::connect((host, port));
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), connect).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Check the service's own DID: that it resolves, and that its document agrees
+/// with the config.
+///
+/// A service that serves its own DID can't be asked for it while it is stopped,
+/// which is when a config is checked before an upgrade. Then the stored DID is
+/// checked, and the rest is named as not checked: neither a failure nor a
+/// warning. `stored` is [`own_did_stored`]; `listen` is the service's own
+/// address.
+pub async fn check_own_did(
+    report: &mut HealthReport,
+    did: &str,
+    stored: OwnDidStored,
+    listen: (&str, u16),
+    features: &crate::server::config::FeaturesConfig,
+    mediator_did: Option<&str>,
+) {
+    let error = match resolve(did).await {
+        Ok(()) => {
+            report.pass(&format!("Server DID resolves: {did}"));
+            crate::server::own_messaging::check_health(report, did, features, mediator_did).await;
+            return;
+        }
+        Err(e) => e,
+    };
+    let (host, port) = listen;
+    if stored == OwnDidStored::No || listens(host, port).await {
+        report.fail(&format!("Server DID resolves: {did} — {error}"));
+        crate::server::own_messaging::check_health(report, did, features, mediator_did).await;
+        return;
+    }
+    if stored == OwnDidStored::Broken {
+        report.fail(&format!(
+            "Server DID: {did} is in this service's store, but can't be served: it is disabled, \
+             deleted or has no log"
+        ));
+    } else {
+        report.pass(&format!("Server DID is in this service's store: {did}"));
+    }
+    skip(&format!(
+        "Not checked: whether the server DID resolves, and whether its document agrees with the \
+         config. This service serves that document itself, and it isn't running (nothing answers \
+         on {host}:{port}). Run `health` again once it runs."
+    ));
+    if let Some(mediator) = mediator_did {
+        check_did_resolution(report, "Mediator DID resolves", mediator).await;
+    }
+}
+
+/// Warn when the service has a VTA but can't fetch its keys from it, because
+/// the config does not name its context.
+pub fn check_key_pull(
+    report: &mut HealthReport,
+    identity: &crate::server::config::IdentityConfig,
+    vta: &crate::server::config::VtaConfig,
+) {
+    if crate::server::key_pull::context_missing(identity, vta) {
+        report.warn(crate::server::key_pull::CONTEXT_MISSING);
     }
 }
 
@@ -651,5 +765,74 @@ mod own_did_served_locally_tests {
         .await
         .unwrap();
         assert!(!own_did_served_locally(&ks, Some("did:webvh:abc:host.example")).await);
+    }
+
+    // `.invalid` never resolves (RFC 6761).
+    const OWN: &str = "did:webvh:abc:host.invalid";
+
+    /// An address nothing answers on.
+    fn free_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    async fn checked(stored: OwnDidStored, port: u16) -> HealthReport {
+        let mut report = HealthReport::new();
+        let features = crate::server::config::FeaturesConfig::default();
+        check_own_did(&mut report, OWN, stored, ("0.0.0.0", port), &features, None).await;
+        report
+    }
+
+    /// The upgrade guide's check of a stopped service that serves its own DID:
+    /// healthy, also with `--strict`.
+    #[tokio::test]
+    async fn a_stopped_service_is_not_unhealthy_for_its_own_did() {
+        let (_dir, ks) = dids_ks().await;
+        assert_eq!(own_did_stored(&ks, OWN).await, OwnDidStored::No);
+        ks.insert(did_key(".well-known"), &record(OWN))
+            .await
+            .unwrap();
+        assert_eq!(own_did_stored(&ks, OWN).await, OwnDidStored::Broken);
+        ks.insert_raw(content_log_key(".well-known"), b"{}".to_vec())
+            .await
+            .unwrap();
+        let stored = own_did_stored(&ks, OWN).await;
+        assert_eq!(stored, OwnDidStored::Servable);
+        let other = own_did_stored(&ks, "did:webvh:abd:host.invalid").await;
+        assert_eq!(other, OwnDidStored::No);
+
+        assert!(checked(stored, free_port()).await.is_healthy(true));
+    }
+
+    /// A DID that is served elsewhere, a record that can't be served, and a
+    /// service that runs and still can't be read stay failures.
+    #[tokio::test]
+    async fn an_own_did_that_does_not_resolve_is_still_a_failure() {
+        for stored in [OwnDidStored::No, OwnDidStored::Broken] {
+            assert_eq!(checked(stored, free_port()).await.failed, 1, "{stored:?}");
+        }
+        let running = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = running.local_addr().unwrap().port();
+        assert_eq!(checked(OwnDidStored::Servable, port).await.failed, 1);
+    }
+
+    #[test]
+    fn a_vta_without_a_context_is_a_warning() {
+        let vta = |context: Option<&str>| crate::server::config::VtaConfig {
+            url: None,
+            did: Some("did:web:vta.example".into()),
+            context_id: context.map(str::to_string),
+        };
+        let mut identity = crate::server::config::IdentityConfig::default();
+        let warned = |identity: &_, context| {
+            let mut report = HealthReport::new();
+            check_key_pull(&mut report, identity, &vta(context));
+            report.warned
+        };
+        assert_eq!(warned(&identity, None), 1);
+        assert_eq!(warned(&identity, Some("")), 1);
+        assert_eq!(warned(&identity, Some("mine")), 0);
+        identity.key_pull.enabled = false;
+        assert_eq!(warned(&identity, None), 0);
     }
 }

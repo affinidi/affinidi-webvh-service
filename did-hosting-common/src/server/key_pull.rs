@@ -1402,6 +1402,24 @@ pub struct KeyPull {
     in_flight: AtomicBool,
 }
 
+/// What is missing without `[vta] context_id`, and what does not work then.
+pub(super) const CONTEXT_MISSING: &str = "the runtime key pull is off: the config has no \
+    `context_id` under [vta], so this service can't fetch its keys from its VTA. When the VTA \
+    changes them (a rotation, a raise to key roles, a new posture), the service can't sign with \
+    the new ones until they are imported by hand, and a change that waits for it stays open. Set \
+    context_id = \"<context>\" under [vta] to the VTA context whose DID is this service's own, \
+    not to one shared with another service, and restart. It also needs the VTA credential that \
+    online setup stores. To keep it off, set [identity.key_pull] enabled = false";
+
+/// Whether the service has a VTA whose keys it would fetch, but no context to
+/// fetch them from.
+pub(super) fn context_missing(identity: &super::config::IdentityConfig, vta: &VtaConfig) -> bool {
+    identity.mode == super::config::IdentityMode::Vta
+        && identity.key_pull.enabled
+        && vta.did.is_some()
+        && vta.context_id.as_deref().is_none_or(str::is_empty)
+}
+
 impl KeyPull {
     /// The pull a service configured with `config` and `vta` runs, with
     /// `fetcher`; `None` when it is turned off or `[vta] context_id` is not
@@ -1417,13 +1435,7 @@ impl KeyPull {
         }
         let Some(context_id) = vta.context_id.clone().filter(|c| !c.is_empty()) else {
             if vta.did.is_some() {
-                warn!(
-                    "the runtime key pull is off: [vta] context_id is not set, so after a key \
-                     rotation this service waits for its keys to be imported by hand. Set it to \
-                     the VTA context whose DID is this service's own, not to one shared with \
-                     another service. It also needs the VTA credential that online setup \
-                     stores. To keep it off, set [identity.key_pull] enabled = false"
-                );
+                warn!("{CONTEXT_MISSING}");
             }
             return None;
         };

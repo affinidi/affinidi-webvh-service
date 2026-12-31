@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use did_hosting_common::server::health::{self, HealthReport};
 
 use crate::config::AppConfig;
+use did_hosting_common::server::store::KS_DIDS;
 
 /// Run every check and return what they found. A config that does not load
 /// is an error: nothing else can be checked without it.
@@ -40,20 +41,29 @@ pub async fn run_health(config_path: Option<PathBuf>) -> Result<HealthReport, Bo
 
     // ── Store ──────────────────────────────────────────────────────
     health::section("Store");
-    health::check_store(&mut report, &config.store).await;
+    let store = health::check_store(&mut report, &config.store).await;
+    let own_did = match (&store, config.server_did.as_deref()) {
+        (Some(store), Some(did)) => match store.keyspace(KS_DIDS) {
+            Ok(dids_ks) => health::own_did_stored(&dids_ks, did).await,
+            Err(_) => health::OwnDidStored::No,
+        },
+        _ => health::OwnDidStored::No,
+    };
 
     // ── DID Resolution ─────────────────────────────────────────────
     if let Some(ref did) = config.server_did {
         health::section("DID Resolution");
-        health::check_did_resolution(&mut report, "Server DID resolves", did).await;
-        did_hosting_common::server::own_messaging::check_health(
+        health::check_own_did(
             &mut report,
             did,
+            own_did,
+            (&config.server.host, config.server.port),
             &config.features,
             config.mediator_did.as_deref(),
         )
         .await;
     }
+    health::check_key_pull(&mut report, &config.identity, &config.vta);
 
     // ── DID Hosting Connectivity ───────────────────────────────────
     if let Some(ref url) = config.did_hosting_url {
