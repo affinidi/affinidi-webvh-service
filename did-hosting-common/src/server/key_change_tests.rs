@@ -1742,6 +1742,61 @@ async fn a_revoked_key_that_is_stored_and_not_loaded_is_destroyed() {
     }
 }
 
+/// A revoked key that is only in a slot and that the service has not loaded: the
+/// document names it in `verificationMethod` alone, and it is destroyed at the
+/// notice; or the document does not name it, and `revoked` is not said while it
+/// is held, also after the next install filed it as an old key.
+#[tokio::test]
+async fn revoked_is_not_said_while_a_key_without_a_name_is_held() {
+    for listed in [true, false] {
+        let c = Change::new().await;
+        let (swap, t) = (Swap::of(&c, "key agreement").await, c.now);
+        let stray = Secret::generate_x25519(None, None).unwrap();
+        let mut secrets = c.fx.secret_store.snapshot();
+        secrets.key_agreement_key = private_of(&stray);
+        secrets.operating_keys = Default::default();
+        secrets.retired.clear();
+        c.fx.secret_store.set(&secrets).await.unwrap();
+        if listed {
+            let (kid, public) = (c.kid("stray"), public_of(&stray));
+            c.fx.publish(|doc, did| {
+                doc["verificationMethod"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                    "id": kid, "type": "Multikey", "controller": did,
+                    "publicKeyMultibase": public }));
+            })
+            .await;
+        }
+        c.hears(c.later("revoke", &[], &["stray"], t).await).await;
+        assert_eq!(c.fx.holds(&stray), !listed);
+
+        swap.list(&c, &swap.new, Some("key-2")).await;
+        c.vta.releases(3, swap.with(&c, &[&swap.new]));
+        c.tick(t + 1).await;
+        c.fx.reload().await;
+        for at in [t + 600, t + 7200] {
+            c.tick(at).await;
+        }
+        assert!(swap.uses(&c.fx, "ka-3"), "listed: {listed}");
+        if listed {
+            assert_eq!(c.said().await, ["revoked"]);
+            continue;
+        }
+        assert!(c.fx.holds(&stray));
+        assert!(c.vta.answers().is_empty(), "it is still held");
+
+        // The operator deletes it, as `identity-retire-now` does.
+        let mut secrets = c.fx.secret_store.snapshot();
+        secrets.retired.clear();
+        c.fx.secret_store.set(&secrets).await.unwrap();
+        c.tick(t + 86_000).await;
+        assert!(!c.fx.holds(&stray));
+        assert_eq!(c.said().await, ["revoked"]);
+    }
+}
+
 /// A revoked key that comes back into the secret store, from another writer or
 /// a backup, is destroyed again before `revoked` is said.
 #[tokio::test]

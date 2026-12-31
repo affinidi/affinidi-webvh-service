@@ -1075,6 +1075,21 @@ impl KeyPull {
                         return Ok(Done::NotYet(format!("{kid} is still loaded")));
                     }
                 }
+                // A key nobody can put a name to may be the one meant.
+                let unknown = change.unknown();
+                let unnamed = match &change.release {
+                    Some(release) if !unknown.is_empty() => unnamed_keys(identity, held, release),
+                    _ => Vec::new(),
+                };
+                if !unnamed.is_empty() {
+                    return Ok(Done::NotYet(format!(
+                        "it is not known which key {} is, and held keys are under no known id ({}). \
+                         If one of them is revoked, delete it: see \"A revocation\" in \
+                         docs/identity-rotation-runbook.md",
+                        unknown.join(", "),
+                        unnamed.join(", ")
+                    )));
+                }
             }
         }
         Ok(Done::Yes)
@@ -1319,58 +1334,61 @@ async fn sends_with(ctx: &PullContext<'_>, kid: &str) -> Result<bool, String> {
 
 /// A public key known under an id, and whether it signs.
 struct KnownKey {
+    kid: String,
     public: String,
     signs: bool,
+    /// Known only as the old pair of a retired entry. That one is filed under
+    /// the id in use when it left its slot, which need not be its own.
+    filed: bool,
 }
 
-/// The public keys `identity` and `held` know under `kid`: from what is
-/// recorded under that id itself. Never from the two slots of the secret store,
-/// which say no id: a slot can hold the next key while this process still runs
-/// on the last one.
-fn keys_under(
-    identity: &ServiceIdentity,
-    held: Option<&ServerSecrets>,
-    kid: &str,
-) -> Vec<KnownKey> {
+/// The public keys `identity` and `held` know, from what is recorded under the
+/// id itself. Never from the two slots of the secret store, which say no id: a
+/// slot can hold the next key while this process still runs on the last one.
+fn known_keys(identity: &ServiceIdentity, held: Option<&ServerSecrets>) -> Vec<KnownKey> {
     let mut out = Vec::new();
-    let mut secret = |key: Option<Secret>| {
+    let mut secret = |kid: &str, key: Option<Secret>, filed: bool| {
         out.extend(key.and_then(|key| {
             Some(KnownKey {
+                kid: kid.to_string(),
                 public: key.get_public_keymultibase().ok()?,
                 signs: is_signing(&key),
+                filed,
             })
         }));
     };
-    secret(identity.secret(kid));
-    for key in identity.secrets().into_iter().filter(|k| k.id == kid) {
-        secret(Some(key));
+    for key in identity.secrets() {
+        secret(&key.id.clone(), Some(key), false);
+    }
+    // Under a suspension the list above lacks the signing keys.
+    for kid in identity.signing_kids() {
+        secret(&kid, identity.secret(&kid), false);
     }
     if let Some(held) = held {
         for key in held
             .operating_keys
             .iter()
             .chain(held.retired.iter().flat_map(|r| r.operating_keys.iter()))
-            .filter(|k| k.kid == kid)
         {
-            secret(key.to_secret().ok());
+            secret(&key.kid, key.to_secret().ok(), false);
         }
         for old in &held.retired {
-            for (of, private) in [
+            for (kid, private) in [
                 (&old.signing_kid, &old.signing_key),
                 (&old.ka_kid, &old.key_agreement_key),
             ] {
-                if of == kid {
-                    secret(Secret::from_multibase(private, None).ok());
-                }
+                secret(kid, Secret::from_multibase(private, None).ok(), true);
             }
         }
     }
     for generation in identity.generations() {
-        let mut recorded = |of: &str, public: Option<&String>, signs: bool| {
-            if let Some(public) = public.filter(|_| of == kid) {
-                let public = public.clone();
-                out.push(KnownKey { public, signs });
-            }
+        let mut recorded = |kid: &str, public: Option<&String>, signs: bool| {
+            out.extend(public.map(|public| KnownKey {
+                kid: kid.to_string(),
+                public: public.clone(),
+                signs,
+                filed: false,
+            }));
         };
         let (signing, ka) = (&generation.signing_kid, &generation.ka_kid);
         recorded(signing, generation.signing_public_multibase.as_ref(), true);
@@ -1385,19 +1403,64 @@ fn keys_under(
     out
 }
 
-/// The public keys the service's DID document gives for `kids`.
+/// Those of [`known_keys`] under `kid`.
+fn keys_under(
+    identity: &ServiceIdentity,
+    held: Option<&ServerSecrets>,
+    kid: &str,
+) -> Vec<KnownKey> {
+    let mut keys = known_keys(identity, held);
+    keys.retain(|key| key.kid == kid);
+    keys
+}
+
+/// The held public keys that are under no known id, and that `release` does not
+/// give either.
+fn unnamed_keys(
+    identity: &ServiceIdentity,
+    held: &ServerSecrets,
+    release: &LoadedRelease,
+) -> Vec<String> {
+    let known = known_keys(identity, Some(held));
+    let named = |public: &str| {
+        let mut own = known.iter().filter(|key| !key.filed);
+        own.any(|key| revocation::same_multikey(&key.public, public))
+    };
+    let given = |public: &str| {
+        let mut keys = release.keys.values();
+        keys.any(|(key, _)| revocation::same_multikey(key, public))
+    };
+    let mut keys = revocation::held_keys(held).keys().to_vec();
+    keys.retain(|public| !given(public) && !named(public));
+    keys
+}
+
+/// The public keys the service's DID document gives for `kids`, to destroy them.
 async fn published_under(ctx: &PullContext<'_>, kids: &[String]) -> Vec<(String, String)> {
     let identity = ctx.identity;
     let read = own_document_as_published(ctx.store, &identity.did, &identity.did_resolver).await;
-    let Some((document, _)) = read else {
+    read.map(|(document, _)| named_in(&identity.did, &document, kids))
+        .unwrap_or_default()
+}
+
+/// The public keys `document` gives for `kids`: in any place, since a revoked
+/// key is under no relationship any more. None for a DID whose history cannot be
+/// verified (did:web): whoever serves that document could have any key destroyed.
+fn named_in(did: &str, document: &Value, kids: &[String]) -> Vec<(String, String)> {
+    if !revocation::history_is_validated(did) {
         return Vec::new();
-    };
-    ["authentication", "assertionMethod", "keyAgreement"]
-        .into_iter()
-        .flat_map(|list| listed_in_order(&identity.did, &document, list))
-        .filter(|m| kids.contains(&m.kid))
-        .filter_map(|m| Some((m.kid, m.public_multibase?)))
-        .collect()
+    }
+    [
+        "verificationMethod",
+        "authentication",
+        "assertionMethod",
+        "keyAgreement",
+    ]
+    .into_iter()
+    .flat_map(|list| listed_in_order(did, document, list))
+    .filter(|m| kids.contains(&m.kid))
+    .filter_map(|m| Some((m.kid, m.public_multibase?)))
+    .collect()
 }
 
 /// Whether the service signs with the key `kid`, or is reached at it.
@@ -1728,6 +1791,21 @@ mod tests {
             settled: false,
             attempts: 0,
             not_before: 0,
+        }
+    }
+
+    /// Only a document whose history can be verified says which key to destroy,
+    /// also when it lists the key under no relationship.
+    #[test]
+    fn an_unverified_document_names_no_key_to_destroy() {
+        for (did, named) in [(DID, true), ("did:web:example.com", false)] {
+            let kid = format!("{did}#old");
+            let document = json!({ "id": did, "verificationMethod": [
+                { "id": "#old", "type": "Multikey", "controller": did,
+                  "publicKeyMultibase": "z6MkOld" }] });
+            let found = named_in(did, &document, std::slice::from_ref(&kid));
+            let expected = named.then(|| (kid, "z6MkOld".to_string()));
+            assert_eq!(found, Vec::from_iter(expected), "{did}");
         }
     }
 
