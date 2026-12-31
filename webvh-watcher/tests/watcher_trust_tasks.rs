@@ -1237,8 +1237,8 @@ async fn the_high_water_mark_is_compact_and_legacy_rows_migrate() {
 /// A mark admits exactly the logs that extend the one it marks.
 #[tokio::test]
 async fn a_mark_admits_only_extensions() {
-    let (_, one) = did_log("gina", 1).await;
     let (_, two) = did_log("gina", 2).await;
+    let one = two.lines().next().unwrap().to_string();
     let mark = watcher_ops::HighWaterMark::of(&one);
     assert!(mark.admits(&one).is_ok(), "the same log");
     assert!(mark.admits(&two).is_ok(), "an extension");

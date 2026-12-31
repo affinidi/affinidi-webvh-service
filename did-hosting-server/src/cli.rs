@@ -128,6 +128,10 @@ pub enum Command {
         /// not to a file.
         #[arg(long, default_value = "setup-offline-state.toml")]
         state: PathBuf,
+        /// Allow replacing the keys of a service that the secret store holds
+        /// under the same name. Stop that service first.
+        #[arg(long)]
+        force_reprovision: bool,
     },
     /// Step 2/2 of the offline setup wizard.
     ///

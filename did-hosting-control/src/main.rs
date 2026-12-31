@@ -95,7 +95,12 @@ async fn main() {
                     std::process::exit(setup_recipe::map_exit_code(&e));
                 }
             } else {
-                exit_on_error("Setup error", setup::run_setup(setup_key_file).await);
+                if let Err(e) = setup::run_setup(setup_key_file, force_reprovision).await {
+                    eprintln!("Setup error: {e}");
+                    std::process::exit(did_hosting_common::server::setup_recipe::wizard_exit_code(
+                        &e,
+                    ));
+                }
             }
         }
         Some(Command::Uninstall { yes }) => {
@@ -114,10 +119,20 @@ async fn main() {
             );
             std::process::exit(code);
         }
-        Some(Command::SetupOfflinePrepare { request, state }) => exit_on_error(
-            "Setup error",
-            setup::run_setup_offline_prepare(request, state).await,
-        ),
+        Some(Command::SetupOfflinePrepare {
+            request,
+            state,
+            force_reprovision,
+        }) => {
+            if let Err(e) =
+                setup::run_setup_offline_prepare(request, state, force_reprovision).await
+            {
+                eprintln!("Setup error: {e}");
+                std::process::exit(did_hosting_common::server::setup_recipe::wizard_exit_code(
+                    &e,
+                ));
+            }
+        }
         Some(Command::SetupOfflineComplete {
             bundle,
             expect_digest,

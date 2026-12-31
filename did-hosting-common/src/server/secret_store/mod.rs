@@ -559,6 +559,13 @@ pub trait SecretStore: Send + Sync {
     fn get(&self) -> BoxFuture<'_, Result<Option<ServerSecrets>, AppError>>;
     fn set(&self, secrets: &ServerSecrets) -> BoxFuture<'_, Result<(), AppError>>;
 
+    /// Whether the store can be written to and gives back what it was given,
+    /// without changing anything it holds. Setup asks before there are keys
+    /// that only it has. A store that cannot tell answers for reading alone.
+    fn check_writable(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        Box::pin(async move { self.get().await.map(|_| ()) })
+    }
+
     /// Read the persisted offline-bootstrap ephemeral seed, and the suite
     /// its request asked for, if any.
     ///
@@ -639,6 +646,14 @@ pub fn envelope_location(secrets: &SecretsConfig, config_path: &Path) -> String 
     }
 }
 
+/// The envelope member [`SecretStore::check_writable`] stores for a moment.
+const WRITE_CHECK_MEMBER: &str = "write_check";
+
+/// How long after its write the check still begins another read, and the pause
+/// between two reads. With one read's I/O timeout, about 30 seconds in all.
+const WRITE_CHECK_WAIT: Duration = Duration::from_secs(10);
+const WRITE_CHECK_PAUSE: Duration = Duration::from_secs(1);
+
 /// A [`SecretStore`] over any `vti-secrets` backend: the [`StoredSecrets`]
 /// envelope is the backend's payload.
 ///
@@ -692,17 +707,69 @@ impl EnvelopeStore {
         let _turn = tokio::time::timeout(self.wait, self.slot.lock())
             .await
             .map_err(|_| self.timed_out("waiting for another update of", self.wait))?;
-        let mut env = tokio::time::timeout(self.io_timeout, self.load())
-            .await
-            .map_err(|_| self.timed_out("reading", self.io_timeout))??;
+        let mut env = self.read_bounded().await?;
         if !change(&mut env) {
             return Ok(());
         }
+        self.write_bounded(&env).await
+    }
+
+    /// [`Self::load`], for at most the I/O timeout.
+    async fn read_bounded(&self) -> Result<StoredSecrets, AppError> {
+        tokio::time::timeout(self.io_timeout, self.load())
+            .await
+            .map_err(|_| self.timed_out("reading", self.io_timeout))?
+    }
+
+    /// Write the envelope, for at most the I/O timeout.
+    async fn write_bounded(&self, env: &StoredSecrets) -> Result<(), AppError> {
         let bytes = env.to_bytes()?;
         tokio::time::timeout(self.io_timeout, self.inner.set(&bytes))
             .await
             .map_err(|_| self.timed_out("writing", self.io_timeout))?
             .map_err(from_vti)
+    }
+
+    /// [`SecretStore::check_writable`]: store a mark beside what the envelope
+    /// holds, read it back, and take it away again. The entry itself is
+    /// tested, since a credential may be allowed to write that one only. An
+    /// entry that did not exist is left as an empty envelope, which reads as
+    /// no keys: not every backend can delete one.
+    ///
+    /// A cloud store may answer with the older version for a moment after a
+    /// write, so the mark is waited for.
+    async fn write_and_read_back(&self) -> Result<(), AppError> {
+        let _turn = tokio::time::timeout(self.wait, self.slot.lock())
+            .await
+            .map_err(|_| self.timed_out("waiting for another update of", self.wait))?;
+        let mut env = self.read_bounded().await?;
+        let mark = serde_json::Value::String(uuid::Uuid::new_v4().to_string());
+        env.other.insert(WRITE_CHECK_MEMBER.into(), mark.clone());
+        self.write_bounded(&env).await?;
+        let written = tokio::time::Instant::now();
+        loop {
+            let read = self.read_bounded().await;
+            if let Ok(stored) = &read
+                && stored.other.get(WRITE_CHECK_MEMBER) == Some(&mark)
+            {
+                // The mark comes out of what is stored now, with anything
+                // another process has written meanwhile.
+                env = read?;
+                env.other.remove(WRITE_CHECK_MEMBER);
+                return self.write_bounded(&env).await;
+            }
+            if written.elapsed() >= WRITE_CHECK_WAIT {
+                // Nothing is written back: the mark may be missing because
+                // another process has stored something else.
+                read?;
+                return Err(AppError::SecretStore(format!(
+                    "{} did not give back what was stored there {}s before",
+                    self.location,
+                    written.elapsed().as_secs()
+                )));
+            }
+            tokio::time::sleep(WRITE_CHECK_PAUSE).await;
+        }
     }
 
     fn timed_out(&self, what: &str, after: Duration) -> AppError {
@@ -717,6 +784,10 @@ impl EnvelopeStore {
 impl SecretStore for EnvelopeStore {
     fn get(&self) -> BoxFuture<'_, Result<Option<ServerSecrets>, AppError>> {
         Box::pin(async move { Ok(self.load().await?.secrets.take()) })
+    }
+
+    fn check_writable(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        Box::pin(self.write_and_read_back())
     }
 
     fn set(&self, secrets: &ServerSecrets) -> BoxFuture<'_, Result<(), AppError>> {

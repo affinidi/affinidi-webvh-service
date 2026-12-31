@@ -601,6 +601,94 @@ impl SeedStore for SlowBackend {
     }
 }
 
+/// A backend that accepts every write and keeps none. Counts them.
+#[derive(Default)]
+struct ForgetfulBackend(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl SeedStore for ForgetfulBackend {
+    fn get(&self) -> VtiFuture<'_, Option<Vec<u8>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn set(&self, _: &[u8]) -> VtiFuture<'_, ()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A backend whose first read after a write still answers with the version
+/// before it.
+#[derive(Default)]
+struct LateBackend(std::sync::Mutex<LateEntry>);
+
+#[derive(Default)]
+struct LateEntry {
+    stored: Option<Vec<u8>>,
+    before: Option<Vec<u8>>,
+    /// The next read answers with `before`.
+    late: bool,
+}
+
+impl SeedStore for LateBackend {
+    fn get(&self) -> VtiFuture<'_, Option<Vec<u8>>> {
+        let mut entry = self.0.lock().unwrap();
+        let bytes = if std::mem::take(&mut entry.late) {
+            entry.before.take()
+        } else {
+            entry.stored.clone()
+        };
+        Box::pin(async { Ok(bytes) })
+    }
+
+    fn set(&self, secret: &[u8]) -> VtiFuture<'_, ()> {
+        let mut entry = self.0.lock().unwrap();
+        entry.before = entry.stored.replace(secret.to_vec());
+        entry.late = true;
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The write check waits for a store that shows a write a moment later.
+#[tokio::test(start_paused = true)]
+async fn the_write_check_waits_for_a_late_store() {
+    let store = EnvelopeStore::new(
+        Box::<LateBackend>::default(),
+        format!("test entry {}", uuid::Uuid::new_v4()),
+    );
+    store.check_writable().await.unwrap();
+}
+
+/// The write check leaves the envelope as it was, with what a newer release
+/// stored in it, and finds a backend that does not keep what it is given.
+#[tokio::test(start_paused = true)]
+async fn the_write_check_changes_nothing() {
+    let before = br#"{"bootstrap_seed":"c2VlZA==","from_a_newer_release":"kept"}"#.to_vec();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(before.clone())));
+    let store = EnvelopeStore::new(
+        Box::new(SlowBackend {
+            bytes: shared.clone(),
+            hang_reads: false,
+        }),
+        format!("test entry {}", uuid::Uuid::new_v4()),
+    );
+    store.check_writable().await.unwrap();
+    let value = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+    assert_eq!(
+        value(shared.lock().unwrap().as_ref().unwrap()),
+        value(&before)
+    );
+
+    // What it holds instead stays: the only write was the mark.
+    let writes = std::sync::Arc::default();
+    let store = EnvelopeStore::new(
+        Box::new(ForgetfulBackend(std::sync::Arc::clone(&writes))),
+        format!("test entry {}", uuid::Uuid::new_v4()),
+    );
+    let e = store.check_writable().await.unwrap_err().to_string();
+    assert!(e.contains("did not give back"), "{e}");
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// Writes of the keys and of the bootstrap seed, racing in one process, both
 /// land: neither overwrites the other with the envelope it read first. Two
 /// stores over the same entry share its write slot, as the stores the

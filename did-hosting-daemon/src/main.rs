@@ -164,6 +164,10 @@ enum Command {
         /// Path for the pending state file (plain TOML, no secrets).
         #[arg(long, default_value = "setup-offline-state.toml")]
         state: PathBuf,
+        /// Allow replacing the keys of a service that the secret store holds
+        /// under the same name. Stop that service first.
+        #[arg(long)]
+        force_reprovision: bool,
     },
     /// Step 2/2 of the offline setup wizard.
     SetupOfflineComplete {
@@ -269,10 +273,14 @@ async fn main() {
                     std::process::exit(setup_recipe::map_exit_code(&e));
                 }
             } else {
-                cli::exit_on_error(
-                    "Setup error",
-                    setup::run_wizard(config_path.clone(), setup_key_file).await,
-                );
+                if let Err(e) =
+                    setup::run_wizard(config_path.clone(), setup_key_file, force_reprovision).await
+                {
+                    eprintln!("Setup error: {e}");
+                    std::process::exit(did_hosting_common::server::setup_recipe::wizard_exit_code(
+                        &e,
+                    ));
+                }
             }
         }
         Some(Command::Uninstall { yes }) => {
@@ -284,10 +292,25 @@ async fn main() {
                 setup_recipe::run_uninstall(&config_path, yes).await,
             );
         }
-        Some(Command::SetupOfflinePrepare { request, state }) => cli::exit_on_error(
-            "Setup error",
-            setup::run_setup_offline_prepare(config_path.clone(), request, state).await,
-        ),
+        Some(Command::SetupOfflinePrepare {
+            request,
+            state,
+            force_reprovision,
+        }) => {
+            if let Err(e) = setup::run_setup_offline_prepare(
+                config_path.clone(),
+                request,
+                state,
+                force_reprovision,
+            )
+            .await
+            {
+                eprintln!("Setup error: {e}");
+                std::process::exit(did_hosting_common::server::setup_recipe::wizard_exit_code(
+                    &e,
+                ));
+            }
+        }
         Some(Command::SetupOfflineComplete {
             bundle,
             expect_digest,
