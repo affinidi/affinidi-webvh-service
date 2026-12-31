@@ -452,12 +452,6 @@ const EXEMPT: &[Exemption] = &[
         "authenticates to the VTA with the VTA credential, which is no key of the identity",
     ),
     (
-        "did-hosting-common/src/server/vta_setup/online.rs::confirm_context",
-        "fn confirm_context(mut outcome:OnlineProvisionOutcome",
-        1,
-        "authenticates to the VTA with the VTA credential, which is no key of the identity",
-    ),
-    (
         "did-hosting-common/src/server/key_pull.rs::read_credential",
         "fn read_credential(secret_store:&dyn SecretStore",
         1,

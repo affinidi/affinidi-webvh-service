@@ -258,13 +258,15 @@ pub async fn apply_recipe(
     });
     let messages: Arc<dyn OperatorMessages> = Arc::new(WebvhWatcherMessages);
     let outcome = run_vta_for_recipe(&recipe, ask, messages, setup_key, offline_seed).await?;
-    let own_context_id = outcome.context_id();
+    let context = outcome.context();
 
-    let (did, signing, ka, vta_did, vta_url, credential, log_entry) = match outcome {
+    let (did, signing, ka, operating_keys, vta_did, vta_url, credential, log_entry) = match outcome
+    {
         VtaSetupOutcome::Online(o) => (
             o.integration_did,
             o.integration_signing_key_mb,
             o.integration_ka_key_mb,
+            o.integration_operating_keys,
             Some(o.vta_did),
             o.vta_url,
             Some(o.vta_credential_b64),
@@ -274,6 +276,7 @@ pub async fn apply_recipe(
             o.did,
             o.signing_key_multibase,
             o.key_agreement_multibase,
+            o.operating_keys,
             Some(o.vta_did),
             o.vta_url,
             None,
@@ -353,7 +356,8 @@ pub async fn apply_recipe(
         vta: VtaConfig {
             url: vta_url,
             did: vta_did,
-            context_id: own_context_id,
+            // Written once the VTA confirms it.
+            context_id: None,
         },
         identity: Default::default(),
         replay: Default::default(),
@@ -376,7 +380,7 @@ pub async fn apply_recipe(
         jwt_signing_key: vta_setup::generate_ed25519_multibase(),
         vta_credential: credential,
         retired: Vec::new(),
-        operating_keys: Default::default(),
+        operating_keys: operating_keys.into(),
     };
     crate::secret_store::create_secret_store(&config)?
         .set(&secrets)
@@ -402,6 +406,10 @@ pub async fn apply_recipe(
             "  DID log entry written to {} — publish it on a hosting server.",
             log_path.display()
         );
+    }
+
+    if let Some(context) = context {
+        context.record(&recipe.output.config_path).await;
     }
 
     eprintln!();

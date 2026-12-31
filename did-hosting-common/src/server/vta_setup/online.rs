@@ -68,12 +68,9 @@ pub struct OnlineProvisionOutcome {
     /// The runtime path is unchanged: it deserialises this and calls
     /// `SessionStore::login` exactly like before.
     pub vta_credential_b64: String,
-    /// The VTA context to record in the config (`[vta] context_id`), for the
-    /// service to fetch its keys from at runtime: only one that the VTA
-    /// confirms to have [`Self::integration_did`] as its DID. A context shared
-    /// with another service has that one's, and the VTA's answers about that
-    /// DID's keys would be taken for this one's.
-    pub context_id: Option<String>,
+    /// The VTA context the DID was minted in, to be confirmed and recorded once
+    /// all the rest of this is saved ([`MintedContext::record`]).
+    pub context: MintedContext,
 }
 
 /// Drive the online provision-integration round-trip end-to-end.
@@ -125,7 +122,7 @@ pub async fn online_provision_setup(
     // operator sees the final lines before our success summary.
     let _ = drain.await;
 
-    Ok(confirm_context(reply_to_outcome(reply, vta_did, &setup_pk_mb)?, context_id).await)
+    reply_to_outcome(reply, vta_did, &setup_pk_mb, context_id)
 }
 
 /// Drive the online provision-integration round-trip *honouring the
@@ -175,8 +172,7 @@ pub async fn online_provision_flight(
         match event {
             // REST one-shot path completes here.
             VtaEvent::Connected { reply, .. } => {
-                let outcome = reply_to_outcome(reply, vta_did, &setup_pk_mb)?;
-                return Ok(confirm_context(outcome, ask.context).await);
+                return reply_to_outcome(reply, vta_did, &setup_pk_mb, ask.context);
             }
             VtaEvent::Failed(reason) => {
                 eprintln!();
@@ -206,8 +202,7 @@ pub async fn online_provision_flight(
                 while let Some(fev) = frx.recv().await {
                     match fev {
                         VtaEvent::Connected { reply, .. } => {
-                            let outcome = reply_to_outcome(reply, vta_did, &setup_pk_mb)?;
-                            return Ok(confirm_context(outcome, ask.context).await);
+                            return reply_to_outcome(reply, vta_did, &setup_pk_mb, ask.context);
                         }
                         VtaEvent::Failed(reason) => {
                             eprintln!();
@@ -239,6 +234,7 @@ pub(super) fn reply_to_outcome(
     reply: vta_sdk::provision_client::VtaReply,
     vta_did: String,
     setup_pk_mb: &str,
+    context_id: String,
 ) -> Result<OnlineProvisionOutcome, Box<dyn std::error::Error>> {
     use vta_sdk::provision_client::VtaReply;
 
@@ -288,6 +284,17 @@ pub(super) fn reply_to_outcome(
         vta_url.as_deref(),
     )?;
 
+    let context = MintedContext {
+        credential: CredentialBundle {
+            did: admin_did.clone(),
+            private_key_multibase: admin_signing_key_mb.clone(),
+            vta_did: vta_did.clone(),
+            vta_url: vta_url.clone(),
+        },
+        context_id,
+        minted: integration_did.clone(),
+    };
+
     Ok(OnlineProvisionOutcome {
         integration_did,
         integration_signing_key_mb,
@@ -299,52 +306,100 @@ pub(super) fn reply_to_outcome(
         vta_did,
         vta_url,
         vta_credential_b64,
-        context_id: None,
+        context,
     })
 }
 
 /// How long setup waits for the VTA to say which DID a context has.
 const CONTEXT_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Ask the VTA which DID `context_id` has, and set the outcome's `context_id`
-/// when it is the one just minted. Otherwise say what that means for the
-/// service. Never fails the setup: the DID is minted, and the service runs
-/// without fetching keys.
-async fn confirm_context(
-    mut outcome: OnlineProvisionOutcome,
-    context_id: String,
-) -> OnlineProvisionOutcome {
-    let credential = CredentialBundle {
-        did: outcome.admin_did.clone(),
-        private_key_multibase: outcome.admin_signing_key_mb.clone(),
-        vta_did: outcome.vta_did.clone(),
-        vta_url: outcome.vta_url.clone(),
-    };
-    // Boxed: held inline, the VTA client's future makes a service's `main` too
-    // deep for the compiler of the minimum Rust version.
-    let ask = Box::pin(crate::server::key_pull::context_did(
-        &credential,
-        &context_id,
-    ));
-    let answer = tokio::time::timeout(CONTEXT_ANSWER_TIMEOUT, ask)
-        .await
-        .unwrap_or_else(|_| Err("the VTA did not answer in time".into()));
-    match check_context(&context_id, &outcome.integration_did, answer) {
-        Ok(()) => {
-            eprintln!("  [OK] The service will fetch its keys from the VTA context `{context_id}`");
-            eprintln!();
-            eprintln!("{}", key_change_grant(&context_id, &outcome.admin_did));
-            eprintln!();
-            outcome.context_id = Some(context_id);
-        }
-        Err(why) => {
-            eprintln!();
-            eprintln!("  NOTE: this service will not fetch its keys from the VTA by itself.");
-            eprintln!("  {why}");
-            eprintln!();
+/// The VTA context a service's DID was minted in.
+#[derive(Clone)]
+pub struct MintedContext {
+    /// The service's own credential for the VTA.
+    pub(super) credential: CredentialBundle,
+    pub(super) context_id: String,
+    /// The DID just minted.
+    pub(super) minted: String,
+}
+
+impl MintedContext {
+    /// Ask the VTA which DID the context has, and write the context as `[vta]
+    /// context_id` to the config at `config_path` when it is the one just
+    /// minted: the service then fetches its keys from there. A context shared
+    /// with another service has that one's DID, and the VTA's answers about
+    /// that DID's keys would be taken for this one's.
+    ///
+    /// Only after the config and the secrets are saved: this waits for the VTA,
+    /// and what the VTA minted exists nowhere else until then. Never fails the
+    /// setup, since the service runs without fetching keys: what is left to do
+    /// is printed.
+    pub async fn record(self, config_path: &Path) {
+        eprintln!();
+        eprintln!(
+            "  Checking the VTA context `{}`, for up to {} s. Everything else is saved.",
+            self.context_id,
+            CONTEXT_ANSWER_TIMEOUT.as_secs()
+        );
+        // Boxed: held inline, the VTA client's future makes a service's `main`
+        // too deep for the compiler of the minimum Rust version.
+        let ask = Box::pin(crate::server::key_pull::context_did(
+            &self.credential,
+            &self.context_id,
+        ));
+        let answer = tokio::time::timeout(CONTEXT_ANSWER_TIMEOUT, ask)
+            .await
+            .unwrap_or_else(|_| Err("the VTA did not answer in time".into()));
+        self.record_answer(answer, config_path);
+    }
+
+    pub(super) fn record_answer(&self, answer: Result<Option<String>, String>, config_path: &Path) {
+        let context_id = &self.context_id;
+        let written = check_context(context_id, &self.minted, answer).and_then(|()| {
+            write_context_id(config_path, context_id).map_err(|e| {
+                format!(
+                    "{} could not be changed ({e}). Set context_id = \"{context_id}\" under [vta] \
+                     there.",
+                    config_path.display()
+                )
+            })
+        });
+        match written {
+            Ok(()) => {
+                eprintln!(
+                    "  [OK] The service will fetch its keys from the VTA context `{context_id}`"
+                );
+                eprintln!();
+                eprintln!("{}", key_change_grant(context_id, &self.credential.did));
+                eprintln!();
+            }
+            Err(why) => {
+                eprintln!();
+                eprintln!("  NOTE: this service will not fetch its keys from the VTA by itself.");
+                eprintln!("  {why}");
+                eprintln!();
+            }
         }
     }
-    outcome
+}
+
+/// Set `[vta] context_id` in the config that setup just wrote. The file may hold
+/// secrets, so it is replaced whole or not at all, with no copy kept.
+fn write_context_id(
+    config_path: &Path,
+    context_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let text = std::fs::read_to_string(config_path)?;
+    let mut config: toml::Table = toml::from_str(&text)?;
+    config
+        .entry("vta")
+        .or_insert_with(|| toml::Table::new().into())
+        .as_table_mut()
+        .ok_or("[vta] is not a table")?
+        .insert("context_id".into(), context_id.into());
+    let new = toml::to_string_pretty(&config)?;
+    crate::server::config::retired::write_rewrite(config_path, &text, &new, "", false)?;
+    Ok(())
 }
 
 /// Whether `answer`, the DID the VTA says `context_id` has, is `minted`. The

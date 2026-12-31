@@ -77,7 +77,7 @@ pub async fn run_wizard(
         }
     }
 
-    // 1. Output path
+    // Output path
     let default_path = config_path
         .as_ref()
         .map(|p| p.display().to_string())
@@ -104,7 +104,7 @@ pub async fn run_wizard(
         }
     }
 
-    // 2. Public URL — this becomes the server's DID identifier
+    // Public URL — this becomes the server's DID identifier
     eprintln!();
     eprintln!("  This server needs its own DID identity (did:webvh). The URL you");
     eprintln!("  provide here determines the DID — for example, if you enter");
@@ -119,14 +119,55 @@ pub async fn run_wizard(
     // The URL is validated, so the shared splitter sees a well-formed one.
     let (_, did_path) = split_origin_and_did_path(&public_url);
 
-    // 3. VTA online provision — mint ephemeral did:key, print PNM
-    //    `contexts create` command, then drive run_provision.
-    //    Headless phase 2 supplies a pre-loaded setup key.
+    // VTA online provision — mint ephemeral did:key, print PNM
+    // `contexts create` command, then drive run_provision.
+    // Headless phase 2 supplies a pre-loaded setup key.
     let messages: Arc<dyn OperatorMessages> = Arc::new(WebvhServerMessages);
     let preloaded_setup_key = match preloaded_setup_key_file.as_deref() {
         Some(path) => Some(EphemeralSetupKey::load_from(path)?),
         None => None,
     };
+    // Everything is asked before the VTA mints: what it mints is in memory only
+    // until the config and the secrets are written, with nothing in between.
+
+    // Control plane DID (for DIDComm sync)
+    eprintln!();
+    eprintln!("  The control plane manages all DIDs and replicates them to this");
+    eprintln!("  server as signed Trust Tasks. Enter the control plane's DID: it is");
+    eprintln!("  the only party this server takes directives from, and the server");
+    eprintln!("  does not start without it. (For a single host with no separate");
+    eprintln!("  control plane, run did-hosting-daemon instead.)");
+    eprintln!();
+    let control_did = Some(prompt_control_did()?);
+
+    // Host / Port
+    let host = setup_prompts::prompt_listen_host("0.0.0.0")?;
+    let port = setup_prompts::prompt_listen_port(8530)?;
+
+    // Log level / format
+    let log_levels = ["info", "debug", "warn", "error", "trace"];
+    let log_level_idx = Select::new()
+        .with_prompt("Log level")
+        .items(log_levels)
+        .default(0)
+        .interact()?;
+    let log_level = log_levels[log_level_idx].to_string();
+
+    let log_format = setup_prompts::prompt_log_format()?;
+
+    // Data directory
+    let data_dir: String = Input::new()
+        .with_prompt("Data directory")
+        .default("data/did-hosting-server".to_string())
+        .interact_text()?;
+
+    // Secrets backend selection
+    let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
+        "did-hosting-server-secrets",
+        "webvh",
+    )
+    .await?;
+
     // The mediator + transport are chosen inside `run_online_provision`,
     // before the mint, so the selection is embedded in the minted DID's
     // service block (mediator-configured servers advertise their transports).
@@ -138,61 +179,13 @@ pub async fn run_wizard(
     } = run_online_provision(&public_url, messages, preloaded_setup_key).await?;
     let did_result_log_entry = outcome.did_log_entry.clone();
 
-    if let Some(ref log_entry) = did_result_log_entry {
-        eprintln!();
-        eprintln!("  DID Log Entry:");
-        eprintln!("  ---");
-        for line in log_entry.lines() {
-            eprintln!("  {line}");
-        }
-        eprintln!("  ---");
-    }
-
-    // 4. Control plane DID (for DIDComm sync)
-    eprintln!();
-    eprintln!("  The control plane manages all DIDs and replicates them to this");
-    eprintln!("  server as signed Trust Tasks. Enter the control plane's DID: it is");
-    eprintln!("  the only party this server takes directives from, and the server");
-    eprintln!("  does not start without it. (For a single host with no separate");
-    eprintln!("  control plane, run did-hosting-daemon instead.)");
-    eprintln!();
-    let control_did = Some(prompt_control_did()?);
-
-    // 5. Host / Port
-    let host = setup_prompts::prompt_listen_host("0.0.0.0")?;
-    let port = setup_prompts::prompt_listen_port(8530)?;
-
-    // 6. Log level / format
-    let log_levels = ["info", "debug", "warn", "error", "trace"];
-    let log_level_idx = Select::new()
-        .with_prompt("Log level")
-        .items(log_levels)
-        .default(0)
-        .interact()?;
-    let log_level = log_levels[log_level_idx].to_string();
-
-    let log_format = setup_prompts::prompt_log_format()?;
-
-    // 7. Data directory
-    let data_dir: String = Input::new()
-        .with_prompt("Data directory")
-        .default("data/did-hosting-server".to_string())
-        .interact_text()?;
-
     // `ServerSecrets` carries a `jwt_signing_key` for every service alike, but
     // this edge has no JWT-based session auth to sign with it (deleted along
     // with the rest of its REST management surface); generated silently,
     // with no operator-facing announcement implying it matters.
     let jwt_signing_key = vta_setup::generate_ed25519_multibase();
 
-    // 9. Secrets backend selection
-    let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
-        "did-hosting-server-secrets",
-        "webvh",
-    )
-    .await?;
-
-    // 10. Build and write config
+    // Build and write config
     let config = AppConfig {
         features: FeaturesConfig {
             didcomm: FeaturesConfig::transport_choice(didcomm, tsp).0,
@@ -233,7 +226,8 @@ pub async fn run_wizard(
         vta: VtaConfig {
             url: outcome.vta_url.clone(),
             did: Some(outcome.vta_did.clone()),
-            context_id: outcome.context_id.clone(),
+            // Written once the VTA confirms it.
+            context_id: None,
         },
         stats: crate::config::StatsConfig::default(),
         identity: Default::default(),
@@ -245,7 +239,7 @@ pub async fn run_wizard(
     std::fs::write(&output_path, &toml_str)?;
     eprintln!("  Configuration written to {}", output_path.display());
 
-    // 13. Store secrets
+    // Store secrets
     let server_secrets = ServerSecrets {
         signing_key: outcome.integration_signing_key_mb,
         key_agreement_key: outcome.integration_ka_key_mb,
@@ -259,7 +253,17 @@ pub async fn run_wizard(
     secret_store.set(&server_secrets).await?;
     eprintln!("  Secrets stored in secret store.");
 
-    // 14. Import DID log entry into store at the correct path
+    if let Some(ref log_entry) = did_result_log_entry {
+        eprintln!();
+        eprintln!("  DID Log Entry:");
+        eprintln!("  ---");
+        for line in log_entry.lines() {
+            eprintln!("  {line}");
+        }
+        eprintln!("  ---");
+    }
+
+    // Import DID log entry into store at the correct path
     if let Some(ref log_entry) = did_result_log_entry {
         eprintln!();
         eprintln!("  Importing server DID into store at path '{did_path}'...");
@@ -296,7 +300,9 @@ pub async fn run_wizard(
         eprintln!("  server_did updated in {}", output_path.display());
     }
 
-    // 15. Summary
+    outcome.context.record(&output_path).await;
+
+    // Summary
     eprintln!();
     eprintln!("  Setup complete!");
     eprintln!();

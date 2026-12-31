@@ -113,12 +113,13 @@ pub async fn apply_recipe(
 
     let outcome =
         run_vta_for_recipe(&recipe, ask, messages, setup_key, offline_complete_seed).await?;
-    let own_context_id = outcome.context_id();
+    let context = outcome.context();
 
     let (
         witness_did,
         signing_priv,
         ka_priv,
+        operating_keys,
         vta_did_persisted,
         vta_url,
         vta_credential_b64,
@@ -128,6 +129,7 @@ pub async fn apply_recipe(
             o.integration_did,
             o.integration_signing_key_mb,
             o.integration_ka_key_mb,
+            o.integration_operating_keys,
             Some(o.vta_did),
             o.vta_url,
             Some(o.vta_credential_b64),
@@ -137,6 +139,7 @@ pub async fn apply_recipe(
             o.did,
             o.signing_key_multibase,
             o.key_agreement_multibase,
+            o.operating_keys,
             Some(o.vta_did),
             o.vta_url,
             None,
@@ -218,7 +221,8 @@ pub async fn apply_recipe(
         vta: VtaConfig {
             url: vta_url,
             did: vta_did_persisted,
-            context_id: own_context_id,
+            // Written once the VTA confirms it.
+            context_id: None,
         },
         identity: Default::default(),
         replay: Default::default(),
@@ -244,7 +248,7 @@ pub async fn apply_recipe(
         jwt_signing_key,
         vta_credential: vta_credential_b64,
         retired: Vec::new(),
-        operating_keys: Default::default(),
+        operating_keys: operating_keys.into(),
     };
     let secret_store = create_secret_store(&config)?;
     secret_store.set(&server_secrets).await?;
@@ -299,6 +303,10 @@ pub async fn apply_recipe(
         store_acl_entry(&acl_ks, &entry).await?;
         store.persist().await?;
         eprintln!("  [setup-recipe] admin ACL entry added for {admin_did}");
+    }
+
+    if let Some(context) = context {
+        context.record(&recipe.output.config_path).await;
     }
 
     eprintln!();

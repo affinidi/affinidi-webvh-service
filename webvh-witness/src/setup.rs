@@ -75,7 +75,7 @@ pub async fn run_wizard(
         }
     }
 
-    // 1. Output path
+    // Output path
     let default_path = config_path
         .as_ref()
         .map(|p| p.display().to_string())
@@ -102,7 +102,7 @@ pub async fn run_wizard(
         }
     }
 
-    // 2. Feature selection
+    // Feature selection
     let feature_items = &[
         "DIDComm Messaging",
         "HTTP listener (Trust Tasks over HTTPS, health)",
@@ -116,18 +116,19 @@ pub async fn run_wizard(
     let enable_didcomm = selected.contains(&0);
     let enable_http_listener = selected.contains(&1);
 
-    // 3. VTA online provision: prompt for VTA DID + context + mediator,
-    //    mint ephemeral did:key, print PNM `contexts create` command,
-    //    drive run_provision with the `did-hosting-server` template.
-    //    Headless phase 2 supplies a pre-loaded setup key.
+    // VTA online provision: prompt for VTA DID + context + mediator,
+    // mint ephemeral did:key, print PNM `contexts create` command,
+    // drive run_provision with the `did-hosting-server` template.
+    // Headless phase 2 supplies a pre-loaded setup key.
     let messages: Arc<dyn OperatorMessages> = Arc::new(WebvhWitnessMessages);
     let preloaded_setup_key = match preloaded_setup_key_file.as_deref() {
         Some(path) => Some(EphemeralSetupKey::load_from(path)?),
         None => None,
     };
-    let (mediator_did, outcome) = run_online_provision(messages, preloaded_setup_key).await?;
+    // Everything is asked before the VTA mints: what it mints is in memory only
+    // until the config and the secrets are written, with nothing in between.
 
-    // 4. DID hosting URL (where did-hosting-server serves DIDs)
+    // DID hosting URL (where did-hosting-server serves DIDs)
     eprintln!();
     eprintln!("  The witness DID will be hosted on your did-hosting-server.");
     eprintln!();
@@ -135,34 +136,18 @@ pub async fn run_wizard(
         setup_prompts::prompt_url("DID hosting URL (e.g. https://did.example.com)", false)?;
     let _did_hosting_url = did_hosting_url.trim_end_matches('/').to_string();
 
-    // 5. DID path
+    // DID path
     let did_path: String = Input::new()
         .with_prompt("DID path on the server")
         .default("services/witness".into())
         .interact_text()?;
 
-    // 6. Persist DID log entry (if the template emitted one) so the
-    //    operator can publish it on the webvh hosting server.
-    if let Some(ref log_entry) = outcome.did_log_entry {
-        let default_log_path = "witness-did.jsonl".to_string();
-        let log_path: String = Input::new()
-            .with_prompt("DID log entry output file")
-            .default(default_log_path)
-            .interact_text()?;
+    let log_path: String = Input::new()
+        .with_prompt("DID log entry output file")
+        .default("witness-did.jsonl".to_string())
+        .interact_text()?;
 
-        vta_setup::write_log_entry_file(log_entry, &PathBuf::from(&log_path))?;
-        eprintln!("  DID log entry written to {log_path}");
-
-        eprintln!();
-        eprintln!("  DID Log Entry:");
-        eprintln!("  ---");
-        for line in log_entry.lines() {
-            eprintln!("  {line}");
-        }
-        eprintln!("  ---");
-    }
-
-    // 9. Host / Port
+    // Host / Port
     let host = setup_prompts::prompt_listen_host("0.0.0.0")?;
     let port = setup_prompts::prompt_listen_port(
         did_hosting_common::server::setup_recipe::SetupRecipe::default_port(
@@ -170,7 +155,7 @@ pub async fn run_wizard(
         ),
     )?;
 
-    // 10. Log level / format
+    // Log level / format
     let log_levels = ["info", "debug", "warn", "error", "trace"];
     let log_level_idx = Select::new()
         .with_prompt("Log level")
@@ -181,24 +166,26 @@ pub async fn run_wizard(
 
     let log_format = setup_prompts::prompt_log_format()?;
 
-    // 11. Data directory
+    // Data directory
     let data_dir: String = Input::new()
         .with_prompt("Data directory")
         .default("data/webvh-witness".to_string())
         .interact_text()?;
 
-    // 12. JWT signing key (always generated)
-    let jwt_signing_key = vta_setup::generate_ed25519_multibase();
-    eprintln!("  Generated JWT signing key.");
-
-    // 13. Secrets backend selection
+    // Secrets backend selection
     let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
         "webvh-witness-secrets",
         "webvh-witness",
     )
     .await?;
 
-    // 14. Build and write config
+    let (mediator_did, outcome) = run_online_provision(messages, preloaded_setup_key).await?;
+
+    // JWT signing key (always generated)
+    let jwt_signing_key = vta_setup::generate_ed25519_multibase();
+    eprintln!("  Generated JWT signing key.");
+
+    // Build and write config
     let config = AppConfig {
         features: FeaturesConfig {
             didcomm: enable_didcomm.then_some(true),
@@ -233,7 +220,8 @@ pub async fn run_wizard(
         vta: VtaConfig {
             url: outcome.vta_url.clone(),
             did: Some(outcome.vta_did.clone()),
-            context_id: outcome.context_id.clone(),
+            // Written once the VTA confirms it.
+            context_id: None,
         },
         identity: Default::default(),
         replay: Default::default(),
@@ -244,21 +232,37 @@ pub async fn run_wizard(
     std::fs::write(&output_path, &toml_str)?;
     eprintln!("  Configuration written to {}", output_path.display());
 
-    // 15. Store secrets
+    // Store secrets
     let server_secrets = ServerSecrets {
         signing_key: outcome.integration_signing_key_mb.clone(),
         key_agreement_key: outcome.integration_ka_key_mb.clone(),
         jwt_signing_key,
         vta_credential: Some(outcome.vta_credential_b64.clone()),
         retired: Vec::new(),
-        operating_keys: Default::default(),
+        operating_keys: outcome.integration_operating_keys.clone().into(),
     };
 
     let secret_store = create_secret_store(&config)?;
     secret_store.set(&server_secrets).await?;
     eprintln!("  Secrets stored in secret store.");
 
-    // 16. Optional admin ACL bootstrap
+    // Persist DID log entry (if the template emitted one) so the
+    // operator can publish it on the webvh hosting server.
+    if let Some(ref log_entry) = outcome.did_log_entry {
+        eprintln!();
+        eprintln!("  DID Log Entry:");
+        eprintln!("  ---");
+        for line in log_entry.lines() {
+            eprintln!("  {line}");
+        }
+        eprintln!("  ---");
+        vta_setup::write_log_entry_file(log_entry, &PathBuf::from(&log_path))?;
+        eprintln!("  DID log entry written to {log_path}");
+    }
+
+    outcome.context.clone().record(&output_path).await;
+
+    // Optional admin ACL bootstrap
     eprintln!();
     eprintln!("  The Access Control List (ACL) determines who can authenticate");
     eprintln!("  with this service. Without at least one admin entry, all");
@@ -321,7 +325,7 @@ pub async fn run_wizard(
         eprintln!("  Admin ACL entry created for {admin_did}");
     }
 
-    // 17. Summary
+    // Summary
     eprintln!();
     eprintln!("  Setup complete!");
     eprintln!();
@@ -876,7 +880,7 @@ pub async fn run_setup_offline_complete(
         jwt_signing_key,
         vta_credential: None,
         retired: Vec::new(),
-        operating_keys: Default::default(),
+        operating_keys: result.operating_keys.into(),
     };
 
     let secret_store = create_secret_store(&config)?;

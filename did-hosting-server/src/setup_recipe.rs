@@ -162,7 +162,7 @@ pub async fn apply_recipe(
 
     let outcome =
         run_vta_for_recipe(&recipe, ask, messages, setup_key, offline_complete_seed).await?;
-    let own_context_id = outcome.context_id();
+    let context = outcome.context();
 
     // Three terminal shapes: online, offline-complete, or offline-prepare.
     // Server has no self-managed mode (rejected by recipe validation).
@@ -287,7 +287,8 @@ pub async fn apply_recipe(
         vta: VtaConfig {
             url: vta_url,
             did: vta_did_persisted,
-            context_id: own_context_id,
+            // Written once the VTA confirms it.
+            context_id: None,
         },
         stats: StatsConfig::default(),
         identity: Default::default(),
@@ -367,6 +368,10 @@ pub async fn apply_recipe(
             };
         update_server_did_in_config(&recipe.output.config_path, &did_id)
             .map_err(|e| AppError::Config(format!("update server_did: {e}")))?;
+    }
+
+    if let Some(context) = context {
+        context.record(&recipe.output.config_path).await;
     }
 
     eprintln!();

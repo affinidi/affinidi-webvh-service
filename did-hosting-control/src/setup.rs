@@ -75,13 +75,13 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
         }
     }
 
-    // 1. Output path
+    // Output path
     let output_path = prompt_config_output_path()?;
 
-    // 2. VTA online provision: mint ephemeral did:key, print PNM
-    //    `contexts create` command, drive run_provision with the
-    //    `did-hosting-control` template. Headless phase 2 supplies a
-    //    pre-loaded setup key.
+    // VTA online provision: mint ephemeral did:key, print PNM
+    // `contexts create` command, drive run_provision with the
+    // `did-hosting-control` template. Headless phase 2 supplies a
+    // pre-loaded setup key.
     let messages: Arc<dyn OperatorMessages> = Arc::new(WebvhControlMessages);
     let preloaded_setup_key = match preloaded_setup_key_file.as_deref() {
         Some(path) => Some(
@@ -92,6 +92,23 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
     };
 
     let did_shape = prompt_did_shape()?;
+    // Everything is asked before the VTA mints: what it mints is in memory only
+    // until the config and the secrets are written, with nothing in between.
+
+    let log_path = prompt_log_entry_path()?;
+
+    // Public URL, listener, logging, data directory.
+    let runtime = prompt_runtime_settings()?;
+
+    // Secrets backend
+    eprintln!();
+    let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
+        "did-hosting-control-secrets",
+        "webvh",
+    )
+    .await
+    .map_err(|e| AppError::Config(e.to_string()))?;
+
     let (mediator_did, outcome) = run_online_provision(
         messages,
         preloaded_setup_key,
@@ -102,29 +119,11 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
     .await
     .map_err(|e| AppError::Config(format!("VTA provision-integration failed: {e}")))?;
 
-    // 5. Persist DID log entry (if the template emitted one) so the
-    //    operator can publish it on the webvh hosting server.
-    if let Some(ref log_entry) = outcome.did_log_entry {
-        write_did_log_entry(log_entry)?;
-    }
-
-    // 7–10. Public URL, listener, logging, data directory.
-    let runtime = prompt_runtime_settings()?;
-
-    // 11. Secrets backend
-    eprintln!();
-    let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
-        "did-hosting-control-secrets",
-        "webvh",
-    )
-    .await
-    .map_err(|e| AppError::Config(e.to_string()))?;
-
-    // 12. JWT signing key (always generated)
+    // JWT signing key (always generated)
     let jwt_signing_key = vta_setup::generate_ed25519_multibase();
     eprintln!("  Generated JWT signing key.");
 
-    // 13. Store secrets
+    // Store secrets
     let server_secrets = ServerSecrets {
         signing_key: outcome.integration_signing_key_mb.clone(),
         key_agreement_key: outcome.integration_ka_key_mb.clone(),
@@ -134,7 +133,7 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
         operating_keys: outcome.integration_operating_keys.clone().into(),
     };
 
-    // 15. Build and write config
+    // Build and write config
     let config = online_config(
         &outcome,
         mediator_did,
@@ -145,10 +144,17 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
     );
     write_config_and_secrets(&config, &output_path, &server_secrets).await?;
 
-    // 15. Admin ACL bootstrap
+    // The DID log entry (if the template emitted one), for the operator to
+    // publish on the webvh hosting server.
+    if let Some(ref log_entry) = outcome.did_log_entry {
+        write_did_log_entry(log_entry, &log_path)?;
+    }
+    outcome.context.clone().record(&output_path).await;
+
+    // Admin ACL bootstrap
     bootstrap_admin_acl(&config).await?;
 
-    // 16. Summary
+    // Summary
     print_setup_summary(&outcome, &did_shape.path, &output_path);
 
     Ok(())
@@ -216,20 +222,18 @@ fn prompt_did_shape() -> Result<DidShapeAnswers, AppError> {
     })
 }
 
-/// Write the DID log entry the VTA minted to the file the operator names,
-/// and show it.
-fn write_did_log_entry(log_entry: &str) -> Result<(), AppError> {
-    let log_file = PathBuf::from("control-did.jsonl");
-    let default_log_path = log_file.display().to_string();
+/// The file for the DID log entry the VTA mints.
+fn prompt_log_entry_path() -> Result<PathBuf, AppError> {
     let log_path: String = Input::new()
         .with_prompt("DID log entry output file")
-        .default(default_log_path)
+        .default("control-did.jsonl".into())
         .interact_text()
         .map_err(|e| AppError::Config(format!("input error: {e}")))?;
+    Ok(PathBuf::from(log_path))
+}
 
-    vta_setup::write_log_entry_file(log_entry, &PathBuf::from(&log_path))?;
-    eprintln!("  DID log entry written to {log_path}");
-
+/// Show the DID log entry the VTA minted, then write it to `log_path`.
+fn write_did_log_entry(log_entry: &str, log_path: &Path) -> Result<(), AppError> {
     eprintln!();
     eprintln!("  DID Log Entry:");
     eprintln!("  ---");
@@ -237,10 +241,12 @@ fn write_did_log_entry(log_entry: &str) -> Result<(), AppError> {
         eprintln!("  {line}");
     }
     eprintln!("  ---");
+    vta_setup::write_log_entry_file(log_entry, log_path)?;
+    eprintln!("  DID log entry written to {}", log_path.display());
     Ok(())
 }
 
-/// The runtime settings the online wizard asks for once the DID is minted.
+/// The runtime settings the online wizard asks for.
 struct RuntimeAnswers {
     public_url: Option<String>,
     host: String,
@@ -359,7 +365,8 @@ fn online_config(
         vta: VtaConfig {
             url: outcome.vta_url.clone(),
             did: Some(outcome.vta_did.clone()),
-            context_id: outcome.context_id.clone(),
+            // Written once the VTA confirms it.
+            context_id: None,
         },
         registry: RegistryConfig::default(),
         trust_tasks: Default::default(),

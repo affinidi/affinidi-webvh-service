@@ -127,7 +127,7 @@ pub async fn apply_recipe(
 
     let outcome =
         run_vta_for_recipe(&recipe, ask, messages, setup_key, offline_complete_seed).await?;
-    let own_context_id = outcome.context_id();
+    let context = outcome.context();
 
     let (
         server_did_opt,
@@ -267,7 +267,8 @@ pub async fn apply_recipe(
         vta: VtaConfig {
             url: vta_url,
             did: vta_did_persisted,
-            context_id: own_context_id,
+            // Written once the VTA confirms it.
+            context_id: None,
         },
         registry: did_hosting_control::config::RegistryConfig::default(),
         replay: Default::default(),
@@ -407,6 +408,10 @@ pub async fn apply_recipe(
             store.persist().await?;
             eprintln!("  [setup-recipe] provisioning-VTA ACL entry added for {vta_did}");
         }
+    }
+
+    if let Some(context) = context {
+        context.record(&recipe.output.config_path).await;
     }
 
     eprintln!();

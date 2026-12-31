@@ -1117,3 +1117,38 @@ fn a_context_is_recorded_only_with_the_minted_did() {
         );
     }
 }
+
+/// Setup records the context in the config it wrote before, and only when the
+/// VTA confirms it. The rest of the file stays as it is.
+#[test]
+fn the_context_is_written_into_the_saved_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let minted = "did:webvh:abc:service.example";
+    let context = super::online::MintedContext {
+        credential: vta_sdk::credentials::CredentialBundle {
+            did: "did:key:zAdmin".into(),
+            private_key_multibase: "z".into(),
+            vta_did: "did:web:vta.example".into(),
+            vta_url: None,
+        },
+        context_id: "own".into(),
+        minted: minted.into(),
+    };
+    let saved = "[secrets]\nplaintext = \"kept\"\n\n[vta]\ndid = \"did:web:vta.example\"\n";
+    std::fs::write(&path, saved).unwrap();
+    for answer in [
+        Err("no answer".to_string()),
+        Ok(None),
+        Ok(Some("did:web:other.example".into())),
+    ] {
+        context.record_answer(answer, &path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    }
+    context.record_answer(Ok(Some(minted.into())), &path);
+    let config: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(config["vta"]["context_id"].as_str(), Some("own"));
+    assert_eq!(config["vta"]["did"].as_str(), Some("did:web:vta.example"));
+    assert_eq!(config["secrets"]["plaintext"].as_str(), Some("kept"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
