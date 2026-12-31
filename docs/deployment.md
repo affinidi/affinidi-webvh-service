@@ -91,9 +91,11 @@ in at any other:
 - With an `https` `public_url` the cookies are `__Host-did-hosting-access` and
   `__Host-did-hosting-refresh`, `Secure; HttpOnly; SameSite=Lax`. With
   `http://localhost` (or another loopback address) they have no `__Host-` and no
-  `Secure`: for local development only, and the service warns at start. With
+  `Secure`: for local development only. With
   any other `http` address, or none, nobody can sign in to the console; API
   clients still can.
+- The service logs the console's address when it starts, or that nobody can sign
+  in to the console and why. Look for it after an upgrade.
 - **Give the console a host name of its own.** Browsers do not separate cookies
   by port: a service on another port of the same host receives the console's
   session cookies, and can overwrite them. Nothing the control plane sends can
