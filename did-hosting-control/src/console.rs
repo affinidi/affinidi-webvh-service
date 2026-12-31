@@ -24,7 +24,7 @@ use did_hosting_common::server::auth::console_session::{
 };
 use did_hosting_common::server::auth::extractor::AuthState;
 use did_hosting_common::server::auth::session::{
-    delete_session, get_session, get_session_by_refresh, now_epoch,
+    HeldToken, end_session_holding, get_session_by_refresh, now_epoch,
 };
 use did_hosting_common::server::error::AppError;
 
@@ -41,6 +41,8 @@ pub(crate) struct ConsoleExchange {
 
 struct IssuedCookies {
     session_id: String,
+    /// The access token's `jti`: which sign-in of `session_id` this is.
+    token_id: String,
     cookies: Vec<HeaderValue>,
 }
 
@@ -59,7 +61,7 @@ impl ConsoleExchange {
 
     /// Keep `tokens` (a Trust Task's `TokenResponse`) for the cookies, and
     /// return the `ext` that tells the console whose session it now has. If
-    /// they cannot go into cookies, the session is ended.
+    /// they do not fit into cookies, the session is ended.
     pub(crate) async fn keep(&self, state: &AppState, tokens: &Value) -> Result<Value, AppError> {
         let access = tokens["accessToken"]
             .as_str()
@@ -85,12 +87,13 @@ impl ConsoleExchange {
             self.issued
                 .set(IssuedCookies {
                     session_id: claims.session_id.clone(),
+                    token_id: claims.jti.clone(),
                     cookies,
                 })
                 .map_err(|_| AppError::Internal("one request issued two sessions".into()))
         });
         if let Err(e) = kept {
-            end_undelivered(state, &claims.session_id).await;
+            end_undelivered(state, &claims.session_id, &claims.jti).await;
             return Err(e);
         }
         let mut session = json!({
@@ -169,7 +172,7 @@ pub(crate) async fn deliver(
             Ok(response)
         }
         refused => {
-            end_undelivered(state, &issued.session_id).await;
+            end_undelivered(state, &issued.session_id, &issued.token_id).await;
             refused
         }
     }
@@ -183,16 +186,24 @@ fn set_cookies(response: &mut Response, cookies: Vec<HeaderValue>) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
-async fn end_undelivered(state: &AppState, session_id: &str) {
-    if let Err(e) = end_session(state, session_id).await {
+async fn end_undelivered(state: &AppState, session_id: &str, token_id: &str) {
+    if let Err(e) = end_session(state, session_id, HeldToken::Access(token_id)).await {
         error!(error = %e, "could not end a console session that was not delivered");
     }
 }
 
-/// End `session_id` and what a sign-in stored beside it.
-async fn end_session(state: &AppState, session_id: &str) -> Result<(), AppError> {
-    delete_session(&state.sessions_ks, session_id).await?;
-    crate::trust_tasks_auth::delete_auth_proxy_meta(state, session_id).await
+/// End `session_id` and what a sign-in stored beside it, if `held` is still
+/// its token: a later sign-in of the same subject may have taken over the id.
+async fn end_session(
+    state: &AppState,
+    session_id: &str,
+    held: HeldToken<'_>,
+) -> Result<bool, AppError> {
+    let ended = end_session_holding(&state.sessions_ks, session_id, held).await?;
+    if ended {
+        crate::trust_tasks_auth::delete_auth_proxy_meta(state, session_id).await?;
+    }
+    Ok(ended)
 }
 
 /// `POST /api/auth/sign-out`: end the console's session and clear its cookies.
@@ -237,21 +248,15 @@ async fn end_cookie_sessions(
         .as_deref()
         .zip(access)
         .and_then(|(keys, token)| keys.decode(&token).ok());
-    if let Some(claims) = claims {
-        // The session's current token only: a later sign-in of the same
-        // subject may have taken over its id.
-        let current = get_session(&state.sessions_ks, &claims.session_id)
-            .await?
-            .is_some_and(|s| s.token_id.as_deref() == Some(claims.jti.as_str()));
-        if current {
-            end_session(state, &claims.session_id).await?;
-            info!(session_id = %claims.session_id, "console signed out");
-        }
+    if let Some(claims) = claims
+        && end_session(state, &claims.session_id, HeldToken::Access(&claims.jti)).await?
+    {
+        info!(session_id = %claims.session_id, "console signed out");
     }
     if let Some(token) = console.refresh_token(headers).ok().flatten()
         && let Some(session_id) = get_session_by_refresh(&state.sessions_ks, &token).await?
+        && end_session(state, &session_id, HeldToken::Refresh(&token)).await?
     {
-        end_session(state, &session_id).await?;
         info!(%session_id, "console signed out");
     }
     Ok(())
@@ -279,7 +284,9 @@ mod tests {
     use super::*;
     use crate::control_tasks::harness;
     use did_hosting_common::server::acl::Role;
-    use did_hosting_common::server::auth::session::create_authenticated_session;
+    use did_hosting_common::server::auth::session::{
+        SessionUpdate, create_authenticated_session, get_session, update_session_with,
+    };
 
     fn exchange(state: &AppState) -> ConsoleExchange {
         let mut headers = HeaderMap::new();
@@ -333,6 +340,26 @@ mod tests {
             assert_eq!(cookies, if delivered { 2 } else { 0 });
             assert_eq!(is_live(&state, &id).await, delivered);
         }
+    }
+
+    /// A second sign-in of the same subject takes over the id while the first
+    /// one's answer is on its way, and fails.
+    #[tokio::test]
+    async fn an_answer_that_fails_does_not_end_a_later_sign_in() {
+        let (state, _dir) = harness::state().await;
+        let (id, tokens) = session(&state).await;
+        let console = exchange(&state);
+        console.keep(&state, &tokens).await.unwrap();
+        let update = update_session_with(&state.sessions_ks, &id, |s| {
+            s.token_id = Some("the-second-sign-in".into());
+            true
+        })
+        .await
+        .unwrap();
+        assert!(matches!(update, SessionUpdate::Updated(_)));
+        let failed = Err(AppError::Internal("no reply".into()));
+        assert!(deliver(&state, Some(console), failed).await.is_err());
+        assert!(is_live(&state, &id).await);
     }
 
     #[tokio::test]

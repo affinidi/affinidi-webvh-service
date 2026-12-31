@@ -16,7 +16,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use did_hosting_common::server::acl::Role;
 use did_hosting_common::server::auth::jwt::JwtKeys;
-use did_hosting_common::server::auth::session::get_session_by_refresh;
+use did_hosting_common::server::auth::session::{get_session_by_refresh, store_refresh_index};
 use did_hosting_common::server::trust_tasks::TransportBoundVerifier;
 use did_hosting_control::test_support::TestServer;
 use http_body_util::BodyExt;
@@ -612,6 +612,28 @@ async fn signing_out_with_a_replaced_token_leaves_the_session_alone() {
     );
     sign_out(&h, &format!("{ACCESS}={old_access}")).await;
     assert!(live(&h, &refresh).await);
+}
+
+/// A sign-in of the same subject reuses the session's id. If the replaced
+/// refresh token can still be looked up (a race or a store error left its
+/// entry behind), signing out with it does not end the newer session.
+#[tokio::test]
+async fn signing_out_with_an_older_sign_ins_cookie_leaves_the_newer_session_alone() {
+    let h = harness().await;
+    let (alice, first, second) = (key(31), key(32), key(33));
+    let (_, old) = sign_in(&h, &alice, &first).await;
+    let (_, new) = sign_in(&h, &alice, &second).await;
+    let sessions = &h.state.sessions_ks;
+    let id = get_session_by_refresh(sessions, &new)
+        .await
+        .unwrap()
+        .unwrap();
+    store_refresh_index(sessions, &old, &id).await.unwrap();
+
+    sign_out(&h, &format!("{REFRESH}={old}")).await;
+    assert!(live(&h, &new).await);
+    sign_out(&h, &format!("{REFRESH}={new}")).await;
+    assert!(!live(&h, &new).await);
 }
 
 #[tokio::test]

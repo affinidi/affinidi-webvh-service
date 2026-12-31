@@ -687,6 +687,49 @@ pub async fn delete_session(sessions: &KeyspaceHandle, session_id: &str) -> Resu
     take_session(sessions, session_id).await.map(|_| ())
 }
 
+/// A token of a session, as the browser that is signing out holds it.
+#[derive(Clone, Copy)]
+pub enum HeldToken<'a> {
+    /// The `jti` of an access token.
+    Access(&'a str),
+    /// A refresh token.
+    Refresh(&'a str),
+}
+
+/// End the session `session_id` only while `held` is its current token, and
+/// say whether it did. An id is no proof of which sign-in is meant: one keyed
+/// by the DID is reused by the subject's next sign-in, which must not end with
+/// the one before it.
+pub async fn end_session_holding(
+    sessions: &KeyspaceHandle,
+    session_id: &str,
+    held: HeldToken<'_>,
+) -> Result<bool, AppError> {
+    for _ in 0..SESSION_UPDATE_ATTEMPTS {
+        let Some(raw) = sessions.get_raw(session_key(session_id)).await? else {
+            return Ok(false);
+        };
+        let session: Session = serde_json::from_slice(&raw)?;
+        let current = match held {
+            HeldToken::Access(jti) => session.token_id.as_deref() == Some(jti),
+            HeldToken::Refresh(token) => session
+                .refresh_token
+                .as_deref()
+                .is_some_and(|stored| row_holds_refresh(stored, token)),
+        };
+        if !current {
+            return Ok(false);
+        }
+        if remove_session_as_read(sessions, &session, raw).await? {
+            debug!(session_id, "session ended");
+            return Ok(true);
+        }
+    }
+    Err(AppError::Internal(format!(
+        "session {session_id} kept changing while it was being ended"
+    )))
+}
+
 /// Write the indexes of the session stored under `session_id` again, if there
 /// is one.
 ///
@@ -706,7 +749,7 @@ async fn restore_session_indexes(
     Ok(())
 }
 
-/// Remove the session row `raw`, which the sweep read as expired, with its
+/// Remove the session row `raw`, which the caller read as `session`, with its
 /// indexes, only while it is still what is stored. `Ok(false)`, and nothing
 /// removed, when the session was renewed, replaced by a sign-in with the same
 /// id, or ended meanwhile.
@@ -714,7 +757,7 @@ async fn restore_session_indexes(
 /// No store backend removes a value on a condition, so the row is first
 /// swapped for one that is past its end and issues no token, and that one is
 /// removed. If the process stops in between, the next sweep finds it expired.
-async fn remove_expired_session(
+async fn remove_session_as_read(
     sessions: &KeyspaceHandle,
     session: &Session,
     raw: Vec<u8>,
@@ -1102,7 +1145,7 @@ pub async fn cleanup_expired_sessions(
             };
 
             if expired {
-                if remove_expired_session(sessions, &session, value).await? {
+                if remove_session_as_read(sessions, &session, value).await? {
                     removed += 1;
                 }
             } else {
