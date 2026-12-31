@@ -1,6 +1,6 @@
 # Rollback playbook
 
-> **Status:** current — covers the supported releases (N = 0.11, N-1 = 0.10) and the upgrade to 0.12; older paths are in [archive](archive/migrations/v0.6.0-to-v0.7.0.md)
+> **Status:** current — covers the supported releases (N = 0.13, N-1 = 0.12) and `main` (0.14)
 
 How to step a deployment back to an earlier release, and how to undo an
 assignment or purge without changing binaries at all. Read
@@ -9,7 +9,7 @@ crosses a minor release starts from a backup taken **before** the upgrade.
 
 Releases are `major.minor`, each on its own `release/<major.minor>` branch
 ([RELEASES.md](../RELEASES.md)). The newest two GA releases are supported;
-patches (`0.11.1`, …) only ever happen on the release branch and never change
+patches (`0.13.1`, …) only ever happen on the release branch and never change
 the store format.
 
 > Do every step in a maintenance window. Stop every process that reads or
@@ -21,9 +21,10 @@ the store format.
 
 | From → to | What to do |
 |---|---|
-| A patch to an earlier patch of the same release (`0.11.2` → `0.11.1`) | [In-place binary swap](#patch-rollback-same-release). |
-| N → N-1 (`0.11.x` → `0.10.x`) | [Minor rollback](#minor-rollback-n--n-1): config check, binary swap; restore only if a one-way step below applies. |
-| `main` / 0.12 → 0.11 | [Rolling back from 0.12](#rolling-back-from-012): several one-way steps; plan on restoring. |
+| A patch to an earlier patch of the same release (`0.12.2` → `0.12.1`) | [In-place binary swap](#patch-rollback-same-release). |
+| N → N-1 (`0.13.x` → `0.12.x`) | [Minor rollback](#minor-rollback-013--012): the 0.12 config files and a binary swap. **Not** when one of the cases listed there applies. |
+| `main` / 0.14 → 0.13 | [Rolling back from 0.14](#rolling-back-from-014): a binary swap, but not during a key change. |
+| 0.12 → 0.11 | 0.11 is end of life. The steps are in this file on the `release/0.12` branch. |
 | Any release to v0.6 | Restore from a v0.6 backup — see the [archived v0.6 → v0.7 guide](archive/migrations/v0.6.0-to-v0.7.0.md). |
 | A bad assignment, unassignment or purge | [No binary rollback](#recovering-an-assignment-or-purge). |
 
@@ -38,49 +39,106 @@ Patches do not change the schema, so a binary swap is safe:
 4. Start the service and resolve a known DID:
    `curl -sS https://<host>/<path>/did.jsonl | head -1`.
 
-## Minor rollback (N → N-1)
+## Minor rollback (0.13 → 0.12)
 
-0.11 changed the wire, not the store layout:
+0.13 has no store migration, and 0.12 reads its stores. What 0.12 does not know
+is part of what 0.13 keeps about **the service's own keys**, and some settings.
 
-- **Trust Task versions.** 0.11 serves only the latest version of every Trust
-  Task. Clients upgraded alongside it (the VTA, the console, other nodes) may
-  send versions 0.10 does not serve; roll them back together, or expect
-  `unsupportedType` refusals.
-- **`trusted_proxies` takes CIDR ranges** in 0.11. Restore the 0.10 config file
-  rather than reusing the 0.11 one.
-- **`did:scid` aliases.** A DID that `identity-scid-alias list` gave an alias
-  keeps it in its log; 0.10 serves the log as it is.
+### Do not roll back when
 
-Steps:
+A restored store does not help in these cases: the DID document and the keys at
+the VTA have moved on.
 
-1. Take a backup on 0.11 anyway (`backup`, below), and keep the 0.11 store
-   directory aside.
-2. Stop every node. For a distributed deployment, roll the **control plane**
-   back last and start it first, so edges never talk to a newer control plane
-   than they understand.
-3. Install the 0.10 binaries and the 0.10 config files.
-4. `health` each config, then start the services and resolve a known DID.
-
-If 0.10 refuses to start or misbehaves against the 0.11 store, restore the
-backup you took on 0.10 before upgrading.
-
-## Rolling back from 0.12
-
-0.12 (in development on `main`) has several one-way steps. If any of these
-applied to your deployment, an in-place swap back to 0.11 is not enough —
-restore the store from a backup taken on 0.11:
-
-| Change in 0.12 | Effect on a rollback |
+| Case | Why |
 |---|---|
-| **Cosmos DB single container.** On first start each per-keyspace container is copied once into `store.cosmosdb_container` (default `kv`). | 0.11 reads the old per-keyspace containers, which stopped receiving writes at the upgrade. Restore, or accept losing everything written since. Do not delete the old containers until you no longer need to roll back. |
-| **Redis per-keyspace index** (`__index__:<keyspace>`), built once on open and marked done by the `__index_version__` key. | 0.11 ignores the index, so rolling back works, but 0.11 writes rows the index does not list. Before upgrading again, delete `__index_version__` and the `__index__:*` keys so 0.12 rebuilds the index. Never run 0.11 and 0.12 replicas against one database. |
-| **Tiered statistics.** Legacy `ts:` rows are folded into the new rows at startup and deleted after 30 days. | 0.11 still reads `ts:` rows, but any deleted after 30 days are gone from its charts. Statistics only; DIDs are unaffected. When you upgrade again, the migration picks up `ts:` rows 0.11 wrote meanwhile. |
-| **Refresh tokens stored as SHA-256 digests.** | 0.11 cannot redeem a session issued by 0.12: users sign in again. |
-| **Daemon backup format.** `did-hosting-daemon backup` writes a daemon document (both stores and the config verbatim). | 0.11's `did-hosting-daemon restore` cannot read it. Keep a backup taken by 0.11 for a 0.11 restore. |
-| **Strict config parsing.** | Nothing to undo; a 0.12 config without new keys loads on 0.11. |
-| **Stats-sync and health payloads** follow the pinned specs (#469). | Roll the **edges back first**, then the control plane: a 0.11 control plane refuses a 0.12 edge's sync and pong, while a 0.12 control plane still reads a 0.11 edge's. |
-| **DID record indexes** (`domain:` index and `usage:` rows, migration `m03_index_did_records`). | 0.11 ignores them but writes records without updating them. Before upgrading again, delete the `migration:applied:m03_index_did_records` row in the `meta` keyspace so 0.12 rebuilds them (the sweep is idempotent). Never run 0.11 and 0.12 control-plane replicas against one store. |
-| **Outbox reference rows.** Queued rows are re-keyed when the 0.12 worker starts. | 0.11 does not understand the new rows. Let the outbox drain before rolling back (`did_hosting_replication_pending` at 0 for every target, in the admin gauges of `server/metrics/0.1`); anything left is re-derived on each edge's next registration. |
+| The service's DID was raised to key assurance level 2, or its document lists post-quantum keys. | 0.12 uses one signing key and one key-agreement key. It cannot read messages encrypted to an ML-KEM or X-Wing key, and may sign with a key the document no longer lists. When it writes the secret store (a key rotation, or a retired key that expires), it drops every other key 0.13 stored there. |
+| A key of the service is **suspended** (`identity-lift-suspension` lists them). | A suspended key is still in the secret store, and 0.12 knows no suspensions: it uses the key again. Settle the suspension first. |
+| The service **stopped because its keys were refused or withdrawn** (see [the runbook](identity-rotation-runbook.md#7-fetching-the-keys-from-the-vta-at-runtime)). | 0.12 does not read that record and starts with whatever keys are left. Bring a new key set first. |
+
+A key that 0.13 deleted because it was revoked stays deleted. Do not put back an
+older copy of the secret store: it may hold that key, and 0.12 keeps no list of
+revoked keys to refuse it by.
+
+### What changes with 0.12
+
+| Change in 0.13 | Effect on a rollback |
+|---|---|
+| **New settings:** `[identity.key_pull]`, `[identity] auto_publish_sign_in_services`, `[[hosting.guest_register]]`. | 0.12 refuses unknown settings and does not start. Use the 0.12 config file. |
+| **Messaging follows the DID document.** With `features.didcomm`, `features.tsp` and `mediator_did` left out, 0.13 takes them from the service's DID document. | 0.12 reads them from the config only, and has no messaging without them. Use the 0.12 config file. For a service set up on 0.13, set `mediator_did` and `true` for each transport. |
+| **Retired settings** are commented out of the config at start. | The original is beside it as `<file>.bak-<date>`. |
+| **Keys fetched from the VTA** while the service runs. | 0.12 never fetches keys. After a key change at the VTA, bring them with `import-secrets`. |
+| **Self-registered accounts** (`did-management/account/*`). | Each has an ordinary owner entry in the ACL. 0.12 does not know its terms: no path rules and no quotas of the domain, no expiry. Remove the entries you do not want to keep under those conditions. The terms apply again after an upgrade. |
+| **Wallet sign-in** serves newer versions (`auth/oob/claim/0.4`, `prove/0.6`, `respond/0.4` and `0.5`). | 0.12 serves the older ones only. A member whose VTA is at key assurance level 2 cannot sign in with the wallet. |
+| **`did-management/server/info`** is served at 0.2 only. | 0.12 serves 0.1 only. Clients that ask for 0.2 get `unsupportedType`. |
+| **Edge backup format v5.** | `did-hosting-server restore` of 0.12 refuses it (it reads up to v3). Resync the edge from its control plane, or use a backup taken on 0.12. |
+| **Daemon backup.** The format is the same. | 0.12 refuses it when the config in it has a setting that 0.12 does not know. |
+
+### Steps
+
+1. Take a backup on 0.13 anyway, and keep the 0.13 store directory aside. Do
+   not delete the newer entries in the secret store.
+2. Stop every node. For a distributed deployment, go back in one window.
+3. Install the 0.12 binaries and the 0.12 config files.
+4. `health` each config, then start the services and resolve a known DID.
+5. Send the service a message, or check the console's **Servers** page: that
+   shows that messaging works with the older settings.
+
+If 0.12 refuses to start or misbehaves against the 0.13 store, restore the
+backup you took on 0.12 before upgrading, into an empty store. DIDs changed
+since then are missing or at their older version.
+
+## Rolling back from 0.14
+
+0.14 (in development on `main`) changes neither the store format nor the
+settings. 0.13 ignores what 0.14 adds to the identity store, and a backup of
+either release can be restored by the other. Two things need care.
+
+### A key change by the VTA
+
+With 0.14 a service follows a key change of its VTA by itself: it answers each
+step, and uses the new keys as soon as the VTA says so (see [the
+runbook](identity-rotation-runbook.md#7-fetching-the-keys-from-the-vta-at-runtime)).
+0.13 does neither. It always uses the first key of a kind that its DID document
+lists.
+
+| Where the key change is | Rolling back to 0.13 |
+|---|---|
+| None is open. | Safe. 0.13 finds each key by its id. |
+| The new keys are delivered, and the VTA has not said to switch. | Possible. 0.13 goes on with the old keys and never answers the VTA. An administrator must confirm each step from then on (`pnm did-mgmt key-changes list`, then `advance`). |
+| The VTA has said to switch, and the document still lists the old keys. | **Do not roll back.** The service has already destroyed the old signing key, and 0.13 would look for exactly that one: it cannot sign until the document drops the old key. Finish the change first. |
+| The change is finished: the document lists only the new keys. | Safe. |
+
+A key that was destroyed because it was revoked or retired does not come back
+with a rollback, and must not.
+
+**The right `context-secrets-release`** can stay. A 0.13 service fetches its keys
+with it too, over TSP or DIDComm. If the credential must have `key-export` again,
+an administrator grants it at the VTA.
+
+### Trust Tasks signed with two keys
+
+A 0.14 node whose DID document lists an ML-DSA key signs its replies with that
+key and its Ed25519 key together. 0.13 refuses such a reply.
+
+- **No node lists an ML-DSA key:** nothing to do. The order does not matter.
+- **A node lists one:** roll back all nodes of the deployment together. Where a
+  0.14 service stays in use, stop it and forget each rolled-back DID, so that it
+  sends that one a single signature again:
+
+  ```bash
+  did-hosting-control --config config.toml identity-proof-sets --forget <did>
+  ```
+
+  0.13 does not read the `cryptoPosture` in a document. A node that required
+  post-quantum proofs no longer does so after the rollback.
+
+### Steps
+
+1. Check that no key change is open: `pnm did-mgmt key-changes list` at the VTA.
+2. Take a backup, and stop every node. Nodes that share one store go back
+   together.
+3. Install the 0.13 binaries. The config files can stay.
+4. `health` each config, start the services, and resolve a known DID.
 
 Restore with the backup tool of the release you are going back to, into an
 empty store; see [backup and upgrade](backup-and-upgrade.md#restore).
