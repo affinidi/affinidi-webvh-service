@@ -1122,13 +1122,17 @@ of the VTA runs it:
 ```bash
 pnm acl update <credential did> \
   --contexts <context id> \
-  --capabilities vault-read,vault-write,credential-write,memory-read,memory-write,room-present,room-open,proxy-login,fill-release,policy-admin,device-admin,sign,sign-sshsig,sign-jws,sign-csr,sign-document,sign-http-message,sign-trust-task,key-mint,external-accounts-manage,external-auth-use,pcs-vetter,pcs-applicant,pcs-voter,pcs-trustee,witness-request,credential-present,sign-attestation,context-secrets-release
+  --capabilities memory-read,context-secrets-release
 ```
 
-`--capabilities` replaces the credential's rights. This list is all an
-administrator has except `key-export`. If you narrowed the credential's rights,
-do not widen them with it: give the rights it has now, without `key-export` and
-with `context-secrets-release`. An online setup prints this command, filled in. It cannot ask for the
+`--capabilities` replaces the credential's rights. A service uses one of them,
+`context-secrets-release`, to fetch its keys; reading its context and answering
+the VTA need none. `memory-read` is in the list because the VTA leaves an
+administrator every right, `key-export` included, when the list names no ordinary
+one. It is the least of them: it only reads what is stored in the service's own
+context. If you use the credential for other work too, such as creating keys or
+signing, give that work a credential of its own. The credential stays an
+administrator of its context. An online setup prints this command, filled in. It cannot ask for the
 right itself: the VTA does not hand it on from the setup key. Then restart the
 service. From its next fetch on it follows the VTA's key changes by itself (see
 "When the VTA changes the keys itself" above).
