@@ -56,6 +56,15 @@ use super::store::{KS_DIDS, KS_IDENTITY, KeyspaceHandle, RawKvPair, Store};
 /// Prefix of the remembered rows: `identity:revoked:<canonical multikey>`.
 pub const REVOKED_PREFIX: &str = "identity:revoked:";
 
+/// The value of a revoked row: revoked on evidence, for good.
+const REVOKED: &[u8] = b"revoked";
+
+/// How the value of a revoked row begins that rests on the operator's word
+/// alone ([`remember_confirmed`]), before the key's id. Only such a row is ever
+/// deleted ([`forget_confirmed`]). Any other ground replaces the value, so that
+/// the row stays for good.
+const CONFIRMED: &str = "confirmed ";
+
 /// A key a halt ([`crate::server::key_pull`]) refused: refused at every door
 /// like a revoked key. The row is never deleted (clearing the halt leaves
 /// it). No purge destroys the key (a retired entry holding one still expires
@@ -130,6 +139,8 @@ pub struct RevokedSet {
     cleared: Vec<String>,
     /// The held keys remembered as not cleared ([`UNCLEARED_PREFIX`]).
     uncleared: Vec<String>,
+    /// Those of `keys` that are revoked on the operator's word alone.
+    confirmed: Vec<String>,
 }
 
 impl RevokedSet {
@@ -299,6 +310,7 @@ impl RevokedSet {
     {
         for key in keys {
             let canonical = canonical(key.as_ref());
+            self.confirmed.retain(|key| *key != canonical);
             if !self.keys.contains(&canonical) {
                 self.keys.push(canonical);
             }
@@ -352,7 +364,14 @@ impl RevokedSet {
     /// is cleared: the two may be of different DIDs, and a key is cleared by
     /// the history of the DID that publishes it.
     pub fn union(&mut self, other: &RevokedSet) {
-        self.add(other.keys.iter());
+        for key in &other.keys {
+            if !other.confirmed.contains(key) {
+                self.add([key]);
+            } else if !self.keys.contains(key) {
+                self.add([key]);
+                self.confirmed.push(key.clone());
+            }
+        }
         self.add_halted(other.halted.iter());
         self.add_suspended(other.suspended.iter());
         self.add_unreadable(other.unreadable.clone());
@@ -562,6 +581,24 @@ pub async fn current_document(
     }
 }
 
+/// [`current_document`] for a door that takes nothing on trust: one that cannot
+/// be read always refuses.
+pub async fn readable_document(
+    store: &Store,
+    did: &str,
+) -> Result<Option<serde_json::Value>, AppError> {
+    if hosts_log(store, did).await? {
+        return Ok(None);
+    }
+    let document = resolve_document(did).await.map_err(|why| {
+        AppError::Config(format!(
+            "{did}'s current DID document cannot be read ({why}), and it may revoke the key. \
+             Nothing is changed: try again once it can be read"
+        ))
+    })?;
+    Ok(Some(document))
+}
+
 /// `did`'s DID document, resolved within ten seconds, or why it was not.
 async fn resolve_document(did: &str) -> Result<serde_json::Value, String> {
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
@@ -643,7 +680,7 @@ pub async fn remembered(identity_ks: &KeyspaceHandle) -> Result<RevokedSet, AppE
         identity_ks.remove(LEGACY_KEY.as_bytes().to_vec()).await?;
     }
     let mut set = RevokedSet::default();
-    for (key, _) in identity_ks
+    for (key, value) in identity_ks
         .prefix_iter_raw(REVOKED_PREFIX.as_bytes().to_vec())
         .await?
     {
@@ -651,6 +688,9 @@ pub async fn remembered(identity_ks: &KeyspaceHandle) -> Result<RevokedSet, AppE
             .map_err(|_| AppError::Config("a remembered revocation is not UTF-8".into()))?;
         if let Some(public) = key.strip_prefix(REVOKED_PREFIX) {
             set.add([public]);
+            if confirmed_kid(&value).is_some() {
+                set.confirmed.push(canonical(public));
+            }
         }
     }
     // The keys a halt refused: refused at every door that reads this set,
@@ -718,8 +758,9 @@ pub async fn remember_halted(
 
 /// Remember every revoked key in `set` as revoked and every suspended one as
 /// suspended: one row each, written if absent and never deleted here, so
-/// concurrent writers and restores only add. A key suspended for the first
-/// time raises a security alert.
+/// concurrent writers and restores only add. A key that was revoked on the
+/// operator's word alone is revoked for good from here on. A key suspended for
+/// the first time raises a security alert.
 pub async fn remember(identity_ks: &KeyspaceHandle, set: &RevokedSet) -> Result<(), AppError> {
     // Migrate any earlier single row first, so nothing it held is lost.
     remembered(identity_ks).await?;
@@ -789,6 +830,116 @@ pub(crate) async fn settle_uncleared(
         );
     }
     Ok(())
+}
+
+/// The id of the key in a revoked row's `value` that rests on the operator's
+/// word alone.
+fn confirmed_kid(value: &[u8]) -> Option<&str> {
+    std::str::from_utf8(value).ok()?.strip_prefix(CONFIRMED)
+}
+
+/// Whether a backup's row says that a key is revoked on the operator's word
+/// alone. It is never written over a row the store has.
+pub(crate) fn is_confirmed_row(key: &[u8], value: &[u8]) -> bool {
+    key.starts_with(REVOKED_PREFIX.as_bytes()) && confirmed_kid(value).is_some()
+}
+
+/// Remember `public`, the key `kid`, as revoked on the operator's word. A key
+/// that is remembered as revoked already stays as it is.
+pub(super) async fn remember_confirmed(
+    identity_ks: &KeyspaceHandle,
+    kid: &str,
+    public: &str,
+) -> Result<(), AppError> {
+    remembered(identity_ks).await?;
+    let row = format!("{REVOKED_PREFIX}{}", canonical(public)).into_bytes();
+    if identity_ks.get_raw(row.clone()).await?.is_none() {
+        let value = format!("{CONFIRMED}{kid}").into_bytes();
+        identity_ks.insert_raw(row, value).await?;
+    }
+    Ok(())
+}
+
+/// The VTA revokes the keys `kids`: one that rested on the operator's word is
+/// revoked for good, also when no public key is known for its id any more.
+pub(super) async fn revoke_confirmed(
+    identity_ks: &KeyspaceHandle,
+    kids: &[String],
+) -> Result<(), AppError> {
+    let mut confirmed = confirmed(identity_ks).await?;
+    confirmed.retain(|(_, kid)| kids.contains(kid));
+    let keys = confirmed.iter().map(|(public, _)| public);
+    write_rows(identity_ks, &RevokedSet::from_keys(keys)).await
+}
+
+/// The keys revoked on the operator's word alone: each public key, and its id.
+pub(super) async fn confirmed(
+    identity_ks: &KeyspaceHandle,
+) -> Result<Vec<(String, String)>, AppError> {
+    let rows = identity_ks
+        .prefix_iter_raw(REVOKED_PREFIX.as_bytes().to_vec())
+        .await?;
+    let key = |(row, value): (Vec<u8>, Vec<u8>)| {
+        let public = std::str::from_utf8(&row).ok()?;
+        let public = public.strip_prefix(REVOKED_PREFIX)?;
+        Some((public.to_string(), confirmed_kid(&value)?.to_string()))
+    };
+    Ok(rows.into_iter().filter_map(key).collect())
+}
+
+/// Forget that `key` (any encoding) is revoked, for an operator who takes back
+/// their word. Durable. Refused for a key revoked on any other ground, which
+/// includes what `document` or the hosted log states now, and for one that is
+/// halted or suspended. `document` is `did`'s current one, `None` only when its
+/// log is hosted here. Returns the key's id.
+pub(super) async fn forget_confirmed(
+    store: &Store,
+    did: &str,
+    document: Option<&serde_json::Value>,
+    key: &str,
+) -> Result<String, AppError> {
+    let identity_ks = store.keyspace(KS_IDENTITY)?;
+    let refuse = |why: &str| {
+        Err(AppError::Config(format!(
+            "{key}: {why}. Nothing is changed"
+        )))
+    };
+    let canonical_key = canonical(key);
+    let confirmed = confirmed(&identity_ks).await?;
+    let Some((_, kid)) = confirmed.into_iter().find(|(k, _)| *k == canonical_key) else {
+        return refuse(
+            "this key is not refused on an operator's word alone (run the command without --undo \
+             to list those that are)",
+        );
+    };
+    let log = hosted_log(store, did).await?;
+    if document.is_none() && log.is_none() {
+        return refuse("the DID document cannot be read, so it may revoke this key");
+    }
+    let known = remembered(&identity_ks).await?;
+    let stated = RevokedSet::stated(Some(did), document, log.as_deref())?;
+    if stated.contains(&canonical_key)
+        || known.halted.contains(&canonical_key)
+        || known.suspended.contains(&canonical_key)
+        || known.is_uncleared(&canonical_key)
+    {
+        return refuse(
+            "the service refuses this key on other grounds too (its DID revokes it, or it was \
+             halted or suspended)",
+        );
+    }
+    identity_ks
+        .remove(format!("{REVOKED_PREFIX}{canonical_key}").into_bytes())
+        .await?;
+    warn!(
+        did = did,
+        security_alert = true,
+        key = %canonical_key,
+        "an operator took back that this key is withdrawn: the service takes it again when the \
+         VTA releases it"
+    );
+    store.persist().await?;
+    Ok(kid)
 }
 
 /// Lift the suspension of `key` (any encoding), on an operator's word. The
@@ -907,11 +1058,18 @@ pub async fn restore_rows(
     check_rows(pairs)?;
     let mut revoked = RevokedSet::default();
     let mut halted = RevokedSet::default();
-    for (key, _) in pairs {
-        let Ok(key) = std::str::from_utf8(key) else {
+    let mut confirmed = 0;
+    for (row, value) in pairs {
+        let Ok(key) = std::str::from_utf8(row) else {
             continue;
         };
-        if let Some(public) = key.strip_prefix(REVOKED_PREFIX) {
+        if is_confirmed_row(row, value) {
+            // What the store knows of the key already stands.
+            if identity_ks.get_raw(row.clone()).await?.is_none() {
+                identity_ks.insert_raw(row.clone(), value.clone()).await?;
+            }
+            confirmed += 1;
+        } else if let Some(public) = key.strip_prefix(REVOKED_PREFIX) {
             revoked.add([public]);
         } else if let Some(public) = key.strip_prefix(HALTED_PREFIX) {
             halted.add([public]);
@@ -931,19 +1089,17 @@ pub async fn restore_rows(
             .await?;
     }
     remember_halted(identity_ks, &halted).await?;
-    Ok(revoked.len() + halted.len())
+    Ok(revoked.len() + halted.len() + confirmed)
 }
 
 async fn write_rows(identity_ks: &KeyspaceHandle, set: &RevokedSet) -> Result<(), AppError> {
     for key in set.keys() {
         let row = format!("{REVOKED_PREFIX}{key}");
-        if identity_ks
-            .get_raw(row.as_bytes().to_vec())
-            .await?
-            .is_none()
-        {
+        let held = identity_ks.get_raw(row.as_bytes().to_vec()).await?;
+        let evidence = !set.confirmed.contains(key);
+        if held.is_none_or(|value| evidence && confirmed_kid(&value).is_some()) {
             identity_ks
-                .insert_raw(row.into_bytes(), b"revoked".to_vec())
+                .insert_raw(row.into_bytes(), REVOKED.to_vec())
                 .await?;
         }
     }

@@ -616,3 +616,107 @@ async fn an_uncleared_row_holds_until_the_key_is_published() {
     let damaged = [(b"identity:uncleared:x".to_vec(), Vec::new())];
     assert!(check_rows(&damaged).is_err());
 }
+
+/// A restore brings back that a key is refused on the operator's word alone, and
+/// never puts that over what the store knows of the key.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_restore_never_weakens_a_revocation() {
+    let (_dir, store, ks) = identity_ks().await;
+    let (key, did) = (
+        public(&Secret::generate_x25519(None, None).unwrap()),
+        "did:web:elsewhere.example",
+    );
+    remember_confirmed(&ks, "did:web:elsewhere.example#key-2", &key)
+        .await
+        .unwrap();
+    let carried = rows(&ks).await.unwrap();
+    assert_eq!(carried.len(), 1);
+    let dump = crate::server::backup::StoreDump::from([(
+        KS_IDENTITY.to_string(),
+        crate::server::backup::encode_pairs(carried.clone()),
+    )]);
+    let document = serde_json::json!({ "id": did });
+
+    for whole in [false, true] {
+        for seen in [false, true] {
+            let (_dir, store, ks) = identity_ks().await;
+            if seen {
+                remember(&ks, &RevokedSet::from_keys([&key])).await.unwrap();
+            }
+            if whole {
+                crate::server::backup::restore_store(&store, &dump, &[])
+                    .await
+                    .unwrap();
+            } else {
+                assert_eq!(restore_rows(&ks, &carried).await.unwrap(), 1);
+            }
+            assert!(remembered(&ks).await.unwrap().contains(&key));
+            // A document that nobody could read may revoke the key.
+            assert!(forget_confirmed(&store, did, None, &key).await.is_err());
+            let undone = forget_confirmed(&store, did, Some(&document), &key).await;
+            assert_eq!(undone.is_err(), seen, "whole {whole}: {undone:?}");
+            let refused = remembered(&ks).await.unwrap().contains(&key);
+            assert_eq!(refused, seen);
+        }
+    }
+
+    // One the document revokes now, and a backup's evidence over the word.
+    let revokes = serde_json::json!({ "id": did, "verificationMethod": [{
+        "id": format!("{did}#key-2"), "type": "Multikey", "controller": did,
+        "publicKeyMultibase": key, "revoked": "2026-01-01T00:00:00Z",
+    }]});
+    let undone = forget_confirmed(&store, did, Some(&revokes), &key).await;
+    assert!(undone.is_err());
+    let row = (
+        format!("{REVOKED_PREFIX}{key}").into_bytes(),
+        REVOKED.to_vec(),
+    );
+    restore_rows(&ks, &[row]).await.unwrap();
+    let undone = forget_confirmed(&store, did, Some(&document), &key).await;
+    assert!(undone.is_err());
+}
+
+/// Reading and writing the remembered keys back keeps the word a word; stating
+/// one of them on evidence does not.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn only_evidence_makes_a_confirmed_key_revoked_for_good() {
+    let (_dir, _store, ks) = identity_ks().await;
+    let key = public(&Secret::generate_x25519(None, None).unwrap());
+    remember_confirmed(&ks, "did:web:a#key-2", &key)
+        .await
+        .unwrap();
+    let mut seen = RevokedSet::default();
+    seen.union(&remembered(&ks).await.unwrap());
+    remember(&ks, &seen).await.unwrap();
+    assert_eq!(confirmed(&ks).await.unwrap().len(), 1);
+    seen.union(&RevokedSet::from_keys([&key]));
+    remember(&ks, &seen).await.unwrap();
+    assert!(confirmed(&ks).await.unwrap().is_empty());
+    remember_confirmed(&ks, "did:web:a#key-2", &key)
+        .await
+        .unwrap();
+    assert!(confirmed(&ks).await.unwrap().is_empty());
+}
+
+/// The VTA revokes a key by its id: one refused on the operator's word is then
+/// refused for good, though its public key is not named; no other key is.
+#[cfg(feature = "store-fjall")]
+#[tokio::test]
+async fn a_confirmed_key_the_vta_revokes_by_its_id_stays_revoked() {
+    let (_dir, _store, ks) = identity_ks().await;
+    let [a, b] = [(), ()].map(|()| public(&Secret::generate_x25519(None, None).unwrap()));
+    remember_confirmed(&ks, "did:web:a#key-1", &a)
+        .await
+        .unwrap();
+    remember_confirmed(&ks, "did:web:a#key-2", &b)
+        .await
+        .unwrap();
+    revoke_confirmed(&ks, &["did:web:a#key-1".into()])
+        .await
+        .unwrap();
+    let left = confirmed(&ks).await.unwrap();
+    assert_eq!(left, [(b, "did:web:a#key-2".to_string())]);
+    assert!(remembered(&ks).await.unwrap().contains(&a));
+}

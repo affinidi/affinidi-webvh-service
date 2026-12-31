@@ -58,9 +58,13 @@ touch it.
 | ≤ 0.8 | — | — | — | `0.8.x` | tagged from `main` before release branches existed |
 | 0.9 | `release/0.9` | 2026-10-12 (`v0.9.0-rc.0`, from `5d8cfab`) | 2026-10-13 | `0.9.0` | end of life (2026-11-03) |
 | 0.10 | `release/0.10` | 2026-10-20 (`v0.10.0-rc.0`, from `95a5dda`) | 2026-10-20 | `0.10.1` | end of life (2026-11-25) |
-| 0.11 | `release/0.11` | 2026-11-03 (`v0.11.0-rc.0`, from `60cb79c`) | 2026-11-03 | `0.11.0` | supported (N-1) |
-| 0.12 | `release/0.12` | 2026-11-25 (`v0.12.0-rc.0`, from `ed1909e`) | 2026-11-25 | `0.12.0` | supported (N) |
-| 0.13 | — | TBD | TBD | — | in development on `main` |
+| 0.11 | `release/0.11` | 2026-11-03 (`v0.11.0-rc.0`, from `60cb79c`) | 2026-11-03 | `0.11.0` | end of life (2026-12-30) |
+| 0.12 | `release/0.12` | 2026-11-25 (`v0.12.0-rc.0`, from `ed1909e`) | 2026-11-25 | `0.12.2` | supported (N-1) |
+| 0.13 | `release/0.13` | 2026-12-30 (`v0.13.0-rc.0`, from `5015219`) | 2026-12-30 | `0.13.1` | supported (N) |
+| 0.14 | — | TBD | TBD | — | in development on `main` |
+
+The `0.13.0` crates on crates.io are yanked: they were published from `main`
+before the cut and are not the code tagged `v0.13.0`. Use `0.13.1`.
 
 Earlier deployments were also tagged with the VTI stack's release names
 (`VTI-Cypress`, `VTI-Dogwood`, `VTI-Eucalyptus`). Those tags stay. Releases are

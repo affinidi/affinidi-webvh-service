@@ -304,6 +304,77 @@ pub async fn run_lift_suspension(
     Ok(())
 }
 
+/// `identity-confirm-withdrawn` — list the keys the VTA's last release lacked,
+/// or confirm that `key` is withdrawn
+/// ([`crate::server::key_pull::confirm_withdrawn`]). Offline.
+pub async fn run_confirm_withdrawn(
+    store_config: &StoreConfig,
+    server_did: Option<&str>,
+    key: Option<&str>,
+) -> CliResult {
+    use crate::server::key_pull::{confirm_withdrawn, confirmed_keys, keys_the_release_lacks};
+    let did = server_did.ok_or("server_did is not set — this service has no identity")?;
+    let store = Store::open(store_config).await?;
+    eprintln!();
+    if let Some(key) = key {
+        let kid = confirm_withdrawn(&store, did, key).await?;
+        eprintln!("  Confirmed: {kid} is withdrawn.");
+        eprintln!("  Start the service: it destroys the key at its next fetch from the VTA,");
+        eprintln!("  unless the VTA gives it again.");
+        eprintln!();
+        return Ok(());
+    }
+    let missing = keys_the_release_lacks(&store, did).await?;
+    if missing.is_empty() {
+        eprintln!("  No missing key is recorded.");
+    } else {
+        eprintln!("  Kept, though the VTA's last release lacks them (--key confirms that one is");
+        eprintln!("  withdrawn):");
+    }
+    let list = |keys: Vec<crate::server::identity::MethodRef>| {
+        for method in keys {
+            let public = method.public_multibase.unwrap_or_default();
+            println!("{public} {}", method.kid);
+        }
+    };
+    list(missing);
+    let (waiting, refused) = confirmed_keys(&store, did).await?;
+    if !waiting.is_empty() {
+        eprintln!("  Confirmed as withdrawn, destroyed at the next fetch (--undo takes it back):");
+        list(waiting);
+    }
+    if !refused.is_empty() {
+        eprintln!(
+            "  Confirmed as withdrawn and refused since (--undo has the service take the key"
+        );
+        eprintln!("  again when the VTA releases it):");
+        for (public, kid) in refused {
+            println!("{public} {kid}");
+        }
+    }
+    eprintln!();
+    Ok(())
+}
+
+/// `identity-confirm-withdrawn --undo` — take back that `key` is withdrawn
+/// ([`crate::server::key_pull::undo_confirmation`]). Offline.
+pub async fn run_undo_withdrawn(
+    store_config: &StoreConfig,
+    server_did: Option<&str>,
+    key: &str,
+) -> CliResult {
+    use crate::server::{key_pull, revocation};
+    let did = server_did.ok_or("server_did is not set — this service has no identity")?;
+    let store = Store::open(store_config).await?;
+    let document = revocation::readable_document(&store, did).await?;
+    let kid = key_pull::undo_confirmation(&store, did, document.as_ref(), key).await?;
+    eprintln!();
+    eprintln!("  Taken back: {kid} no longer counts as withdrawn.");
+    eprintln!("  Start the service: it uses the key when the VTA releases it.");
+    eprintln!();
+    Ok(())
+}
+
 /// `identity-accept-older-log` — accept a local DID log older than the
 /// newest version recorded, resetting the mark. Offline.
 pub async fn run_accept_older_log(
