@@ -287,14 +287,10 @@ fn bound_key_rows_are_wallet_sign_in_and_nothing_else() {
         })
         .collect();
     let purposes: &[&str] = &["authentication", "assertionMethod"];
-    // Served by the crate and deliberately not here (see the table).
-    assert!(vti_oob_server::URIS.contains(&REDEEM_V0_7_TYPE));
-    assert_eq!(super::super::proof_rule(REDEEM_V0_7_TYPE), None);
     assert_eq!(
         bound,
         vti_oob_server::URIS
             .iter()
-            .filter(|uri| **uri != REDEEM_V0_7_TYPE)
             .map(|uri| (*uri, purposes))
             .collect::<Vec<_>>()
     );

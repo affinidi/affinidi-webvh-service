@@ -617,13 +617,10 @@ where
     )))
 }
 
-/// Replace the session `read` with `rotated`, which a refresh that presented
-/// `presented` made from it, only while the stored session still issues
-/// `presented`. `Ok(false)`, and no session written, when it has ended or a
-/// later sign-in replaced it.
-///
-/// What changed on the row since `read`, and does not concern the rotation, is
-/// kept: activity, a step-up, a demotion, an earlier end.
+/// Replace the session `read` with `rotated`, which issues
+/// `new_refresh_token`, only while the stored session is still `read`.
+/// `Ok(false)`, and no session written, when it has ended or changed since: the
+/// refresh then judges it again as it stands.
 ///
 /// The index of the new refresh token is written first, so a stored session
 /// never lacks the index its client will present; it goes again when the
@@ -632,77 +629,53 @@ pub async fn rotate_session(
     sessions: &KeyspaceHandle,
     read: &Session,
     rotated: &Session,
-    presented: &str,
+    new_refresh_token: &str,
 ) -> Result<bool, AppError> {
     let session_id = &read.session_id;
-    let token = rotated
-        .refresh_token
-        .as_deref()
-        .filter(|_| rotated.session_id == *session_id && rotated.did == read.did)
-        .ok_or_else(|| AppError::Internal("not a rotation of the session read".into()))?;
+    if rotated.session_id != *session_id || rotated.did != read.did {
+        return Err(AppError::Internal(
+            "not a rotation of the session read".into(),
+        ));
+    }
     let _row = lock_session(session_id).await;
-    let mut indexed = false;
-    let mut result = Err(AppError::Internal(format!(
-        "session {session_id} kept changing while it was being refreshed"
-    )));
-    for _ in 0..SESSION_UPDATE_ATTEMPTS {
-        let raw = sessions.get_raw(session_key(session_id)).await?;
-        let current = match &raw {
-            Some(raw) => serde_json::from_slice::<Session>(raw)?,
-            None => {
-                result = Ok(false);
-                break;
-            }
-        };
-        if !current
-            .refresh_token
-            .as_deref()
-            .is_some_and(|stored| row_holds_refresh(stored, presented))
-        {
-            result = Ok(false);
-            break;
-        }
-        let mut next = rotated.clone();
-        next.refresh_token = Some(refresh_token_digest(token));
-        next.last_seen = next.last_seen.max(current.last_seen);
-        if (&current.amr, &current.acr, current.acr_expires_at)
-            != (&read.amr, &read.acr, read.acr_expires_at)
-        {
-            next.amr = current.amr;
-            next.acr = current.acr;
-            next.acr_expires_at = current.acr_expires_at;
-        }
-        next.not_after = current.not_after;
-        if let Some(end) = next.not_after {
-            next.refresh_expires_at = next.refresh_expires_at.map(|at| at.min(end));
-        }
-        if !indexed {
-            let mut batch = sessions.batch();
-            batch.insert_raw(
-                sessions,
-                session_did_key(&next.did, session_id),
-                session_id.as_bytes().to_vec(),
-            );
-            if let Some(index) = session_pubkey_index(&next) {
-                batch.insert_raw(sessions, index, session_id.as_bytes().to_vec());
-            }
-            batch.insert_raw(sessions, refresh_key(token), session_id.as_bytes().to_vec());
-            batch.commit().await?;
-            indexed = true;
-        }
-        let new = serde_json::to_vec(&next)?;
-        if sessions
-            .compare_and_swap_raw(session_key(session_id), raw, new)
-            .await?
-        {
-            debug!(session_id, "session rotated");
-            return Ok(true);
-        }
+    let Some(raw) = sessions.get_raw(session_key(session_id)).await? else {
+        return Ok(false);
+    };
+    if serde_json::from_slice::<Session>(&raw)? != *read {
+        return Ok(false);
     }
-    if indexed {
-        sessions.remove(refresh_key(token)).await?;
+    let mut next = rotated.clone();
+    next.refresh_token = Some(refresh_token_digest(new_refresh_token));
+    let new = serde_json::to_vec(&next)?;
+
+    let mut batch = sessions.batch();
+    batch.insert_raw(
+        sessions,
+        session_did_key(&next.did, session_id),
+        session_id.as_bytes().to_vec(),
+    );
+    if let Some(index) = session_pubkey_index(&next) {
+        batch.insert_raw(sessions, index, session_id.as_bytes().to_vec());
     }
-    result
+    batch.insert_raw(
+        sessions,
+        refresh_key(new_refresh_token),
+        session_id.as_bytes().to_vec(),
+    );
+    batch.commit().await?;
+
+    let written = sessions
+        .compare_and_swap_raw(session_key(session_id), Some(raw), new)
+        .await?;
+    if written {
+        debug!(session_id, "session rotated");
+    } else if let Err(e) = sessions.remove(refresh_key(new_refresh_token)).await {
+        // Nobody was given this token and the session does not issue it, so the
+        // index admits nobody, and is swept. The refresh goes on: the token its
+        // client presented is spent.
+        warn!(session_id, error = %e, "could not remove the index of an unused refresh token");
+    }
+    Ok(written)
 }
 
 /// End a session: remove its row, then the indexes the removed row names.
@@ -3258,7 +3231,7 @@ mod update_tests {
                                 .unwrap();
                         }
                         _ => {
-                            rotate_session(&ks, &read, &rotated, "refresh-1")
+                            rotate_session(&ks, &read, &rotated, "refresh-2")
                                 .await
                                 .unwrap();
                         }
@@ -3296,7 +3269,7 @@ mod update_tests {
         let (ks, _dir) = seeded().await;
         let read = get_session(&ks, ID).await.unwrap().unwrap();
         assert!(
-            rotate_session(&ks, &read, &rotation_of(&read), "refresh-1")
+            rotate_session(&ks, &read, &rotation_of(&read), "refresh-2")
                 .await
                 .unwrap()
         );
@@ -3324,7 +3297,7 @@ mod update_tests {
                 store_session(&ks, &login).await.unwrap();
             }
             assert!(
-                !rotate_session(&ks, &read, &rotation_of(&read), "refresh-1")
+                !rotate_session(&ks, &read, &rotation_of(&read), "refresh-2")
                     .await
                     .unwrap()
             );
@@ -3340,37 +3313,94 @@ mod update_tests {
         }
     }
 
-    /// Activity, a step-up and a demotion that land while a refresh runs are
-    /// kept, and the refresh still succeeds.
+    /// A session changed since it was read is left as it is, and the refused
+    /// rotation leaves no index behind. Read again, it is rotated with the
+    /// change in it.
     #[tokio::test]
-    async fn a_rotation_keeps_what_changed_meanwhile() {
-        let (ks, _dir) = seeded().await;
-        let read = get_session(&ks, ID).await.unwrap().unwrap();
-        touch_last_seen(&ks, &read, now_epoch()).await.unwrap();
-        let _ = update_session_with(&ks, ID, elevate).await.unwrap();
-        assert!(
-            rotate_session(&ks, &read, &rotation_of(&read), "refresh-1")
-                .await
-                .unwrap()
-        );
-        let row = get_session(&ks, ID).await.unwrap().unwrap();
-        assert!(row.last_seen > 0);
-        assert_eq!(row.acr, "aal2");
+    async fn a_rotation_of_a_session_that_changed_writes_nothing() {
+        for change in ["touch", "elevate", "demote"] {
+            let (ks, _dir) = seeded().await;
+            if change == "demote" {
+                let _ = update_session_with(&ks, ID, elevate).await.unwrap();
+            }
+            let read = get_session(&ks, ID).await.unwrap().unwrap();
+            match change {
+                "touch" => {
+                    touch_last_seen(&ks, &read, now_epoch()).await.unwrap();
+                }
+                "elevate" => {
+                    let _ = update_session_with(&ks, ID, elevate).await.unwrap();
+                }
+                _ => {
+                    demote_non_passkey_step_up_sessions(&ks, &read.did)
+                        .await
+                        .unwrap();
+                }
+            }
+            let changed = get_session(&ks, ID).await.unwrap().unwrap();
+            assert_ne!(changed, read, "{change}");
+            assert!(
+                !rotate_session(&ks, &read, &rotation_of(&read), "refresh-2")
+                    .await
+                    .unwrap(),
+                "{change}"
+            );
+            assert_eq!(get_session(&ks, ID).await.unwrap().unwrap(), changed);
+            assert_eq!(
+                get_session_by_refresh(&ks, "refresh-2").await.unwrap(),
+                None
+            );
 
-        let read = row;
-        demote_non_passkey_step_up_sessions(&ks, &read.did)
-            .await
-            .unwrap();
-        let next = Session {
-            refresh_token: Some("refresh-3".into()),
-            ..read.clone()
-        };
-        assert!(
-            rotate_session(&ks, &read, &next, "refresh-2")
-                .await
-                .unwrap()
-        );
-        assert_eq!(get_session(&ks, ID).await.unwrap().unwrap().acr, "aal1");
+            assert!(
+                rotate_session(&ks, &changed, &rotation_of(&changed), "refresh-2")
+                    .await
+                    .unwrap(),
+                "{change}"
+            );
+            let row = get_session(&ks, ID).await.unwrap().unwrap();
+            assert_eq!(
+                (row.last_seen, &row.acr, row.token_id.as_deref()),
+                (changed.last_seen, &changed.acr, Some("jti-2")),
+                "{change}"
+            );
+        }
+    }
+
+    /// A store that then also fails to take the unused index away does not fail
+    /// the refresh: the session is read again, and rotated.
+    #[tokio::test]
+    async fn a_refused_rotation_survives_a_failed_clean_up() {
+        let mut refused = 0;
+        for pause in 0.. {
+            let (ks, _dir) = seeded().await;
+            let read = get_session(&ks, ID).await.unwrap().unwrap();
+            let rotated = rotation_of(&read);
+            // The conditional write goes through, the removal after it fails.
+            let failing = ks.failing_writes_after(std::sync::Arc::new(1.into()));
+            let rotation = rotate_session(&failing, &read, &rotated, "refresh-2");
+            let (written, changed) = end_set_at(&ks, pause, rotation).await;
+            if !changed {
+                break;
+            }
+            if written.unwrap()
+                || !refresh_tokens(&ks)
+                    .await
+                    .contains(&refresh_key("refresh-2").into_bytes())
+            {
+                continue;
+            }
+            refused += 1;
+            let read = get_session(&ks, ID).await.unwrap().unwrap();
+            let issues = read.refresh_token.as_deref().unwrap();
+            assert!(row_holds_refresh(issues, "refresh-1"));
+            assert_eq!(read.not_after, Some(END));
+            assert!(
+                rotate_session(&ks, &read, &rotation_of(&read), "refresh-3")
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(refused > 0, "no rotation was refused after its index");
     }
 
     /// A login replaces the subject's session, and takes no row lock. Landing
@@ -3406,7 +3436,7 @@ mod update_tests {
                                     .unwrap();
                         }
                         _ => {
-                            let _ = rotate_session(&ks, &read, &rotated, "refresh-1")
+                            let _ = rotate_session(&ks, &read, &rotated, "refresh-2")
                                 .await
                                 .unwrap();
                         }

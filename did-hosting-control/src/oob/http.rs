@@ -6,9 +6,9 @@
 //! `crate::control_tasks`, reached through `POST /api/trust-tasks` and the
 //! same router and gate as every other task (`messaging::
 //! route_trust_task_doc`). Their rule is `ProofRule::BoundKey(KEY_PURPOSES)`.
-//! Each version [`vti_oob_server::URIS`] serves, `redeem/0.7` excepted, is a row; any other
-//! `auth/oob/*` version is refused `unsupportedType` (`messaging::proof_rule`),
-//! which is what a wallet falls back on. In order:
+//! Each version [`vti_oob_server::URIS`] serves is a row; any other `auth/oob/*`
+//! version is refused `unsupportedType` (`messaging::proof_rule`), which is
+//! what a wallet falls back on. In order:
 //!
 //! 1. The gate serves them over HTTPS only, and ignores any bearer session
 //!    sent with one: nothing in the family is authorised by it.
@@ -45,12 +45,14 @@
 //!    caps count the client's network (`client_ips.key_of`, an IPv6
 //!    client's block), as every per-address limit here does. Then
 //!    [`vti_oob_server::precheck`] (T21) and [`vti_oob_server::dispatch`],
-//!    with the connection's facts in an [`HttpContext`]. A successful
+//!    with the connection's facts in an [`HttpContext`]. A completed
 //!    `redeem` gets the console session's bearer tokens under `ext`
-//!    ([`SESSION_EXT_NAMESPACE`]), and a success `vti_oob_server` left
-//!    unsigned (`request`, `redeem`) is signed for `authentication`, as every
-//!    reply of this service is. A `redeem` whose reply cannot be signed ends
-//!    the session it created.
+//!    ([`SESSION_EXT_NAMESPACE`]); `redeem/0.7`'s `{ state }` answer to a
+//!    declined or cancelled request gets none. What `vti_oob_server` left
+//!    unsigned (`request`, `redeem`, and `redeem/0.7`'s 202 "not yet") is
+//!    signed for `authentication`, as every reply of this service is. A
+//!    `redeem` whose session cannot be handed over, because its reply is no
+//!    completed sign-in or cannot be signed, ends that session.
 //!
 //! A refused `prove` is held to `vti_oob_server`'s two-second floor
 //! (`OobHost::prove_refusal_floor`, T15), the VTC's value; over HTTPS the
@@ -80,7 +82,10 @@ use crate::server::AppState;
 
 /// The `ext` namespace the `redeem` response carries the console session's
 /// tokens under. This service's session is bearer tokens, not cookies (the
-/// C9 conflict, base design §10): the console reads them from here.
+/// C9 conflict, base design §10): the console reads them from here. That
+/// deviates from the specification of every version served, 0.2 and 0.7
+/// (service item 5): over HTTPS it wants the session as `HttpOnly` cookies and
+/// no tokens in the body.
 pub const SESSION_EXT_NAMESPACE: &str = "com.affinidi.did-hosting";
 
 /// The proof purposes a starter's or wallet's key may sign an outer document
@@ -908,7 +913,12 @@ pub(crate) async fn exchange(
         return refusal(&doc, "notAuthorized", "the document is not fresh", 403);
     }
     let is_request = type_uri == vti_oob_server::types::REQUEST_TYPE;
-    let is_redeem = type_uri == vti_oob_server::types::REDEEM_TYPE;
+    // Every served version of `redeem` is a poll, and may complete a sign-in.
+    let is_redeem = [
+        vti_oob_server::types::REDEEM_TYPE,
+        vti_oob_server::types::REDEEM_V0_7_TYPE,
+    ]
+    .contains(&type_uri.as_str());
     if is_request {
         match records.request_rows().await {
             Ok(n) if n < MAX_OPEN_REQUESTS => {}
@@ -1047,20 +1057,29 @@ pub(crate) async fn exchange(
         return SealedReply::Unavailable("this sign-in task is not served");
     };
     let mut reply = sealed(outcome);
-    let issued = if is_redeem { host.take_issued() } else { None };
-    if let SealedReply::Document { status: 200, body } = &mut reply {
-        if let Some(issued) = &issued
-            && let Some(payload) = body.get_mut("payload").and_then(Value::as_object_mut)
-        {
-            payload.insert(
-                "ext".into(),
-                serde_json::json!({ SESSION_EXT_NAMESPACE: { "tokens": issued.tokens } }),
-            );
+    let mut issued = if is_redeem { host.take_issued() } else { None };
+    if let SealedReply::Document {
+        status: status @ (200 | 202),
+        body,
+    } = &mut reply
+    {
+        if let Some(session) = issued.take() {
+            match completed_sign_in(*status, body) {
+                Some(payload) => {
+                    payload.insert(
+                        "ext".into(),
+                        serde_json::json!({ SESSION_EXT_NAMESPACE: { "tokens": session.tokens } }),
+                    );
+                    issued = Some(session);
+                }
+                None => end_session(state, &session.session_id).await,
+            }
         }
-        // Every success this service sends is signed. The steps are signed by
-        // `vti_oob_server` through the host; the rest (`request`, `redeem`)
-        // are signed here, for `authentication`, as every other reply is
-        // (VTI-KEY-081) — `redeem`'s session tokens included.
+        // Every answer this service sends is signed, "not yet" (a 202) as much
+        // as a success. The steps are signed by `vti_oob_server` through the
+        // host; the rest (`request`, `redeem`) are signed here, for
+        // `authentication`, as every other reply is (VTI-KEY-081) —
+        // `redeem`'s session tokens included.
         if body.get("proof").is_none()
             && let Err(e) = vti_oob_server::OobHost::sign_step(
                 &host,
@@ -1078,10 +1097,21 @@ pub(crate) async fn exchange(
             return SealedReply::Unavailable("this service could not sign its reply");
         }
     } else if let Some(issued) = &issued {
-        // A session was created but the reply is not a success: end it.
+        // A session was created but the reply is a refusal: end it.
         end_session(state, &issued.session_id).await;
     }
     reply
+}
+
+/// The payload of a `redeem` answer that completes a sign-in, and may carry
+/// its session's tokens. `None` for every other one: `redeem/0.7` also answers
+/// a declined or cancelled request with a 200, whose payload is its `state`.
+fn completed_sign_in(status: u16, body: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+    body.get_mut("payload")
+        .and_then(Value::as_object_mut)
+        .filter(|payload| {
+            status == 200 && payload.contains_key("subject") && !payload.contains_key("state")
+        })
 }
 
 /// End a console session a wallet sign-in created but could not hand over.
@@ -1095,6 +1125,19 @@ async fn end_session(state: &AppState, session_id: &str) {
     if let Err(e) = crate::trust_tasks_auth::delete_auth_proxy_meta(state, session_id).await {
         tracing::warn!(error = %e, "auth/oob: could not drop an undelivered session's meta");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_completed_sign_in_may_carry_tokens() {
+    let completes = |status, payload: Value| {
+        completed_sign_in(status, &mut serde_json::json!({ "payload": payload })).is_some()
+    };
+    let issued = serde_json::json!({ "subject": "did:example:dana" });
+    assert!(completes(200, issued.clone()));
+    assert!(!completes(202, issued));
+    assert!(!completes(200, serde_json::json!({ "state": "declined" })));
+    assert!(!completes(202, serde_json::json!({ "expects": [] })));
 }
 
 #[cfg(test)]

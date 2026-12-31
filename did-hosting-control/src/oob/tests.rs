@@ -344,9 +344,13 @@ impl World {
     }
 
     async fn redeem(&self, rid: &str) -> (u16, HeaderMap, Value) {
+        self.redeem_as(REDEEM_TYPE, rid).await
+    }
+
+    async fn redeem_as(&self, version: &str, rid: &str) -> (u16, HeaderMap, Value) {
         let redeem = doc(
             &self.starter,
-            REDEEM_TYPE,
+            version,
             json!({"requestId": rid}),
             "authentication",
             Some(rid),
@@ -357,6 +361,12 @@ impl World {
 
     /// A whole sign-in with `ex`, returning the `redeem` response.
     async fn sign_in(&self, ex: Exchange) -> (u16, HeaderMap, Value) {
+        let rid = self.approved(ex).await;
+        self.redeem(&rid).await
+    }
+
+    /// A sign-in with `ex` up to the member's approval; its request.
+    async fn approved(&self, ex: Exchange) -> String {
         let rid = self.request().await;
         let (status, step1) = self.claim(ex, &rid).await;
         assert_eq!(status, 200, "{ex:?} claim: {step1}");
@@ -373,7 +383,7 @@ impl World {
         );
         let (status, ok) = self.respond(ex, &rid, &step2).await;
         assert_eq!(status, 200, "{ex:?} respond: {ok}");
-        self.redeem(&rid).await
+        rid
     }
 
     /// `redeem`'s session: bound to `K_b`, for the member, never past the
@@ -852,8 +862,10 @@ async fn redeem_polls_have_a_global_ceiling() {
         .acquire_many_owned(super::http::MAX_OPEN_POLLS as u32)
         .await
         .unwrap();
-    let (status, _, body) = w.redeem(&rid).await;
-    assert_eq!((status, code(&body)), (429, "rateLimited"), "{body}");
+    for version in [REDEEM_TYPE, REDEEM_V0_7_TYPE] {
+        let (status, _, body) = w.redeem_as(version, &rid).await;
+        assert_eq!((status, code(&body)), (429, "rateLimited"), "{body}");
+    }
     drop(held);
     let (status, _, body) = w.redeem(&rid).await;
     assert_ne!(status, 429, "{body}");
@@ -950,6 +962,77 @@ async fn cancel_by_the_starter_is_seen_by_redeem() {
     );
     let (status, _, body) = w.redeem(&rid).await;
     assert!(body["payload"].get("ext").is_none(), "{status} {body}");
+}
+
+/// A `redeem/0.7` answer that is no completed sign-in: signed, and without
+/// session tokens.
+fn assert_signed_without_tokens(body: &Value) {
+    assert_eq!(body["issuer"], harness::CONTROL, "{body}");
+    assert_eq!(body["proof"]["proofPurpose"], "authentication", "{body}");
+    assert!(body["payload"].get("ext").is_none(), "{body}");
+    assert!(!body.to_string().contains("refreshToken"), "{body}");
+}
+
+/// `redeem/0.7` completes a sign-in as 0.2 does, tokens included, once.
+#[tokio::test]
+async fn redeem_0_7_issues_a_console_session_once() {
+    let w = world(true).await;
+    let rid = w.approved(Exchange::Operational).await;
+    let (status, h, body) = w.redeem_as(REDEEM_V0_7_TYPE, &rid).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["proof"]["proofPurpose"], "authentication", "{body}");
+    w.assert_console_session(&h, &body).await;
+    let (status, _, body) = w.redeem_as(REDEEM_V0_7_TYPE, &rid).await;
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(code(&body), "requestExpired", "{body}");
+}
+
+/// "Not yet" under `redeem/0.7` is a signed next step, answered 202.
+#[tokio::test]
+async fn redeem_0_7_answers_not_yet_with_a_signed_next_step() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    w.claim(Exchange::Operational, &rid).await;
+    let (status, _, body) = w.redeem_as(REDEEM_V0_7_TYPE, &rid).await;
+    assert_eq!(status, 202, "{body}");
+    assert!(
+        body["type"]
+            .as_str()
+            .unwrap()
+            .contains("/trust-task-next-step/"),
+        "{body}"
+    );
+    let expects = &body["payload"]["expects"][0];
+    assert_eq!(expects["typeUri"], REDEEM_V0_7_TYPE);
+    assert_eq!(expects["hint"]["state"], "claimed");
+    assert!(expects["hint"]["matchNumber"].is_string(), "{body}");
+    assert_signed_without_tokens(&body);
+}
+
+/// A cancelled request, and an approved one whose member no longer qualifies,
+/// are answered with their state alone: no tokens, and no session is left.
+#[tokio::test]
+async fn redeem_0_7_answers_a_refused_sign_in_without_tokens() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    w.claim(Exchange::Operational, &rid).await;
+    let (status, body) = cancel(&w, &w.starter, &rid, "authentication").await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = w.redeem_as(REDEEM_V0_7_TYPE, &rid).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["payload"], json!({"state": "cancelled"}), "{body}");
+    assert_signed_without_tokens(&body);
+
+    let rid = w.approved(Exchange::Operational).await;
+    did_hosting_common::server::acl::delete_acl_entry(&w.state.acl_ks, &w.member.did)
+        .await
+        .unwrap();
+    let (status, _, body) = w.redeem_as(REDEEM_V0_7_TYPE, &rid).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["payload"], json!({"state": "declined"}), "{body}");
+    assert_signed_without_tokens(&body);
+    let left = w.state.sessions_ks.prefix_iter_raw("session:").await;
+    assert!(left.unwrap().is_empty(), "no session is left");
 }
 
 /// The wallet holding the lock cancels; anyone else changes nothing.

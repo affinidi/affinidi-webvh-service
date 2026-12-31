@@ -55,15 +55,6 @@ impl DidHostingControlAuthBackend {
         })
     }
 
-    /// The backend for one refresh that presents `refresh_token`
-    /// ([`DidHostingSessionStore::for_refresh`]).
-    pub fn for_refresh(state: &AppState, refresh_token: &str) -> Result<Self, AppError> {
-        Ok(Self {
-            sessions: DidHostingSessionStore::for_refresh(state.sessions_ks.clone(), refresh_token),
-            ..Self::from_state(state)?
-        })
-    }
-
     /// Keep a step-up opened in the session open across this refresh. `token_id`
     /// is the access token id that session is pinned to now.
     pub(crate) fn keeping_step_up(mut self, token_id: Option<String>) -> Self {
