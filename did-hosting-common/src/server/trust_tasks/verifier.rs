@@ -132,6 +132,7 @@ use async_trait::async_trait;
 use didwebvh_rs::host_policy::HostPolicy;
 use didwebvh_rs::resolve::ResolveOptions;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 use trust_tasks_proof::affinidi::{
     CachedDidResolver, ProofPurpose, ProofPurposeResolver, PurposeBound,
 };
@@ -380,6 +381,19 @@ pub const FORCED_REFRESH_CAPACITY: usize = 4096;
 /// refresh.
 pub const FORCED_REFRESH_MAX_DID_LEN: usize = 2048;
 
+/// Most forced refreshes running at once. Past it, a proof gets none and is
+/// refused as it stands.
+///
+/// Only a document that claims an issuer this service knows (an ACL member, a
+/// configured peer) gets a forced refresh, so a stranger cannot take a slot
+/// with a DID of his own, but he can name a known one. Each known DID takes at
+/// most one slot in [`FORCED_REFRESH_INTERVAL`], for at most
+/// [`FORCED_REFRESH_TIMEOUT`].
+pub const FORCED_REFRESH_CONCURRENCY: usize = 64;
+
+/// Longest a forced refresh may take, the check for a deactivation included.
+pub const FORCED_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// One bearer session's signing delegate: the only key, and the only
 /// principal, a delegated proof may name.
 #[derive(Clone, Debug)]
@@ -432,12 +446,26 @@ impl RefreshLimiter {
 }
 
 /// Replaces a DID's document in the shared DID cache with a freshly resolved
-/// one, and drops its deactivation verdict; rate-limited per DID. When it cannot
-/// be resolved, both stay, unless the reason is that the DID is deactivated.
+/// one, and drops its deactivation verdict; rate-limited per DID, and at most
+/// [`FORCED_REFRESH_CONCURRENCY`] at once. When it cannot be resolved within
+/// [`FORCED_REFRESH_TIMEOUT`], both stay, unless the reason is that the DID is
+/// deactivated.
 struct CacheRefresher {
     client: DIDCacheClient,
     limiter: RefreshLimiter,
+    slots: Arc<Semaphore>,
     deactivation: Arc<DeactivationCache>,
+}
+
+impl CacheRefresher {
+    fn new(client: DIDCacheClient, deactivation: Arc<DeactivationCache>) -> Self {
+        Self {
+            client,
+            limiter: RefreshLimiter::default(),
+            slots: Arc::new(Semaphore::new(FORCED_REFRESH_CONCURRENCY)),
+            deactivation,
+        }
+    }
 }
 
 /// The reading behind [`CacheRefresher::refresh`]. Returns whether the cached
@@ -471,16 +499,33 @@ async fn read_again(client: DIDCacheClient, deactivation: &DeactivationCache, di
 #[async_trait]
 impl StaleKeyRefresh for CacheRefresher {
     async fn refresh(&self, did: &str) -> bool {
+        // The slot first: without one, the DID's allowance is not spent.
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                did = %crate::log_safe(did),
+                "no forced refresh of the DID document: {FORCED_REFRESH_CONCURRENCY} are running"
+            );
+            return false;
+        };
         if !self.limiter.allow(did, Instant::now()) {
             return false;
         }
         // In a task of its own, so that it is finished also when the request that
-        // asked for it is not: the allowance is spent.
+        // asked for it is not: the allowance is spent. The task holds the slot.
         let (client, deactivation) = (self.client.clone(), self.deactivation.clone());
         let did = did.to_owned();
-        tokio::spawn(async move { read_again(client, &deactivation, &did).await })
-            .await
-            .unwrap_or(false)
+        tokio::spawn(async move {
+            let _slot = slot;
+            let reading = read_again(client, &deactivation, &did);
+            tokio::time::timeout(FORCED_REFRESH_TIMEOUT, reading)
+                .await
+                .unwrap_or_else(|_| {
+                    tracing::debug!(did, "reading the DID document again took too long");
+                    false
+                })
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -831,16 +876,14 @@ impl TransportBoundVerifier {
                 decode,
                 deactivation: Some(deactivation.clone()),
             }),
-            refresher: Some(Arc::new(CacheRefresher {
-                client: client.clone(),
-                limiter: RefreshLimiter::default(),
-                deactivation: deactivation.clone(),
-            })),
-            reply_refresher: Some(Arc::new(CacheRefresher {
-                client: client.clone(),
-                limiter: RefreshLimiter::default(),
-                deactivation: deactivation.clone(),
-            })),
+            refresher: Some(Arc::new(CacheRefresher::new(
+                client.clone(),
+                deactivation.clone(),
+            ))),
+            reply_refresher: Some(Arc::new(CacheRefresher::new(
+                client.clone(),
+                deactivation.clone(),
+            ))),
             did_cache: Some(client),
             own_posture: None,
             proof_set_peers: None,
