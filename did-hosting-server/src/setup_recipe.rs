@@ -10,9 +10,9 @@ use std::sync::Arc;
 use did_hosting_common::server::operator_messages::WebvhServerMessages;
 use did_hosting_common::server::setup_recipe::{
     EXIT_RECIPE_INVALID, ServiceKind, SetupRecipe, VtaMode, VtaSetupOutcome, active_backend,
-    apply_env_overrides, back_up_config, derive_did_path, inspect_existing, load_recipe,
-    print_recipe_banner, refuse_overwrite, require_service, resolve_secrets_config,
-    run_uninstall_unchecked, run_vta_for_recipe, split_origin_and_did_path, to_log_format,
+    apply_env_overrides, back_up_config, check_before_provisioning, derive_did_path, load_recipe,
+    print_recipe_banner, require_service, resolve_secrets_config, run_uninstall_unchecked,
+    run_vta_for_recipe, split_origin_and_did_path, to_log_format,
 };
 use did_hosting_common::server::store::KS_DIDS;
 use did_hosting_common::server::vta_setup;
@@ -76,11 +76,13 @@ pub async fn apply_recipe(
     // Reprovision scan happens BEFORE any VTA round-trip so we don't
     // burn an enrolled setup DID on an install that's going to refuse.
     let secrets_config = resolve_secrets_config(&recipe, "did-hosting-server-secrets", "webvh");
-    let scan = inspect_existing(&secrets_config, &recipe.output.config_path).await;
-    if scan.is_provisioned() && !force_reprovision && !recipe.reprovision.force {
-        let err = refuse_overwrite(&recipe.output.config_path, &scan);
-        return Err(err);
-    }
+    // Before any VTA round-trip: keys that cannot be stored are lost.
+    check_before_provisioning(
+        &secrets_config,
+        &recipe.output.config_path,
+        force_reprovision || recipe.reprovision.force,
+    )
+    .await?;
 
     // Back up an existing config.toml before we overwrite it. The
     // backend secrets get rotated below — the backup gives the operator
@@ -296,14 +298,9 @@ pub async fn apply_recipe(
         config_path: recipe.output.config_path.clone(),
     };
 
-    if let Some(parent) = recipe.output.config_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     std::fs::write(
         &recipe.output.config_path,
-        toml::to_string_pretty(&config)
+        &toml::to_string_pretty(&config)
             .map_err(|e| AppError::Config(format!("toml encode: {e}")))?,
     )?;
     eprintln!(
@@ -321,6 +318,7 @@ pub async fn apply_recipe(
     };
     let secret_store = create_secret_store(&config)?;
     secret_store.set(&server_secrets).await?;
+    let context = context.map(|context| context.saved(&recipe.output.config_path));
     eprintln!(
         "  [setup-recipe] secrets stored in {:?} backend",
         active_backend(&recipe)
@@ -371,7 +369,7 @@ pub async fn apply_recipe(
     }
 
     if let Some(context) = context {
-        context.record(&recipe.output.config_path).await;
+        context.record().await;
     }
 
     eprintln!();

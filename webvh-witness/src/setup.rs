@@ -52,6 +52,7 @@ pub async fn run_setup_phase1(
 pub async fn run_wizard(
     config_path: Option<PathBuf>,
     preloaded_setup_key_file: Option<PathBuf>,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  WebVH Witness — Setup Wizard");
@@ -63,7 +64,8 @@ pub async fn run_wizard(
             VtaMode::Online => {}
             VtaMode::OfflineStart => {
                 let (request, state) = prompt_offline_prepare_paths()?;
-                return run_setup_offline_prepare(config_path, request, state).await;
+                return run_setup_offline_prepare(config_path, request, state, force_reprovision)
+                    .await;
             }
             VtaMode::OfflineComplete => {
                 let (bundle, digest, state) = prompt_offline_complete_inputs()?;
@@ -178,6 +180,61 @@ pub async fn run_wizard(
         "webvh-witness",
     )
     .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets_config,
+        &output_path,
+        force_reprovision,
+    )
+    .await?;
+
+    // Optional admin ACL entry, written once the service is saved
+    eprintln!();
+    eprintln!("  The Access Control List (ACL) determines who can authenticate");
+    eprintln!("  with this service. Without at least one admin entry, all");
+    eprintln!("  authenticated API calls will be rejected.");
+    eprintln!();
+    eprintln!("  Admins can create and manage witness identities, which are");
+    eprintln!("  needed before the witness can sign proofs.");
+    eprintln!();
+    eprintln!("  You can add more entries later with:");
+    eprintln!("    webvh-witness add-acl --did <DID> --role admin");
+    eprintln!();
+    let admin_options = &[
+        "Enter an existing DID (e.g. operator or service DID)",
+        "Generate a new did:key identity for the operator",
+        "Skip (add later with webvh-witness add-acl)",
+    ];
+    let admin_idx = Select::new()
+        .with_prompt("Admin ACL entry")
+        .items(admin_options)
+        .default(0)
+        .interact()?;
+
+    let admin = if admin_idx <= 1 {
+        let admin_did = if admin_idx == 0 {
+            let did: String = setup_prompts::prompt_did("Admin DID", false)?;
+            did
+        } else {
+            let (did, sk) = vta_setup::generate_admin_did_key();
+            eprintln!("  Generated admin did:key: {did}");
+            eprintln!("  Private key (save this!): {sk}");
+            did
+        };
+
+        let admin_label: String = Input::new()
+            .with_prompt("Label (optional)")
+            .default(String::new())
+            .interact_text()?;
+
+        let label = if admin_label.is_empty() {
+            None
+        } else {
+            Some(admin_label)
+        };
+        Some((admin_did, label))
+    } else {
+        None
+    };
 
     let (mediator_did, outcome) = run_online_provision(messages, preloaded_setup_key).await?;
 
@@ -244,6 +301,7 @@ pub async fn run_wizard(
 
     let secret_store = create_secret_store(&config)?;
     secret_store.set(&server_secrets).await?;
+    let context = outcome.context.clone().saved(&output_path);
     eprintln!("  Secrets stored in secret store.");
 
     // Persist DID log entry (if the template emitted one) so the
@@ -260,53 +318,7 @@ pub async fn run_wizard(
         eprintln!("  DID log entry written to {log_path}");
     }
 
-    outcome.context.clone().record(&output_path).await;
-
-    // Optional admin ACL bootstrap
-    eprintln!();
-    eprintln!("  The Access Control List (ACL) determines who can authenticate");
-    eprintln!("  with this service. Without at least one admin entry, all");
-    eprintln!("  authenticated API calls will be rejected.");
-    eprintln!();
-    eprintln!("  Admins can create and manage witness identities, which are");
-    eprintln!("  needed before the witness can sign proofs.");
-    eprintln!();
-    eprintln!("  You can add more entries later with:");
-    eprintln!("    webvh-witness add-acl --did <DID> --role admin");
-    eprintln!();
-    let admin_options = &[
-        "Enter an existing DID (e.g. operator or service DID)",
-        "Generate a new did:key identity for the operator",
-        "Skip (add later with webvh-witness add-acl)",
-    ];
-    let admin_idx = Select::new()
-        .with_prompt("Admin ACL entry")
-        .items(admin_options)
-        .default(0)
-        .interact()?;
-
-    if admin_idx <= 1 {
-        let admin_did = if admin_idx == 0 {
-            let did: String = setup_prompts::prompt_did("Admin DID", false)?;
-            did
-        } else {
-            let (did, sk) = vta_setup::generate_admin_did_key();
-            eprintln!("  Generated admin did:key: {did}");
-            eprintln!("  Private key (save this!): {sk}");
-            did
-        };
-
-        let admin_label: String = Input::new()
-            .with_prompt("Label (optional)")
-            .default(String::new())
-            .interact_text()?;
-
-        let label = if admin_label.is_empty() {
-            None
-        } else {
-            Some(admin_label)
-        };
-
+    if let Some((admin_did, label)) = admin {
         let store = Store::open(&config.store).await?;
         let acl_ks = store.keyspace(KS_ACL)?;
 
@@ -324,6 +336,8 @@ pub async fn run_wizard(
         store_acl_entry(&acl_ks, &entry).await?;
         eprintln!("  Admin ACL entry created for {admin_did}");
     }
+
+    context.record().await;
 
     // Summary
     eprintln!();
@@ -553,6 +567,7 @@ pub async fn run_setup_offline_prepare(
     config_path: Option<PathBuf>,
     request_out: PathBuf,
     state_out: PathBuf,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  WebVH Witness — Offline Setup (step 1/2)");
@@ -664,6 +679,12 @@ pub async fn run_setup_offline_prepare(
     let secrets = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
         "webvh-witness-secrets",
         "webvh-witness",
+    )
+    .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets,
+        &config_output,
+        force_reprovision,
     )
     .await?;
 

@@ -50,6 +50,7 @@ pub async fn run_setup_phase1(
 pub async fn run_wizard(
     config_path: Option<PathBuf>,
     preloaded_setup_key_file: Option<PathBuf>,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  DID Hosting Server — Setup Wizard");
@@ -65,7 +66,8 @@ pub async fn run_wizard(
             VtaMode::Online => {}
             VtaMode::OfflineStart => {
                 let (request, state) = prompt_offline_prepare_paths()?;
-                return run_setup_offline_prepare(config_path, request, state).await;
+                return run_setup_offline_prepare(config_path, request, state, force_reprovision)
+                    .await;
             }
             VtaMode::OfflineComplete => {
                 let (bundle, digest, state) = prompt_offline_complete_inputs()?;
@@ -167,6 +169,12 @@ pub async fn run_wizard(
         "webvh",
     )
     .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets_config,
+        &output_path,
+        force_reprovision,
+    )
+    .await?;
 
     // The mediator + transport are chosen inside `run_online_provision`,
     // before the mint, so the selection is embedded in the minted DID's
@@ -251,6 +259,7 @@ pub async fn run_wizard(
 
     let secret_store = create_secret_store(&config)?;
     secret_store.set(&server_secrets).await?;
+    let context = outcome.context.saved(&output_path);
     eprintln!("  Secrets stored in secret store.");
 
     if let Some(ref log_entry) = did_result_log_entry {
@@ -300,7 +309,7 @@ pub async fn run_wizard(
         eprintln!("  server_did updated in {}", output_path.display());
     }
 
-    outcome.context.record(&output_path).await;
+    context.record().await;
 
     // Summary
     eprintln!();
@@ -571,6 +580,7 @@ pub async fn run_setup_offline_prepare(
     config_path: Option<PathBuf>,
     request_out: PathBuf,
     state_out: PathBuf,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  DID Hosting Server — Offline Setup (step 1/2)");
@@ -671,6 +681,12 @@ pub async fn run_setup_offline_prepare(
     let secrets = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
         "did-hosting-server-secrets",
         "webvh",
+    )
+    .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets,
+        &config_output,
+        force_reprovision,
     )
     .await?;
 

@@ -60,6 +60,7 @@ pub async fn run_setup_phase1(
 pub async fn run_wizard(
     config_path: Option<PathBuf>,
     preloaded_setup_key_file: Option<PathBuf>,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  DID Hosting Daemon — Setup Wizard");
@@ -78,14 +79,15 @@ pub async fn run_wizard(
             VtaMode::Online => {}
             VtaMode::OfflineStart => {
                 let (request, state) = prompt_offline_prepare_paths()?;
-                return run_setup_offline_prepare(config_path, request, state).await;
+                return run_setup_offline_prepare(config_path, request, state, force_reprovision)
+                    .await;
             }
             VtaMode::OfflineComplete => {
                 let (bundle, digest, state) = prompt_offline_complete_inputs()?;
                 return run_setup_offline_complete(bundle, digest, state).await;
             }
             VtaMode::SelfManaged => {
-                return run_self_managed_setup(config_path).await;
+                return run_self_managed_setup(config_path, force_reprovision).await;
             }
         }
     }
@@ -157,6 +159,12 @@ pub async fn run_wizard(
     let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
         "did-hosting-daemon-secrets",
         "webvh",
+    )
+    .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets_config,
+        &output_path,
+        force_reprovision,
     )
     .await?;
 
@@ -268,9 +276,9 @@ pub async fn run_wizard(
         log_entry,
         &did_path,
         admin,
+        Some(outcome.context),
     )
     .await?;
-    outcome.context.record(&output_path).await;
 
     eprintln!();
     eprintln!("  Setup complete!");
@@ -863,6 +871,7 @@ fn prompt_webvh_path(server_id: &str) -> Result<Option<String>, Box<dyn std::err
 
 async fn run_self_managed_setup(
     config_path: Option<PathBuf>,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  Self-managed mode: the daemon generates its own keys and");
@@ -986,6 +995,12 @@ async fn run_self_managed_setup(
     let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
         "did-hosting-daemon-secrets",
         "webvh",
+    )
+    .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets_config,
+        &output_path,
+        force_reprovision,
     )
     .await?;
 
@@ -1142,6 +1157,7 @@ async fn run_self_managed_setup(
         Some(&jsonl),
         &did_path,
         AdminChoice::Skip,
+        None,
     )
     .await?;
 
@@ -1231,6 +1247,7 @@ pub async fn run_setup_offline_prepare(
     config_path: Option<PathBuf>,
     request_out: PathBuf,
     state_out: PathBuf,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  DID Hosting Daemon — Offline Setup (step 1/2)");
@@ -1316,6 +1333,12 @@ pub async fn run_setup_offline_prepare(
     let secrets = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
         "did-hosting-daemon-secrets",
         "webvh",
+    )
+    .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets,
+        &config_output,
+        force_reprovision,
     )
     .await?;
     let admin = prompt_admin_choice()?;
@@ -1498,6 +1521,7 @@ pub async fn run_setup_offline_complete(
         result.log_entry.as_deref(),
         &state.did_path,
         state.admin.clone(),
+        None,
     )
     .await?;
 
@@ -1649,6 +1673,7 @@ async fn finalize_daemon_setup(
     log_entry: Option<&str>,
     did_path: &str,
     admin: AdminChoice,
+    context: Option<vta_setup::MintedContext>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let toml_str = toml::to_string_pretty(config)?;
     std::fs::write(output_path, &toml_str)?;
@@ -1659,6 +1684,7 @@ async fn finalize_daemon_setup(
     // plaintext fallback to persist back into the toml).
     let secret_store = create_secret_store(&config.secrets, output_path)?;
     secret_store.set(&secrets).await?;
+    let context = context.map(|context| context.saved(output_path));
     eprintln!("  Secrets stored in secret store.");
 
     // Import the daemon's own DID into the local server store, exactly
@@ -1732,6 +1758,11 @@ async fn finalize_daemon_setup(
             store.persist().await?;
             eprintln!("  Provisioning-VTA ACL entry added for {vta_did}");
         }
+    }
+
+    // Last, once everything else is saved: this waits for the VTA.
+    if let Some(context) = context {
+        context.record().await;
     }
 
     Ok(())

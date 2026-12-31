@@ -132,11 +132,13 @@ async fn main() {
             } else if let Some(path) = from {
                 setup::run_from_recipe(&path, setup_key_file, force_reprovision).await
             } else {
-                setup::run_wizard(cli.config, setup_key_file).await
+                setup::run_wizard(cli.config, setup_key_file, force_reprovision).await
             };
             if let Err(e) = result {
                 eprintln!("Setup error: {e}");
-                std::process::exit(1);
+                std::process::exit(did_hosting_common::server::setup_recipe::wizard_exit_code(
+                    &e,
+                ));
             }
         }
         Some(Command::Health { strict }) => {

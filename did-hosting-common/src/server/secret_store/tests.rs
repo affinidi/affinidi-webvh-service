@@ -601,6 +601,47 @@ impl SeedStore for SlowBackend {
     }
 }
 
+/// A backend that accepts every write and keeps none.
+struct ForgetfulBackend;
+
+impl SeedStore for ForgetfulBackend {
+    fn get(&self) -> VtiFuture<'_, Option<Vec<u8>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn set(&self, _: &[u8]) -> VtiFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The write check leaves the envelope as it was, with what a newer release
+/// stored in it, and finds a backend that does not keep what it is given.
+#[tokio::test]
+async fn the_write_check_changes_nothing() {
+    let before = br#"{"bootstrap_seed":"c2VlZA==","from_a_newer_release":"kept"}"#.to_vec();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(before.clone())));
+    let store = EnvelopeStore::new(
+        Box::new(SlowBackend {
+            bytes: shared.clone(),
+            hang_reads: false,
+        }),
+        format!("test entry {}", uuid::Uuid::new_v4()),
+    );
+    store.check_writable().await.unwrap();
+    let value = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+    assert_eq!(
+        value(shared.lock().unwrap().as_ref().unwrap()),
+        value(&before)
+    );
+
+    let store = EnvelopeStore::new(
+        Box::new(ForgetfulBackend),
+        format!("test entry {}", uuid::Uuid::new_v4()),
+    );
+    let e = store.check_writable().await.unwrap_err().to_string();
+    assert!(e.contains("did not give back"), "{e}");
+}
+
 /// Writes of the keys and of the bootstrap seed, racing in one process, both
 /// land: neither overwrites the other with the envelope it read first. Two
 /// stores over the same entry share its write slot, as the stores the

@@ -1151,4 +1151,10 @@ fn the_context_is_written_into_the_saved_config() {
     assert_eq!(config["vta"]["did"].as_str(), Some("did:web:vta.example"));
     assert_eq!(config["secrets"]["plaintext"].as_str(), Some("kept"));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    // A setup that fails after saving names the context and the setting.
+    let todo = context.saved(&path).left_to_do().unwrap();
+    for says in ["pnm contexts get own", minted, "context_id = \"own\""] {
+        assert!(todo.contains(says), "{todo}");
+    }
 }

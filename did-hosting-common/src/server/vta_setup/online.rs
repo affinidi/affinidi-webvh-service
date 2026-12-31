@@ -69,7 +69,7 @@ pub struct OnlineProvisionOutcome {
     /// `SessionStore::login` exactly like before.
     pub vta_credential_b64: String,
     /// The VTA context the DID was minted in, to be confirmed and recorded once
-    /// all the rest of this is saved ([`MintedContext::record`]).
+    /// all the rest of this is saved ([`SavedContext::record`]).
     pub context: MintedContext,
 }
 
@@ -324,17 +324,25 @@ pub struct MintedContext {
 }
 
 impl MintedContext {
+    /// The context, once the config at `config_path` and the secrets are
+    /// saved. What is left is to [record](SavedContext::record) it.
+    pub fn saved(self, config_path: &Path) -> SavedContext {
+        SavedContext {
+            context: self,
+            config_path: config_path.to_path_buf(),
+            open: true,
+        }
+    }
+
     /// Ask the VTA which DID the context has, and write the context as `[vta]
     /// context_id` to the config at `config_path` when it is the one just
     /// minted: the service then fetches its keys from there. A context shared
     /// with another service has that one's DID, and the VTA's answers about
     /// that DID's keys would be taken for this one's.
     ///
-    /// Only after the config and the secrets are saved: this waits for the VTA,
-    /// and what the VTA minted exists nowhere else until then. Never fails the
-    /// setup, since the service runs without fetching keys: what is left to do
-    /// is printed.
-    pub async fn record(self, config_path: &Path) {
+    /// Never fails the setup, since the service runs without fetching keys:
+    /// what is left to do is printed.
+    async fn confirm(&self, config_path: &Path) {
         eprintln!();
         eprintln!(
             "  Checking the VTA context `{}`, for up to {} s. Everything else is saved.",
@@ -383,6 +391,48 @@ impl MintedContext {
     }
 }
 
+/// A [`MintedContext`] whose service is saved, but which is not in the config
+/// yet. A setup that fails before it [records](Self::record) the context says
+/// so when this is dropped.
+pub struct SavedContext {
+    context: MintedContext,
+    config_path: std::path::PathBuf,
+    open: bool,
+}
+
+impl SavedContext {
+    /// Confirm the context with the VTA and add it to the config. The last step
+    /// of a setup: it waits for the VTA, and everything else is done by then.
+    pub async fn record(mut self) {
+        self.open = false;
+        self.context.confirm(&self.config_path).await;
+    }
+
+    /// What the operator does by hand when setup stops before
+    /// [`Self::record`].
+    pub(super) fn left_to_do(&self) -> Option<String> {
+        self.open.then(|| {
+            check_context(
+                &self.context.context_id,
+                &self.context.minted,
+                Err("setup stopped before that".into()),
+            )
+            .unwrap_err()
+        })
+    }
+}
+
+impl Drop for SavedContext {
+    fn drop(&mut self) {
+        if let Some(todo) = self.left_to_do() {
+            eprintln!();
+            eprintln!("  NOTE: the service will not fetch its keys from the VTA by itself yet.");
+            eprintln!("  {todo}");
+            eprintln!();
+        }
+    }
+}
+
 /// Set `[vta] context_id` in the config that setup just wrote. The file may hold
 /// secrets, so it is replaced whole or not at all, with no copy kept.
 fn write_context_id(
@@ -390,7 +440,9 @@ fn write_context_id(
     context_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(config_path)?;
-    let mut config: toml::Table = toml::from_str(&text)?;
+    // Only the parser's message: its full text can show a line of the file.
+    let mut config: toml::Table =
+        toml::from_str(&text).map_err(|e: toml::de::Error| e.message().to_string())?;
     config
         .entry("vta")
         .or_insert_with(|| toml::Table::new().into())

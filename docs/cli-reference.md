@@ -204,6 +204,9 @@ Options:
 
           [default: setup-offline-state.toml]
 
+      --force-reprovision
+          Allow replacing the keys of a service that the secret store holds under the same name
+
   -h, --help
           Print help (see a summary with '-h')
 ```
@@ -1098,6 +1101,9 @@ Options:
           The ephemeral bootstrap seed is persisted to the configured secrets backend (keyring / AWS / GCP / plaintext-in-config), not to a file.
 
           [default: setup-offline-state.toml]
+
+      --force-reprovision
+          Allow replacing the keys of a service that the secret store holds under the same name
 
   -h, --help
           Print help (see a summary with '-h')
@@ -2022,6 +2028,9 @@ Options:
           Path for the pending state file (plain TOML, no secrets)
 
           [default: setup-offline-state.toml]
+
+      --force-reprovision
+          Allow replacing the keys of a service that the secret store holds under the same name
 
   -h, --help
           Print help (see a summary with '-h')
@@ -3388,6 +3397,9 @@ Options:
           The ephemeral bootstrap seed is persisted to the configured secrets backend (keyring / AWS / GCP / plaintext-in-config), not to a file.
 
           [default: setup-offline-state.toml]
+
+      --force-reprovision
+          Allow replacing the keys of a service that the secret store holds under the same name
 
   -h, --help
           Print help (see a summary with '-h')

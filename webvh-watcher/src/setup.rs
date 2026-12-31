@@ -18,8 +18,8 @@ use did_hosting_common::server::secret_store::ServerSecrets;
 use did_hosting_common::server::setup_recipe::{
     DeploymentSection, IdentitySection, OutputSection, ServiceKind, SetupRecipe, VtaMode,
     VtaSection, VtaSetupOutcome, WatcherSection, active_backend, apply_env_overrides,
-    back_up_config, inspect_existing, load_recipe, print_recipe_banner, refuse_overwrite,
-    require_service, resolve_secrets_config, run_vta_for_recipe, to_log_format,
+    back_up_config, check_before_provisioning, load_recipe, print_recipe_banner, require_service,
+    resolve_secrets_config, run_vta_for_recipe, to_log_format,
 };
 use did_hosting_common::server::{setup_prompts, vta_setup};
 use vta_sdk::provision_client::{EphemeralSetupKey, OperatorMessages};
@@ -71,6 +71,7 @@ pub async fn run_from_recipe(
 pub async fn run_wizard(
     config_path: Option<PathBuf>,
     setup_key_file: Option<PathBuf>,
+    force_reprovision: bool,
 ) -> Result<(), BoxError> {
     eprintln!();
     eprintln!("  WebVH Watcher — Setup Wizard");
@@ -192,7 +193,7 @@ pub async fn run_wizard(
         watcher: WatcherSection { source_dids },
         daemon: Default::default(),
     };
-    apply_recipe(recipe, Some(setup_key), false).await
+    apply_recipe(recipe, Some(setup_key), force_reprovision).await
 }
 
 /// Provision the watcher's DID from its VTA context and write its config and
@@ -207,13 +208,13 @@ pub async fn apply_recipe(
     print_recipe_banner("webvh-watcher", &recipe);
 
     let secrets_config = resolve_secrets_config(&recipe, "webvh-watcher-secrets", "webvh-watcher");
-    let scan = inspect_existing(&secrets_config, &recipe.output.config_path).await;
-    if scan.is_provisioned() && !force_reprovision && !recipe.reprovision.force {
-        return Err(Box::new(refuse_overwrite(
-            &recipe.output.config_path,
-            &scan,
-        )));
-    }
+    // Before any VTA round-trip: keys that cannot be stored are lost.
+    check_before_provisioning(
+        &secrets_config,
+        &recipe.output.config_path,
+        force_reprovision || recipe.reprovision.force,
+    )
+    .await?;
     if recipe.output.config_path.exists() {
         back_up_config(&recipe.output.config_path)?;
     }
@@ -373,7 +374,10 @@ pub async fn apply_recipe(
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&recipe.output.config_path, toml::to_string_pretty(&config)?)?;
+    std::fs::write(
+        &recipe.output.config_path,
+        &toml::to_string_pretty(&config)?,
+    )?;
     let secrets = ServerSecrets {
         signing_key: signing,
         key_agreement_key: ka,
@@ -386,6 +390,7 @@ pub async fn apply_recipe(
         .set(&secrets)
         .await
         .map_err(|e: AppError| e.to_string())?;
+    let context = context.map(|context| context.saved(&recipe.output.config_path));
     if recipe.deployment.vta_mode == VtaMode::OfflineComplete {
         let _ = did_hosting_common::server::secret_store::create_secret_store(
             &secrets_config,
@@ -409,7 +414,7 @@ pub async fn apply_recipe(
     }
 
     if let Some(context) = context {
-        context.record(&recipe.output.config_path).await;
+        context.record().await;
     }
 
     eprintln!();

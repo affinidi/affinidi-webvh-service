@@ -52,7 +52,10 @@ pub async fn run_setup_phase1(out_path: &Path, context_id: &str) -> Result<(), A
 /// The online setup wizard (or, unless `preloaded_setup_key_file` is given,
 /// whichever mode the operator picks). Each step is its own function, run in
 /// the order the prompts appear.
-pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), AppError> {
+pub async fn run_setup(
+    preloaded_setup_key_file: Option<PathBuf>,
+    force_reprovision: bool,
+) -> Result<(), AppError> {
     eprintln!();
     eprintln!("  DID Hosting Control Plane — Setup Wizard");
     eprintln!("  -----------------------------------");
@@ -63,7 +66,7 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
             VtaMode::Online => {}
             VtaMode::OfflineStart => {
                 let (request, state) = prompt_offline_prepare_paths()?;
-                return run_setup_offline_prepare(request, state).await;
+                return run_setup_offline_prepare(request, state, force_reprovision).await;
             }
             VtaMode::OfflineComplete => {
                 let (bundle, digest, state) = prompt_offline_complete_inputs()?;
@@ -108,6 +111,14 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
     )
     .await
     .map_err(|e| AppError::Config(e.to_string()))?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets_config,
+        &output_path,
+        force_reprovision,
+    )
+    .await?;
+
+    let admin_did = prompt_admin_did()?;
 
     let (mediator_did, outcome) = run_online_provision(
         messages,
@@ -143,16 +154,17 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
         &output_path,
     );
     write_config_and_secrets(&config, &output_path, &server_secrets).await?;
+    let context = outcome.context.clone().saved(&output_path);
 
     // The DID log entry (if the template emitted one), for the operator to
     // publish on the webvh hosting server.
     if let Some(ref log_entry) = outcome.did_log_entry {
         write_did_log_entry(log_entry, &log_path)?;
     }
-    outcome.context.clone().record(&output_path).await;
-
-    // Admin ACL bootstrap
-    bootstrap_admin_acl(&config).await?;
+    if let Some(admin_did) = admin_did {
+        store_admin_acl(&config, admin_did).await?;
+    }
+    context.record().await;
 
     // Summary
     print_setup_summary(&outcome, &did_shape.path, &output_path);
@@ -398,9 +410,9 @@ async fn write_config_and_secrets(
     Ok(())
 }
 
-/// The admin ACL step: an operator DID the operator enters, a generated
-/// `did:key`, or nothing.
-async fn bootstrap_admin_acl(config: &AppConfig) -> Result<(), AppError> {
+/// The first administrator: a DID the operator enters, a generated `did:key`,
+/// or none.
+fn prompt_admin_did() -> Result<Option<String>, AppError> {
     eprintln!();
     eprint!("{ACL_BOOTSTRAP_GUIDANCE}");
     eprintln!();
@@ -416,37 +428,40 @@ async fn bootstrap_admin_acl(config: &AppConfig) -> Result<(), AppError> {
         .interact()
         .map_err(|e| AppError::Config(format!("input error: {e}")))?;
 
-    if admin_idx <= 1 {
-        let admin_did = if admin_idx == 0 {
-            let did: String = setup_prompts::prompt_did("Admin DID", false)
-                .map_err(|e| AppError::Config(format!("input error: {e}")))?;
-            did
-        } else {
+    match admin_idx {
+        0 => setup_prompts::prompt_did("Admin DID", false)
+            .map(Some)
+            .map_err(|e| AppError::Config(format!("input error: {e}"))),
+        1 => {
             let (did, sk) = vta_setup::generate_admin_did_key();
             eprintln!("  Generated admin did:key: {did}");
             eprintln!("  Private key (save this!): {sk}");
-            did
-        };
-
-        let store = Store::open(&config.store).await?;
-        let acl_ks = store.keyspace(KS_ACL)?;
-
-        let entry = AclEntry {
-            did: admin_did.clone(),
-            role: Role::Admin,
-            label: Some("Setup wizard admin".into()),
-            created_at: now_epoch(),
-            max_total_size: None,
-            max_did_count: None,
-
-            domains: did_hosting_common::server::domain::DomainScope::All,
-        };
-
-        did_hosting_common::server::acl::store_acl_entry(&acl_ks, &entry).await?;
-        store.persist().await?;
-
-        eprintln!("  Admin ACL entry added for {admin_did}");
+            Ok(Some(did))
+        }
+        _ => Ok(None),
     }
+}
+
+/// Give `admin_did` the admin role.
+async fn store_admin_acl(config: &AppConfig, admin_did: String) -> Result<(), AppError> {
+    let store = Store::open(&config.store).await?;
+    let acl_ks = store.keyspace(KS_ACL)?;
+
+    let entry = AclEntry {
+        did: admin_did.clone(),
+        role: Role::Admin,
+        label: Some("Setup wizard admin".into()),
+        created_at: now_epoch(),
+        max_total_size: None,
+        max_did_count: None,
+
+        domains: did_hosting_common::server::domain::DomainScope::All,
+    };
+
+    did_hosting_common::server::acl::store_acl_entry(&acl_ks, &entry).await?;
+    store.persist().await?;
+
+    eprintln!("  Admin ACL entry added for {admin_did}");
     Ok(())
 }
 
@@ -728,6 +743,7 @@ struct PendingSetupState {
 pub async fn run_setup_offline_prepare(
     request_out: PathBuf,
     state_out: PathBuf,
+    force_reprovision: bool,
 ) -> Result<(), AppError> {
     eprintln!();
     eprintln!("  DID Hosting Control Plane — Offline Setup (step 1/2)");
@@ -837,6 +853,12 @@ pub async fn run_setup_offline_prepare(
     )
     .await
     .map_err(|e| AppError::Config(e.to_string()))?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets,
+        &config_output,
+        force_reprovision,
+    )
+    .await?;
 
     // Admin ACL choice — resolve to a concrete DID now (so the
     // operator can save a generated private key immediately). The

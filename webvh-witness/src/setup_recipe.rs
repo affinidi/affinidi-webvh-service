@@ -8,8 +8,8 @@ use std::sync::Arc;
 use did_hosting_common::server::operator_messages::WebvhWitnessMessages;
 use did_hosting_common::server::setup_recipe::{
     EXIT_RECIPE_INVALID, ServiceKind, SetupRecipe, VtaMode, VtaSetupOutcome, active_backend,
-    apply_env_overrides, back_up_config, inspect_existing, load_recipe, print_recipe_banner,
-    refuse_overwrite, require_service, resolve_admin_did, resolve_secrets_config,
+    apply_env_overrides, back_up_config, check_before_provisioning, load_recipe,
+    print_recipe_banner, require_service, resolve_admin_did, resolve_secrets_config,
     run_uninstall_unchecked, run_vta_for_recipe, to_log_format,
 };
 use did_hosting_common::server::store::KS_ACL;
@@ -47,10 +47,13 @@ pub async fn apply_recipe(
     print_recipe_banner("webvh-witness", &recipe);
 
     let secrets_config = resolve_secrets_config(&recipe, "webvh-witness-secrets", "webvh-witness");
-    let scan = inspect_existing(&secrets_config, &recipe.output.config_path).await;
-    if scan.is_provisioned() && !force_reprovision && !recipe.reprovision.force {
-        return Err(refuse_overwrite(&recipe.output.config_path, &scan));
-    }
+    // Before any VTA round-trip: keys that cannot be stored are lost.
+    check_before_provisioning(
+        &secrets_config,
+        &recipe.output.config_path,
+        force_reprovision || recipe.reprovision.force,
+    )
+    .await?;
     if recipe.output.config_path.exists() {
         back_up_config(&recipe.output.config_path)
             .map_err(|e| AppError::Config(format!("config backup failed: {e}")))?;
@@ -252,6 +255,7 @@ pub async fn apply_recipe(
     };
     let secret_store = create_secret_store(&config)?;
     secret_store.set(&server_secrets).await?;
+    let context = context.map(|context| context.saved(&recipe.output.config_path));
     eprintln!(
         "  [setup-recipe] secrets stored in {:?} backend",
         active_backend(&recipe)
@@ -306,7 +310,7 @@ pub async fn apply_recipe(
     }
 
     if let Some(context) = context {
-        context.record(&recipe.output.config_path).await;
+        context.record().await;
     }
 
     eprintln!();
