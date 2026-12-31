@@ -458,8 +458,9 @@ struct SiopIdTokenCredential {
 ///   that ties it to *this* login rather than any other the principal's VTA
 ///   ever signed — its `nonce` MUST equal `challenge`, the same value this
 ///   authenticate document itself echoes from `auth/challenge`. Verified via
-///   [`didcomm_unpack::verify_siop_id_token`], which resolves `iss`'s DID
-///   document independently; a party that cannot produce the principal's own
+///   [`TransportBoundVerifier::verify_siop_id_token`], which resolves `iss`'s
+///   DID document independently, and once more when the principal may have
+///   changed its key; a party that cannot produce the principal's own
 ///   signature cannot satisfy this, whatever `issuer`/`proof` the outer
 ///   authenticate document carries.
 ///
@@ -558,12 +559,13 @@ async fn verify_delegation_evidence(
                 .did_resolver
                 .as_ref()
                 .ok_or_else(|| "no DID resolver configured".to_string())?;
+            let verifier = state
+                .trust_tasks_verifier
+                .as_ref()
+                .ok_or_else(|| "no proof verifier configured".to_string())?;
             let verified = tokio::time::timeout(
                 state.unlisted_signers.timeout(),
-                did_hosting_common::server::didcomm_unpack::verify_siop_id_token(
-                    &cred.id_token,
-                    did_resolver,
-                ),
+                verifier.verify_siop_id_token(&cred.id_token, did_resolver),
             )
             .await
             .map_err(|_| "id_token verification timed out".to_string())?

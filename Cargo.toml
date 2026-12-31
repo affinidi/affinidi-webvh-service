@@ -212,8 +212,9 @@ maxminddb = { version = "0.32", default-features = false }
 # turn the feature on as well; it is declared here so that this requirement
 # does not depend on what vta-sdk enables. 0.11 is the affinidi-tdk 0.55
 # generation; 0.11.1 is the first on `affinidi-did-webs` ^0.17 (below), so
-# the resolver and this workspace share one did:webs copy.
-affinidi-did-resolver-cache-sdk = { version = "0.11.5", features = ["did-webs"] }
+# the resolver and this workspace share one did:webs copy. 0.11.8 is the first
+# with `DIDCacheClient::refresh`.
+affinidi-did-resolver-cache-sdk = { version = "0.11.8", features = ["did-webs"] }
 
 # HTTP client
 reqwest = { version = "0.13", features = ["json"] }

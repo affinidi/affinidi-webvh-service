@@ -7,6 +7,7 @@ use affinidi_tdk::didcomm::jws::envelope::JwsProtectedHeader;
 use base64::Engine;
 
 use super::error::AppError;
+use super::trust_tasks::verifier::StaleKeyRefresh;
 
 /// Maximum age of a signed message or document accepted, in seconds.
 /// Older ones are refused as stale; replay caches keep entries at least
@@ -146,19 +147,36 @@ async fn resolve_verifying_key(
     if let Some(key) = ml_dsa_did_key(base_did, kid)? {
         return Ok(key);
     }
+    let document = resolve_document(did_resolver, base_did).await?;
+    listed_verifying_key(&document, base_did, kid)
+}
 
+/// The DID document of `did`, from the cache when it holds one.
+async fn resolve_document(
+    did_resolver: &DIDCacheClient,
+    did: &str,
+) -> Result<affinidi_tdk::did_common::Document, AppError> {
     let resolved = did_resolver
-        .resolve(base_did)
+        .resolve(did)
         .await
-        .map_err(|e| AppError::Authentication(format!("failed to resolve DID {base_did}: {e}")))?;
+        .map_err(|e| AppError::Authentication(format!("failed to resolve DID {did}: {e}")))?;
+    Ok(resolved.doc)
+}
 
+/// The key `kid` names in `document`, the DID document of `base_did`, by the
+/// rules of [`resolve_verifying_key`].
+fn listed_verifying_key(
+    document: &affinidi_tdk::did_common::Document,
+    base_did: &str,
+    kid: &str,
+) -> Result<TokenKey, AppError> {
     // Signing in is authentication, so the key must be one the DID lists under
     // `authentication` — not merely any key in its document (an
     // `assertionMethod` key is for attestations, a `keyAgreement` key for
     // encryption).
     let fragment = kid.find('#').map(|i| &kid[i..]);
     let refers = |id: &str| id == kid || fragment.is_some_and(|f| id == f);
-    let listed = resolved.doc.authentication.iter().any(|r| {
+    let listed = document.authentication.iter().any(|r| {
         match r {
         affinidi_tdk::did_common::verification_method::VerificationRelationship::Reference(id) => {
             refers(id)
@@ -175,7 +193,7 @@ async fn resolve_verifying_key(
         )));
     }
 
-    let vm = resolved.doc.get_verification_method(kid).ok_or_else(|| {
+    let vm = document.get_verification_method(kid).ok_or_else(|| {
         AppError::Authentication(format!(
             "verification method {kid} not found in DID document"
         ))
@@ -386,6 +404,19 @@ pub async fn verify_siop_id_token(
     id_token: &str,
     did_resolver: &DIDCacheClient,
 ) -> Result<VerifiedSiopIdToken, AppError> {
+    verify_siop_id_token_with(id_token, did_resolver, None).await
+}
+
+/// [`verify_siop_id_token`], which with a `refresher` reads the issuer's DID
+/// document once more when the token does not verify against the cached one:
+/// the issuer may have changed its key since. Only a failure that another
+/// document could cure is worth it, so not a DID that cannot be resolved, and
+/// not a `did:key`, whose document never changes.
+pub(crate) async fn verify_siop_id_token_with(
+    id_token: &str,
+    did_resolver: &DIDCacheClient,
+    refresher: Option<&dyn StaleKeyRefresh>,
+) -> Result<VerifiedSiopIdToken, AppError> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     // 1. Split the compact JWS.
@@ -434,6 +465,22 @@ pub async fn verify_siop_id_token(
             "id_token header `kid` DID does not match `iss`".into(),
         ));
     }
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|e| AppError::Authentication(format!("id_token signature not base64url: {e}")))?;
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let verify_with = |key: TokenKey| {
+        // 4. The key fixes the algorithm; the header must name exactly it.
+        if !key.verifies_alg(&header.alg) {
+            return Err(AppError::Authentication(format!(
+                "id_token header `alg` {:?} is not the algorithm its key verifies",
+                header.alg
+            )));
+        }
+        // 5. Verify the signature over the ASCII `header.payload`.
+        key.verify(signing_input.as_bytes(), &sig_bytes)
+    };
+
     // Resolve `iss`'s authentication key. The resolver handles any DID
     // method it supports — `did:key` in-tree, `did:webvh` by fetching
     // the DID document, etc. For `did:key` (self-certifying) we
@@ -441,27 +488,32 @@ pub async fn verify_siop_id_token(
     // in the DID string, so a `kid` can't point at a foreign key. For
     // document-based methods (`did:webvh`, `did:peer`) the resolved DID
     // document is the authority — there is no in-string key to pin to.
-    let resolved_key = resolve_verifying_key(did_resolver, &kid).await?;
-    if iss.starts_with("did:key:") && resolved_key != token_key_from_did_key(&iss)? {
-        return Err(AppError::Authentication(
-            "id_token `iss` did:key does not match its resolved authentication key".into(),
-        ));
+    if iss.starts_with("did:key:") {
+        let resolved_key = resolve_verifying_key(did_resolver, &kid).await?;
+        if resolved_key != token_key_from_did_key(&iss)? {
+            return Err(AppError::Authentication(
+                "id_token `iss` did:key does not match its resolved authentication key".into(),
+            ));
+        }
+        verify_with(resolved_key)?;
+    } else {
+        let document = resolve_document(did_resolver, &iss).await?;
+        if let Err(stale) = listed_verifying_key(&document, &iss, &kid).and_then(verify_with) {
+            let Some(refresher) = refresher else {
+                return Err(stale);
+            };
+            if !refresher.refresh(&iss).await {
+                return Err(stale);
+            }
+            tracing::debug!(
+                iss,
+                error = %stale,
+                "id_token failed against the cached DID document; retrying fresh"
+            );
+            let document = resolve_document(did_resolver, &iss).await?;
+            listed_verifying_key(&document, &iss, &kid).and_then(verify_with)?;
+        }
     }
-
-    // 4. The key fixes the algorithm; the header must name exactly it.
-    if !resolved_key.verifies_alg(&header.alg) {
-        return Err(AppError::Authentication(format!(
-            "id_token header `alg` {:?} is not the algorithm its key verifies",
-            header.alg
-        )));
-    }
-
-    // 5. Verify the signature over the ASCII `header.payload`.
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(sig_b64)
-        .map_err(|e| AppError::Authentication(format!("id_token signature not base64url: {e}")))?;
-    let signing_input = format!("{header_b64}.{payload_b64}");
-    resolved_key.verify(signing_input.as_bytes(), &sig_bytes)?;
 
     Ok(VerifiedSiopIdToken {
         issuer: iss,
@@ -679,6 +731,82 @@ mod tests {
             err.to_string().contains("not an authentication key"),
             "{err}"
         );
+    }
+
+    /// Puts `next` into the cache in place of the document there, when allowed.
+    struct NewDocument {
+        client: DIDCacheClient,
+        next: affinidi_tdk::did_common::Document,
+        allow: bool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl StaleKeyRefresh for NewDocument {
+        async fn refresh(&self, did: &str) -> bool {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.allow {
+                self.client.remove(did).await;
+                self.client
+                    .clone()
+                    .add_did_document(did, self.next.clone())
+                    .await;
+            }
+            self.allow
+        }
+    }
+
+    /// An issuer that has changed its key signs in with the new one while the
+    /// cache still holds its former document: the document is read once more,
+    /// when the allowance permits. A token that no document verifies is refused
+    /// after one more reading, and one that verifies causes none.
+    #[tokio::test]
+    async fn a_changed_key_is_looked_up_once_more() {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let did = "did:web:changed.example";
+        let multikey = |seed: u8| {
+            Secret::generate_ed25519(None, Some(&[seed; 32]))
+                .get_public_keymultibase()
+                .unwrap()
+        };
+        let token = |seed: u8| {
+            id_token(did, "EdDSA", |input| {
+                SigningKey::from_bytes(&[seed; 32])
+                    .sign(input)
+                    .to_bytes()
+                    .to_vec()
+            })
+        };
+        let next = resolver_with_key(did, &multikey(22))
+            .await
+            .resolve(did)
+            .await
+            .unwrap()
+            .doc;
+        // (key that signs, refresh allowed, accepted, documents read again)
+        for (seed, allow, accepted, calls) in [
+            (22, true, true, 1),
+            (22, false, false, 1),
+            (23, true, false, 1),
+            (21, true, true, 0),
+        ] {
+            let client = resolver_with_key(did, &multikey(21)).await;
+            let refresher = NewDocument {
+                client: client.clone(),
+                next: next.clone(),
+                allow,
+                calls: Default::default(),
+            };
+            let verified = verify_siop_id_token_with(&token(seed), &client, Some(&refresher)).await;
+            assert_eq!(verified.is_ok(), accepted, "key {seed}, allowed {allow}");
+            assert_eq!(
+                refresher.calls.load(std::sync::atomic::Ordering::SeqCst),
+                calls,
+                "key {seed}, allowed {allow}"
+            );
+        }
     }
 
     // ---- ML-DSA id_tokens ----
