@@ -1123,7 +1123,7 @@ impl ServiceIdentity {
 
     /// The kids of every key the current generation signs with: its signing
     /// key and its post-quantum operational keys.
-    fn signing_kids(&self) -> Vec<String> {
+    pub(super) fn signing_kids(&self) -> Vec<String> {
         let live = self.live.read().expect("identity lock");
         std::iter::once(live.generations[0].signing_kid.clone())
             .chain(live.signing_extra.iter().cloned())
@@ -1930,10 +1930,21 @@ pub struct ResolvedIdentityDoc {
 /// log doesn't parse or has no auth/keyAgreement, so the caller falls back to
 /// the network path.
 pub fn resolve_identity_doc_from_log(did: &str, log_content: &str) -> Option<ResolvedIdentityDoc> {
+    resolve_from_log(did, log_content, &[])
+}
+
+/// [`resolve_identity_doc_from_log`], with the keys in `behind` put behind the
+/// others the document lists ([`super::key_order`]).
+fn resolve_from_log(
+    did: &str,
+    log_content: &str,
+    behind: &[MethodRef],
+) -> Option<ResolvedIdentityDoc> {
     let state = super::identity_rotate::load_validated_state(log_content).ok()?;
     let last = state.log_entries().last()?;
-    let current = last.log_entry.get_state();
-    let mut resolved = kids_from_document(did, current)?;
+    let mut current = last.log_entry.get_state().clone();
+    super::key_order::apply(did, &mut current, behind);
+    let mut resolved = kids_from_document(did, &current)?;
     resolved.version = version_number(last.log_entry.get_version_id());
     // A key once revoked stays revoked, though a later entry drops its method.
     // The log validated, whatever DID it is read for.
@@ -2092,7 +2103,28 @@ fn method_refs(
     relationship: &str,
     keep: impl Fn(Option<vta_sdk::keys::KeyType>) -> bool,
 ) -> Vec<MethodRef> {
-    let mut out: Vec<MethodRef> = relationship_ids(did, document, relationship)
+    let mut out = method_refs_in_order(did, document, relationship, keep);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// [`method_refs`] of every kind, in document order.
+pub(crate) fn listed_in_order(
+    did: &str,
+    document: &serde_json::Value,
+    relationship: &str,
+) -> Vec<MethodRef> {
+    method_refs_in_order(did, document, relationship, |_| true)
+}
+
+fn method_refs_in_order(
+    did: &str,
+    document: &serde_json::Value,
+    relationship: &str,
+    keep: impl Fn(Option<vta_sdk::keys::KeyType>) -> bool,
+) -> Vec<MethodRef> {
+    relationship_ids(did, document, relationship)
         .into_iter()
         .filter_map(|kid| {
             let public = listed_method(did, document, relationship, &kid)
@@ -2107,10 +2139,7 @@ fn method_refs(
                 public_multibase: public,
             })
         })
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+        .collect()
 }
 
 /// Every method `document` lists under `keyAgreement`
@@ -2148,7 +2177,7 @@ fn operational_set(
 ) -> Vec<MethodRef> {
     let roles = document.get("keyRoles").is_some_and(|r| r.is_object());
     let operational = role_members(did, document, "operational");
-    method_refs(did, document, "authentication", kind)
+    method_refs_in_order(did, document, "authentication", kind)
         .into_iter()
         .filter(|m| !roles || operational.contains(&m.kid))
         .collect()
@@ -2290,19 +2319,20 @@ pub fn required_keys(did: &str, document: &serde_json::Value) -> Vec<RequiredKey
     }
 
     if !tsp_services.is_empty() {
-        for method in pq_signing_set(did, document) {
-            let ml_dsa_65 = method
-                .public_multibase
+        // The first only: the one that signs. While a key is replaced the
+        // document lists the other as well, for its readers.
+        let signs = pq_signing_set(did, document).into_iter().find(|m| {
+            m.public_multibase
                 .as_deref()
                 .and_then(KeyType::from_public_multibase)
-                == Some(KeyType::MlDsa65);
-            if ml_dsa_65 {
-                require(
-                    method.kid,
-                    "authentication",
-                    "it is the ML-DSA-65 operational key TSP signs with, hybrid with Ed25519",
-                );
-            }
+                == Some(KeyType::MlDsa65)
+        });
+        if let Some(method) = signs {
+            require(
+                method.kid,
+                "authentication",
+                "it is the ML-DSA-65 operational key TSP signs with, hybrid with Ed25519",
+            );
         }
     }
     out
@@ -2534,7 +2564,7 @@ pub fn ed25519_multikey_of(method: &serde_json::Value) -> Option<String> {
 
 /// A verification-method id as an absolute DID URL: a relative `#fragment`
 /// is joined to `did`.
-fn absolute_kid(did: &str, id: &str) -> String {
+pub(crate) fn absolute_kid(did: &str, id: &str) -> String {
     if id.starts_with('#') {
         format!("{did}{id}")
     } else {
@@ -2749,7 +2779,34 @@ pub async fn own_document(
 /// sequence number of the key event log for a `did:webs`
 /// ([`super::proven_document`]). `None`: nothing proves how old it is. So for
 /// a document served in place of a local log that cannot be read.
+///
+/// During a change of the service's keys, those not to be used are behind the
+/// others it lists (`key_order`).
 pub async fn own_document_versioned(
+    store: &Store,
+    did: &str,
+    did_resolver: &DIDCacheClient,
+) -> Option<(serde_json::Value, Option<u64>)> {
+    let (mut document, version) = own_document_as_published(store, did, did_resolver).await?;
+    super::key_order::apply(did, &mut document, &keys_behind(store, did).await);
+    Some((document, version))
+}
+
+/// The listed keys not to be used ([`super::key_order`]). When that cannot be
+/// read, the document's own order stands: a key it names first and the service
+/// does not hold signs nothing.
+async fn keys_behind(store: &Store, did: &str) -> Vec<MethodRef> {
+    super::key_order::load(store, did)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(did, "{e}; the order of the DID document stands");
+            Vec::new()
+        })
+}
+
+/// [`own_document_versioned`] in the order it is published: what others read,
+/// and the messaging client, which picks the key it sends with from it.
+pub(crate) async fn own_document_as_published(
     store: &Store,
     did: &str,
     did_resolver: &DIDCacheClient,
@@ -2981,6 +3038,7 @@ fn screen_boot_log(
     did: &str,
     own_log: &OwnLog,
     stored: Option<&IdentityGeneration>,
+    behind: &[MethodRef],
 ) -> Result<Option<ResolvedIdentityDoc>, String> {
     let log = match own_log {
         OwnLog::NotHosted => return Ok(None),
@@ -2992,7 +3050,7 @@ fn screen_boot_log(
         }
         OwnLog::Hosted(log) => log,
     };
-    let Some(doc) = resolve_identity_doc_from_log(did, log) else {
+    let Some(doc) = resolve_from_log(did, log, behind) else {
         return Err(
             "this service hosts its own DID log but it does not validate, or names no \
                     key this service may sign with; refusing to start rather than trust a \
@@ -3635,7 +3693,8 @@ fn extra_ka_keys<'a>(
 /// holds under a kid the generation's document lists for `authentication`
 /// ([`IdentityGeneration::pq_signing_set`]), with the public key it lists
 /// when it gives one. Nothing for a retired generation (it never signs), for
-/// a key in `revoked`, or for one that cannot be decoded to check.
+/// a key in `revoked`, or for one that cannot be decoded to check. In document
+/// order: the first is the one that signs.
 fn pq_signing_keys<'a>(
     generation: &IdentityGeneration,
     secrets: &'a ServerSecrets,
@@ -3645,18 +3704,16 @@ fn pq_signing_keys<'a>(
     if generation.retired_at.is_some() {
         return Vec::new();
     }
-    secrets
-        .operating_keys
+    generation
+        .pq_signing_set
         .iter()
-        .filter(|k| {
-            matches!(
-                k.key_type,
-                KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87
-            )
-        })
-        .filter(|k| {
-            generation.pq_signing_set.iter().any(|m| {
+        .filter_map(|m| {
+            secrets.operating_keys.iter().find(|k| {
                 m.kid == k.kid
+                    && matches!(
+                        k.key_type,
+                        KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87
+                    )
                     && k.to_secret().is_ok_and(|s| {
                         !revoked.contains_secret(&s)
                             && m.public_multibase.as_deref().is_none_or(|listed| {
@@ -3775,13 +3832,22 @@ pub async fn load_identity(
     // healthy, and resolving over the wire is pointless when the authoritative
     // copy is right here.
     let own_log = read_own_log(store, did).await;
+    let behind = keys_behind(store, did).await;
+    let held = super::revocation::held_keys(secrets);
+    let behind_held =
+        |document: &serde_json::Value| super::key_order::behind_held(did, document, &behind, &held);
     let mut recorded = true;
     if let OwnLog::Hosted(log) = &own_log
         && let Some((_, version)) = log_document(log)
     {
         recorded = raise_version_mark(store, &identity_ks, did, &mut stored, version).await;
     }
-    let from_log = match screen_boot_log(did, &own_log, stored.first()) {
+    let in_log = match &own_log {
+        OwnLog::Hosted(log) => log_document(log).map(|(document, _)| behind_held(&document)),
+        _ => None,
+    };
+    let in_log = in_log.unwrap_or_default();
+    let from_log = match screen_boot_log(did, &own_log, stored.first(), &in_log) {
         Ok(from_log) => from_log,
         Err(reason) => {
             error!(did = did, security_alert = true, "{reason}");
@@ -3817,7 +3883,9 @@ pub async fn load_identity(
         None => {
             let mark = version_mark(did, stored.first(), suspended_by.as_ref());
             match network_document(did, &did_resolver, mark).await {
-                Some((document, version)) => {
+                Some((mut document, version)) => {
+                    let last = behind_held(&document);
+                    super::key_order::apply(did, &mut document, &last);
                     recorded =
                         raise_version_mark(store, &identity_ks, did, &mut stored, version).await;
                     let (screened, stated) = screen_boot_document(did, &document, version, mark);
@@ -4630,7 +4698,17 @@ async fn reload_service_identity_locked(
 
     // The local log first, as boot reads it: an edge or cache serving an
     // older version must not decide what this service signs with.
-    let read = own_document_versioned(store, &identity.did, &identity.did_resolver).await;
+    let mut read = own_document_as_published(store, &identity.did, &identity.did_resolver).await;
+    if let Some((document, _)) = &mut read {
+        let mut behind = keys_behind(store, &identity.did).await;
+        if !behind.is_empty()
+            && let Ok(Some(secrets)) = secret_store.get().await
+        {
+            let held = super::revocation::held_keys(&secrets);
+            behind = super::key_order::behind_held(&identity.did, document, &behind, &held);
+        }
+        super::key_order::apply(&identity.did, document, &behind);
+    }
     identity.own_messaging.note_document_unread(read.is_none());
     let Some((document, version)) = read else {
         // Nothing read: still enforce what the hosted log and the remembered

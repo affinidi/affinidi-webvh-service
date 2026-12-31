@@ -148,6 +148,30 @@ const EXEMPT: &[Exemption] = &[
          RevokedSet it loads",
     ),
     (
+        "did-hosting-common/src/server/key_change.rs::done",
+        "fn done(&self,ctx:&PullContext<'_>,change:&OpenChange",
+        1,
+        "compares ids: which keys the identity runs on, and which are still beside them",
+    ),
+    (
+        "did-hosting-common/src/server/key_change.rs::known_keys",
+        "fn known_keys(identity:&ServiceIdentity,held:Option<&ServerSecrets>",
+        1,
+        "reads the public halves, to name the keys to destroy; gives no private key out",
+    ),
+    (
+        "did-hosting-common/src/server/key_change.rs::keys_under",
+        "fn keys_under(identity:&ServiceIdentity,held:Option<&ServerSecrets>,kid:&str",
+        1,
+        "the public halves known_keys gives, those under one id",
+    ),
+    (
+        "did-hosting-common/src/server/key_change.rs::unnamed_keys",
+        "fn unnamed_keys(identity:&ServiceIdentity,held:&ServerSecrets",
+        1,
+        "names the public halves under no known id, which hold back an answer",
+    ),
+    (
         "did-hosting-common/src/server/key_change.rs::follow",
         "fn follow(&self,ctx:&PullContext<'_>,now:u64)",
         1,

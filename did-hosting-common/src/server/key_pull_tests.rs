@@ -4461,7 +4461,7 @@ async fn an_unverified_document_never_has_an_omitted_key_destroyed() {
     };
     let document = json!({ "id": did, "keyAgreement": [{ "id": kid }] });
     let none = RevokedSet::default();
-    let dropped = omitted_keys(&held, &document, &[], &none, false);
+    let dropped = omitted_keys(&held, &document, &[], &none, &none, false);
     assert!(dropped.is_suspended_only(&public_of(&staged)));
     for current in [&signing, &ka] {
         assert!(dropped.destroyable().contains(&public_of(current)));
@@ -4470,7 +4470,7 @@ async fn an_unverified_document_never_has_an_omitted_key_destroyed() {
     revocation::purge(&mut after, &dropped);
     assert_eq!(after.operating_keys.len(), 1, "kept");
 
-    let dropped = omitted_keys(&held, &document, &[], &none, true);
+    let dropped = omitted_keys(&held, &document, &[], &none, &none, true);
     assert!(dropped.destroyable().contains(&public_of(&staged)));
 }
 
@@ -5108,10 +5108,11 @@ async fn a_2_0_request_is_not_sent_on_a_record_that_was_never_persisted() {
 impl Rotation {
     /// One entry of a release: `key` under `fragment`.
     fn entry(&self, fragment: &str, key: &Secret, state: &str) -> Value {
-        let kind = if fragment == "key-0" {
-            "ed25519"
-        } else {
-            "x25519"
+        use affinidi_tdk::secrets_resolver::secrets::KeyType;
+        let kind = match key.get_key_type() {
+            KeyType::Ed25519 => "ed25519",
+            KeyType::MlDsa65 => "mldsa65",
+            _ => "x25519",
         };
         sealed_entry(
             &format!("{}#{fragment}", self.did),
@@ -5120,6 +5121,19 @@ impl Rotation {
             state,
             None,
         )
+    }
+
+    /// The document gives `#key-2`, the key-agreement key, the key `next`.
+    async fn replace_key_agreement_in_place(&self, next: &Secret) {
+        let public = public_of(next);
+        self.publish(|doc, _| {
+            for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+                if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-2")) {
+                    vm["publicKeyMultibase"] = json!(public);
+                }
+            }
+        })
+        .await;
     }
 
     /// The document replaces `#key-2`, the key-agreement key, by `next` as

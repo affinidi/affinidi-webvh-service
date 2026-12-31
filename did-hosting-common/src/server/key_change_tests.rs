@@ -22,7 +22,11 @@ async fn requested_by(signer: &Secret, body: Value) -> Value {
 /// A VTA that releases `bundle`, sends the notices put in `notices`, and keeps
 /// the answers it gets.
 struct Vta {
-    hears: bool,
+    hears: AtomicBool,
+    /// It was upgraded: the next question about its tasks finds the answer
+    /// among them.
+    upgraded: AtomicBool,
+    asked: AtomicUsize,
     did: String,
     bundle: StdMutex<(u64, Vec<Value>)>,
     fetches: AtomicUsize,
@@ -38,7 +42,9 @@ impl Vta {
     fn new(did: &str, hears: bool) -> Arc<Self> {
         let (notify, notices) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(Self {
-            hears,
+            hears: AtomicBool::new(hears),
+            upgraded: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
             did: did.into(),
             bundle: StdMutex::default(),
             fetches: AtomicUsize::new(0),
@@ -81,7 +87,18 @@ impl KeyFetcher for Vta {
         Ok(Some(self.did.clone()))
     }
     fn hears(&self) -> bool {
+        self.hears.load(Ordering::SeqCst)
+    }
+    async fn ask_served(
+        &self,
+        credential: &CredentialBundle,
+        _: std::time::Duration,
+    ) -> Result<(), String> {
+        assert_eq!(credential.did, ADMIN_DID);
+        self.asked.fetch_add(1, Ordering::SeqCst);
         self.hears
+            .store(self.upgraded.load(Ordering::SeqCst), Ordering::SeqCst);
+        Ok(())
     }
     async fn listen(
         &self,
@@ -366,6 +383,54 @@ async fn a_vta_that_asks_nothing_sees_nothing_new() {
     assert!(c.vta.answers().is_empty());
 }
 
+/// A VTA that does not take answers is asked once a day whether it does by now,
+/// without fetching keys; one that does is not asked.
+#[tokio::test]
+async fn an_upgraded_vta_is_noticed_within_a_day() {
+    let c = Change::of(Rotation::new().await, false).await;
+    let (ctx, fetches) = (c.fx.ctx(), c.vta.fetches());
+    let asked = async |after: u64| {
+        c.pull.ask_served_if_due(&ctx, c.now + after).await;
+        c.vta.asked.load(Ordering::SeqCst)
+    };
+    const DAY: u64 = 86_400;
+    assert_eq!(asked(0).await, 0, "the start asked already");
+    assert_eq!(asked(DAY - 1).await, 0);
+    assert_eq!(asked(DAY + 7_200).await, 1);
+    assert_eq!(asked(DAY + 7_215).await, 1);
+    assert!(!c.pull.may_listen(&ctx, c.now).await);
+    c.vta.upgraded.store(true, Ordering::SeqCst);
+    assert_eq!(asked(3 * DAY).await, 2);
+    assert!(c.pull.may_listen(&ctx, c.now).await);
+    assert_eq!(asked(9 * DAY).await, 2);
+    assert_eq!(c.vta.fetches(), fetches);
+}
+
+/// The loop asks a VTA that takes no answers to key changes whether it does by
+/// now, once the question is due.
+#[tokio::test]
+async fn the_loop_asks_what_the_vta_serves_when_it_is_due() {
+    let Change { fx, vta, pull, .. } = Change::of(Rotation::new().await, false).await;
+    // A start long ago: the question has been due since.
+    pull.ask_served_if_due(&fx.ctx(), 1).await;
+    assert_eq!(vta.asked.load(Ordering::SeqCst), 0);
+    let service = Service {
+        fx: Arc::new(fx),
+        ..Service::new().await
+    };
+    let (stop, run) = service.start();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while vta.asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the VTA is asked");
+    stop.send(true).unwrap();
+    run.await.unwrap();
+    assert_eq!(vta.asked.load(Ordering::SeqCst), 1);
+}
+
 /// Only the VTA's own notice, to the held credential, about this service, has
 /// the service do anything.
 #[tokio::test]
@@ -452,35 +517,6 @@ async fn the_newest_challenges_are_answered() {
     assert!(c.hear(&third).await);
     c.tick(c.now).await;
     assert!(c.proves(&c.vta.answers()[1], &third));
-}
-
-/// The later phases fetch the keys and are not answered; a notice of an
-/// earlier phase that arrives after them does nothing.
-#[tokio::test]
-async fn later_phases_fetch_and_are_not_answered() {
-    let c = Change::new().await;
-    assert!(c.hear(&c.notice("deliver").await).await);
-    c.tick(c.now).await;
-    assert_eq!(c.vta.answers().len(), 1);
-    for phase in ["switch", "retire"] {
-        let fetches = c.vta.fetches();
-        assert!(c.hear(&c.notice(phase).await).await, "{phase}");
-        c.tick(c.now).await;
-        assert_eq!(c.vta.fetches(), fetches + 1, "{phase}");
-    }
-    assert!(!c.hear(&c.notice("deliver").await).await);
-    c.tick(c.now).await;
-    assert_eq!(c.vta.answers().len(), 1);
-    // A revocation is a change of its own.
-    let fetches = c.vta.fetches();
-    let mut revoke = c.body("revoke");
-    revoke["payload"]["changeId"] = json!("urn:another");
-    revoke["payload"]["revoke"] = json!([c.kid("key-2")]);
-    revoke["payload"]["add"] = json!([]);
-    assert!(c.hear(&requested_by(&vta_secret(), revoke).await).await);
-    c.tick(c.now).await;
-    assert_eq!(c.vta.fetches(), fetches + 1);
-    assert_eq!(c.vta.answers().len(), 1);
 }
 
 /// A notice with members this release does not know, such as a raise's, has
@@ -893,17 +929,18 @@ async fn only_the_release_the_answer_names_counts() {
     assert!(c.hear(&c.notice("deliver").await).await);
     c.tick(c.now).await;
     let at = c.now + 61;
-    says(json!({ "at": at, "change_id": CHANGE, "loaded": "an earlier release" })).await;
+    says(json!({ "at": at, "change_id": CHANGE, "step": "loaded an earlier release" })).await;
     c.tick(at).await;
     assert!(c.vta.answers().is_empty(), "an earlier release");
     let digest = c.row().await.unwrap()["release"]["digest"].clone();
-    says(json!({ "at": at, "change_id": "urn:another", "loaded": digest })).await;
+    let digest = format!("loaded {}", digest.as_str().unwrap());
+    says(json!({ "at": at, "change_id": "urn:another", "step": digest })).await;
     c.tick(at).await;
     assert!(c.vta.answers().is_empty(), "another change");
     says(json!("no row")).await;
     c.tick(at).await;
     assert!(c.vta.answers().is_empty(), "a running node writes it anew");
-    says(json!({ "at": at, "change_id": CHANGE, "loaded": digest })).await;
+    says(json!({ "at": at, "change_id": CHANGE, "step": digest })).await;
     c.tick(at).await;
     assert_eq!(c.vta.answers().len(), 1);
 
@@ -1054,4 +1091,887 @@ async fn listening_gives_way_to_an_exchange() {
     let given_up = tokio::time::timeout(std::time::Duration::from_millis(20), link.turn()).await;
     assert!(given_up.is_err());
     assert_eq!(*link.wanted.borrow(), 0);
+}
+
+impl Change {
+    /// The VTA publishes the new keys behind the ones in use; `only` some.
+    async fn publish(&self, only: &[&str]) {
+        let new = [
+            (
+                self.kid("sig-3"),
+                public_of(&self.signing),
+                "authentication",
+            ),
+            (self.kid("ka-3"), public_of(&self.ka), "keyAgreement"),
+        ];
+        self.fx
+            .publish(|doc, did| {
+                let mut add = |list: &str, entry| doc[list].as_array_mut().unwrap().push(entry);
+                for (kid, public, relationship) in new {
+                    if !only.is_empty() && !only.iter().any(|k| kid.ends_with(k)) {
+                        continue;
+                    }
+                    add(
+                        "verificationMethod",
+                        json!({ "id": kid, "type": "Multikey", "controller": did,
+                                "publicKeyMultibase": public }),
+                    );
+                    add(relationship, json!(kid));
+                }
+            })
+            .await;
+    }
+
+    /// The VTA gives the new keys for use: the old key-agreement key retires,
+    /// and the old signing key is left out.
+    fn switch(&self, version: u64) {
+        let entries = vec![
+            self.old_retiring(),
+            self.fx.entry("sig-3", &self.signing, "active"),
+            self.fx.entry("ka-3", &self.ka, "active"),
+        ];
+        self.vta.releases(version, entries);
+    }
+
+    fn old_retiring(&self) -> Value {
+        let old = private_of(&self.fx.new_ka);
+        let until = Some(self.now + HOLD_SECS);
+        sealed_entry(&self.kid("key-2"), "x25519", &old, "retiring", until)
+    }
+
+    /// The keys the service signs with and is reached at.
+    fn uses(&self) -> [String; 2] {
+        assert!(self.fx.signs());
+        let current = self.fx.identity.current();
+        [current.signing_kid, current.ka_kid]
+    }
+
+    async fn restart(&mut self) {
+        self.fx.restart().await;
+        self.pull = booting(self.vta.clone());
+        self.fx.identity.attach_key_pull(self.pull.clone());
+        assert!(self.pull.may_listen(&self.fx.ctx(), self.now).await);
+    }
+}
+
+/// How long the VTA has the old key-agreement key held.
+const HOLD_SECS: u64 = 700_000;
+
+/// The document lists the old keys first until they leave it. The service
+/// takes the new ones into use when the VTA gives them for use, not when they
+/// are published, and stays with them across a restart. The old key-agreement
+/// key still decrypts; the old signing key is gone, and not as a revoked one.
+#[tokio::test]
+async fn the_new_keys_are_used_from_the_switch_on() {
+    let mut c = Change::new().await;
+    let old = [c.kid("key-0"), c.kid("key-2")];
+    let new = [c.kid("sig-3"), c.kid("ka-3")];
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    c.publish(&[]).await;
+    for restarted in [false, true] {
+        if restarted {
+            c.restart().await;
+        }
+        c.fx.reload().await;
+        assert_eq!(c.uses(), old, "published only; restarted: {restarted}");
+    }
+
+    c.switch(3);
+    assert!(c.hear(&c.notice("switch").await).await);
+    c.tick(c.now).await;
+    for restarted in [false, true] {
+        if restarted {
+            c.restart().await;
+        }
+        c.fx.reload().await;
+        assert_eq!(c.uses(), new, "restarted: {restarted}");
+        assert!(c.fx.decrypts(&old[1]).await, "restarted: {restarted}");
+        assert!(c.fx.decrypts(&new[1]).await);
+        assert_eq!(c.fx.identity.coverage_gaps(), Vec::<String>::new());
+        assert!(!c.fx.remembered().await.contains(&public_of(&c.fx.signing)));
+    }
+    let held = c.fx.secret_store.snapshot();
+    assert_eq!(held.signing_key, private_of(&c.signing));
+    assert!(!held.operating_keys.iter().any(|k| k.kid == old[0]));
+    // A service restored from a backup of this one uses the same keys.
+    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+    let rows = state_rows(&ks).await.unwrap();
+    let elsewhere = fjall_store().await;
+    let there = elsewhere.keyspace(KS_IDENTITY).unwrap();
+    restore_state_rows(&there, &rows).await.unwrap();
+    let row = format!("key-pull:behind:{}", c.fx.did).into_bytes();
+    let (here, there) = (
+        ks.get::<Value>(row.clone()).await.unwrap(),
+        there.get::<Value>(row).await.unwrap(),
+    );
+    assert!(here.is_some_and(|r| r.as_array().unwrap().len() == 2));
+    assert!(there.is_some());
+}
+
+/// A release that leaves out the old key-agreement key, and does not say that
+/// it retires, moves nothing: peers may still use it.
+#[tokio::test]
+async fn a_key_agreement_key_left_out_is_not_replaced() {
+    let c = Change::new().await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    c.publish(&[]).await;
+    c.fx.reload().await;
+    let entries = vec![
+        c.fx.entry("sig-3", &c.signing, "active"),
+        c.fx.entry("ka-3", &c.ka, "active"),
+    ];
+    c.vta.releases(3, entries);
+    assert!(c.hear(&c.notice("switch").await).await);
+    let outcome = c.pull.tick_at(&c.fx.ctx(), c.now).await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    c.fx.reload().await;
+    assert_eq!(c.uses(), [c.kid("key-0"), c.kid("key-2")]);
+    assert!(c.fx.holds(&c.fx.new_ka) && c.fx.holds(&c.fx.signing));
+}
+
+/// The later phases of a change.
+impl Change {
+    /// A notice of `phase`, issued at `at`, about `new` and `old`.
+    async fn later(&self, phase: &str, new: &[&str], old: &[&str], at: u64) -> Value {
+        let kids = |of: &[&str]| json!(of.iter().map(|k| self.kid(k)).collect::<Vec<_>>());
+        let mut body = self.body(phase);
+        body["issuedAt"] = json!(crate::server::time::rfc3339_at(at));
+        let payload = &mut body["payload"];
+        payload["add"] = kids(new);
+        match phase {
+            "deliver" => {
+                let nonce = possession::fresh_nonce();
+                payload["challenges"] = json!([{ "keyId": self.kid(new[0]), "nonce": nonce }]);
+            }
+            "switch" => payload["switch"] = kids(new),
+            "retire" => {
+                payload["switch"] = kids(new);
+                payload["retire"] = kids(old);
+                let until = self.now + 2 * HOLD_SECS;
+                payload["holdUntil"] = json!(crate::server::time::rfc3339_at(until));
+            }
+            "revoke" => {
+                payload["changeId"] = json!("urn:revocation");
+                payload["revoke"] = kids(old);
+            }
+            _ => unreachable!(),
+        }
+        requested_by(&vta_secret(), body).await
+    }
+
+    async fn hears(&self, notice: Value) {
+        let at = notice["issuedAt"].as_str().unwrap();
+        let at = crate::server::time::parse_epoch_secs(at).unwrap();
+        assert!(self.pull.hear(&self.fx.ctx(), notice, at).await);
+    }
+
+    /// The phase of each answer, and the bundle of the last one is the one the
+    /// VTA gives now.
+    async fn said(&self) -> Vec<String> {
+        let answers = self.vta.answers();
+        let (version, entries) = self.vta.bundle.lock().unwrap().clone();
+        let bundle = release(&self.fx.did, version, entries).await;
+        if let Some(last) = answers.last() {
+            assert_eq!(last["bundleDigest"], bundle.bundle_digest());
+        }
+        let phase = |a: &Value| a["phase"].as_str().unwrap().to_string();
+        answers.iter().map(phase).collect()
+    }
+
+    /// The document no longer lists `fragment`.
+    async fn unpublish(&self, fragment: &str) {
+        let kid = self.kid(fragment);
+        self.fx
+            .publish(|doc, _| {
+                for list in [
+                    "verificationMethod",
+                    "authentication",
+                    "assertionMethod",
+                    "keyAgreement",
+                ] {
+                    if let Some(list) = doc[list].as_array_mut() {
+                        list.retain(|e| *e != json!(kid) && e["id"] != json!(kid));
+                    }
+                }
+            })
+            .await;
+    }
+}
+
+/// A change of the signing key is answered from end to end: each step once it
+/// is done, and with no administrator.
+#[tokio::test]
+async fn a_change_of_the_signing_key_is_answered_to_its_end() {
+    let c = Change::new().await;
+    let (t, ka) = (c.now, || c.fx.entry("key-2", &c.fx.new_ka, "active"));
+    let staged = c.fx.entry("sig-3", &c.signing, "staged");
+    let old = c.fx.entry("key-0", &c.fx.signing, "active");
+    c.vta.releases(2, vec![old, ka(), staged]);
+    c.hears(c.later("deliver", &["sig-3"], &[], t).await).await;
+    c.tick(t).await;
+    assert_eq!(c.said().await, ["loaded"]);
+    c.publish(&["sig-3"]).await;
+    c.fx.reload().await;
+
+    // Before the VTA gives the key for use, the service does not use it and
+    // does not say so.
+    c.hears(c.later("switch", &["sig-3"], &[], t + 1).await)
+        .await;
+    c.tick(t + 1).await;
+    assert_eq!(c.vta.answers().len(), 1);
+    assert_eq!(c.uses()[0], c.kid("key-0"));
+
+    c.vta
+        .releases(3, vec![ka(), c.fx.entry("sig-3", &c.signing, "active")]);
+    c.hears(c.later("switch", &["sig-3"], &[], t + 2).await)
+        .await;
+    // Fetched, and not taken up yet.
+    c.pull.tick_at(&c.fx.ctx(), t + 2).await;
+    let follow = c.pull.follow_change(&c.fx.ctx(), t + 2).await;
+    assert_eq!(follow, Follow::Reload);
+    assert_eq!(c.vta.answers().len(), 1);
+    c.fx.reload().await;
+    c.tick(t + 2).await;
+    assert_eq!(c.said().await, ["loaded", "switched"]);
+    assert!(c.vta.answers()[1].get("proofs").is_none());
+    assert_eq!(c.uses(), [c.kid("sig-3"), c.kid("key-2")]);
+
+    c.unpublish("key-0").await;
+    c.fx.reload().await;
+    c.hears(c.later("retire", &["sig-3"], &["key-0"], t + 3).await)
+        .await;
+    c.tick(t + 3).await;
+    assert_eq!(c.said().await, ["loaded", "switched", "retired"]);
+    assert!(!c.fx.holds(&c.fx.signing), "destroyed, every copy");
+    c.tick(t + 4000).await;
+    assert_eq!(c.vta.answers().len(), 3, "said once");
+    // An earlier phase that comes again changes nothing.
+    let late = c.later("switch", &["sig-3"], &[], t + 5).await;
+    assert!(!c.pull.hear(&c.fx.ctx(), late, t + 5).await);
+}
+
+/// A service that was down for the switch takes up the new keys when the
+/// document drops the old ones, and still holds the old signing key beside the
+/// old key-agreement key. It is destroyed when the VTA retires it.
+#[tokio::test]
+async fn an_old_signing_key_still_held_is_destroyed_when_it_is_retired() {
+    let c = Change::new().await;
+    let t = c.now;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(t).await;
+    c.publish(&[]).await;
+    c.unpublish("key-0").await;
+    c.unpublish("key-2").await;
+    c.fx.reload().await;
+    let (new, old) = (["sig-3", "ka-3"], ["key-0", "key-2"]);
+    assert_eq!(c.uses(), new.map(|k| c.kid(k)));
+
+    let entries = [("sig-3", &c.signing), ("ka-3", &c.ka)];
+    let entries = entries.map(|(kid, key)| c.fx.entry(kid, key, "active"));
+    c.vta.releases(3, entries.to_vec());
+    c.hears(c.later("retire", &new, &old, t + 1).await).await;
+    c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    assert!(c.fx.holds(&c.fx.signing), "the fetch leaves it");
+    c.pull.follow_change(&c.fx.ctx(), t + 1).await;
+    assert!(!c.fx.holds(&c.fx.signing));
+    assert!(c.fx.decrypts(&c.kid("key-2")).await);
+    assert_eq!(c.said().await, ["loaded", "retired"]);
+}
+
+/// The messaging client sends with the first key-agreement key of the document
+/// it holds. So the service says that it switched only when that is the new
+/// one, though it is reached at the new one already.
+#[tokio::test]
+async fn a_new_key_agreement_key_counts_as_used_once_it_is_sent_with() {
+    for new_first in [false, true] {
+        let c = Change::new().await;
+        assert!(c.hear(&c.notice("deliver").await).await);
+        c.tick(c.now).await;
+        c.publish(&[]).await;
+        if new_first {
+            c.fx.publish(|doc, _| doc["keyAgreement"].as_array_mut().unwrap().reverse())
+                .await;
+        }
+        c.fx.reload().await;
+        c.switch(3);
+        let new = ["sig-3", "ka-3"];
+        c.hears(c.later("switch", &new, &[], c.now).await).await;
+        c.tick(c.now).await;
+        c.tick(c.now + 3600).await;
+        assert_eq!(c.uses(), new.map(|k| c.kid(k)));
+        assert_eq!(c.vta.answers().len(), 1 + usize::from(new_first));
+        assert_eq!(c.row().await.unwrap()["settled"], true);
+    }
+}
+
+/// A key-agreement key the document no longer lists is held to decrypt until
+/// the latest end the VTA gave, here the notice's, and the service says so. As
+/// long as the document lists it, it says nothing.
+#[tokio::test]
+async fn a_retired_key_agreement_key_is_held_until_the_latest_end() {
+    let mut c = Change::new().await;
+    let t = c.now;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(t).await;
+    c.publish(&[]).await;
+    c.fx.reload().await;
+    c.switch(3);
+    let (new, old) = (["sig-3", "ka-3"], ["key-0", "key-2"]);
+    c.hears(c.later("retire", &new, &old, t + 1).await).await;
+    c.tick(t + 1).await;
+    assert_eq!(c.vta.answers().len(), 1, "the document lists it");
+
+    c.unpublish("key-0").await;
+    c.unpublish("key-2").await;
+    c.hears(c.later("retire", &new, &old, t + 2).await).await;
+    c.tick(t + 2).await;
+    assert_eq!(c.said().await, ["loaded", "retired"]);
+    let held = c.fx.secret_store.snapshot();
+    let ends = |held: &ServerSecrets| -> Vec<Option<u64>> {
+        let of = |r: &&crate::server::secret_store::RetiredKeys| r.ka_kid == c.kid("key-2");
+        held.retired
+            .iter()
+            .filter(of)
+            .map(|r| r.expires_at)
+            .collect()
+    };
+    let ends = ends(&held);
+    assert!(!ends.is_empty());
+    assert!(ends.iter().all(|end| *end == Some(t + 2 * HOLD_SECS)));
+    assert!(!c.fx.holds(&c.fx.signing));
+    c.restart().await;
+    assert!(c.fx.decrypts(&c.kid("key-2")).await);
+    assert_eq!(c.uses(), new.map(|k| c.kid(k)));
+}
+
+/// A verified revocation destroys the keys it names when it is heard, before
+/// anything is fetched, and is answered with a bundle that has none of them.
+#[tokio::test]
+async fn a_revoked_key_is_destroyed_when_the_notice_is_heard() {
+    let c = Change::new().await;
+    let t = c.now;
+    let public = public_of(&c.fx.new_ka);
+    let (fetches, loaded) = (c.vta.fetches(), c.fx.decrypts(&c.kid("key-2")).await);
+    assert!(loaded);
+    // Somebody else's changes nothing.
+    let mut forged = c.later("revoke", &["ka-3"], &["key-2"], t).await;
+    forged["payload"]["revoke"] = json!([c.kid("key-0")]);
+    assert!(!c.hear(&forged).await);
+    assert!(c.fx.signs());
+
+    c.hears(c.later("revoke", &["ka-3"], &["key-2"], t).await)
+        .await;
+    assert_eq!(c.vta.fetches(), fetches);
+    assert!(!c.fx.decrypts(&c.kid("key-2")).await);
+    assert!(!c.fx.holds(&c.fx.new_ka));
+    assert!(c.fx.remembered().await.contains(&public));
+    assert!(c.vta.answers().is_empty());
+
+    // The VTA replaces it, in the document too.
+    let (new, next) = (public_of(&c.ka), c.kid("ka-3"));
+    c.fx.publish(|doc, _| {
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            if vm["id"].as_str().is_some_and(|id| id.ends_with("#key-2")) {
+                vm["id"] = json!(next);
+                vm["publicKeyMultibase"] = json!(new);
+            }
+        }
+        doc["keyAgreement"] = json!([next]);
+    })
+    .await;
+    let signing = c.fx.entry("key-0", &c.fx.signing, "active");
+    c.vta
+        .releases(3, vec![signing, c.fx.entry("ka-3", &c.ka, "active")]);
+    c.tick(t + 1).await;
+    assert_eq!(c.said().await, ["revoked"]);
+    assert_eq!(c.uses(), [c.kid("key-0"), next]);
+}
+
+/// Every node destroys a revoked key, though one of them hears the notice; one
+/// that failed to tries again.
+#[tokio::test]
+async fn every_node_destroys_a_revoked_key() {
+    let c = on_a_shared_store().await;
+    let other = Node::beside(&c).await;
+    assert!(other.fx.holds(&c.fx.new_ka));
+    c.fx.secret_store.failing_sets.store(1, Ordering::SeqCst);
+    c.hears(c.later("revoke", &[], &["key-2"], c.now).await)
+        .await;
+    assert!(!c.fx.decrypts(&c.kid("key-2")).await);
+    assert!(c.fx.holds(&c.fx.new_ka), "the write failed");
+    other.follow(c.now).await;
+    c.pull.follow_change(&c.fx.ctx(), c.now).await;
+    for fx in [&c.fx, &other.fx] {
+        assert!(!fx.holds(&c.fx.new_ka));
+        assert!(!fx.decrypts(&c.kid("key-2")).await);
+    }
+}
+
+/// A revocation that comes after a newer notice still destroys its keys, and
+/// the newer change goes on.
+#[tokio::test]
+async fn a_late_revocation_is_acted_on_beside_a_newer_change() {
+    let c = Change::new().await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    let followed = c.row().await;
+    c.hears(c.later("revoke", &[], &["ka-3"], c.now - 60).await)
+        .await;
+    assert!(!c.fx.holds(&c.ka));
+    assert_eq!(c.row().await, followed);
+}
+
+/// One key of the service and the key that takes its place.
+struct Swap {
+    old: (&'static str, Secret),
+    new: (&'static str, Secret),
+    /// The release as it is with the old key, without that key.
+    others: Vec<Value>,
+}
+
+const KINDS: [&str; 3] = ["key agreement", "Ed25519", "ML-DSA-65"];
+
+impl Swap {
+    /// A key of `kind` that the service runs on.
+    async fn of(c: &Change, kind: &str) -> Self {
+        let mut others = active(&c.fx);
+        let (old, new) = match kind {
+            "key agreement" => (("key-2", c.fx.new_ka.clone()), ("ka-3", c.ka.clone())),
+            "Ed25519" => (
+                ("key-0", c.fx.signing.clone()),
+                ("sig-3", c.signing.clone()),
+            ),
+            _ => {
+                let key = || Secret::generate_ml_dsa_65(None, None);
+                (("pq-1", key()), ("pq-2", key()))
+            }
+        };
+        let kid = c.kid(old.0);
+        others.retain(|e| e["keyId"] != json!(kid));
+        let swap = Self { old, new, others };
+        if kind == "ML-DSA-65" {
+            swap.list(c, &swap.old, None).await;
+            c.vta.releases(2, swap.with(c, &[&swap.old]));
+            c.pull.fetch_soon();
+            c.pull.tick_at(&c.fx.ctx(), c.now).await;
+            c.fx.reload().await;
+        } else {
+            c.vta.releases(2, swap.with(c, &[&swap.old]));
+        }
+        assert!(swap.uses(&c.fx, swap.old.0), "{kind}");
+        assert!(c.fx.holds(&swap.old.1), "{kind}");
+        swap
+    }
+
+    fn with(&self, c: &Change, keys: &[&(&str, Secret)]) -> Vec<Value> {
+        let mut all = self.others.clone();
+        all.extend(keys.iter().map(|(kid, key)| c.fx.entry(kid, key, "active")));
+        all
+    }
+
+    /// The document lists `key` first of its kind, and `gone` no more.
+    async fn list(&self, c: &Change, key: &(&str, Secret), gone: Option<&str>) {
+        use affinidi_tdk::secrets_resolver::secrets::KeyType;
+        if let Some(gone) = gone {
+            c.unpublish(gone).await;
+        }
+        // The Ed25519 key signs, so it is the first to authenticate with.
+        let (list, at) = match key.1.get_key_type() {
+            KeyType::X25519 => ("keyAgreement", 0),
+            KeyType::MlDsa65 => ("authentication", 1),
+            _ => ("authentication", 0),
+        };
+        let (kid, public) = (c.kid(key.0), public_of(&key.1));
+        c.fx.publish(|doc, did| {
+            let method = json!({ "id": kid, "type": "Multikey", "controller": did,
+                                 "publicKeyMultibase": public });
+            doc["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(method);
+            doc[list].as_array_mut().unwrap().insert(at, json!(kid));
+        })
+        .await;
+    }
+
+    /// Whether the service at `fx` signs with the key `fragment`, or is reached
+    /// at it.
+    fn uses(&self, fx: &Rotation, fragment: &str) -> bool {
+        let kid = format!("{}#{fragment}", fx.did);
+        let current = fx.identity.current();
+        fx.signs()
+            && (current.ka_kid == kid
+                || current.signing_kid == kid
+                || matches!(
+                    fx.identity.post_quantum_signing_key(),
+                    identity::PostQuantumSigningKey::Held(key) if key.id == kid
+                ))
+    }
+}
+
+/// A revocation goes on until its answer is recorded, and meanwhile the key
+/// that takes the revoked one's place arrives. That one stays, also where a node
+/// has not loaded it yet: its reload failed, or another node that shares the
+/// secret store fetched it. Every kind of key.
+#[tokio::test]
+async fn the_key_that_replaces_a_revoked_one_stays() {
+    for kind in KINDS {
+        tokio::join!(
+            a_replacement_stays(kind, 1, false),
+            a_replacement_stays(kind, 1, true),
+            a_replacement_stays(kind, 2, false),
+            a_replacement_stays(kind, 2, true),
+        );
+    }
+}
+
+/// On `nodes` nodes; `stored`: the replacement comes before the notice.
+async fn a_replacement_stays(kind: &str, nodes: usize, stored: bool) {
+    let c = match nodes {
+        1 => Change::new().await,
+        _ => on_a_shared_store().await,
+    };
+    let why = format!("{kind}, {nodes} node(s), stored before: {stored}");
+    let (swap, t) = (Swap::of(&c, kind).await, c.now);
+    let mut other = Node::beside(&c).await;
+    other.fx.secret_store = c.fx.secret_store.clone();
+    let other = (nodes == 2).then_some(other);
+
+    let old_public = public_of(&swap.old.1);
+    let install = async |at| {
+        let outcome = c.pull.tick_at(&c.fx.ctx(), at).await;
+        let installed = matches!(outcome, PullOutcome::Installed { .. });
+        assert!(installed, "{why}: {outcome:?}");
+    };
+    // The release with the next key comes before or after the notice.
+    if stored {
+        swap.list(&c, &swap.new, Some(swap.old.0)).await;
+        c.vta.releases(3, swap.with(&c, &[&swap.new]));
+        c.pull.fetch_soon();
+        install(t).await;
+    }
+    c.hears(c.later("revoke", &[], &[swap.old.0], t).await)
+        .await;
+    assert!(!c.fx.holds(&swap.old.1), "{why}");
+    if !stored {
+        swap.list(&c, &swap.new, Some(swap.old.0)).await;
+        c.vta.releases(3, swap.with(&c, &[&swap.new]));
+        install(t + 1).await;
+    }
+
+    // Nobody has loaded it yet.
+    for look in 1..4 {
+        if let Some(other) = &other {
+            other.follow(t + look).await;
+        }
+        c.pull.follow_change(&c.fx.ctx(), t + look).await;
+        assert!(c.fx.holds(&swap.new.1), "{why}, look {look}");
+    }
+    let remembered = c.fx.remembered().await;
+    assert!(remembered.contains(&old_public), "{why}");
+    assert!(!remembered.contains(&public_of(&swap.new.1)), "{why}");
+
+    for at in (t + 60..t + 400).step_by(60) {
+        for fx in other.iter().map(|o| &o.fx).chain([&c.fx]) {
+            fx.reload().await;
+        }
+        if let Some(other) = &other {
+            other.tick(at).await;
+            assert!(swap.uses(&other.fx, swap.new.0), "{why}");
+        }
+        c.tick(at).await;
+        assert!(swap.uses(&c.fx, swap.new.0), "{why}");
+    }
+    assert_eq!(c.said().await, ["revoked"], "{why}");
+}
+
+/// What a revocation destroys is settled when it is first acted on. A key
+/// that later comes under the same id is another key and stays, also after a
+/// restart.
+#[tokio::test]
+async fn a_new_key_under_a_revoked_id_stays() {
+    let mut c = Change::new().await;
+    let t = c.now;
+    c.hears(c.later("revoke", &[], &["key-2"], t).await).await;
+    c.fx.replace_key_agreement_in_place(&c.ka).await;
+    let signing = c.fx.entry("key-0", &c.fx.signing, "active");
+    let entries = vec![signing, c.fx.entry("key-2", &c.ka, "active")];
+    c.vta.releases(3, entries);
+    for restarted in [false, true] {
+        if restarted {
+            c.restart().await;
+        }
+        for at in [t + 1, t + 60] {
+            c.tick(at).await;
+        }
+        assert!(c.fx.holds(&c.ka), "restarted: {restarted}");
+        assert!(c.fx.decrypts(&c.kid("key-2")).await);
+        assert!(!c.fx.holds(&c.fx.new_ka));
+    }
+    assert!(c.vta.answers().is_empty(), "the VTA still gives the id");
+}
+
+/// A revoked key that is only in a slot of the secret store, which says no id,
+/// and that the service has not loaded, is known from the document once that
+/// lists it, and destroyed. It stays known.
+#[tokio::test]
+async fn a_revoked_key_that_is_stored_and_not_loaded_is_destroyed() {
+    for listed in [true, false] {
+        let c = Change::new().await;
+        let (swap, t) = (Swap::of(&c, "Ed25519").await, c.now);
+        swap.list(&c, &swap.new, Some("key-0")).await;
+        let mut secrets = c.fx.secret_store.snapshot();
+        secrets.signing_key = private_of(&c.signing);
+        c.fx.secret_store.set(&secrets).await.unwrap();
+        if !listed {
+            c.unpublish("sig-3").await;
+        }
+        c.hears(c.later("revoke", &[], &["sig-3"], t).await).await;
+        assert_eq!(c.fx.holds(&c.signing), !listed);
+        if !listed {
+            swap.list(&c, &swap.new, None).await;
+            c.pull.follow_change(&c.fx.ctx(), t).await;
+        }
+        let public = public_of(&c.signing);
+        assert!(!c.fx.holds(&c.signing), "listed: {listed}");
+        assert!(c.fx.remembered().await.contains(&public));
+        let row = c.row().await;
+        assert_eq!(row.unwrap()["revoked"], json!({ c.kid("sig-3"): [public] }));
+    }
+}
+
+/// A revoked key that is only in a slot and that the service has not loaded: the
+/// document names it in `verificationMethod` alone, and it is destroyed at the
+/// notice; or the document does not name it, and `revoked` is not said while it
+/// is held, also after the next install filed it as an old key.
+#[tokio::test]
+async fn revoked_is_not_said_while_a_key_without_a_name_is_held() {
+    for listed in [true, false] {
+        let c = Change::new().await;
+        let (swap, t) = (Swap::of(&c, "key agreement").await, c.now);
+        let stray = Secret::generate_x25519(None, None).unwrap();
+        let mut secrets = c.fx.secret_store.snapshot();
+        secrets.key_agreement_key = private_of(&stray);
+        secrets.operating_keys = Default::default();
+        secrets.retired.clear();
+        c.fx.secret_store.set(&secrets).await.unwrap();
+        if listed {
+            let (kid, public) = (c.kid("stray"), public_of(&stray));
+            c.fx.publish(|doc, did| {
+                doc["verificationMethod"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                    "id": kid, "type": "Multikey", "controller": did,
+                    "publicKeyMultibase": public }));
+            })
+            .await;
+        }
+        c.hears(c.later("revoke", &[], &["stray"], t).await).await;
+        assert_eq!(c.fx.holds(&stray), !listed);
+
+        swap.list(&c, &swap.new, Some("key-2")).await;
+        c.vta.releases(3, swap.with(&c, &[&swap.new]));
+        c.tick(t + 1).await;
+        c.fx.reload().await;
+        for at in [t + 600, t + 7200] {
+            c.tick(at).await;
+        }
+        assert!(swap.uses(&c.fx, "ka-3"), "listed: {listed}");
+        if listed {
+            assert_eq!(c.said().await, ["revoked"]);
+            continue;
+        }
+        assert!(c.fx.holds(&stray));
+        assert!(c.vta.answers().is_empty(), "it is still held");
+
+        // The operator deletes it, as `identity-retire-now` does.
+        let mut secrets = c.fx.secret_store.snapshot();
+        secrets.retired.clear();
+        c.fx.secret_store.set(&secrets).await.unwrap();
+        c.tick(t + 86_000).await;
+        assert!(!c.fx.holds(&stray));
+        assert_eq!(c.said().await, ["revoked"]);
+    }
+}
+
+/// A revoked key that comes back into the secret store, from another writer or
+/// a backup, is destroyed again before `revoked` is said.
+#[tokio::test]
+async fn a_revoked_key_that_comes_back_is_destroyed_again() {
+    let c = Change::new().await;
+    let (swap, t) = (Swap::of(&c, "ML-DSA-65").await, c.now);
+    let mut old = c.fx.secret_store.snapshot().operating_keys.clone();
+    old.retain(|k| k.kid == c.kid("pq-1"));
+    assert_eq!(old.len(), 1);
+    c.hears(c.later("revoke", &[], &["pq-1"], t).await).await;
+    swap.list(&c, &swap.new, Some("pq-1")).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new]));
+    c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    c.fx.reload().await;
+
+    let mut secrets = c.fx.secret_store.snapshot();
+    old.iter()
+        .for_each(|k| secrets.operating_keys.push(k.clone()));
+    c.fx.secret_store.set(&secrets).await.unwrap();
+    c.pull.follow_change(&c.fx.ctx(), t + 1).await;
+    assert!(c.vta.answers().is_empty());
+    c.pull.follow_change(&c.fx.ctx(), t + 600).await;
+    assert!(!c.fx.holds(&swap.old.1));
+    assert_eq!(c.said().await, ["revoked"]);
+}
+
+/// `retired` is said once the old key is out of use in the running process,
+/// not only out of the secret store. Every kind of key.
+#[tokio::test]
+async fn a_key_still_in_use_is_not_said_to_be_retired() {
+    // The notice need not name the key that takes its place.
+    for (kind, named) in KINDS.into_iter().flat_map(|k| [(k, true), (k, false)]) {
+        let c = Change::new().await;
+        let (swap, t) = (Swap::of(&c, kind).await, c.now);
+        swap.list(&c, &swap.new, Some(swap.old.0)).await;
+        c.vta.releases(3, swap.with(&c, &[&swap.new]));
+        let new: &[&str] = if named { &[swap.new.0] } else { &[] };
+        c.hears(c.later("retire", new, &[swap.old.0], t).await)
+            .await;
+        c.pull.tick_at(&c.fx.ctx(), t).await;
+        assert_eq!(
+            c.pull.follow_change(&c.fx.ctx(), t).await,
+            Follow::Reload,
+            "{kind}"
+        );
+        // The reload fails.
+        c.pull.follow_change(&c.fx.ctx(), t).await;
+        assert!(swap.uses(&c.fx, swap.old.0), "{kind}");
+        assert!(c.vta.answers().is_empty(), "{kind}");
+        c.fx.reload().await;
+        c.tick(t + 600).await;
+        assert_eq!(c.said().await, ["retired"], "{kind}");
+        assert_eq!(c.fx.holds(&swap.old.1), kind == "key agreement", "{kind}");
+    }
+}
+
+/// A second post-quantum key that is loaded beside the one in use signs too, so
+/// it is not retired before it is out of memory.
+#[tokio::test]
+async fn a_signing_key_still_loaded_is_not_said_to_be_retired() {
+    let c = Change::new().await;
+    let (swap, t) = (Swap::of(&c, "ML-DSA-65").await, c.now);
+    swap.list(&c, &swap.new, None).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new, &swap.old]));
+    c.pull.fetch_soon();
+    c.pull.tick_at(&c.fx.ctx(), t).await;
+    c.fx.reload().await;
+    assert!(swap.uses(&c.fx, "pq-2"));
+    assert!(c.fx.identity.secret(&c.kid("pq-1")).is_some());
+
+    // The VTA still gives it: it is kept, and nothing is said.
+    c.vta.releases(4, swap.with(&c, &[&swap.new, &swap.old]));
+    c.hears(c.later("retire", &["pq-2"], &["pq-1"], t).await)
+        .await;
+    c.pull.tick_at(&c.fx.ctx(), t).await;
+    assert!(!c.row().await.unwrap()["release"].is_null());
+    c.pull.follow_change(&c.fx.ctx(), t).await;
+    assert!(
+        c.row().await.unwrap()["release"].is_null(),
+        "it does not fit"
+    );
+    assert!(c.fx.holds(&swap.old.1));
+    assert!(c.vta.answers().is_empty());
+
+    // It is given no more, and is still loaded.
+    c.unpublish("pq-1").await;
+    c.vta.releases(5, swap.with(&c, &[&swap.new]));
+    let notice = c.later("retire", &["pq-2"], &["pq-1"], t + 1).await;
+    c.hears(notice).await;
+    c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    for _ in 0..2 {
+        c.pull.follow_change(&c.fx.ctx(), t + 1).await;
+        assert!(c.fx.identity.secret(&c.kid("pq-1")).is_some());
+        assert!(c.vta.answers().is_empty());
+    }
+    c.fx.reload().await;
+    c.tick(t + 600).await;
+    assert!(c.fx.identity.secret(&c.kid("pq-1")).is_none());
+    assert_eq!(c.said().await, ["retired"]);
+}
+
+/// A node that has yet to fetch the new keys keeps the old one in its secret
+/// store, though another node has them already: it would not start without.
+#[tokio::test]
+async fn a_node_keeps_the_key_it_runs_on_until_it_has_the_next() {
+    let c = on_a_shared_store().await;
+    let (swap, t) = (Swap::of(&c, "Ed25519").await, c.now);
+    let mut other = Node::beside(&c).await;
+    c.publish(&["sig-3"]).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new]));
+    c.hears(c.later("retire", &["sig-3"], &["key-0"], t).await)
+        .await;
+    c.tick(t).await;
+    other.follow(t).await;
+    assert!(other.fx.holds(&swap.old.1));
+    other.fx.restart().await;
+    assert!(other.fx.signs());
+}
+
+/// A service that stops after the order of its keys is recorded and before the
+/// new ones are stored starts again on the old ones, and fetches the new ones.
+#[tokio::test]
+async fn a_start_before_the_new_keys_are_stored_uses_the_old_ones() {
+    let mut c = Change::new().await;
+    let (old, t) = (c.uses(), c.now);
+    c.publish(&[]).await;
+    c.switch(3);
+    c.fx.secret_store.failing_sets.store(1, Ordering::SeqCst);
+    c.pull.fetch_soon();
+    let outcome = c.pull.tick_at(&c.fx.ctx(), t).await;
+    assert!(matches!(outcome, PullOutcome::Failed { .. }), "{outcome:?}");
+    c.restart().await;
+    assert_eq!(c.uses(), old);
+    c.pull.fetch_soon();
+    c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    c.fx.reload().await;
+    assert_eq!(c.uses(), [c.kid("sig-3"), c.kid("ka-3")]);
+}
+
+/// A change of the post-quantum signing key is answered to its end: `switched`
+/// when it is the one that signs, `retired` when the old one is out of memory.
+#[tokio::test]
+async fn a_change_of_the_post_quantum_key_is_answered_to_its_end() {
+    let c = Change::new().await;
+    let (swap, t) = (Swap::of(&c, "ML-DSA-65").await, c.now);
+    let mut entries = swap.with(&c, &[&swap.old]);
+    entries.push(c.fx.entry("pq-2", &swap.new.1, "staged"));
+    c.vta.releases(3, entries);
+    c.hears(c.later("deliver", &["pq-2"], &[], t).await).await;
+    c.tick(t).await;
+    assert_eq!(c.said().await, ["loaded"]);
+
+    // Published behind the old one.
+    swap.list(&c, &swap.new, None).await;
+    c.fx.publish(|doc, _| doc["authentication"].as_array_mut().unwrap().swap(1, 2))
+        .await;
+    c.fx.reload().await;
+    assert!(swap.uses(&c.fx, "pq-1"));
+    c.vta.releases(4, swap.with(&c, &[&swap.new]));
+    c.hears(c.later("switch", &["pq-2"], &[], t + 1).await)
+        .await;
+    c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    for _ in 0..2 {
+        c.pull.follow_change(&c.fx.ctx(), t + 1).await;
+        assert!(swap.uses(&c.fx, "pq-1"));
+        assert_eq!(c.vta.answers().len(), 1, "the old one still signs");
+    }
+    c.fx.reload().await;
+    c.tick(t + 600).await;
+    assert!(swap.uses(&c.fx, "pq-2"));
+    assert_eq!(c.said().await, ["loaded", "switched"]);
+
+    c.hears(c.later("retire", &["pq-2"], &["pq-1"], t + 601).await)
+        .await;
+    c.tick(t + 601).await;
+    assert_eq!(c.said().await, ["loaded", "switched", "retired"]);
+    assert!(!c.fx.holds(&swap.old.1));
 }

@@ -39,6 +39,7 @@ pub mod identity_scid_alias;
 pub mod init;
 pub mod key_change;
 pub mod key_import;
+pub(crate) mod key_order;
 pub mod key_pull;
 pub mod key_pull_loop;
 pub mod listener;

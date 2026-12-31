@@ -1,6 +1,7 @@
 //! Following a change the VTA makes to the service's own keys: the notice
 //! (`vta/contexts/secrets/changed/0.2`), and the answer that lets the VTA
-//! publish the new keys (`vta/contexts/secrets/adopted/0.2`, `loaded`).
+//! publish the new keys and later remove the old ones
+//! (`vta/contexts/secrets/adopted/0.2`).
 //!
 //! The VTA mints new keys, tells their holder of record, and publishes them
 //! only once the holder has proved it holds them (VTI-KEY-228). Without the
@@ -17,9 +18,22 @@
 //!    back, checks that the new key-agreement keys decrypt, proves every key
 //!    the notice challenges, and answers.
 //!
-//! **The other phases.** `switch`, `retire` and `revoke` have the pull fetch
-//! the keys at once, whose states say what to do with each. They are not
-//! answered yet: an administrator confirms those steps.
+//! **The other phases** go the same way: the keys are fetched, their states
+//! say what to do with each (`key_order`), and the answer is sent
+//! once it is done and only if it is true (`KeyPull::done`).
+//!
+//! - `switch`, answered `switched`: the service signs and sends with the new
+//!   keys. The messaging client sends with the first X25519 key of the
+//!   published document it holds, and the VTA publishes the old one first. So
+//!   while the old one is held to decrypt, a new X25519 key is not sent with,
+//!   and the VTA gets no answer: an administrator confirms that step.
+//! - `retire`, answered `retired`: an old signing key is destroyed, an old
+//!   key-agreement key held to decrypt until the latest `holdUntil` given.
+//! - `revoke`, answered `revoked`: the keys the notice names are destroyed
+//!   when it is heard, before anything is fetched.
+//!
+//! One change is followed at a time, the one of the newest notice. The VTA
+//! repeats a notice it has no answer to.
 //!
 //! **Several nodes on one store** share the credential, and a mediator holds
 //! one connection for each DID. So one node, the owner of a lease in the
@@ -28,7 +42,7 @@
 //! that answers knows whom to wait for (`LeaseRow`, `NodeRow`). A store
 //! only one process can open needs none of it ([`Store::is_shared`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -46,9 +60,13 @@ use vta_sdk::sealed_transfer::hpke::{MlKem1024Secret, XWingSecret};
 use vta_sdk::sealed_transfer::possession::{self, OpeningKey};
 use zeroize::Zeroizing;
 
+use super::identity::{
+    PostQuantumSigningKey, ServiceIdentity, enforce_revocations, listed_in_order,
+    own_document_as_published,
+};
 use super::key_pull::{AnswerRequest, KeyPull, MAX_REPLY_SKEW_SECS, PullContext, read_credential};
 use super::log_limit::{DEFAULT_INTERVAL_SECS, WarnLimit};
-use super::revocation::RevokedSet;
+use super::revocation::{self, RevokedSet};
 use super::secret_store::ServerSecrets;
 use super::store::{KS_IDENTITY, KeyspaceHandle, Store};
 
@@ -86,6 +104,11 @@ const MAX_NOTICE_AGE_SECS: u64 = 86_400;
 const LATE_ANSWER_SECS: u64 = 7 * 86_400;
 /// How many notices are remembered, so that a repeated document does nothing.
 const KEEP_HEARD: usize = 256;
+/// How often the VTA is asked which tasks it serves while it is not known to
+/// take the answer, and the most added to that at random, so that the services
+/// started together do not ask together.
+const ASK_SERVED_SECS: u64 = 86_400;
+const ASK_SERVED_SPREAD_SECS: u64 = 7_200;
 /// The first wait before an answer is tried again, and the longest.
 const RETRY_SECS: u64 = 30;
 const RETRY_MAX_SECS: u64 = 3600;
@@ -99,6 +122,18 @@ enum Phase {
     Switch,
     Retire,
     Revoke,
+}
+
+impl Phase {
+    /// What the holder calls having done it.
+    fn answer(self) -> &'static str {
+        match self {
+            Self::Deliver => "loaded",
+            Self::Switch => "switched",
+            Self::Retire => "retired",
+            Self::Revoke => "revoked",
+        }
+    }
 }
 
 /// What the VTA asks as proof that a key is held.
@@ -132,6 +167,13 @@ struct NoticePayload {
     phase: Phase,
     #[serde(default)]
     add: Vec<String>,
+    #[serde(default)]
+    switch: Vec<String>,
+    #[serde(default)]
+    retire: Vec<String>,
+    #[serde(default)]
+    revoke: Vec<String>,
+    hold_until: Option<String>,
     /// Present in every notice of a raise, and in no other
     /// (`vta/dids/_shared` CONVENTIONS §22.10).
     carried: Option<Vec<String>>,
@@ -145,7 +187,19 @@ struct NoticePayload {
 struct OpenChange {
     change_id: String,
     phase: Phase,
+    /// The keys to load, or to use from `switch` on.
     add: Vec<String>,
+    /// The keys to retire or to destroy.
+    #[serde(default)]
+    remove: Vec<String>,
+    /// The public keys a revocation destroys, by the id it names them by. Read
+    /// once and then kept: an id can come to stand for another key, a public
+    /// key cannot.
+    #[serde(default)]
+    revoked: BTreeMap<String, BTreeSet<String>>,
+    /// Until when (Unix seconds) the retired ones are held to decrypt.
+    #[serde(default)]
+    hold_until: Option<u64>,
     carried: Option<Vec<String>>,
     challenges: Vec<Challenge>,
     /// When the VTA issued the notice (Unix seconds).
@@ -165,22 +219,51 @@ struct OpenChange {
 }
 
 impl OpenChange {
-    /// Whether an answer to `deliver` is still owed at `now`.
+    /// Whether an answer is still owed at `now`.
     fn owes_answer(&self, now: u64) -> bool {
-        self.phase == Phase::Deliver
-            && !self.settled
-            && now <= self.adopt_before.saturating_add(LATE_ANSWER_SECS)
+        !self.settled && now <= self.adopt_before.saturating_add(LATE_ANSWER_SECS)
     }
 
-    /// Every key the answer speaks for, and the states it may have been
-    /// released in.
+    /// Every key the answer says is held, and the states it may have been
+    /// released in. None for a revocation: what replaces the key may be gone
+    /// itself by now.
     fn keys(&self) -> impl Iterator<Item = (&str, &'static [KeyState])> {
-        let new = self
-            .add
-            .iter()
-            .map(|k| (k.as_str(), &[KeyState::Staged, KeyState::Active][..]));
+        let states: &[KeyState] = match self.phase {
+            Phase::Deliver => &[KeyState::Staged, KeyState::Active],
+            _ => &[KeyState::Active],
+        };
+        let new = self.add.iter().filter(|_| self.phase != Phase::Revoke);
         let kept = self.carried.iter().flatten();
-        new.chain(kept.map(|k| (k.as_str(), &[KeyState::Active][..])))
+        new.map(move |k| (k.as_str(), states))
+            .chain(kept.map(|k| (k.as_str(), &[KeyState::Active][..])))
+    }
+
+    /// Whether `release` still gives a key the change takes away. One that
+    /// retires may come to be held, and no other.
+    fn still_given(&self, release: &LoadedRelease) -> Option<&str> {
+        let given = |kid: &&String| {
+            release.keys.get(*kid).is_some_and(|(_, state)| {
+                self.phase != Phase::Retire || *state != KeyState::Retiring
+            })
+        };
+        self.remove.iter().find(given).map(String::as_str)
+    }
+
+    /// Every public key this revocation destroys, as far as they are known.
+    fn revoked_keys(&self) -> RevokedSet {
+        RevokedSet::from_keys(self.revoked.values().flatten())
+    }
+
+    /// The ids it revokes for which no public key is known yet.
+    fn unknown(&self) -> Vec<String> {
+        let mut kids = self.remove.clone();
+        kids.retain(|kid| !self.revoked.contains_key(kid));
+        kids
+    }
+
+    /// What a node has done when it says so: this step, on `release`.
+    fn step(&self, release: &LoadedRelease) -> String {
+        format!("{} {}", self.phase.answer(), release.digest)
     }
 
     /// Put the next attempt off, longer each time.
@@ -199,7 +282,8 @@ impl OpenChange {
 pub(super) enum KeyState {
     Active,
     Staged,
-    /// Retiring, or a state this build does not know.
+    Retiring,
+    /// A state this build does not know.
     Other,
 }
 
@@ -224,12 +308,12 @@ struct LeaseRow {
 #[derive(Debug, Serialize, Deserialize)]
 struct NodeRow {
     at: u64,
-    /// The change it last saw, and the digest of the release whose keys it
-    /// holds for it, and decrypts with.
+    /// The change it last saw, and what it has done for it
+    /// ([`OpenChange::step`]).
     #[serde(default)]
     change_id: Option<String>,
     #[serde(default)]
-    loaded: Option<String>,
+    step: Option<String>,
 }
 
 /// What [`KeyPull::follow_change`] needs of its caller.
@@ -248,6 +332,9 @@ pub(super) struct Changes {
     node: String,
     /// It holds the lease ([`KeyPull::may_listen`]).
     leads: AtomicBool,
+    /// When the VTA is next asked which tasks it serves; 0 before the first
+    /// look.
+    ask_served_at: AtomicU64,
     /// The ids of the notices heard.
     heard: Mutex<VecDeque<String>>,
     /// The notice and release this node has fetched the keys for of its own
@@ -257,9 +344,11 @@ pub(super) struct Changes {
     reloaded_for: Mutex<Option<String>>,
     /// When it last wrote its [`NodeRow`]; 0 before the first.
     reported_at: AtomicU64,
-    /// The notice and release it last said it holds the keys of; none since it
-    /// said that it does not.
-    said_loaded: Mutex<Option<String>>,
+    /// The notice and release it last said it has done its part for; none since
+    /// it said that it has not.
+    said_done: Mutex<Option<String>>,
+    /// The revocation whose keys it has destroyed ([`destroyed`]).
+    destroyed: Mutex<Option<String>>,
     /// When it last warned that its answer waits for another node; 0 before.
     warned_at: AtomicU64,
     /// Whose notices it believes: the VTA's DID and the DID of the credential,
@@ -273,11 +362,13 @@ impl Default for Changes {
         Self {
             node: uuid::Uuid::new_v4().to_string(),
             leads: AtomicBool::new(false),
+            ask_served_at: AtomicU64::new(0),
             heard: Mutex::default(),
             fetched_for: Mutex::default(),
             reloaded_for: Mutex::default(),
             reported_at: AtomicU64::new(0),
-            said_loaded: Mutex::default(),
+            said_done: Mutex::default(),
+            destroyed: Mutex::default(),
             warned_at: AtomicU64::new(0),
             parties: Mutex::default(),
         }
@@ -295,7 +386,17 @@ fn lock<T>(slot: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn asked(change: &OpenChange, release: &LoadedRelease) -> String {
     format!(
         "{} {} {}",
-        change.change_id, change.issued_at, release.digest
+        change.change_id,
+        change.issued_at,
+        change.step(release)
+    )
+}
+
+/// The revocation `change` and the keys it is known to destroy.
+fn destroyed(change: &OpenChange) -> String {
+    format!(
+        "{} {} {:?}",
+        change.change_id, change.issued_at, change.revoked
     )
 }
 
@@ -410,7 +511,7 @@ pub(super) async fn note_release(
     let Some(change) = load(store, did).await? else {
         return Ok(());
     };
-    if change.phase != Phase::Deliver || change.settled {
+    if change.settled {
         return Ok(());
     }
     update(store, did, &change.change_id, |change| {
@@ -437,15 +538,45 @@ enum Ignored {
 /// What an authentic notice asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Notice {
-    /// To be answered once the keys are loaded.
-    Deliver(OpenChange),
-    /// To fetch the keys, whose states say the rest.
-    Fetch { change_id: String, phase: Phase },
+    /// To be done and answered.
+    Follow(Box<OpenChange>),
     /// To fetch the keys: it cannot be read further.
     Unreadable(String),
 }
 
 impl KeyPull {
+    /// Once a day, while the VTA is not known to take the answer to a key
+    /// change, ask it: it may have been upgraded, and nothing else asks unless
+    /// keys are missing. The first question comes a day after the start, which
+    /// asks for the keys anyway.
+    pub async fn ask_served_if_due(&self, ctx: &PullContext<'_>, now: u64) {
+        if ctx.identity.withdrawn() || self.fetcher().hears() {
+            return;
+        }
+        let at = &self.changes().ask_served_at;
+        let due = at.load(Ordering::SeqCst);
+        if due != 0 && now < due {
+            return;
+        }
+        let spread = rand::random_range(0..=ASK_SERVED_SPREAD_SECS);
+        at.store(now + ASK_SERVED_SECS + spread, Ordering::SeqCst);
+        if due == 0 {
+            return;
+        }
+        let asked = match read_credential(ctx.secret_store).await {
+            Ok(Some(credential)) => self.fetcher().ask_served(&credential, self.timeout()).await,
+            Ok(None) => return,
+            Err(e) => Err(e),
+        };
+        match asked {
+            Ok(()) if self.fetcher().hears() => {
+                info!("the VTA takes answers to key changes now; this service listens for them")
+            }
+            Ok(()) => debug!("the VTA takes no answers to key changes"),
+            Err(e) => debug!("the VTA did not say which tasks it serves; asking tomorrow: {e}"),
+        }
+    }
+
     /// Whether this node is the one that listens to the VTA now: the VTA is
     /// known to serve the answers, and no other node that shares the store is
     /// listening. Asked on every tick, which renews the lease.
@@ -532,46 +663,49 @@ impl KeyPull {
         }
         let did = &ctx.identity.did;
         match notice {
-            Notice::Deliver(change) => {
-                info!(
-                    did = %did,
-                    change = %change.change_id,
-                    keys = ?change.add,
-                    raise = change.carried.is_some(),
-                    "the VTA delivers new keys for this service's DID; fetching them"
-                );
-                if let Err(e) = open(ctx.store, did, change).await {
-                    // The VTA repeats the notice, and asks nothing of a
-                    // service that says nothing.
-                    warn!("the key change could not be recorded ({e}); it is not answered yet");
-                    return false;
-                }
-            }
-            Notice::Fetch { change_id, phase } => {
-                if phase == Phase::Revoke {
+            Notice::Follow(mut change) => {
+                if change.phase == Phase::Revoke {
                     warn!(
                         did = %did,
-                        change = %change_id,
+                        change = %change.change_id,
+                        keys = ?change.remove,
                         security_alert = true,
-                        "the VTA says that keys of this service's DID are revoked; fetching the \
-                         keys that replace them"
+                        "the VTA revokes keys of this service's DID: they are destroyed now, and \
+                         those that replace them are fetched"
                     );
+                    // Before anything that can fail or wait. Tried again on
+                    // each look at the change until it is done.
+                    if let Err(e) = self.destroy(ctx, &mut change).await {
+                        warn!(
+                            security_alert = true,
+                            "a revoked key is not destroyed yet: {e}"
+                        );
+                    }
                 } else {
                     info!(
                         did = %did,
-                        change = %change_id,
-                        ?phase,
-                        "the VTA goes on with a change of this service's keys; fetching them. \
-                         This release does not confirm this step: once the service runs on the \
-                         new keys, an administrator does (`pnm did-mgmt key-changes advance`)"
+                        change = %change.change_id,
+                        phase = ?change.phase,
+                        keys = ?change.add,
+                        raise = change.carried.is_some(),
+                        "the VTA changes the keys of this service's DID; fetching them"
                     );
                 }
-                let moved = update(ctx.store, did, &change_id, |change| {
-                    change.phase = phase;
-                    change.challenges.clear();
-                });
-                if let Err(e) = moved.await {
-                    warn!("where the key change stands could not be recorded: {e}");
+                let revokes = change.phase == Phase::Revoke;
+                // One that comes late destroys keys and does not take the place
+                // of the newer change. The VTA repeats it for its answer.
+                let followed = load(ctx.store, did).await.ok().flatten();
+                if revokes && followed.is_some_and(|c| change.issued_at < c.issued_at) {
+                    self.fetch_soon();
+                    return true;
+                }
+                if let Err(e) = open(ctx.store, did, *change).await {
+                    // The VTA repeats the notice, and asks nothing of a
+                    // service that says nothing.
+                    warn!("the key change could not be recorded ({e}); it is not answered yet");
+                    if !revokes {
+                        return false;
+                    }
                 }
             }
             Notice::Unreadable(why) => {
@@ -671,27 +805,38 @@ impl KeyPull {
         if same.is_some_and(|c| notice.phase < c.phase) {
             return Err(Ignored::Nothing("the change is past this phase"));
         }
-        if notice.phase != Phase::Deliver {
-            return Ok(Notice::Fetch {
-                change_id: notice.change_id,
-                phase: notice.phase,
-            });
-        }
         // Late on its way, or sent again by somebody who kept it: it must not
-        // take the place of a newer one, of this change or another.
-        if followed.as_ref().is_some_and(|c| issued < c.issued_at) {
+        // take the place of a newer one, of this change or another. A
+        // revocation is never too late.
+        if notice.phase != Phase::Revoke && followed.as_ref().is_some_and(|c| issued < c.issued_at)
+        {
             return Err(Ignored::Nothing("a newer notice was heard"));
         }
-        let Ok(adopt_before) = super::time::parse_epoch_secs(&notice.adopt_before) else {
+        let instant = |at: &str| super::time::parse_epoch_secs(at);
+        let Ok(adopt_before) = instant(&notice.adopt_before) else {
             return Ok(Notice::Unreadable("its adoptBefore cannot be read".into()));
         };
-        if let Err(why) = check_challenges(&ctx.identity.did, &notice) {
+        let Ok(hold_until) = notice.hold_until.as_deref().map(instant).transpose() else {
+            return Ok(Notice::Unreadable("its holdUntil cannot be read".into()));
+        };
+        if let Err(why) = check_keys(&ctx.identity.did, &notice) {
             return Ok(Notice::Unreadable(why));
         }
-        Ok(Notice::Deliver(OpenChange {
+        Ok(Notice::Follow(Box::new(OpenChange {
             change_id: notice.change_id,
-            phase: Phase::Deliver,
-            add: notice.add,
+            phase: notice.phase,
+            add: if notice.switch.is_empty() {
+                notice.add
+            } else {
+                notice.switch
+            },
+            remove: match notice.phase {
+                Phase::Retire => notice.retire,
+                Phase::Revoke => notice.revoke,
+                Phase::Deliver | Phase::Switch => Vec::new(),
+            },
+            revoked: same.map(|c| c.revoked.clone()).unwrap_or_default(),
+            hold_until,
             carried: notice.carried,
             challenges: notice.challenges,
             issued_at: issued,
@@ -703,7 +848,7 @@ impl KeyPull {
             settled: false,
             attempts: 0,
             not_before: 0,
-        }))
+        })))
     }
 
     /// Go on with the change being followed: say whether this node holds the
@@ -725,11 +870,28 @@ impl KeyPull {
     async fn follow(&self, ctx: &PullContext<'_>, now: u64) -> Result<Follow, String> {
         let did = ctx.identity.did.as_str();
         let change = load(ctx.store, did).await?.filter(|c| c.owes_answer(now));
-        let Some(change) = change else {
+        let Some(mut change) = change else {
             self.show_itself(ctx.store, now).await?;
             return Ok(Follow::Done);
         };
         let leads = self.changes().leads.load(Ordering::SeqCst);
+        // By a node that did not hear the notice too, and before the keys that
+        // replace these have come.
+        if change.phase == Phase::Revoke {
+            let known = change.revoked.clone();
+            let done = self.destroy(ctx, &mut change).await;
+            if change.revoked != known {
+                let revoked = &change.revoked;
+                update(ctx.store, did, &change.change_id, |c| {
+                    for (kid, keys) in revoked {
+                        let known = c.revoked.entry(kid.clone()).or_default();
+                        known.extend(keys.iter().cloned());
+                    }
+                })
+                .await?;
+            }
+            done?;
+        }
         let Some(release) = change.release.clone() else {
             // The listening node's fetch is on its way.
             self.report(ctx.store, Some(&change), None, now).await?;
@@ -738,8 +900,13 @@ impl KeyPull {
         // Said before the secret store is read: while that fails or hangs, this
         // node must not look like one that stopped.
         let asked = asked(&change, &release);
-        if lock(&self.changes().said_loaded).as_deref() != Some(&asked) {
+        if lock(&self.changes().said_done).as_deref() != Some(&asked) {
             self.report(ctx.store, Some(&change), None, now).await?;
+        }
+        let step = change.step(&release);
+        let still_given = change.still_given(&release);
+        if change.phase == Phase::Retire && still_given.is_none() {
+            let_go(ctx, &change).await?;
         }
         let held = ctx
             .secret_store
@@ -747,11 +914,15 @@ impl KeyPull {
             .await
             .map_err(|e| format!("the held secrets cannot be read: {e}"))?
             .ok_or("the secret store holds no keys")?;
-        let keys = match held_keys(&change, &release, &held) {
+        let keys = match still_given {
+            Some(kid) => Err(format!("the VTA's bundle still gives {kid}")),
+            None => held_keys(&change, &release, &held),
+        };
+        let keys = match keys {
             Ok(keys) => keys,
             Err(why) => {
                 self.report(ctx.store, Some(&change), None, now).await?;
-                *lock(&self.changes().said_loaded) = None;
+                *lock(&self.changes().said_done) = None;
                 if !leads {
                     // Another node's secret store need not be this one's.
                     if is_news(&self.changes().fetched_for, &asked) {
@@ -761,42 +932,53 @@ impl KeyPull {
                 }
                 warn!(
                     change = %change.change_id,
+                    phase = ?change.phase,
                     reason = %why,
-                    "the VTA's new keys are not all held, so it gets no answer; waiting for its \
-                     next notice"
+                    "the keys the VTA gave do not fit its change, so it gets no answer; waiting \
+                     for its next notice"
                 );
                 update(ctx.store, did, &change.change_id, |c| c.release = None).await?;
                 return Ok(Follow::Done);
             }
         };
-        let mut loaded = true;
-        for (kid, key) in &keys {
-            loaded &= is_signing(key)
-                || ctx
-                    .identity
-                    .secrets_resolver
-                    .get_secret(kid)
-                    .await
-                    .is_some();
-        }
-        if !loaded && is_news(&self.changes().reloaded_for, &asked) {
+        let done = self.done(ctx, &change, &keys, &held).await?;
+        if matches!(done, Done::NotYet(_)) && is_news(&self.changes().reloaded_for, &asked) {
             return Ok(Follow::Reload);
         }
-        let holds = loaded.then_some(release.digest.as_str());
-        self.report(ctx.store, Some(&change), holds, now).await?;
-        *lock(&self.changes().said_loaded) = loaded.then_some(asked);
+        let says = matches!(done, Done::Yes);
+        let row = says.then_some(step.as_str());
+        self.report(ctx.store, Some(&change), row, now).await?;
+        *lock(&self.changes().said_done) = says.then_some(asked);
         if !leads || now < change.not_before {
             return Ok(Follow::Done);
         }
-        if !loaded {
-            warn!(
-                change = %change.change_id,
-                "the new key-agreement keys are held and not loaded, so the VTA gets no answer yet"
-            );
-            update(ctx.store, did, &change.change_id, |c| c.back_off(now)).await?;
-            return Ok(Follow::Done);
+        match done {
+            Done::Yes => {}
+            Done::NotYet(why) => {
+                warn!(
+                    change = %change.change_id,
+                    phase = ?change.phase,
+                    reason = %why,
+                    "the service has not done what the VTA's key change asks, so the VTA gets no \
+                     answer yet"
+                );
+                update(ctx.store, did, &change.change_id, |c| c.back_off(now)).await?;
+                return Ok(Follow::Done);
+            }
+            Done::Cannot(why) => {
+                warn!(
+                    change = %change.change_id,
+                    phase = ?change.phase,
+                    reason = %why,
+                    "this release cannot confirm this step of the VTA's key change, so the VTA \
+                     gets no answer. Have an administrator confirm it (`pnm did-mgmt key-changes \
+                     advance`)"
+                );
+                update(ctx.store, did, &change.change_id, |c| c.settled = true).await?;
+                return Ok(Follow::Done);
+            }
         }
-        if let Some(waiting) = self.waits_for(ctx.store, &change, &release, now).await? {
+        if let Some(waiting) = self.waits_for(ctx.store, &change, &step, now).await? {
             if self.changes().warns_of_wait(&change, now) {
                 warn!(
                     change = %change.change_id,
@@ -814,7 +996,153 @@ impl KeyPull {
         Ok(Follow::Done)
     }
 
-    /// Prove the keys and send `loaded`; note what the VTA says to it.
+    /// Whether this node has done what `change` asks: what its answer says, no
+    /// more and no less. `keys` are the new ones, as the secret store has them.
+    async fn done(
+        &self,
+        ctx: &PullContext<'_>,
+        change: &OpenChange,
+        keys: &BTreeMap<String, Secret>,
+        held: &ServerSecrets,
+    ) -> Result<Done, String> {
+        let identity = ctx.identity;
+        let resolver = &identity.secrets_resolver;
+        for (kid, key) in keys {
+            if !is_signing(key) && resolver.get_secret(kid).await.is_none() {
+                return Ok(Done::NotYet(format!("{kid} is held and not loaded")));
+            }
+        }
+        let current = identity.current();
+        match change.phase {
+            Phase::Deliver => {}
+            Phase::Switch => {
+                for (kid, key) in keys {
+                    let used = match key.get_key_type() {
+                        SecretKeyType::Ed25519 => {
+                            current.signing_kid == *kid
+                                && identity.signing_suspension().is_none()
+                                && identity.secret(kid).is_some()
+                        }
+                        SecretKeyType::MlDsa65 => matches!(
+                            identity.post_quantum_signing_key(),
+                            PostQuantumSigningKey::Held(key) if key.id == *kid
+                        ),
+                        SecretKeyType::X25519 => {
+                            if current.ka_kid == *kid && !sends_with(ctx, kid).await? {
+                                return Ok(Done::Cannot(format!(
+                                    "the service receives with {kid}, and sends with an older key \
+                                     the DID document lists before it"
+                                )));
+                            }
+                            current.ka_kid == *kid
+                        }
+                        // Nothing is sent with these, only received.
+                        SecretKeyType::MlKem768X25519 | SecretKeyType::MlKem1024 => true,
+                        _ => {
+                            return Ok(Done::Cannot(format!(
+                                "{kid} is of a kind the service does not use"
+                            )));
+                        }
+                    };
+                    if !used {
+                        return Ok(Done::NotYet(format!("{kid} is not in use")));
+                    }
+                }
+            }
+            Phase::Retire => {
+                for kid in &change.remove {
+                    if in_use(identity, kid) {
+                        return Ok(Done::NotYet(format!("{kid} is still in use")));
+                    }
+                    if identity.secret(kid).is_some_and(|k| is_signing(&k)) {
+                        return Ok(Done::NotYet(format!("{kid} is still loaded to sign")));
+                    }
+                    let beside = held.operating_keys.iter().any(|k| k.kid == *kid);
+                    if beside || sends_with(ctx, kid).await? {
+                        return Ok(Done::NotYet(format!("{kid} is not held to decrypt only")));
+                    }
+                }
+            }
+            Phase::Revoke => {
+                let left = revocation::held_keys(held);
+                if change.revoked.values().flatten().any(|p| left.contains(p)) {
+                    // Put back by whoever else writes the secret store.
+                    *lock(&self.changes().destroyed) = None;
+                    return Ok(Done::NotYet("a revoked key is still held".into()));
+                }
+                for kid in &change.remove {
+                    if identity.secret(kid).is_some() || resolver.get_secret(kid).await.is_some() {
+                        return Ok(Done::NotYet(format!("{kid} is still loaded")));
+                    }
+                }
+                // A key nobody can put a name to may be the one meant.
+                let unknown = change.unknown();
+                let unnamed = match &change.release {
+                    Some(release) if !unknown.is_empty() => unnamed_keys(identity, held, release),
+                    _ => Vec::new(),
+                };
+                if !unnamed.is_empty() {
+                    return Ok(Done::NotYet(format!(
+                        "it is not known which key {} is, and held keys are under no known id ({}). \
+                         If one of them is revoked, delete it: see \"A revocation\" in \
+                         docs/identity-rotation-runbook.md",
+                        unknown.join(", "),
+                        unnamed.join(", ")
+                    )));
+                }
+            }
+        }
+        Ok(Done::Yes)
+    }
+
+    /// Destroy the keys `change` revokes: they leave memory first, then the
+    /// secret store, and are refused from then on. Done once; tried again until
+    /// it is.
+    async fn destroy(&self, ctx: &PullContext<'_>, change: &mut OpenChange) -> Result<(), String> {
+        if change.unknown().is_empty()
+            && lock(&self.changes().destroyed).as_deref() == Some(&destroyed(change))
+        {
+            return Ok(());
+        }
+        let _rotation = ctx.identity.rotation_guard().await;
+        // What memory holds goes even if the secret store cannot be read.
+        let held = ctx.secret_store.get().await;
+        let stored = held.as_ref().ok().and_then(Option::as_ref);
+        for kid in change.unknown() {
+            let keys = keys_under(ctx.identity, stored, &kid);
+            if !keys.is_empty() {
+                let keys = keys.into_iter().map(|k| k.public).collect();
+                change.revoked.insert(kid, keys);
+            }
+        }
+        let refuse = async |keys: &RevokedSet| {
+            if keys.is_empty() {
+                return Ok(());
+            }
+            enforce_revocations(ctx.identity, ctx.store, ctx.secret_store, keys)
+                .await
+                .map_err(|e| e.to_string())?;
+            ctx.store.persist().await.map_err(|e| e.to_string())
+        };
+        refuse(&change.revoked_keys()).await?;
+        // One this process has not loaded yet, though it may be stored: the
+        // document says which it is.
+        let unknown = change.unknown();
+        if !unknown.is_empty() {
+            for (kid, public) in published_under(ctx, &unknown).await {
+                change.revoked.entry(kid).or_default().insert(public);
+            }
+            if change.unknown() != unknown {
+                refuse(&change.revoked_keys()).await?;
+            }
+        }
+        held.map_err(|e| format!("the held secrets cannot be read: {e}"))?;
+        *lock(&self.changes().destroyed) = Some(destroyed(change));
+        Ok(())
+    }
+
+    /// Prove the keys where that is asked and send the answer; note what the VTA
+    /// says to it.
     async fn answer(
         &self,
         ctx: &PullContext<'_>,
@@ -867,7 +1195,8 @@ impl KeyPull {
                 did = %did,
                 change = %change.change_id,
                 keys = ?change.add,
-                "the VTA recorded that this service holds the new keys, and can publish them"
+                says = change.phase.answer(),
+                "the VTA recorded this service's answer to its key change"
             );
             return update(ctx.store, did, &change.change_id, settle).await;
         }
@@ -916,12 +1245,12 @@ impl KeyPull {
     }
 
     /// Say in the store what this node holds of `change`, for the node that
-    /// answers: the digest of the release whose keys it decrypts with.
+    /// answers: the step it has done.
     async fn report(
         &self,
         store: &Store,
         change: Option<&OpenChange>,
-        loaded: Option<&str>,
+        step: Option<&str>,
         now: u64,
     ) -> Result<(), String> {
         if !store.is_shared() {
@@ -930,7 +1259,7 @@ impl KeyPull {
         let row = NodeRow {
             at: now,
             change_id: change.map(|c| c.change_id.clone()),
-            loaded: loaded.map(Into::into),
+            step: step.map(Into::into),
         };
         let key = format!("{NODE_PREFIX}{}", self.changes().node).into_bytes();
         rows(store)?
@@ -943,12 +1272,12 @@ impl KeyPull {
 
     /// What the answer waits for among the nodes that share the store: time
     /// for one that is starting to show itself, then every one that has not
-    /// loaded the keys of `release`.
+    /// done `step`.
     async fn waits_for(
         &self,
         store: &Store,
         change: &OpenChange,
-        release: &LoadedRelease,
+        step: &str,
         now: u64,
     ) -> Result<Option<String>, String> {
         if !store.is_shared() {
@@ -969,13 +1298,220 @@ impl KeyPull {
             if !row.is_fresh(now) {
                 remove_row(store, key).await?;
             } else if row.change_id.as_deref() != Some(&change.change_id)
-                || row.loaded.as_deref() != Some(&release.digest)
+                || row.step.as_deref() != Some(step)
             {
-                return Ok(Some(format!("{node} has not loaded the keys")));
+                return Ok(Some(format!("{node} has not done it")));
             }
         }
         Ok(None)
     }
+}
+
+/// How far a node is with a step of a change.
+enum Done {
+    Yes,
+    /// A reload or a later look may show it.
+    NotYet(String),
+    /// Not with this release, as things stand.
+    Cannot(String),
+}
+
+/// Whether the messaging client sends with the X25519 key `kid`: it takes the
+/// first of the published document that it holds.
+async fn sends_with(ctx: &PullContext<'_>, kid: &str) -> Result<bool, String> {
+    let identity = ctx.identity;
+    let (document, _) = own_document_as_published(ctx.store, &identity.did, &identity.did_resolver)
+        .await
+        .ok_or("the service's own DID document cannot be read")?;
+    for method in listed_in_order(&identity.did, &document, "keyAgreement") {
+        let held = identity.secrets_resolver.get_secret(&method.kid).await;
+        if held.is_some_and(|k| k.get_key_type() == SecretKeyType::X25519) {
+            return Ok(method.kid == kid);
+        }
+    }
+    Ok(false)
+}
+
+/// A public key known under an id, and whether it signs.
+struct KnownKey {
+    kid: String,
+    public: String,
+    signs: bool,
+    /// Known only as the old pair of a retired entry. That one is filed under
+    /// the id in use when it left its slot, which need not be its own.
+    filed: bool,
+}
+
+/// The public keys `identity` and `held` know, from what is recorded under the
+/// id itself. Never from the two slots of the secret store, which say no id: a
+/// slot can hold the next key while this process still runs on the last one.
+fn known_keys(identity: &ServiceIdentity, held: Option<&ServerSecrets>) -> Vec<KnownKey> {
+    let mut out = Vec::new();
+    let mut secret = |kid: &str, key: Option<Secret>, filed: bool| {
+        out.extend(key.and_then(|key| {
+            Some(KnownKey {
+                kid: kid.to_string(),
+                public: key.get_public_keymultibase().ok()?,
+                signs: is_signing(&key),
+                filed,
+            })
+        }));
+    };
+    for key in identity.secrets() {
+        secret(&key.id.clone(), Some(key), false);
+    }
+    // Under a suspension the list above lacks the signing keys.
+    for kid in identity.signing_kids() {
+        secret(&kid, identity.secret(&kid), false);
+    }
+    if let Some(held) = held {
+        for key in held
+            .operating_keys
+            .iter()
+            .chain(held.retired.iter().flat_map(|r| r.operating_keys.iter()))
+        {
+            secret(&key.kid, key.to_secret().ok(), false);
+        }
+        for old in &held.retired {
+            for (kid, private) in [
+                (&old.signing_kid, &old.signing_key),
+                (&old.ka_kid, &old.key_agreement_key),
+            ] {
+                secret(kid, Secret::from_multibase(private, None).ok(), true);
+            }
+        }
+    }
+    for generation in identity.generations() {
+        let mut recorded = |kid: &str, public: Option<&String>, signs: bool| {
+            out.extend(public.map(|public| KnownKey {
+                kid: kid.to_string(),
+                public: public.clone(),
+                signs,
+                filed: false,
+            }));
+        };
+        let (signing, ka) = (&generation.signing_kid, &generation.ka_kid);
+        recorded(signing, generation.signing_public_multibase.as_ref(), true);
+        recorded(ka, generation.ka_public_multibase.as_ref(), false);
+        for method in &generation.pq_signing_set {
+            recorded(&method.kid, method.public_multibase.as_ref(), true);
+        }
+        for method in &generation.key_agreement_set {
+            recorded(&method.kid, method.public_multibase.as_ref(), false);
+        }
+    }
+    out
+}
+
+/// Those of [`known_keys`] under `kid`.
+fn keys_under(
+    identity: &ServiceIdentity,
+    held: Option<&ServerSecrets>,
+    kid: &str,
+) -> Vec<KnownKey> {
+    let mut keys = known_keys(identity, held);
+    keys.retain(|key| key.kid == kid);
+    keys
+}
+
+/// The held public keys that are under no known id, and that `release` does not
+/// give either.
+fn unnamed_keys(
+    identity: &ServiceIdentity,
+    held: &ServerSecrets,
+    release: &LoadedRelease,
+) -> Vec<String> {
+    let known = known_keys(identity, Some(held));
+    let named = |public: &str| {
+        let mut own = known.iter().filter(|key| !key.filed);
+        own.any(|key| revocation::same_multikey(&key.public, public))
+    };
+    let given = |public: &str| {
+        let mut keys = release.keys.values();
+        keys.any(|(key, _)| revocation::same_multikey(key, public))
+    };
+    let mut keys = revocation::held_keys(held).keys().to_vec();
+    keys.retain(|public| !given(public) && !named(public));
+    keys
+}
+
+/// The public keys the service's DID document gives for `kids`, to destroy them.
+async fn published_under(ctx: &PullContext<'_>, kids: &[String]) -> Vec<(String, String)> {
+    let identity = ctx.identity;
+    let read = own_document_as_published(ctx.store, &identity.did, &identity.did_resolver).await;
+    read.map(|(document, _)| named_in(&identity.did, &document, kids))
+        .unwrap_or_default()
+}
+
+/// The public keys `document` gives for `kids`: in any place, since a revoked
+/// key is under no relationship any more. None for a DID whose history cannot be
+/// verified (did:web): whoever serves that document could have any key destroyed.
+fn named_in(did: &str, document: &Value, kids: &[String]) -> Vec<(String, String)> {
+    if !revocation::history_is_validated(did) {
+        return Vec::new();
+    }
+    [
+        "verificationMethod",
+        "authentication",
+        "assertionMethod",
+        "keyAgreement",
+    ]
+    .into_iter()
+    .flat_map(|list| listed_in_order(did, document, list))
+    .filter(|m| kids.contains(&m.kid))
+    .filter_map(|m| Some((m.kid, m.public_multibase?)))
+    .collect()
+}
+
+/// Whether the service signs with the key `kid`, or is reached at it.
+fn in_use(identity: &ServiceIdentity, kid: &str) -> bool {
+    let current = identity.current();
+    current.signing_kid == kid
+        || current.ka_kid == kid
+        || matches!(
+            identity.post_quantum_signing_key(),
+            PostQuantumSigningKey::Held(key) if key.id == kid
+        )
+}
+
+/// Retire the keys `change` names, those not in use any more: a signing key is
+/// destroyed, a key-agreement key held at least until the notice's
+/// `holdUntil`.
+async fn let_go(ctx: &PullContext<'_>, change: &OpenChange) -> Result<(), String> {
+    let _rotation = ctx.identity.rotation_guard().await;
+    let mut kids = change.remove.clone();
+    kids.retain(|kid| !in_use(ctx.identity, kid));
+    let held = ctx.secret_store.get().await;
+    let Some(mut secrets) = held.map_err(|e| format!("the held secrets cannot be read: {e}"))?
+    else {
+        return Ok(());
+    };
+    let signing: Vec<String> = kids
+        .iter()
+        .flat_map(|kid| keys_under(ctx.identity, Some(&secrets), kid))
+        .filter(|key| key.signs)
+        .map(|key| key.public)
+        .collect();
+    let gone = RevokedSet::from_keys(signing);
+    let mut changed = revocation::purge(&mut secrets, &gone).changed();
+    if let Some(until) = change.hold_until {
+        for old in secrets.retired.iter_mut().filter(|r| {
+            kids.contains(&r.ka_kid) || r.operating_keys.iter().any(|k| kids.contains(&k.kid))
+        }) {
+            // Without an end it is held longer still.
+            if old.expires_at.is_some_and(|at| at < until) {
+                old.expires_at = Some(until);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        ctx.secret_store
+            .set(&secrets)
+            .await
+            .map_err(|e| format!("the secret store could not be written: {e}"))?;
+    }
+    Ok(())
 }
 
 impl NodeRow {
@@ -1050,15 +1586,20 @@ fn check_schema(payload: &Value) -> Result<(), String> {
 }
 
 /// The rules the schema cannot state: keys of this DID only, one challenge
-/// for each key added; or, for a raise that adds none, one for a key it keeps.
-fn check_challenges(did: &str, notice: &NoticePayload) -> Result<(), String> {
+/// for each key delivered; or, for a raise that adds none, one for a key it
+/// keeps.
+fn check_keys(did: &str, notice: &NoticePayload) -> Result<(), String> {
     let carried = notice.carried.as_deref().unwrap_or_default();
     let ours = |kid: &String| {
         kid.strip_prefix(did)
             .is_some_and(|rest| rest.starts_with('#') && rest.len() > 1)
     };
-    if !notice.add.iter().chain(carried).all(ours) {
+    let lists = [&notice.add, &notice.switch, &notice.retire, &notice.revoke];
+    if !lists.into_iter().flatten().chain(carried).all(ours) {
         return Err("it names a key that is not this DID's".into());
+    }
+    if notice.phase != Phase::Deliver {
+        return Ok(());
     }
     let challenged: Vec<&str> = notice.challenges.iter().map(Challenge::key_id).collect();
     let named = |kid: &str| challenged.iter().filter(|c| **c == kid).count();
@@ -1198,7 +1739,7 @@ fn open_value(
     }
 }
 
-/// The answer to a `deliver` notice. For a raise it says that this release is
+/// The answer to a notice. To the `deliver` of a raise it says that this release is
 /// ready for one: it picks its keys by role, signs operational messages for
 /// `authentication`, and signs with an added key beside the one it has.
 fn payload_of(
@@ -1210,10 +1751,13 @@ fn payload_of(
     let mut payload = json!({
         "changeId": change.change_id,
         "did": did,
-        "phase": "loaded",
+        "phase": change.phase.answer(),
         "bundleDigest": release.digest,
-        "proofs": proofs,
     });
+    if change.phase != Phase::Deliver {
+        return payload;
+    }
+    payload["proofs"] = proofs.into();
     if change.carried.is_some() {
         payload["raiseReady"] = true.into();
     }
@@ -1235,6 +1779,9 @@ mod tests {
             change_id: "urn:change".into(),
             phase: Phase::Deliver,
             add: add.iter().map(|k| kid(k)).collect(),
+            remove: Vec::new(),
+            revoked: BTreeMap::new(),
+            hold_until: None,
             carried: carried.map(|c| c.iter().map(|k| kid(k)).collect()),
             challenges,
             issued_at: 0,
@@ -1244,6 +1791,21 @@ mod tests {
             settled: false,
             attempts: 0,
             not_before: 0,
+        }
+    }
+
+    /// Only a document whose history can be verified says which key to destroy,
+    /// also when it lists the key under no relationship.
+    #[test]
+    fn an_unverified_document_names_no_key_to_destroy() {
+        for (did, named) in [(DID, true), ("did:web:example.com", false)] {
+            let kid = format!("{did}#old");
+            let document = json!({ "id": did, "verificationMethod": [
+                { "id": "#old", "type": "Multikey", "controller": did,
+                  "publicKeyMultibase": "z6MkOld" }] });
+            let found = named_in(did, &document, std::slice::from_ref(&kid));
+            let expected = named.then(|| (kid, "z6MkOld".to_string()));
+            assert_eq!(found, Vec::from_iter(expected), "{did}");
         }
     }
 
@@ -1357,12 +1919,16 @@ mod tests {
     #[test]
     fn the_challenges_must_cover_the_new_keys() {
         let check = |add: &[&str], challenges: Vec<Challenge>| {
-            check_challenges(
+            check_keys(
                 DID,
                 &NoticePayload {
                     change_id: "urn:change".into(),
                     phase: Phase::Deliver,
                     add: add.iter().map(|k| k.to_string()).collect(),
+                    switch: Vec::new(),
+                    retire: Vec::new(),
+                    revoke: Vec::new(),
+                    hold_until: None,
                     carried: None,
                     challenges,
                     adopt_before: String::new(),
@@ -1395,6 +1961,28 @@ mod tests {
             .filter(|now| changes.warns_of_wait(&waiting, *now))
             .collect();
         assert_eq!(warned, [1300, 3100, 4900]);
+    }
+
+    /// A key the change takes away may come to be held only when it retires;
+    /// what a node says it has done is of one phase and one release.
+    #[test]
+    fn a_release_that_still_gives_the_old_key_does_not_fit() {
+        let release = |state| LoadedRelease {
+            digest: "d".into(),
+            version: 2,
+            keys: [(kid("old"), ("z".into(), state))].into(),
+        };
+        let mut change = change(&[], None, vec![]);
+        change.remove = vec![kid("old")];
+        let mut steps = Vec::new();
+        for (phase, fits) in [(Phase::Retire, true), (Phase::Revoke, false)] {
+            change.phase = phase;
+            let retiring = change.still_given(&release(KeyState::Retiring));
+            assert_eq!(retiring.is_none(), fits, "{phase:?}");
+            assert!(change.still_given(&release(KeyState::Active)).is_some());
+            steps.push(change.step(&release(KeyState::Active)));
+        }
+        assert_eq!(steps, ["retired d", "revoked d"]);
     }
 
     /// The waits grow, to an hour at most.
