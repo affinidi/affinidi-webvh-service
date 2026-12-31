@@ -4,6 +4,10 @@
   yet" with a signed next step (HTTP 202), and a declined or cancelled sign-in
   with its state. Only a completed sign-in carries session tokens. The console
   goes on sending 0.2.
+- As with 0.2, a completed 0.7 sign-in carries the console's bearer tokens in the
+  answer's `ext`, not as `HttpOnly` cookies. The specification asks for cookies
+  and no tokens in the body (service item 5). This service has no cookie session
+  yet, so this is a known deviation, in both versions.
 
 ### Changed — a refresh judges a session again when it changed
 

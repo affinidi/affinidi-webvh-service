@@ -82,7 +82,10 @@ use crate::server::AppState;
 
 /// The `ext` namespace the `redeem` response carries the console session's
 /// tokens under. This service's session is bearer tokens, not cookies (the
-/// C9 conflict, base design §10): the console reads them from here.
+/// C9 conflict, base design §10): the console reads them from here. That
+/// deviates from the specification of every version served, 0.2 and 0.7
+/// (service item 5): over HTTPS it wants the session as `HttpOnly` cookies and
+/// no tokens in the body.
 pub const SESSION_EXT_NAMESPACE: &str = "com.affinidi.did-hosting";
 
 /// The proof purposes a starter's or wallet's key may sign an outer document

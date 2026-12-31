@@ -669,8 +669,11 @@ pub async fn rotate_session(
         .await?;
     if written {
         debug!(session_id, "session rotated");
-    } else {
-        sessions.remove(refresh_key(new_refresh_token)).await?;
+    } else if let Err(e) = sessions.remove(refresh_key(new_refresh_token)).await {
+        // Nobody was given this token and the session does not issue it, so the
+        // index admits nobody, and is swept. The refresh goes on: the token its
+        // client presented is spent.
+        warn!(session_id, error = %e, "could not remove the index of an unused refresh token");
     }
     Ok(written)
 }
@@ -3361,6 +3364,43 @@ mod update_tests {
                 "{change}"
             );
         }
+    }
+
+    /// A store that then also fails to take the unused index away does not fail
+    /// the refresh: the session is read again, and rotated.
+    #[tokio::test]
+    async fn a_refused_rotation_survives_a_failed_clean_up() {
+        let mut refused = 0;
+        for pause in 0.. {
+            let (ks, _dir) = seeded().await;
+            let read = get_session(&ks, ID).await.unwrap().unwrap();
+            let rotated = rotation_of(&read);
+            // The conditional write goes through, the removal after it fails.
+            let failing = ks.failing_writes_after(std::sync::Arc::new(1.into()));
+            let rotation = rotate_session(&failing, &read, &rotated, "refresh-2");
+            let (written, changed) = end_set_at(&ks, pause, rotation).await;
+            if !changed {
+                break;
+            }
+            if written.unwrap()
+                || !refresh_tokens(&ks)
+                    .await
+                    .contains(&refresh_key("refresh-2").into_bytes())
+            {
+                continue;
+            }
+            refused += 1;
+            let read = get_session(&ks, ID).await.unwrap().unwrap();
+            let issues = read.refresh_token.as_deref().unwrap();
+            assert!(row_holds_refresh(issues, "refresh-1"));
+            assert_eq!(read.not_after, Some(END));
+            assert!(
+                rotate_session(&ks, &read, &rotation_of(&read), "refresh-3")
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(refused > 0, "no rotation was refused after its index");
     }
 
     /// A login replaces the subject's session, and takes no row lock. Landing
