@@ -601,8 +601,9 @@ impl SeedStore for SlowBackend {
     }
 }
 
-/// A backend that accepts every write and keeps none.
-struct ForgetfulBackend;
+/// A backend that accepts every write and keeps none. Counts them.
+#[derive(Default)]
+struct ForgetfulBackend(std::sync::Arc<std::sync::atomic::AtomicU32>);
 
 impl SeedStore for ForgetfulBackend {
     fn get(&self) -> VtiFuture<'_, Option<Vec<u8>>> {
@@ -610,6 +611,7 @@ impl SeedStore for ForgetfulBackend {
     }
 
     fn set(&self, _: &[u8]) -> VtiFuture<'_, ()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
 }
@@ -667,12 +669,15 @@ async fn the_write_check_changes_nothing() {
         value(&before)
     );
 
+    // What it holds instead stays: the only write was the mark.
+    let writes = std::sync::Arc::default();
     let store = EnvelopeStore::new(
-        Box::new(ForgetfulBackend),
+        Box::new(ForgetfulBackend(std::sync::Arc::clone(&writes))),
         format!("test entry {}", uuid::Uuid::new_v4()),
     );
     let e = store.check_writable().await.unwrap_err().to_string();
     assert!(e.contains("did not give back"), "{e}");
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// Writes of the keys and of the bootstrap seed, racing in one process, both

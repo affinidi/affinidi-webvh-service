@@ -84,6 +84,7 @@ pub async fn check_before_provisioning(
         return Err(refuse_overwrite(config_path, &scan));
     }
     let store = create_secret_store(secrets_config, config_path)?;
+    eprintln!("  Checking that the secret store keeps an entry (up to about 30 seconds)...");
     store.check_writable().await.map_err(|e| {
         stopped(format!(
             "the secret store cannot keep the keys: {e}. The entry may still hold a test mark, \
