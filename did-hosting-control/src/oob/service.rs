@@ -1114,9 +1114,10 @@ pub fn context_digest(signed_step2: &Value) -> String {
 
 /// The 32 digest bytes of a context digest: a `z` (base58btc) or `u`
 /// (base64url) sha2-256 multihash. Nothing else: the schema type is
-/// `DigestMultibase` (C9).
+/// `DigestMultibase` (C9). Such a multihash has 47 characters; a text of more
+/// than 64 is refused before it is decoded.
 fn decode_digest(s: &str) -> Option<Vec<u8>> {
-    if !(s.starts_with('z') || s.starts_with('u')) {
+    if s.len() > 64 || !(s.starts_with('z') || s.starts_with('u')) {
         return None;
     }
     let (_, bytes) = multibase::decode(s).ok()?;

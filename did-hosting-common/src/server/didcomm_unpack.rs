@@ -138,6 +138,13 @@ fn ed25519_pubkey_from_did_key(did: &str) -> Result<[u8; 32], AppError> {
     let multibase = did
         .strip_prefix("did:key:")
         .ok_or_else(|| AppError::Authentication("id_token `iss` is not a did:key".into()))?;
+    // An Ed25519 did:key has 48 characters here. A longer one is refused before
+    // it is decoded: base58 decoding costs the square of the input's length.
+    if multibase.len() > 64 {
+        return Err(AppError::Authentication(
+            "id_token `iss` is longer than an Ed25519 did:key".into(),
+        ));
+    }
     // did:key uses base58btc multibase (`z` prefix). `multibase::decode`
     // handles the prefix and returns the raw multicodec-prefixed bytes.
     let (_base, bytes) = multibase::decode(multibase)
@@ -325,6 +332,16 @@ mod tests {
     #[test]
     fn ed25519_pubkey_from_did_key_rejects_non_did_key() {
         assert!(ed25519_pubkey_from_did_key("did:web:example.com").is_err());
+    }
+
+    /// 64 characters after `did:key:` are still decoded, more are not.
+    #[test]
+    fn ed25519_pubkey_from_did_key_is_held_to_a_length() {
+        for (length, too_long) in [(64, false), (65, true), (1024 * 1024, true)] {
+            let did = format!("did:key:z6Mk{}", "2".repeat(length - 4));
+            let error = ed25519_pubkey_from_did_key(&did).unwrap_err().to_string();
+            assert_eq!(error.contains("longer than"), too_long, "{length}: {error}");
+        }
     }
 
     /// A did:key whose multicodec prefix is X25519 (`0xec01`) must be

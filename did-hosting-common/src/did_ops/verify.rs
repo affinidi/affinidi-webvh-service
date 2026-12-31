@@ -19,6 +19,55 @@ use didwebvh_rs::parameters::Parameters;
 /// a legitimate deployment ever genuinely needs more.
 pub const MAX_LOG_ENTRIES: usize = 10_000;
 
+/// The most characters a log entry's or a witness's proof may have in its
+/// `proofValue`, and in its `verificationMethod`. Both are decoded before any
+/// signature is checked, and base58 decoding costs the square of the length.
+/// The longest that a did:key cryptosuite makes are an ML-DSA-87 signature
+/// (6,320 characters) and its key, repeated as the fragment (7,096).
+const MAX_PROOF_TEXT_CHARS: usize = 8192;
+
+/// Refuse a proof member longer than [`MAX_PROOF_TEXT_CHARS`], undecoded.
+fn check_proof_text(proof_value: Option<&str>, verification_method: &str) -> Result<(), String> {
+    for (member, text) in [
+        ("proofValue", proof_value.unwrap_or_default()),
+        ("verificationMethod", verification_method),
+    ] {
+        if text.len() > MAX_PROOF_TEXT_CHARS {
+            return Err(format!(
+                "a proof's {member} is {} characters long (limit {MAX_PROOF_TEXT_CHARS})",
+                text.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse a `did-witness.json`, refusing one with a proof [`check_proof_text`]
+/// refuses.
+fn parse_witness_proofs(
+    raw: &str,
+) -> Result<didwebvh_rs::witness::proofs::WitnessProofCollection, String> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        proof: Vec<Proof>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Proof {
+        proof_value: Option<String>,
+        #[serde(default)]
+        verification_method: String,
+    }
+    let entries: Vec<Entry> =
+        serde_json::from_str(raw).map_err(|e| format!("invalid witness proofs: {e}"))?;
+    for proof in entries.iter().flat_map(|entry| &entry.proof) {
+        check_proof_text(proof.proof_value.as_deref(), &proof.verification_method)
+            .map_err(|e| format!("invalid witness proofs: {e}"))?;
+    }
+    DIDWebVHState::parse_witness_proofs(raw).map_err(|e| format!("invalid witness proofs: {e}"))
+}
+
 /// Validate that every line in the JSONL body is a well-formed did:webvh log entry.
 ///
 /// In addition to structural shape, the *last* entry's `state.id` must start
@@ -41,7 +90,8 @@ pub fn validate_did_jsonl(content: &str) -> Result<(), String> {
 /// Refuses: empty content; more than [`MAX_LOG_ENTRIES`] entries (counted
 /// before any per-entry work); a line that is not a log entry (each line is
 /// parsed under the method version of the entry before it, as the chain
-/// itself is); an entry whose `versionId` is malformed; and a log whose last
+/// itself is); an entry whose `versionId` is malformed; a proof with a member
+/// longer than [`MAX_PROOF_TEXT_CHARS`]; and a log whose last
 /// entry's `state.id` is not a `did:webvh:` identifier, which stops a
 /// leaked-push-token republish of arbitrary JSON that merely deserialises
 /// into the entry shape. Blank lines are skipped; line numbers in errors
@@ -84,6 +134,10 @@ pub fn parse_log(content: &str) -> Result<DIDWebVHState, String> {
             .get_version_id_fields()
             .map_err(|e| format!("invalid versionId at line {}: {e}", idx + 1))?
             .0;
+        for proof in entry.get_proofs() {
+            check_proof_text(proof.proof_value.as_deref(), &proof.verification_method)
+                .map_err(|e| format!("invalid log entry at line {}: {e}", idx + 1))?;
+        }
         state.log_entries_mut().push(LogEntryState {
             log_entry: entry,
             version_number,
@@ -234,6 +288,8 @@ pub fn verify_witness_proof_for_version(
 
     let proof: DataIntegrityProof = serde_json::from_value(proof_value.clone())
         .map_err(|e| format!("invalid witness proof shape: {e}"))?;
+    check_proof_text(proof.proof_value.as_deref(), &proof.verification_method)
+        .map_err(|e| format!("invalid witness proof: {e}"))?;
 
     let state = parse_and_verify_chain(content)?;
     let entry = state
@@ -341,8 +397,7 @@ pub fn verify_did_log_for_publish(
     let highest_already_published = state.log_entries()[previously_published - 1].version_number;
 
     let mut proofs = match witness_content.filter(|w| !w.trim().is_empty()) {
-        Some(raw) => DIDWebVHState::parse_witness_proofs(raw)
-            .map_err(|e| format!("invalid witness proofs: {e}"))?,
+        Some(raw) => parse_witness_proofs(raw)?,
         None => didwebvh_rs::witness::proofs::WitnessProofCollection::default(),
     };
     proofs
@@ -412,7 +467,7 @@ pub fn servable_did_log(content: &str, witness_content: Option<&str>) -> Option<
     // error — see the doc comment above.
     let mut proofs = witness_content
         .filter(|w| !w.trim().is_empty())
-        .and_then(|raw| DIDWebVHState::parse_witness_proofs(raw).ok())
+        .and_then(|raw| parse_witness_proofs(raw).ok())
         .unwrap_or_default();
     let _ = proofs.generate_proof_state(highest_version_number);
 
@@ -465,8 +520,7 @@ fn verify_did_log_chain(content: &str, witness_content: Option<&str>) -> Result<
     let mut state = parse_log(content)?;
 
     if let Some(raw) = witness_content.filter(|w| !w.trim().is_empty()) {
-        let proofs = DIDWebVHState::parse_witness_proofs(raw)
-            .map_err(|e| format!("invalid witness proofs: {e}"))?;
+        let proofs = parse_witness_proofs(raw)?;
         state.set_witness_proofs(proofs);
     }
 
