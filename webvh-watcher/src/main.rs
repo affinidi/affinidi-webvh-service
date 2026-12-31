@@ -93,8 +93,9 @@ enum Command {
         /// Context id for `--setup-key-out`'s PNM command.
         #[arg(long, default_value = "did-hosting", requires = "setup_key_out")]
         context: String,
-        /// Allow overwriting an existing config.toml. The previous file
-        /// is moved to config.toml.bak.
+        /// Allow replacing the keys of a service that the secret store holds
+        /// under the same name. Stop that service first. With a recipe, an
+        /// existing config.toml is copied to config.toml.bak.
         #[arg(long)]
         force_reprovision: bool,
     },

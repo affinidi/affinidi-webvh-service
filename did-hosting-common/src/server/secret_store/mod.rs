@@ -649,6 +649,10 @@ pub fn envelope_location(secrets: &SecretsConfig, config_path: &Path) -> String 
 /// The envelope member [`SecretStore::check_writable`] stores for a moment.
 const WRITE_CHECK_MEMBER: &str = "write_check";
 
+/// How often, and how far apart, the check looks for what it stored.
+const WRITE_CHECK_READS: u32 = 10;
+const WRITE_CHECK_PAUSE: Duration = Duration::from_secs(1);
+
 /// A [`SecretStore`] over any `vti-secrets` backend: the [`StoredSecrets`]
 /// envelope is the backend's payload.
 ///
@@ -730,6 +734,9 @@ impl EnvelopeStore {
     /// tested, since a credential may be allowed to write that one only. An
     /// entry that did not exist is left as an empty envelope, which reads as
     /// no keys: not every backend can delete one.
+    ///
+    /// A cloud store may answer with the older version for a moment after a
+    /// write, so the mark is waited for.
     async fn write_and_read_back(&self) -> Result<(), AppError> {
         let _turn = tokio::time::timeout(self.wait, self.slot.lock())
             .await
@@ -738,10 +745,26 @@ impl EnvelopeStore {
         let mark = serde_json::Value::String(uuid::Uuid::new_v4().to_string());
         env.other.insert(WRITE_CHECK_MEMBER.into(), mark.clone());
         self.write_bounded(&env).await?;
-        let stored = self.read_bounded().await;
+        let mut kept = Ok(false);
+        for wait in 0..WRITE_CHECK_READS {
+            if wait > 0 {
+                tokio::time::sleep(WRITE_CHECK_PAUSE).await;
+            }
+            match self.read_bounded().await {
+                Ok(stored) if stored.other.get(WRITE_CHECK_MEMBER) == Some(&mark) => {
+                    // The mark comes out of what is stored now, with anything
+                    // another process has written meanwhile.
+                    env = stored;
+                    kept = Ok(true);
+                    break;
+                }
+                Ok(_) => kept = Ok(false),
+                Err(e) => kept = Err(e),
+            }
+        }
         env.other.remove(WRITE_CHECK_MEMBER);
         self.write_bounded(&env).await?;
-        if stored?.other.get(WRITE_CHECK_MEMBER) != Some(&mark) {
+        if !kept? {
             return Err(AppError::SecretStore(format!(
                 "{} did not give back what was stored there",
                 self.location

@@ -368,8 +368,9 @@ seed.
 that it can write the config, and that the secret store can be read and keeps
 what it is given. Otherwise it stops and nothing is minted. If the store already
 holds a service's keys under the chosen name, setup refuses (exit code 4) unless
-`--force-reprovision` or `[reprovision].force = true` is set. A second service
-needs a secret name of its own.
+`--force-reprovision` or `[reprovision].force = true` is set; stop the service
+that uses them first. A second service needs a secret name of its own.
+`setup-offline-complete` does not repeat these checks.
 
 Files that setup creates are readable by their owner only. If the service runs as
 another user, give that user the right to read its config.

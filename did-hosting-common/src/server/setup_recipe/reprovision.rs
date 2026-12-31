@@ -69,9 +69,7 @@ pub async fn check_before_provisioning(
     replace: bool,
 ) -> Result<(), AppError> {
     let stopped = |what: String| {
-        AppError::Config(format!(
-            "{what}. Setup stopped before any keys were made; nothing was changed."
-        ))
+        AppError::Config(format!("{what}. Setup stopped before any keys were made."))
     };
     check_config_writable(config_path).map_err(|e| {
         stopped(format!(
@@ -86,10 +84,12 @@ pub async fn check_before_provisioning(
         return Err(refuse_overwrite(config_path, &scan));
     }
     let store = create_secret_store(secrets_config, config_path)?;
-    store
-        .check_writable()
-        .await
-        .map_err(|e| stopped(format!("the secret store cannot keep the keys: {e}")))
+    store.check_writable().await.map_err(|e| {
+        stopped(format!(
+            "the secret store cannot keep the keys: {e}. The entry may still hold a test mark, \
+                 which does no harm"
+        ))
+    })
 }
 
 /// Whether setup will be able to write `config_path`. Creates its directory,
@@ -158,7 +158,7 @@ pub fn refuse_overwrite(config_path: &Path, scan: &ProvisionedScan) -> AppError 
     eprintln!("  │ Options:");
     eprintln!("  │   - run setup again and give the secret store entry another name");
     eprintln!("  │     (for the OS keyring: another service name), or");
-    eprintln!("  │   - re-run with --force-reprovision to replace them");
+    eprintln!("  │   - stop that service and re-run with --force-reprovision to replace them");
     eprintln!("  │     (with a recipe, config.toml is backed up to config.toml.bak), or");
     eprintln!("  │   - run `uninstall` first to teardown the existing deployment.");
     eprintln!("  └────────────────────────────────────────────────────────");
@@ -434,7 +434,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("cannot be read"), "{e}");
-            assert!(e.contains("nothing was changed"), "{e}");
+            assert!(e.contains("before any keys were made"), "{e}");
         }
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), "not an entry");
 

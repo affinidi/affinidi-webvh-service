@@ -614,9 +614,42 @@ impl SeedStore for ForgetfulBackend {
     }
 }
 
+/// A backend whose first read after a write still answers with the version
+/// before it.
+#[derive(Default)]
+struct LateBackend {
+    /// What is stored, and what the next read answers instead.
+    state: std::sync::Mutex<(Option<Vec<u8>>, Option<Option<Vec<u8>>>)>,
+}
+
+impl SeedStore for LateBackend {
+    fn get(&self) -> VtiFuture<'_, Option<Vec<u8>>> {
+        let mut state = self.state.lock().unwrap();
+        let bytes = state.1.take().unwrap_or_else(|| state.0.clone());
+        Box::pin(async { Ok(bytes) })
+    }
+
+    fn set(&self, secret: &[u8]) -> VtiFuture<'_, ()> {
+        let mut state = self.state.lock().unwrap();
+        let before = state.0.replace(secret.to_vec());
+        state.1 = Some(before);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The write check waits for a store that shows a write a moment later.
+#[tokio::test(start_paused = true)]
+async fn the_write_check_waits_for_a_late_store() {
+    let store = EnvelopeStore::new(
+        Box::<LateBackend>::default(),
+        format!("test entry {}", uuid::Uuid::new_v4()),
+    );
+    store.check_writable().await.unwrap();
+}
+
 /// The write check leaves the envelope as it was, with what a newer release
 /// stored in it, and finds a backend that does not keep what it is given.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_write_check_changes_nothing() {
     let before = br#"{"bootstrap_seed":"c2VlZA==","from_a_newer_release":"kept"}"#.to_vec();
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(before.clone())));

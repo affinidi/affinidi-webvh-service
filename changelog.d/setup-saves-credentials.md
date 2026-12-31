@@ -14,7 +14,7 @@
   nothing is minted.
 - The wizards refuse when the secret store already holds a service's keys under
   the chosen name, as setup from a recipe does (exit code 4). Choose another
-  name, or replace the keys with `--force-reprovision`, which `setup` now also
+  name, or stop that service and replace the keys with `--force-reprovision`, which `setup` now also
   takes without a recipe, and `setup-offline-prepare` too. A store that cannot be
   read is refused, not taken for empty.
 - Files that setup creates (the config, and the state of an offline setup) are
