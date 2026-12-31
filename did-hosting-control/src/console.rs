@@ -20,7 +20,7 @@ use tracing::{error, info, warn};
 use did_hosting_common::epoch_to_rfc3339;
 use did_hosting_common::server::auth::console_session::{
     ACCESS_COOKIE_REFERENCE, ConsoleMode, ConsoleOrigin, IssuedTokens, REFRESH_COOKIE_REFERENCE,
-    console_request,
+    console_request, console_sign_in,
 };
 use did_hosting_common::server::auth::extractor::AuthState;
 use did_hosting_common::server::auth::session::{
@@ -57,6 +57,18 @@ impl ConsoleExchange {
             mode,
             issued: OnceLock::new(),
         }))
+    }
+
+    /// For `auth/oob/redeem`, which hands a session over in cookies only: a
+    /// request without the header is read as `issue`, under the same rules.
+    pub(crate) fn sign_in(state: &AppState, headers: &HeaderMap) -> Result<Self, AppError> {
+        let origin = state.console_origin();
+        console_sign_in(headers, origin.as_ref())?;
+        Ok(Self {
+            origin: origin.ok_or(AppError::ConsoleOrigin { console: None })?,
+            mode: ConsoleMode::Issue,
+            issued: OnceLock::new(),
+        })
     }
 
     /// Keep `tokens` (a Trust Task's `TokenResponse`) for the cookies, and

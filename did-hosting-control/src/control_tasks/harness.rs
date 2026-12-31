@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use did_hosting_common::did_ops::{DidRecord, did_key, owner_key};
 use did_hosting_common::server::acl::{AclEntry, Role, store_acl_entry};
+use did_hosting_common::server::auth::extractor::AuthState;
 use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, LogConfig, SecretsConfig, ServerConfig, StoreConfig, VtaConfig,
 };
@@ -220,8 +221,8 @@ async fn current_token(state: &AppState, session_id: &str) -> Option<String> {
     Some(keys.encode(&claims).unwrap())
 }
 
-/// Deliver `doc` to `POST /api/trust-tasks`, with `bearer` as the session the
-/// request presents, and return the reply document.
+/// Deliver `doc` to `POST /api/trust-tasks` from the console's origin, with
+/// `bearer` as the session the request presents, and return the reply document.
 pub(crate) async fn https(state: &AppState, bearer: Option<AuthClaims>, doc: Value) -> Value {
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
@@ -230,6 +231,9 @@ pub(crate) async fn https(state: &AppState, bearer: Option<AuthClaims>, doc: Val
     // a test awaiting several in a row overflows a debug-build test thread's
     // stack (seen with `method-webs` builds).
     let mut headers = axum::http::HeaderMap::new();
+    if let Some(origin) = state.console_origin() {
+        headers.insert("origin", origin.as_str().parse().unwrap());
+    }
     if let Some(bearer) = &bearer
         && let Some(token) = current_token(state, &bearer.session_id).await
     {

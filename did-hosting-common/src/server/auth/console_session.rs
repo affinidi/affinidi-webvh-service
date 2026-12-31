@@ -206,9 +206,21 @@ pub fn console_request(
             ));
         }
     };
+    console_sign_in(headers, console)?;
+    Ok(Some(mode))
+}
+
+/// Whether the request may have a session put into cookies: it names no other
+/// session, and comes from the console's own origin. The rules of
+/// [`console_request`] apart from its header, for a task that hands a session
+/// over in no other way and so needs no header to say it.
+pub fn console_sign_in(
+    headers: &HeaderMap,
+    console: Option<&ConsoleOrigin>,
+) -> Result<(), AppError> {
     if headers.contains_key(header::AUTHORIZATION) {
         return Err(AppError::invalid(
-            "a request names one session: X-Console-Session and Authorization cannot be combined",
+            "a request names one session: a cookie session and Authorization cannot be combined",
         ));
     }
     let Some(console) = console else {
@@ -228,7 +240,7 @@ pub fn console_request(
             console: Some(console.origin.clone()),
         });
     }
-    Ok(Some(mode))
+    Ok(())
 }
 
 /// The one access token a request presents: its bearer token, or for a console

@@ -160,7 +160,9 @@ A request with `X-Console-Session: current` acts in the cookie's session, and
 only this way: its page never holds a token, and stores only who is signed in
 and until when, with the key it signs with. Every other client
 sends no such header, gets its tokens in the answer and presents one in
-`Authorization`; its cookies are never read.
+`Authorization`; its cookies are never read. `auth/oob/redeem` alone never
+answers with tokens, as its specification requires: without the header it is
+read as `issue`. A client that needs tokens uses `auth/authenticate/0.3`.
 
 - A request with the header needs exactly one `Origin`, equal to the origin of
   `public_url`, and `Sec-Fetch-Site: same-origin` when the browser sends one;
