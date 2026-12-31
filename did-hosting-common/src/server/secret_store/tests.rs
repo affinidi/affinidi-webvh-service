@@ -619,22 +619,31 @@ impl SeedStore for ForgetfulBackend {
 /// A backend whose first read after a write still answers with the version
 /// before it.
 #[derive(Default)]
-struct LateBackend {
-    /// What is stored, and what the next read answers instead.
-    state: std::sync::Mutex<(Option<Vec<u8>>, Option<Option<Vec<u8>>>)>,
+struct LateBackend(std::sync::Mutex<LateEntry>);
+
+#[derive(Default)]
+struct LateEntry {
+    stored: Option<Vec<u8>>,
+    before: Option<Vec<u8>>,
+    /// The next read answers with `before`.
+    late: bool,
 }
 
 impl SeedStore for LateBackend {
     fn get(&self) -> VtiFuture<'_, Option<Vec<u8>>> {
-        let mut state = self.state.lock().unwrap();
-        let bytes = state.1.take().unwrap_or_else(|| state.0.clone());
+        let mut entry = self.0.lock().unwrap();
+        let bytes = if std::mem::take(&mut entry.late) {
+            entry.before.take()
+        } else {
+            entry.stored.clone()
+        };
         Box::pin(async { Ok(bytes) })
     }
 
     fn set(&self, secret: &[u8]) -> VtiFuture<'_, ()> {
-        let mut state = self.state.lock().unwrap();
-        let before = state.0.replace(secret.to_vec());
-        state.1 = Some(before);
+        let mut entry = self.0.lock().unwrap();
+        entry.before = entry.stored.replace(secret.to_vec());
+        entry.late = true;
         Box::pin(async { Ok(()) })
     }
 }
