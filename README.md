@@ -192,10 +192,10 @@ did-hosting-server setup --from recipe.toml
 did-hosting-daemon setup --from examples/did-hosting-daemon-self-managed.toml
 ```
 
-Other flags: `--force-reprovision` to rotate an existing install (backs up
-`config.toml` first), `--non-interactive` to fail fast on missing fields
-instead of prompting, `<binary> uninstall` to tear down. Full reference in
-[docs/bootstrap_startup.md](docs/bootstrap_startup.md) and
+Other flags: `--force-reprovision` to replace the keys of an existing install
+(stop it first; a recipe also backs up `config.toml`), `--non-interactive` to
+fail fast on missing fields instead of prompting, `<binary> uninstall` to tear
+down. Full reference in [docs/bootstrap_startup.md](docs/bootstrap_startup.md) and
 [docs/cli-reference.md](docs/cli-reference.md).
 
 ## Managing DIDs

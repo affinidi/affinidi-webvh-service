@@ -361,13 +361,19 @@ seed.
 | `setup` flag | Effect |
 |---|---|
 | `--from <path>` | Drive setup from a recipe; skip every prompt. |
-| `--force-reprovision` | Allow overwriting an existing install (backs up `config.toml` to `config.toml.bak` first). |
+| `--force-reprovision` | Allow replacing the keys of an existing install, with or without a recipe (a recipe backs up `config.toml` to `config.toml.bak` first). |
 | `--non-interactive` | Requires `--from`; fail rather than fall back to a prompt. |
 
-**Reprovision safety.** Before rotating any credential, setup probes the
-configured secret backend. If an install is already provisioned it refuses
-(exit code 4) unless `--force-reprovision` or `[reprovision].force = true` is
-set.
+**Checks before anything is minted.** Setup, with a recipe or without, makes sure
+that it can write the config, and that the secret store can be read and keeps
+what it is given. Otherwise it stops and nothing is minted. If the store already
+holds a service's keys under the chosen name, setup refuses (exit code 4) unless
+`--force-reprovision` or `[reprovision].force = true` is set; stop the service
+that uses them first. A second service needs a secret name of its own.
+`setup-offline-complete` does not repeat these checks.
+
+Files that setup creates are readable by their owner only. If the service runs as
+another user, give that user the right to read its config.
 
 **Uninstall.** `did-hosting-{daemon,server,control} uninstall` and
 `webvh-witness uninstall` list the managed secret entries and companion files,

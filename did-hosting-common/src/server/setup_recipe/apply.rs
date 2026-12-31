@@ -13,8 +13,8 @@ use vta_sdk::provision_client::{EphemeralSetupKey, OperatorMessages, ProvisionAs
 
 use crate::server::error::AppError;
 use crate::server::vta_setup::{
-    BootstrapSeed, OfflineBootstrapResult, OnlineProvisionInputs, OnlineProvisionOutcome,
-    SealedSuite, online_provision_setup, open_offline_bootstrap_response,
+    BootstrapSeed, MintedContext, OfflineBootstrapResult, OnlineProvisionInputs,
+    OnlineProvisionOutcome, SealedSuite, online_provision_setup, open_offline_bootstrap_response,
     write_offline_bootstrap_request,
 };
 
@@ -119,12 +119,12 @@ pub enum VtaSetupOutcome {
 }
 
 impl VtaSetupOutcome {
-    /// What to write as `[vta] context_id`
-    /// ([`OnlineProvisionOutcome::context_id`]); `None` for a mode that leaves
-    /// the service no credential to fetch keys with.
-    pub fn context_id(&self) -> Option<String> {
+    /// The VTA context to record once the config and the secrets are saved
+    /// ([`MintedContext::saved`]); `None` for a mode that leaves the service
+    /// no credential to fetch keys with.
+    pub fn context(&self) -> Option<MintedContext> {
         match self {
-            Self::Online(outcome) => outcome.context_id.clone(),
+            Self::Online(outcome) => Some(outcome.context.clone()),
             _ => None,
         }
     }

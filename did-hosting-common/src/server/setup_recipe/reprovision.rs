@@ -40,44 +40,97 @@ impl ProvisionedScan {
     }
 }
 
-/// Probe the configured backend without writing. Best-effort: backend
-/// errors map to `has_secrets = false` and are reported as a warning,
-/// because failing the scan would be more disruptive than the safety
-/// guarantee it provides (the operator may have just renamed the
-/// backend secret).
+/// Read the configured backend, without writing. An error when it cannot be
+/// read: then setup cannot tell whether a service's keys are in it, nor store
+/// new ones there.
 pub async fn inspect_existing(
     secrets_config: &SecretsConfig,
     config_path: &Path,
-) -> ProvisionedScan {
-    let config_file_exists = config_path.exists();
+) -> Result<ProvisionedScan, AppError> {
+    let store = create_secret_store(secrets_config, config_path)?;
+    Ok(ProvisionedScan {
+        // `uninstall` leaves an entry with empty keys where it cannot delete.
+        has_secrets: store
+            .get()
+            .await?
+            .is_some_and(|secrets| !secrets.signing_key.is_empty()),
+        has_bootstrap_seed: matches!(store.get_bootstrap_seed().await, Ok(Some(_))),
+        config_file_exists: config_path.exists(),
+    })
+}
 
-    let store = match create_secret_store(secrets_config, config_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("  Warning: reprovision scan could not open secret store: {e}");
-            return ProvisionedScan {
-                has_secrets: false,
-                has_bootstrap_seed: false,
-                config_file_exists,
-            };
-        }
+/// What setup checks before it has keys made, by the VTA or by itself: that it
+/// can write the config, and that the secret store can be read, holds no
+/// service's keys yet (unless `replace`), and takes and gives back an entry.
+/// Keys that cannot be stored afterwards are lost.
+pub async fn check_before_provisioning(
+    secrets_config: &SecretsConfig,
+    config_path: &Path,
+    replace: bool,
+) -> Result<(), AppError> {
+    let stopped = |what: String| {
+        AppError::Config(format!("{what}. Setup stopped before any keys were made."))
     };
-
-    let has_secrets = match store.get().await {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
-        Err(e) => {
-            eprintln!("  Warning: reprovision scan failed to read existing secrets: {e}");
-            false
-        }
-    };
-    let has_bootstrap_seed = matches!(store.get_bootstrap_seed().await, Ok(Some(_)));
-
-    ProvisionedScan {
-        has_secrets,
-        has_bootstrap_seed,
-        config_file_exists,
+    check_config_writable(config_path).map_err(|e| {
+        stopped(format!(
+            "the config cannot be written to {}: {e}",
+            config_path.display()
+        ))
+    })?;
+    let scan = inspect_existing(secrets_config, config_path)
+        .await
+        .map_err(|e| stopped(format!("the secret store cannot be read: {e}")))?;
+    if scan.is_provisioned() && !replace {
+        return Err(refuse_overwrite(config_path, &scan));
     }
+    let store = create_secret_store(secrets_config, config_path)?;
+    eprintln!("  Checking that the secret store keeps an entry (up to about 30 seconds)...");
+    store.check_writable().await.map_err(|e| {
+        stopped(format!(
+            "the secret store cannot keep the keys: {e}. The entry may still hold a test mark, \
+                 which does no harm"
+        ))
+    })
+}
+
+/// Whether setup will be able to write `config_path`. Creates its directory,
+/// and leaves an existing file as it is.
+fn check_config_writable(config_path: &Path) -> std::io::Result<()> {
+    if config_path.exists() {
+        return std::fs::OpenOptions::new()
+            .write(true)
+            .open(config_path)
+            .map(drop);
+    }
+    let dir = match config_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".setup-check-{}", uuid::Uuid::new_v4()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    std::fs::remove_file(probe)
+}
+
+/// Write a file setup makes (the config, or an offline setup's state). It may
+/// hold a secret store's credential, so a new one is readable by its owner
+/// only. An existing one keeps its rights.
+pub fn write_setup_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
 }
 
 /// Refuse to overwrite. Prints a stable-formatted message to stderr so
@@ -91,20 +144,23 @@ pub fn refuse_overwrite(config_path: &Path, scan: &ProvisionedScan) -> AppError 
         eprintln!("  │   - config file: {}", config_path.display());
     }
     if scan.has_secrets {
-        eprintln!("  │   - secret store contains ServerSecrets");
+        eprintln!("  │   - the secret store holds a service's keys under this name");
     }
     if scan.has_bootstrap_seed {
         eprintln!("  │   - secret store contains a pending bootstrap seed");
     }
     eprintln!("  │");
-    eprintln!("  │ Rotating credentials silently:");
+    eprintln!("  │ Replacing them:");
+    eprintln!("  │   - stops the service that uses them, and its keys are lost,");
     eprintln!("  │   - invalidates any JWT this service has issued,");
     eprintln!("  │   - breaks the active VTA session,");
     eprintln!("  │   - requires every authenticated client to re-auth.");
     eprintln!("  │");
     eprintln!("  │ Options:");
-    eprintln!("  │   - re-run with --force-reprovision to rotate anyway");
-    eprintln!("  │     (this backs up config.toml to config.toml.bak first), or");
+    eprintln!("  │   - run setup again and give the secret store entry another name");
+    eprintln!("  │     (for the OS keyring: another service name), or");
+    eprintln!("  │   - stop that service and re-run with --force-reprovision to replace them");
+    eprintln!("  │     (with a recipe, config.toml is backed up to config.toml.bak), or");
     eprintln!("  │   - run `uninstall` first to teardown the existing deployment.");
     eprintln!("  └────────────────────────────────────────────────────────");
     eprintln!();
@@ -112,6 +168,15 @@ pub fn refuse_overwrite(config_path: &Path, scan: &ProvisionedScan) -> AppError 
         "refusing to overwrite provisioned install at {}",
         config_path.display()
     ))
+}
+
+/// The exit code of an interactive setup that failed with `error`.
+pub fn wizard_exit_code(error: &impl std::fmt::Display) -> i32 {
+    if error.to_string().contains("refusing to overwrite") {
+        super::EXIT_REPROVISION_REFUSED
+    } else {
+        1
+    }
 }
 
 /// Back up `config.toml` to `config.toml.bak` before overwriting. The
@@ -279,6 +344,123 @@ mod tests {
             config_file_exists: false,
         };
         assert!(s.is_provisioned());
+    }
+
+    /// Every file beside a config, with its text.
+    #[cfg(unix)]
+    fn files(dir: &Path) -> Vec<(String, String)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(path).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn file_store() -> SecretsConfig {
+        toml::from_str("backend = \"plaintext\"\nconfirm_plaintext = true\n").unwrap()
+    }
+
+    fn keys() -> ServerSecrets {
+        ServerSecrets {
+            signing_key: "z-signing".into(),
+            key_agreement_key: "z-agreement".into(),
+            jwt_signing_key: "z-jwt".into(),
+            vta_credential: None,
+            retired: Vec::new(),
+            operating_keys: Default::default(),
+        }
+    }
+
+    /// A new config directory is made, and the check leaves no keys behind.
+    #[tokio::test]
+    async fn a_new_setup_passes_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("config.toml");
+        for _ in 0..2 {
+            check_before_provisioning(&file_store(), &path, false)
+                .await
+                .unwrap();
+        }
+        assert!(!path.exists());
+        let scan = inspect_existing(&file_store(), &path).await.unwrap();
+        assert!(!scan.is_provisioned());
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    /// A service's keys are replaced only when asked for, and the check itself
+    /// keeps them.
+    #[tokio::test]
+    async fn the_check_keeps_the_keys_of_a_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let store = create_secret_store(&file_store(), &path).unwrap();
+        store.set(&keys()).await.unwrap();
+        let refused = check_before_provisioning(&file_store(), &path, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            wizard_exit_code(&refused),
+            crate::server::setup_recipe::EXIT_REPROVISION_REFUSED
+        );
+        check_before_provisioning(&file_store(), &path, true)
+            .await
+            .unwrap();
+        let kept = store.get().await.unwrap().unwrap();
+        assert_eq!(kept.signing_key, "z-signing");
+    }
+
+    /// A store that cannot be read is not an empty one, also when its keys may
+    /// be replaced; and a config that cannot be written stops setup.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_cannot_be_read_or_written_stops_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        check_before_provisioning(&file_store(), &path, false)
+            .await
+            .unwrap();
+        let entry = dir.path().join(&files(dir.path())[0].0);
+        std::fs::write(&entry, "not an entry").unwrap();
+        for replace in [false, true] {
+            let e = check_before_provisioning(&file_store(), &path, replace)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("cannot be read"), "{e}");
+            assert!(e.contains("before any keys were made"), "{e}");
+        }
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), "not an entry");
+
+        // Its directory is a file.
+        let e = check_before_provisioning(&file_store(), &entry.join("config.toml"), false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot be written"), "{e}");
+    }
+
+    /// A new file is its owner's only; an existing one keeps its rights.
+    #[cfg(unix)]
+    #[test]
+    fn a_setup_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("config.toml");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        write_setup_file(&path, "a longer text").unwrap();
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_setup_file(&path, "short").unwrap();
+        assert_eq!(mode(), 0o640);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "short");
     }
 
     #[test]

@@ -60,6 +60,7 @@ pub async fn run_setup_phase1(
 pub async fn run_wizard(
     config_path: Option<PathBuf>,
     preloaded_setup_key_file: Option<PathBuf>,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  DID Hosting Daemon — Setup Wizard");
@@ -78,14 +79,15 @@ pub async fn run_wizard(
             VtaMode::Online => {}
             VtaMode::OfflineStart => {
                 let (request, state) = prompt_offline_prepare_paths()?;
-                return run_setup_offline_prepare(config_path, request, state).await;
+                return run_setup_offline_prepare(config_path, request, state, force_reprovision)
+                    .await;
             }
             VtaMode::OfflineComplete => {
                 let (bundle, digest, state) = prompt_offline_complete_inputs()?;
                 return run_setup_offline_complete(bundle, digest, state).await;
             }
             VtaMode::SelfManaged => {
-                return run_self_managed_setup(config_path).await;
+                return run_self_managed_setup(config_path, force_reprovision).await;
             }
         }
     }
@@ -115,21 +117,60 @@ pub async fn run_wizard(
         }
     }
 
-    // 1. Enabled services
+    // Enabled services
     let (enable, mut features) = prompt_enable_and_features()?;
 
-    // 2. VTA DID + context, then discover-first provision via ephemeral
-    //    did:key. The online flow now owns the Public URL + DID-path
-    //    prompts so it can offer the operator a webvh-publication choice
-    //    (serverless self-host vs a registered hosting server) before the
-    //    URL var is built. Headless phase 2 supplies a pre-loaded setup
-    //    key, in which case the "Has the context been created?" confirm is
-    //    skipped.
+    // VTA DID + context, then discover-first provision via ephemeral
+    // did:key. The online flow now owns the Public URL + DID-path
+    // prompts so it can offer the operator a webvh-publication choice
+    // (serverless self-host vs a registered hosting server) before the
+    // URL var is built. Headless phase 2 supplies a pre-loaded setup
+    // key, in which case the "Has the context been created?" confirm is
+    // skipped.
     let messages: Arc<dyn OperatorMessages> = Arc::new(WebvhDaemonMessages);
     let preloaded_setup_key = match preloaded_setup_key_file.as_deref() {
         Some(path) => Some(EphemeralSetupKey::load_from(path)?),
         None => None,
     };
+    // Everything is asked before the VTA mints: what it mints is in memory only
+    // until the config and the secrets are written, with nothing in between.
+
+    // Host / port / log / data
+    let host = setup_prompts::prompt_listen_host("0.0.0.0")?;
+    let port = setup_prompts::prompt_listen_port(8534)?;
+
+    let log_levels = ["info", "debug", "warn", "error", "trace"];
+    let log_level_idx = Select::new()
+        .with_prompt("Log level")
+        .items(log_levels)
+        .default(0)
+        .interact()?;
+    let log_level = log_levels[log_level_idx].to_string();
+    let log_format = setup_prompts::prompt_log_format()?;
+
+    let data_dir: String = Input::new()
+        .with_prompt("Data directory root")
+        .default("data/daemon".to_string())
+        .interact_text()?;
+    let store_path = PathBuf::from(&data_dir).join("store");
+    let witness_store_path = PathBuf::from(&data_dir).join("witness");
+
+    // Secrets backend
+    let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
+        "did-hosting-daemon-secrets",
+        "webvh",
+    )
+    .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets_config,
+        &output_path,
+        force_reprovision,
+    )
+    .await?;
+
+    // Admin ACL (optional, captured as AdminChoice for reuse by offline flow)
+    let admin = prompt_admin_choice()?;
+
     // The mediator selection happens inside `run_online_provision` so
     // it can drive the VTA template choice (did-hosting-control with mediator,
     // did-hosting-daemon without). DIDComm is enabled iff a mediator was set.
@@ -153,41 +194,11 @@ pub async fn run_wizard(
     };
     (features.didcomm, features.tsp) = FeaturesConfig::transport_choice(didcomm, tsp);
 
-    // 5. Host / port / log / data
-    let host = setup_prompts::prompt_listen_host("0.0.0.0")?;
-    let port = setup_prompts::prompt_listen_port(8534)?;
-
-    let log_levels = ["info", "debug", "warn", "error", "trace"];
-    let log_level_idx = Select::new()
-        .with_prompt("Log level")
-        .items(log_levels)
-        .default(0)
-        .interact()?;
-    let log_level = log_levels[log_level_idx].to_string();
-    let log_format = setup_prompts::prompt_log_format()?;
-
-    let data_dir: String = Input::new()
-        .with_prompt("Data directory root")
-        .default("data/daemon".to_string())
-        .interact_text()?;
-    let store_path = PathBuf::from(&data_dir).join("store");
-    let witness_store_path = PathBuf::from(&data_dir).join("witness");
-
-    // 6. Secrets backend
-    let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
-        "did-hosting-daemon-secrets",
-        "webvh",
-    )
-    .await?;
-
-    // 7. Admin ACL (optional, captured as AdminChoice for reuse by offline flow)
-    let admin = prompt_admin_choice()?;
-
-    // 8. JWT signing key
+    // JWT signing key
     let jwt_signing_key = vta_setup::generate_ed25519_multibase();
     eprintln!("  Generated JWT signing key.");
 
-    // 9. Build + write config
+    // Build + write config
     let config = DaemonConfig {
         server: ServerConfig {
             host: host.clone(),
@@ -224,7 +235,8 @@ pub async fn run_wizard(
         vta: VtaConfig {
             url: outcome.vta_url.clone(),
             did: Some(outcome.vta_did.clone()),
-            context_id: outcome.context_id.clone(),
+            // Written once the VTA confirms it.
+            context_id: None,
         },
         registry: did_hosting_control::config::RegistryConfig::default(),
         replay: Default::default(),
@@ -239,12 +251,12 @@ pub async fn run_wizard(
         hosting: did_hosting_common::server::config::HostingConfig::default(),
     };
 
-    // 10. Persist via shared helper (same as offline flow path). Only
-    //     self-host (serverless) imports the daemon's own did.jsonl into
-    //     the local store: in server-managed mode the canonical host is
-    //     the remote hosting server, so the daemon does NOT self-host its
-    //     own DID (passing `None` skips the import — `did_path` is then
-    //     recorded for reference only).
+    // Persist via shared helper (same as offline flow path). Only
+    // self-host (serverless) imports the daemon's own did.jsonl into
+    // the local store: in server-managed mode the canonical host is
+    // the remote hosting server, so the daemon does NOT self-host its
+    // own DID (passing `None` skips the import — `did_path` is then
+    // recorded for reference only).
     let log_entry = if self_host {
         outcome.did_log_entry.as_deref()
     } else {
@@ -264,6 +276,7 @@ pub async fn run_wizard(
         log_entry,
         &did_path,
         admin,
+        Some(outcome.context),
     )
     .await?;
 
@@ -858,6 +871,7 @@ fn prompt_webvh_path(server_id: &str) -> Result<Option<String>, Box<dyn std::err
 
 async fn run_self_managed_setup(
     config_path: Option<PathBuf>,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  Self-managed mode: the daemon generates its own keys and");
@@ -981,6 +995,12 @@ async fn run_self_managed_setup(
     let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
         "did-hosting-daemon-secrets",
         "webvh",
+    )
+    .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets_config,
+        &output_path,
+        force_reprovision,
     )
     .await?;
 
@@ -1137,6 +1157,7 @@ async fn run_self_managed_setup(
         Some(&jsonl),
         &did_path,
         AdminChoice::Skip,
+        None,
     )
     .await?;
 
@@ -1226,6 +1247,7 @@ pub async fn run_setup_offline_prepare(
     config_path: Option<PathBuf>,
     request_out: PathBuf,
     state_out: PathBuf,
+    force_reprovision: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  DID Hosting Daemon — Offline Setup (step 1/2)");
@@ -1313,6 +1335,12 @@ pub async fn run_setup_offline_prepare(
         "webvh",
     )
     .await?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets,
+        &config_output,
+        force_reprovision,
+    )
+    .await?;
     let admin = prompt_admin_choice()?;
 
     // One ask packages the daemon's own DID (offline is serverless — no
@@ -1362,7 +1390,7 @@ pub async fn run_setup_offline_prepare(
     if let Some(parent) = state_out.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&state_out, &state_toml)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(&state_out, &state_toml)?;
 
     eprintln!();
     eprintln!("  Offline setup step 1/2 complete.");
@@ -1493,6 +1521,7 @@ pub async fn run_setup_offline_complete(
         result.log_entry.as_deref(),
         &state.did_path,
         state.admin.clone(),
+        None,
     )
     .await?;
 
@@ -1644,9 +1673,10 @@ async fn finalize_daemon_setup(
     log_entry: Option<&str>,
     did_path: &str,
     admin: AdminChoice,
+    context: Option<vta_setup::MintedContext>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let toml_str = toml::to_string_pretty(config)?;
-    std::fs::write(output_path, &toml_str)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(output_path, &toml_str)?;
     eprintln!("  Configuration written to {}", output_path.display());
 
     // Persist secrets via the configured backend. `create_secret_store`
@@ -1654,6 +1684,7 @@ async fn finalize_daemon_setup(
     // plaintext fallback to persist back into the toml).
     let secret_store = create_secret_store(&config.secrets, output_path)?;
     secret_store.set(&secrets).await?;
+    let context = context.map(|context| context.saved(output_path));
     eprintln!("  Secrets stored in secret store.");
 
     // Import the daemon's own DID into the local server store, exactly
@@ -1727,6 +1758,11 @@ async fn finalize_daemon_setup(
             store.persist().await?;
             eprintln!("  Provisioning-VTA ACL entry added for {vta_did}");
         }
+    }
+
+    // Last, once everything else is saved: this waits for the VTA.
+    if let Some(context) = context {
+        context.record().await;
     }
 
     Ok(())

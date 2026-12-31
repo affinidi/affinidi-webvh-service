@@ -180,6 +180,10 @@ enum Command {
         /// not to a file.
         #[arg(long, default_value = "setup-offline-state.toml")]
         state: PathBuf,
+        /// Allow replacing the keys of a service that the secret store holds
+        /// under the same name. Stop that service first.
+        #[arg(long)]
+        force_reprovision: bool,
     },
     /// Step 2/2 of the offline setup wizard.
     ///
@@ -337,10 +341,20 @@ async fn main() {
         Some(Command::ResetWitnessKekClaim) => {
             or_exit("Error", run_reset_witness_kek_claim(config).await);
         }
-        Some(Command::SetupOfflinePrepare { request, state }) => or_exit(
-            "Setup error",
-            setup::run_setup_offline_prepare(config, request, state).await,
-        ),
+        Some(Command::SetupOfflinePrepare {
+            request,
+            state,
+            force_reprovision,
+        }) => {
+            if let Err(e) =
+                setup::run_setup_offline_prepare(config, request, state, force_reprovision).await
+            {
+                eprintln!("Setup error: {e}");
+                std::process::exit(did_hosting_common::server::setup_recipe::wizard_exit_code(
+                    &e,
+                ));
+            }
+        }
         Some(Command::SetupOfflineComplete {
             bundle,
             expect_digest,
@@ -416,10 +430,12 @@ async fn run_setup_command(
             std::process::exit(setup_recipe::map_exit_code(&e));
         }
     } else {
-        or_exit(
-            "Setup error",
-            setup::run_wizard(config, setup_key_file).await,
-        );
+        if let Err(e) = setup::run_wizard(config, setup_key_file, force_reprovision).await {
+            eprintln!("Setup error: {e}");
+            std::process::exit(did_hosting_common::server::setup_recipe::wizard_exit_code(
+                &e,
+            ));
+        }
     }
 }
 

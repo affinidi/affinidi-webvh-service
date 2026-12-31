@@ -52,7 +52,10 @@ pub async fn run_setup_phase1(out_path: &Path, context_id: &str) -> Result<(), A
 /// The online setup wizard (or, unless `preloaded_setup_key_file` is given,
 /// whichever mode the operator picks). Each step is its own function, run in
 /// the order the prompts appear.
-pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), AppError> {
+pub async fn run_setup(
+    preloaded_setup_key_file: Option<PathBuf>,
+    force_reprovision: bool,
+) -> Result<(), AppError> {
     eprintln!();
     eprintln!("  DID Hosting Control Plane — Setup Wizard");
     eprintln!("  -----------------------------------");
@@ -63,7 +66,7 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
             VtaMode::Online => {}
             VtaMode::OfflineStart => {
                 let (request, state) = prompt_offline_prepare_paths()?;
-                return run_setup_offline_prepare(request, state).await;
+                return run_setup_offline_prepare(request, state, force_reprovision).await;
             }
             VtaMode::OfflineComplete => {
                 let (bundle, digest, state) = prompt_offline_complete_inputs()?;
@@ -75,13 +78,13 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
         }
     }
 
-    // 1. Output path
+    // Output path
     let output_path = prompt_config_output_path()?;
 
-    // 2. VTA online provision: mint ephemeral did:key, print PNM
-    //    `contexts create` command, drive run_provision with the
-    //    `did-hosting-control` template. Headless phase 2 supplies a
-    //    pre-loaded setup key.
+    // VTA online provision: mint ephemeral did:key, print PNM
+    // `contexts create` command, drive run_provision with the
+    // `did-hosting-control` template. Headless phase 2 supplies a
+    // pre-loaded setup key.
     let messages: Arc<dyn OperatorMessages> = Arc::new(WebvhControlMessages);
     let preloaded_setup_key = match preloaded_setup_key_file.as_deref() {
         Some(path) => Some(
@@ -92,6 +95,31 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
     };
 
     let did_shape = prompt_did_shape()?;
+    // Everything is asked before the VTA mints: what it mints is in memory only
+    // until the config and the secrets are written, with nothing in between.
+
+    let log_path = prompt_log_entry_path()?;
+
+    // Public URL, listener, logging, data directory.
+    let runtime = prompt_runtime_settings()?;
+
+    // Secrets backend
+    eprintln!();
+    let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
+        "did-hosting-control-secrets",
+        "webvh",
+    )
+    .await
+    .map_err(|e| AppError::Config(e.to_string()))?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets_config,
+        &output_path,
+        force_reprovision,
+    )
+    .await?;
+
+    let admin_did = prompt_admin_did()?;
+
     let (mediator_did, outcome) = run_online_provision(
         messages,
         preloaded_setup_key,
@@ -102,29 +130,11 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
     .await
     .map_err(|e| AppError::Config(format!("VTA provision-integration failed: {e}")))?;
 
-    // 5. Persist DID log entry (if the template emitted one) so the
-    //    operator can publish it on the webvh hosting server.
-    if let Some(ref log_entry) = outcome.did_log_entry {
-        write_did_log_entry(log_entry)?;
-    }
-
-    // 7–10. Public URL, listener, logging, data directory.
-    let runtime = prompt_runtime_settings()?;
-
-    // 11. Secrets backend
-    eprintln!();
-    let secrets_config = did_hosting_common::server::secret_store::wizard::prompt_secrets_backend(
-        "did-hosting-control-secrets",
-        "webvh",
-    )
-    .await
-    .map_err(|e| AppError::Config(e.to_string()))?;
-
-    // 12. JWT signing key (always generated)
+    // JWT signing key (always generated)
     let jwt_signing_key = vta_setup::generate_ed25519_multibase();
     eprintln!("  Generated JWT signing key.");
 
-    // 13. Store secrets
+    // Store secrets
     let server_secrets = ServerSecrets {
         signing_key: outcome.integration_signing_key_mb.clone(),
         key_agreement_key: outcome.integration_ka_key_mb.clone(),
@@ -134,7 +144,7 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
         operating_keys: outcome.integration_operating_keys.clone().into(),
     };
 
-    // 15. Build and write config
+    // Build and write config
     let config = online_config(
         &outcome,
         mediator_did,
@@ -144,11 +154,19 @@ pub async fn run_setup(preloaded_setup_key_file: Option<PathBuf>) -> Result<(), 
         &output_path,
     );
     write_config_and_secrets(&config, &output_path, &server_secrets).await?;
+    let context = outcome.context.clone().saved(&output_path);
 
-    // 15. Admin ACL bootstrap
-    bootstrap_admin_acl(&config).await?;
+    // The DID log entry (if the template emitted one), for the operator to
+    // publish on the webvh hosting server.
+    if let Some(ref log_entry) = outcome.did_log_entry {
+        write_did_log_entry(log_entry, &log_path)?;
+    }
+    if let Some(admin_did) = admin_did {
+        store_admin_acl(&config, admin_did).await?;
+    }
+    context.record().await;
 
-    // 16. Summary
+    // Summary
     print_setup_summary(&outcome, &did_shape.path, &output_path);
 
     Ok(())
@@ -216,20 +234,18 @@ fn prompt_did_shape() -> Result<DidShapeAnswers, AppError> {
     })
 }
 
-/// Write the DID log entry the VTA minted to the file the operator names,
-/// and show it.
-fn write_did_log_entry(log_entry: &str) -> Result<(), AppError> {
-    let log_file = PathBuf::from("control-did.jsonl");
-    let default_log_path = log_file.display().to_string();
+/// The file for the DID log entry the VTA mints.
+fn prompt_log_entry_path() -> Result<PathBuf, AppError> {
     let log_path: String = Input::new()
         .with_prompt("DID log entry output file")
-        .default(default_log_path)
+        .default("control-did.jsonl".into())
         .interact_text()
         .map_err(|e| AppError::Config(format!("input error: {e}")))?;
+    Ok(PathBuf::from(log_path))
+}
 
-    vta_setup::write_log_entry_file(log_entry, &PathBuf::from(&log_path))?;
-    eprintln!("  DID log entry written to {log_path}");
-
+/// Show the DID log entry the VTA minted, then write it to `log_path`.
+fn write_did_log_entry(log_entry: &str, log_path: &Path) -> Result<(), AppError> {
     eprintln!();
     eprintln!("  DID Log Entry:");
     eprintln!("  ---");
@@ -237,10 +253,12 @@ fn write_did_log_entry(log_entry: &str) -> Result<(), AppError> {
         eprintln!("  {line}");
     }
     eprintln!("  ---");
+    vta_setup::write_log_entry_file(log_entry, log_path)?;
+    eprintln!("  DID log entry written to {}", log_path.display());
     Ok(())
 }
 
-/// The runtime settings the online wizard asks for once the DID is minted.
+/// The runtime settings the online wizard asks for.
 struct RuntimeAnswers {
     public_url: Option<String>,
     host: String,
@@ -359,7 +377,8 @@ fn online_config(
         vta: VtaConfig {
             url: outcome.vta_url.clone(),
             did: Some(outcome.vta_did.clone()),
-            context_id: outcome.context_id.clone(),
+            // Written once the VTA confirms it.
+            context_id: None,
         },
         registry: RegistryConfig::default(),
         trust_tasks: Default::default(),
@@ -382,7 +401,7 @@ async fn write_config_and_secrets(
 ) -> Result<(), AppError> {
     let toml_str = toml::to_string_pretty(config)
         .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
-    std::fs::write(output_path, &toml_str)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(output_path, &toml_str)?;
     eprintln!("  Configuration written to {}", output_path.display());
 
     let secret_store = create_secret_store(config)?;
@@ -391,9 +410,9 @@ async fn write_config_and_secrets(
     Ok(())
 }
 
-/// The admin ACL step: an operator DID the operator enters, a generated
-/// `did:key`, or nothing.
-async fn bootstrap_admin_acl(config: &AppConfig) -> Result<(), AppError> {
+/// The first administrator: a DID the operator enters, a generated `did:key`,
+/// or none.
+fn prompt_admin_did() -> Result<Option<String>, AppError> {
     eprintln!();
     eprint!("{ACL_BOOTSTRAP_GUIDANCE}");
     eprintln!();
@@ -409,37 +428,40 @@ async fn bootstrap_admin_acl(config: &AppConfig) -> Result<(), AppError> {
         .interact()
         .map_err(|e| AppError::Config(format!("input error: {e}")))?;
 
-    if admin_idx <= 1 {
-        let admin_did = if admin_idx == 0 {
-            let did: String = setup_prompts::prompt_did("Admin DID", false)
-                .map_err(|e| AppError::Config(format!("input error: {e}")))?;
-            did
-        } else {
+    match admin_idx {
+        0 => setup_prompts::prompt_did("Admin DID", false)
+            .map(Some)
+            .map_err(|e| AppError::Config(format!("input error: {e}"))),
+        1 => {
             let (did, sk) = vta_setup::generate_admin_did_key();
             eprintln!("  Generated admin did:key: {did}");
             eprintln!("  Private key (save this!): {sk}");
-            did
-        };
-
-        let store = Store::open(&config.store).await?;
-        let acl_ks = store.keyspace(KS_ACL)?;
-
-        let entry = AclEntry {
-            did: admin_did.clone(),
-            role: Role::Admin,
-            label: Some("Setup wizard admin".into()),
-            created_at: now_epoch(),
-            max_total_size: None,
-            max_did_count: None,
-
-            domains: did_hosting_common::server::domain::DomainScope::All,
-        };
-
-        did_hosting_common::server::acl::store_acl_entry(&acl_ks, &entry).await?;
-        store.persist().await?;
-
-        eprintln!("  Admin ACL entry added for {admin_did}");
+            Ok(Some(did))
+        }
+        _ => Ok(None),
     }
+}
+
+/// Give `admin_did` the admin role.
+async fn store_admin_acl(config: &AppConfig, admin_did: String) -> Result<(), AppError> {
+    let store = Store::open(&config.store).await?;
+    let acl_ks = store.keyspace(KS_ACL)?;
+
+    let entry = AclEntry {
+        did: admin_did.clone(),
+        role: Role::Admin,
+        label: Some("Setup wizard admin".into()),
+        created_at: now_epoch(),
+        max_total_size: None,
+        max_did_count: None,
+
+        domains: did_hosting_common::server::domain::DomainScope::All,
+    };
+
+    did_hosting_common::server::acl::store_acl_entry(&acl_ks, &entry).await?;
+    store.persist().await?;
+
+    eprintln!("  Admin ACL entry added for {admin_did}");
     Ok(())
 }
 
@@ -721,6 +743,7 @@ struct PendingSetupState {
 pub async fn run_setup_offline_prepare(
     request_out: PathBuf,
     state_out: PathBuf,
+    force_reprovision: bool,
 ) -> Result<(), AppError> {
     eprintln!();
     eprintln!("  DID Hosting Control Plane — Offline Setup (step 1/2)");
@@ -830,6 +853,12 @@ pub async fn run_setup_offline_prepare(
     )
     .await
     .map_err(|e| AppError::Config(e.to_string()))?;
+    did_hosting_common::server::setup_recipe::check_before_provisioning(
+        &secrets,
+        &config_output,
+        force_reprovision,
+    )
+    .await?;
 
     // Admin ACL choice — resolve to a concrete DID now (so the
     // operator can save a generated private key immediately). The
@@ -911,7 +940,7 @@ pub async fn run_setup_offline_prepare(
     if let Some(parent) = state_out.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&state_out, &state_toml)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(&state_out, &state_toml)?;
 
     eprintln!();
     eprintln!("  Offline setup step 1/2 complete.");
@@ -1073,7 +1102,7 @@ pub async fn run_setup_offline_complete(
 
     let toml_str = toml::to_string_pretty(&config)
         .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
-    std::fs::write(&state.config_output, &toml_str)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(&state.config_output, &toml_str)?;
     eprintln!(
         "  Configuration written to {}",
         state.config_output.display()
