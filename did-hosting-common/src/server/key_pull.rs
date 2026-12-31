@@ -1327,9 +1327,12 @@ struct PullState {
     /// The VTA refused the keys, and whether that is a withdrawal is not
     /// settled ([`KeyPull::precondition_failed`]): asked until it is, however
     /// many attempts that takes. An answer that is not believed settles
-    /// nothing. Also set by an incomplete release ([`missing_listed_keys`])
+    /// nothing. Also set by an incomplete release ([`missing_keys`])
     /// and by `unavailable`.
     unsettled: bool,
+    /// The answer in hand is an incomplete release: what it brought may be
+    /// installed, and the VTA is asked again all the same.
+    incomplete: bool,
     /// The VTA sent a notice of a key change ([`KeyPull::hear`]), and the keys
     /// were not fetched since.
     prompted: bool,
@@ -1572,10 +1575,13 @@ impl KeyPull {
         if let PullOutcome::Failed { reason } = outcome {
             state.last_failure = reason.clone();
         }
-        if matches!(
-            outcome,
-            PullOutcome::Installed { .. } | PullOutcome::NothingNew
-        ) {
+        let incomplete = std::mem::take(&mut state.incomplete);
+        if !incomplete
+            && matches!(
+                outcome,
+                PullOutcome::Installed { .. } | PullOutcome::NothingNew
+            )
+        {
             state.unsettled = false;
         }
         // A notice is worth `max_attempts` attempts; the VTA repeats it.
@@ -2047,18 +2053,25 @@ impl KeyPull {
                 }
                 outcome
             }
-            Err(Incomplete(reason)) => {
+            Err(Incomplete { reason, installed }) => {
                 // Asked until a complete one comes: the VTA may be part-way
                 // through a change of this DID's keys.
-                self.state().unsettled = true;
+                {
+                    let mut state = self.state();
+                    state.unsettled = true;
+                    state.incomplete = true;
+                }
                 error!(
                     did = %ctx.identity.did,
                     security_alert = true,
                     reason = %reason,
-                    "the VTA's sealed release is incomplete: nothing is installed, every held \
-                     key is kept, and the VTA is asked again"
+                    "the VTA's sealed release is incomplete: every held key is kept, and the VTA \
+                     is asked again"
                 );
-                PullOutcome::Failed { reason }
+                match installed {
+                    Some(notes) => PullOutcome::Installed { notes },
+                    None => PullOutcome::Failed { reason },
+                }
             }
         }
     }
@@ -3196,7 +3209,6 @@ struct Retiring {
 /// consumer shares (`vta_sdk::did_key::secret_from_entry`, the
 /// `MLKEM768-X25519` seed chosen by `keyType`), with its public key.
 fn released_entries(release: &ContextSecretsRelease) -> Result<Vec<ReleasedEntry>, String> {
-    use super::secret_store::OperatingKeyRole;
     release
         .keys()
         .map(|key| {
@@ -3256,19 +3268,48 @@ fn holder_of_record(entries: &[ReleasedEntry]) -> bool {
         .any(|e| !matches!(e.state, ReleasedKeyState::Active))
 }
 
-/// The signing keys the document still lists and the release leaves out, where
-/// it gives another to sign with (`behind`, [`key_order::behind`]). They sign
-/// nothing from here on, so they leave the secret store; they are not revoked,
-/// and what they signed stays good.
-fn replaced_keys(behind: &[MethodRef], entries: &[ReleasedEntry]) -> RevokedSet {
-    let left_out = behind
+/// The held signing keys the release leaves out because they are no longer to
+/// sign. They leave the secret store without counting as revoked: what they
+/// signed stays good.
+///
+/// - One the document lists no more, that is not staged.
+/// - One it still lists, when the VTA's verified notice had the service switch
+///   to another of its kind (`switched`), and the release gives that one. The
+///   VTA releases no signing key past its switch, and takes it out of the
+///   document only after the service has answered. On no other ground is a
+///   listed key taken to be replaced ([`missing_keys`]).
+fn replaced_keys(
+    did: &str,
+    keys: &[HeldKey],
+    document: &Value,
+    entries: &[ReleasedEntry],
+    switched: &[String],
+) -> RevokedSet {
+    let listed = listed_methods(did, document);
+    let is_listed = |public: &str| {
+        listed.iter().any(|m| {
+            let key = m.public_multibase.as_deref();
+            key.is_some_and(|p| revocation::same_multikey(p, public))
+        })
+    };
+    let taken_over = |key: &HeldKey| {
+        entries.iter().any(|e| {
+            matches!(e.state, ReleasedKeyState::Active)
+                && e.key.key_type == key.key.key_type
+                && switched.contains(&e.key.kid)
+                && is_listed(&e.public)
+        })
+    };
+    let left_out = keys
         .iter()
-        .filter_map(|m| m.public_multibase.as_deref())
-        .filter(|p| {
+        .filter(|k| k.active && !k.key.is_key_agreement())
+        .filter(|k| {
             !entries
                 .iter()
-                .any(|e| revocation::same_multikey(&e.public, p))
-        });
+                .any(|e| revocation::same_multikey(&e.public, &k.public))
+        })
+        .filter(|k| (!k.slot && !is_listed(&k.public)) || taken_over(k))
+        .map(|k| k.public.as_str());
     RevokedSet::from_keys(left_out)
 }
 
@@ -3359,60 +3400,345 @@ fn omitted_keys(
     dropped
 }
 
-/// A release that would leave the service without a key its DID document
-/// lists for it, and why ([`missing_listed_keys`]).
-struct Incomplete(String);
+/// A release that lacks a key the service still needs ([`missing_keys`]).
+struct Incomplete {
+    /// Which keys, and what the operator can do.
+    reason: String,
+    /// The notes of the install, when the release brought new `active` keys.
+    installed: Option<Vec<String>>,
+}
 
-/// The keys `document` lists for this service that it would not hold once
-/// `entries` are installed and `dropped` withdrawn, neither released `active`
-/// nor held and kept: its signing and key-agreement key always, and a
-/// post-quantum key peers rely on (`required_keys`) when it is held now. One
-/// never held is a coverage gap instead, and does not hold up the keys that
-/// did come. A key the service refuses
-/// (`revoked`: revoked in the DID log, or refused by a halt) is not missing;
-/// it is meant to be gone.
-fn missing_listed_keys(
-    did: &str,
-    held: Option<&ServerSecrets>,
-    document: &Value,
-    entries: &[ReleasedEntry],
-    revoked: &RevokedSet,
-    dropped: &RevokedSet,
-) -> Vec<String> {
-    let Some(listed) = super::identity::kids_from_document(did, document) else {
-        return Vec::new();
-    };
-    let active = RevokedSet::from_keys(
-        entries
+/// A held key, for the test whether a release is incomplete.
+struct HeldKey {
+    key: OperatingKey,
+    public: String,
+    /// It is in one of the two slots of the secret store, which say no id.
+    slot: bool,
+    /// Held as `active`: not staged, and not only held to decrypt.
+    active: bool,
+}
+
+/// Every key `held` holds, each under its id. A key in a slot has the id
+/// `document` lists it under, else the one it was last used under; without
+/// either it is left out.
+fn keys_held(
+    identity: &ServiceIdentity,
+    held: &ServerSecrets,
+    document: Option<&Value>,
+    staged: &[String],
+) -> Vec<HeldKey> {
+    let did = &identity.did;
+    let listed = document.map(|d| listed_methods(did, d)).unwrap_or_default();
+    let generations = identity.generations();
+    let named = |public: &str| {
+        let same = |p: Option<&String>| p.is_some_and(|p| revocation::same_multikey(p, public));
+        listed
             .iter()
-            .filter(|e| matches!(e.state, ReleasedKeyState::Active))
-            .map(|e| e.public.as_str()),
-    );
-    let held = held.map(revocation::held_keys).unwrap_or_default();
+            .find(|m| same(m.public_multibase.as_ref()))
+            .map(|m| m.kid.clone())
+            .or_else(|| {
+                generations.iter().find_map(|g| {
+                    if same(g.signing_public_multibase.as_ref()) {
+                        Some(g.signing_kid.clone())
+                    } else {
+                        same(g.ka_public_multibase.as_ref()).then(|| g.ka_kid.clone())
+                    }
+                })
+            })
+    };
+    let mut out: Vec<HeldKey> = Vec::new();
+    for (private, key_type) in [
+        (&held.signing_key, vta_sdk::keys::KeyType::Ed25519),
+        (&held.key_agreement_key, vta_sdk::keys::KeyType::X25519),
+    ] {
+        let public = affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(private, None)
+            .and_then(|s| s.get_public_keymultibase());
+        let Ok(public) = public else { continue };
+        if let Some(kid) = named(&public) {
+            out.push(HeldKey {
+                key: OperatingKey {
+                    kid,
+                    role: OperatingKeyRole::of_key_type(&key_type),
+                    key_type,
+                    private: private.clone(),
+                },
+                public,
+                slot: true,
+                active: true,
+            });
+        }
+    }
+    let public_of = |key: &OperatingKey| {
+        let secret = key.to_secret().ok()?;
+        secret.get_public_keymultibase().ok()
+    };
+    let is_staged = |p: &str| staged.iter().any(|s| revocation::same_multikey(s, p));
+    for key in held.operating_keys.iter() {
+        if let Some(public) = public_of(key)
+            && !out.iter().any(|k| k.public == public)
+        {
+            out.push(HeldKey {
+                active: !is_staged(&public),
+                key: key.clone(),
+                public,
+                slot: false,
+            });
+        }
+    }
+    for old in &held.retired {
+        let pair = OperatingKey {
+            kid: old.ka_kid.clone(),
+            role: OperatingKeyRole::of_key_type(
+                &vta_sdk::keys::KeyType::X25519,
+            ),
+            key_type: vta_sdk::keys::KeyType::X25519,
+            private: old.key_agreement_key.clone(),
+        };
+        for key in std::iter::once(&pair).chain(old.operating_keys.iter()) {
+            let Some(public) = public_of(key) else {
+                continue;
+            };
+            // Filed as retiring beside its place among the others.
+            match out.iter_mut().find(|k| k.public == public) {
+                Some(held) => held.active = false,
+                None => out.push(HeldKey {
+                    key: key.clone(),
+                    public,
+                    slot: false,
+                    active: false,
+                }),
+            }
+        }
+    }
+    out
+}
+
+/// The keys `document` lists under a verification relationship.
+fn listed_methods(did: &str, document: &Value) -> Vec<MethodRef> {
     [
-        (listed.signing_kid, listed.signing_public_multibase),
-        (listed.ka_kid, listed.ka_public_multibase),
+        "authentication",
+        "assertionMethod",
+        "keyAgreement",
+        "capabilityInvocation",
+        "capabilityDelegation",
     ]
     .into_iter()
-    .chain(
-        listed
-            .required
-            .into_iter()
-            .filter(|r| {
-                r.public_multibase
-                    .as_deref()
-                    .is_some_and(|p| held.contains(p))
-            })
-            .map(|r| (r.kid, r.public_multibase)),
-    )
-    .filter_map(|(kid, public)| Some((kid, public?)))
-    .filter(|(_, public)| {
-        !revoked.contains(public)
-            && !active.contains(public)
-            && (!held.contains(public) || dropped.contains(public))
-    })
-    .map(|(kid, _)| kid)
+    .flat_map(|list| super::identity::listed_in_order(did, document, list))
     .collect()
+}
+
+/// The keys that make a release incomplete (`vta/contexts/secrets/2.0`, "An
+/// incomplete bundle"): of `keys`, those held as `active` and those the release
+/// would withdraw (`dropped`), which it carries in no state while the DID
+/// document lists them. Without a document (`None`: none that can be acted on)
+/// each one it does not carry counts.
+///
+/// A key is the same only by id and public key; one in a slot has no id of its
+/// own. A key the service refuses (`revoked`) is meant to be gone, one it does
+/// not hold is never tested, and one another has taken the place of
+/// (`replaced`, [`replaced_keys`]) is not missing.
+fn missing_keys(
+    did: &str,
+    keys: &[HeldKey],
+    document: Option<&Value>,
+    entries: &[ReleasedEntry],
+    revoked: &RevokedSet,
+    replaced: &RevokedSet,
+    dropped: &RevokedSet,
+) -> Vec<MethodRef> {
+    let listed = document.map(|d| listed_methods(did, d));
+    let same = |kid: &str, public: &str, key: &HeldKey| {
+        (key.slot || kid == key.key.kid) && revocation::same_multikey(public, &key.public)
+    };
+    keys.iter()
+        .filter(|k| k.active || dropped.contains(&k.public))
+        .filter(|k| !revoked.contains(&k.public) && !replaced.contains(&k.public))
+        .filter(|k| !entries.iter().any(|e| same(&e.key.kid, &e.public, k)))
+        .filter(|k| {
+            listed.as_ref().is_none_or(|listed| {
+                listed.iter().any(|m| {
+                    m.public_multibase
+                        .as_deref()
+                        .is_some_and(|p| same(&m.kid, p, k))
+                })
+            })
+        })
+        .map(|k| MethodRef {
+            kid: k.key.kid.clone(),
+            public_multibase: Some(k.public.clone()),
+        })
+        .collect()
+}
+
+/// The keys the last release lacked, for the operator
+/// (`key-pull:missing:<did>` → their [`MethodRef`]s), and those the operator
+/// confirmed as withdrawn (`key-pull:confirmed:<did>`). Neither is in a backup:
+/// the next fetch finds out again.
+const MISSING_PREFIX: &str = "key-pull:missing:";
+const CONFIRMED_PREFIX: &str = "key-pull:confirmed:";
+
+async fn method_row(store: &Store, prefix: &str, did: &str) -> Result<Vec<MethodRef>, String> {
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    ks.get::<Vec<MethodRef>>(format!("{prefix}{did}").into_bytes())
+        .await
+        .map(Option::unwrap_or_default)
+        .map_err(|e| format!("the keys the VTA's release lacks cannot be read: {e}"))
+}
+
+/// Set the row; one that is empty is removed.
+async fn set_method_row(
+    store: &Store,
+    prefix: &str,
+    did: &str,
+    keys: &[MethodRef],
+) -> Result<(), String> {
+    if method_row(store, prefix, did).await? == keys {
+        return Ok(());
+    }
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    let row = format!("{prefix}{did}").into_bytes();
+    let written = if keys.is_empty() {
+        ks.remove(row).await
+    } else {
+        ks.insert(row, &keys).await
+    };
+    written.map_err(|e| e.to_string())?;
+    store.persist().await.map_err(|e| e.to_string())
+}
+
+/// The keys the VTA's last release lacked and the operator has not confirmed.
+pub async fn keys_the_release_lacks(store: &Store, did: &str) -> Result<Vec<MethodRef>, String> {
+    method_row(store, MISSING_PREFIX, did).await
+}
+
+/// Record that the operator confirms: `public`, one of
+/// [`keys_the_release_lacks`], is withdrawn. The service destroys it at its next
+/// fetch, unless the release then carries it. Returns its key id.
+pub async fn confirm_withdrawn(store: &Store, did: &str, public: &str) -> Result<String, String> {
+    let mut missing = method_row(store, MISSING_PREFIX, did).await?;
+    let same = |m: &MethodRef| {
+        let key = m.public_multibase.as_deref();
+        key.is_some_and(|p| revocation::same_multikey(p, public))
+    };
+    let Some(at) = missing.iter().position(same) else {
+        return Err(format!(
+            "{public} is not a key the VTA's last release lacked; nothing is confirmed"
+        ));
+    };
+    let key = missing.remove(at);
+    let kid = key.kid.clone();
+    let mut confirmed = method_row(store, CONFIRMED_PREFIX, did).await?;
+    if !confirmed.contains(&key) {
+        confirmed.push(key);
+    }
+    set_method_row(store, CONFIRMED_PREFIX, did, &confirmed).await?;
+    set_method_row(store, MISSING_PREFIX, did, &missing).await?;
+    error!(
+        did,
+        kid = %kid,
+        security_alert = true,
+        "an operator confirmed that a key the VTA's release lacks is withdrawn: the service \
+         destroys it at its next fetch"
+    );
+    Ok(kid)
+}
+
+/// What to do about the keys a release lacks.
+enum Lacking {
+    /// Nothing is lacking, or not any more.
+    None,
+    /// Keys the operator confirmed were destroyed: look again.
+    Destroyed(Vec<String>),
+    /// These, and the operator is told.
+    Keys(Vec<MethodRef>),
+}
+
+/// Destroy those of `missing` the operator confirmed as withdrawn, else write
+/// `missing` down for the operator. Under the rotation lock.
+async fn settle_missing(ctx: &PullContext<'_>, missing: Vec<MethodRef>) -> Result<Lacking, String> {
+    let did = &ctx.identity.did;
+    let confirmed = method_row(ctx.store, CONFIRMED_PREFIX, did).await?;
+    let gone: Vec<&MethodRef> = missing.iter().filter(|m| confirmed.contains(m)).collect();
+    if !gone.is_empty() {
+        let keys = gone.iter().filter_map(|m| m.public_multibase.as_deref());
+        super::identity::enforce_revocations(
+            ctx.identity,
+            ctx.store,
+            ctx.secret_store,
+            &RevokedSet::from_keys(keys),
+        )
+        .await
+        .map_err(|e| format!("a key confirmed as withdrawn could not be destroyed yet: {e}"))?;
+        return Ok(Lacking::Destroyed(
+            gone.iter().map(|m| m.kid.clone()).collect(),
+        ));
+    }
+    // One the release carries again, or the document lists no more, is
+    // withdrawn no longer on that word.
+    set_method_row(ctx.store, CONFIRMED_PREFIX, did, &[]).await?;
+    set_method_row(ctx.store, MISSING_PREFIX, did, &missing).await?;
+    Ok(if missing.is_empty() {
+        Lacking::None
+    } else {
+        Lacking::Keys(missing)
+    })
+}
+
+/// Why a release that lacks `missing` is incomplete, for the operator.
+fn incomplete_reason(version: u64, carried: usize, missing: &[MethodRef], unread: bool) -> String {
+    let names: Vec<String> = missing
+        .iter()
+        .map(|m| {
+            let public = m.public_multibase.as_deref().unwrap_or("?");
+            format!("{} ({public})", m.kid)
+        })
+        .collect();
+    let why = if unread {
+        "and the DID document cannot be read to tell whether they are still in use"
+    } else {
+        "which the DID document still lists"
+    };
+    format!(
+        "the VTA's release (bundleVersion {version}, {carried} key(s)) is incomplete: it does not \
+         carry {}, {why}. No key is withdrawn. If the VTA is part-way through changing this DID's \
+         keys, finish that change. If such a key is no longer this service's, stop the service and \
+         confirm that with `identity-confirm-withdrawn`",
+        names.join(" or ")
+    )
+}
+
+/// Keep in `secrets` every key of `held` that it lacks now, in the state it was
+/// held in: an incomplete release destroys none and moves none to the retired
+/// ones. A key id that names another key by now is not kept twice.
+fn keep_held(
+    secrets: &mut ServerSecrets,
+    held: &ServerSecrets,
+    keys: &[HeldKey],
+    revoked: &RevokedSet,
+) {
+    for key in keys.iter().filter(|k| k.active) {
+        let private = &key.key.private;
+        let there = secrets.signing_key == *private
+            || secrets.key_agreement_key == *private
+            || secrets
+                .operating_keys
+                .iter()
+                .any(|k| k.kid == key.key.kid || k.private == *private);
+        if !there && !(revoked.contains(&key.public) && !revoked.is_uncleared_only(&key.public)) {
+            secrets.operating_keys.push(key.key.clone());
+        }
+    }
+    let kept: Vec<String> = secrets
+        .operating_keys
+        .iter()
+        .map(|k| k.private.clone())
+        .collect();
+    // The plan filed what the release lacks as replaced.
+    secrets.retired.retain(|r| {
+        held.retired.iter().any(|h| h.ka_kid == r.ka_kid)
+            || !(r.key_agreement_key.is_empty() || kept.contains(&r.key_agreement_key))
+            || r.operating_keys.iter().any(|k| !kept.contains(&k.private))
+    });
 }
 
 /// The highest `bundleVersion` installed for `did`, if any.
@@ -3641,28 +3967,31 @@ async fn install_release(
         ));
     }
     let identity = ctx.identity;
-    let _rotation = identity.rotation_guard().await;
+    let rotation = identity.rotation_guard().await;
     // Never a cached copy: the document the keys are checked against is the
     // one the service would load them against now.
     identity.did_resolver.remove(&identity.did).await;
-    let Some((mut document, doc_version)) =
+    let read =
         super::identity::own_document_versioned(ctx.store, &identity.did, &identity.did_resolver)
-            .await
-    else {
-        return Ok(PullOutcome::Failed {
-            reason: "the service's own DID document cannot be read; nothing is installed".into(),
-        });
+            .await;
+    let unusable = match &read {
+        None => Some("the service's own DID document cannot be read".to_string()),
+        Some((_, Some(v))) if identity.seen_version().is_some_and(|mark| *v < mark) => {
+            Some(format!(
+                "the DID document read is version {v}, older than the version {} this service has \
+                 followed",
+                identity.seen_version().unwrap_or_default()
+            ))
+        }
+        Some(_) => None,
     };
-    if let (Some(v), Some(mark)) = (doc_version, identity.seen_version())
-        && v < mark
-    {
-        return Ok(PullOutcome::Failed {
-            reason: format!(
-                "the DID document read is version {v}, older than the version {mark} this \
-                 service has followed; nothing is installed against it"
-            ),
-        });
-    }
+    let (mut document, _) = match (read, unusable) {
+        (Some(read), None) => read,
+        (_, why) => {
+            let why = why.unwrap_or_default();
+            return without_document(ctx, release, &why).await;
+        }
+    };
     if let Err(e) = release.check_against(&document) {
         return refused(format!(
             "the release does not match the DID document (2.0 producer item 6): {e}"
@@ -3681,25 +4010,10 @@ async fn install_release(
              an older bundle is never installed over a newer one"
         ));
     }
-    let entries = match released_entries(release) {
+    let mut entries = match released_entries(release) {
         Ok(entries) => entries,
         Err(e) => return refused(e),
     };
-    // Which of the keys the document lists are used from here on, and what the
-    // release is planned against: a key it holds back is no key it lacks where
-    // it gives another in its place.
-    let (active, held_back): (Vec<_>, Vec<_>) = entries
-        .iter()
-        .partition(|e| matches!(e.state, ReleasedKeyState::Active));
-    let publics =
-        |of: &[&ReleasedEntry]| -> Vec<String> { of.iter().map(|e| e.public.clone()).collect() };
-    let (active, held_back) = (publics(&active), publics(&held_back));
-    let behind = key_order::behind(&identity.did, &document, &active, &held_back);
-    let behind_before = match key_order::load(ctx.store, &identity.did).await {
-        Ok(keys) => keys,
-        Err(reason) => return Ok(PullOutcome::Failed { reason }),
-    };
-    key_order::apply(&identity.did, &mut document, &behind);
     let revoked = match RevokedSet::load_for_import(
         ctx.store,
         &identity.did,
@@ -3759,6 +4073,19 @@ async fn install_release(
         }
     };
 
+    let staged_before = match staged_keys(ctx.store, &identity.did).await {
+        Ok(keys) => keys,
+        Err(reason) => return Ok(PullOutcome::Failed { reason }),
+    };
+    let held_now = existing
+        .as_ref()
+        .map(|held| keys_held(identity, held, Some(&document), &staged_before))
+        .unwrap_or_default();
+    let switched = match key_change::switched_to(ctx.store, &identity.did).await {
+        Ok(kids) => kids,
+        Err(reason) => return Ok(PullOutcome::Failed { reason }),
+    };
+
     // Item 7: a key the VTA no longer releases is withdrawn. Decided here,
     // and remembered only once the whole install is planned: a release that
     // cannot be installed must not cost the service the keys it runs on. A
@@ -3767,7 +4094,7 @@ async fn install_release(
     // never an earlier release, never a `changed` notice. A higher
     // `bundleVersion` with the same keys is normal for a non-holder (it
     // counts the DID's whole set).
-    let replaced = replaced_keys(&behind, &entries);
+    let mut replaced = replaced_keys(&identity.did, &held_now, &document, &entries, &switched);
     let mut dropped = RevokedSet::default();
     if let (Some(held), Some(installed)) = (&existing, installed)
         && version > installed
@@ -3781,31 +4108,55 @@ async fn install_release(
             revocation::history_is_validated(&identity.did),
         );
     }
-    let missing = missing_listed_keys(
+    // Tested before anything is installed or destroyed.
+    let missing = missing_keys(
         &identity.did,
-        existing.as_ref(),
-        &document,
+        &held_now,
+        Some(&document),
         &entries,
         &revoked,
+        &replaced,
         &dropped,
     );
-    if !missing.is_empty() {
-        return Err(Incomplete(format!(
-            "the VTA's release (bundleVersion {version}, {} key(s)) is incomplete: it does not \
-             give {}, which the DID document lists for this service. Nothing is installed and no \
-             key is withdrawn. If the VTA is part-way through changing this DID's keys, finish \
-             that change; if a key must go, revoke it in the DID document",
-            entries.len(),
-            missing.join(" or ")
-        )));
+    let carried = entries.len();
+    let missing = match settle_missing(ctx, missing).await {
+        Ok(Lacking::None) => Vec::new(),
+        Ok(Lacking::Keys(keys)) => keys,
+        Ok(Lacking::Destroyed(kids)) => {
+            drop(rotation);
+            return after_confirmation(ctx, release, now, kids).await;
+        }
+        Err(reason) => return Ok(PullOutcome::Failed { reason }),
+    };
+    let incomplete =
+        (!missing.is_empty()).then(|| incomplete_reason(version, carried, &missing, false));
+    if incomplete.is_some() {
+        // It destroys nothing and changes no key's state: only the `active`
+        // keys it brings are installed, beside those held.
+        entries.retain(|e| matches!(e.state, ReleasedKeyState::Active));
+        dropped = RevokedSet::default();
+        replaced = RevokedSet::default();
     }
-    let newly_suspended = dropped.suspended().iter().any(|k| !revoked.contains(k));
-    let mut notes = Vec::new();
 
-    let staged_before = match staged_keys(ctx.store, &identity.did).await {
+    // Which of the keys the document lists are used from here on, and what the
+    // release is planned against: where it gives one key of a kind, the service
+    // uses that one, and a listed key it holds back or lacks goes behind it.
+    let (active, held_back): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .partition(|e| matches!(e.state, ReleasedKeyState::Active));
+    let publics =
+        |of: &[&ReleasedEntry]| -> Vec<String> { of.iter().map(|e| e.public.clone()).collect() };
+    let (active, mut held_back) = (publics(&active), publics(&held_back));
+    held_back.extend(missing.iter().filter_map(|m| m.public_multibase.clone()));
+    let behind = key_order::behind(&identity.did, &document, &active, &held_back);
+    let behind_before = match key_order::load(ctx.store, &identity.did).await {
         Ok(keys) => keys,
         Err(reason) => return Ok(PullOutcome::Failed { reason }),
     };
+    key_order::apply(&identity.did, &mut document, &behind);
+    let newly_suspended = dropped.suspended().iter().any(|k| !revoked.contains(k));
+    let mut notes = Vec::new();
+
     let mut refused_now = revoked.clone();
     refused_now.union(&dropped);
     let still_staged = existing
@@ -3934,10 +4285,23 @@ async fn install_release(
                 notes.append(&mut plan.notes);
                 hold_retiring(&mut plan.secrets, &retiring, &mut notes);
                 revocation::purge(&mut plan.secrets, &replaced);
+                if let (Some(held), true) = (&existing, incomplete.is_some()) {
+                    keep_held(&mut plan.secrets, held, &held_now, &revoked);
+                }
                 Some(plan.secrets)
             }
-            Err(reason) => return Ok(PullOutcome::Failed { reason }),
+            Err(reason) => match incomplete {
+                Some(lacks) => {
+                    return Err(Incomplete {
+                        reason: format!("{lacks}. Its active keys are not installed: {reason}"),
+                        installed: None,
+                    });
+                }
+                None => return Ok(PullOutcome::Failed { reason }),
+            },
         }
+    } else if incomplete.is_some() {
+        None
     } else if let Some(held) = &existing {
         // Nothing new to install, but keys may have to go (item 7) or be held
         // as retiring: the held secrets, changed, in one write.
@@ -4057,6 +4421,14 @@ async fn install_release(
             reason: format!("the secret store could not be written: {e}"),
         });
     }
+    if let Some(reason) = incomplete {
+        // Not recorded as loaded: the next release is compared with the last
+        // complete one.
+        return Err(Incomplete {
+            reason,
+            installed: (wrote || reordered).then_some(notes),
+        });
+    }
     if let Err(e) = record_bundle_version(ctx.store, &identity.did, version).await {
         // Not fatal: the next fetch of the same bundle installs nothing new
         // and records it then. Until it does, a lower version is not refused.
@@ -4069,6 +4441,90 @@ async fn install_release(
         Ok(PullOutcome::Installed { notes })
     } else {
         Ok(PullOutcome::NothingNew)
+    }
+}
+
+/// Look at `release` again after the keys `kids`, which it lacks and the
+/// operator confirmed as withdrawn, were destroyed. The caller reloads in any
+/// case: they left memory.
+async fn after_confirmation(
+    ctx: &PullContext<'_>,
+    release: &ContextSecretsRelease,
+    now: u64,
+    kids: Vec<String>,
+) -> Result<PullOutcome, Incomplete> {
+    let note = format!(
+        "{} destroyed: the operator confirmed that the VTA withdrew it.",
+        kids.join(", ")
+    );
+    match Box::pin(install_release(ctx, release, now)).await {
+        Ok(PullOutcome::Installed { mut notes }) => {
+            notes.push(note);
+            Ok(PullOutcome::Installed { notes })
+        }
+        Ok(PullOutcome::NothingNew) => Ok(PullOutcome::Installed { notes: vec![note] }),
+        Err(mut incomplete) => {
+            incomplete.installed.get_or_insert_default().push(note);
+            Err(incomplete)
+        }
+        other => other,
+    }
+}
+
+/// A release that comes while the DID document cannot be acted on (`why`).
+/// Nothing is installed, since no key can be checked against it. One that lacks
+/// a key the service runs on is incomplete, and the operator is told which.
+async fn without_document(
+    ctx: &PullContext<'_>,
+    release: &ContextSecretsRelease,
+    why: &str,
+) -> Result<PullOutcome, Incomplete> {
+    let identity = ctx.identity;
+    let failed = |reason: String| {
+        Ok(PullOutcome::Failed {
+            reason: format!("{why}; nothing is installed{reason}"),
+        })
+    };
+    let (Ok(entries), Ok(Some(held)), Ok(staged)) = (
+        released_entries(release),
+        ctx.secret_store.get().await,
+        staged_keys(ctx.store, &identity.did).await,
+    ) else {
+        return failed(String::new());
+    };
+    let ks = match ctx.store.keyspace(KS_IDENTITY) {
+        Ok(ks) => ks,
+        Err(e) => return failed(format!(" ({e})")),
+    };
+    let revoked = match revocation::remembered(&ks).await {
+        Ok(revoked) => revoked,
+        Err(e) => return failed(format!(" ({e})")),
+    };
+    let missing = missing_keys(
+        &identity.did,
+        &keys_held(identity, &held, None, &staged),
+        None,
+        &entries,
+        &revoked,
+        &RevokedSet::default(),
+        &RevokedSet::default(),
+    );
+    match settle_missing(ctx, missing).await {
+        Ok(Lacking::None) => failed(String::new()),
+        Ok(Lacking::Destroyed(kids)) => Ok(PullOutcome::Installed {
+            notes: vec![format!(
+                "{} destroyed: the operator confirmed that the VTA withdrew it.",
+                kids.join(", ")
+            )],
+        }),
+        Ok(Lacking::Keys(keys)) => Err(Incomplete {
+            reason: format!(
+                "{why}. {}",
+                incomplete_reason(release.bundle_version(), entries.len(), &keys, true)
+            ),
+            installed: None,
+        }),
+        Err(e) => failed(format!(" ({e})")),
     }
 }
 

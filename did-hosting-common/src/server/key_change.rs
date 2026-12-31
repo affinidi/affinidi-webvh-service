@@ -526,6 +526,16 @@ pub(super) async fn note_release(
     .await
 }
 
+/// The keys the VTA's last verified notice had the service switch to; none while
+/// it only delivered them, or revoked others.
+pub(super) async fn switched_to(store: &Store, did: &str) -> Result<Vec<String>, String> {
+    let change = load(store, did).await?;
+    Ok(change
+        .filter(|c| matches!(c.phase, Phase::Switch | Phase::Retire))
+        .map(|c| c.add)
+        .unwrap_or_default())
+}
+
 /// Why a notice changes nothing.
 #[derive(Debug, PartialEq, Eq)]
 enum Ignored {
