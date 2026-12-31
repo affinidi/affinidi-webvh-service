@@ -426,10 +426,7 @@ Options:
           The public key (`publicKeyMultibase`) that is withdrawn
 
       --undo <MULTIKEY>
-          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
-
-      --offline
-          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that. Refused if this service has seen the key revoked by the DID's document or history, or by the VTA, and while the DID document cannot be read
 
   -h, --help
           Print help (see a summary with '-h')
@@ -1537,10 +1534,7 @@ Options:
           The public key (`publicKeyMultibase`) that is withdrawn
 
       --undo <MULTIKEY>
-          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
-
-      --offline
-          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that. Refused if this service has seen the key revoked by the DID's document or history, or by the VTA, and while the DID document cannot be read
 
   -h, --help
           Print help (see a summary with '-h')
@@ -2535,10 +2529,7 @@ Options:
           The public key (`publicKeyMultibase`) that is withdrawn
 
       --undo <MULTIKEY>
-          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
-
-      --offline
-          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that. Refused if this service has seen the key revoked by the DID's document or history, or by the VTA, and while the DID document cannot be read
 
   -h, --help
           Print help (see a summary with '-h')
@@ -3221,10 +3212,7 @@ Options:
           The public key (`publicKeyMultibase`) that is withdrawn
 
       --undo <MULTIKEY>
-          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
-
-      --offline
-          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that. Refused if this service has seen the key revoked by the DID's document or history, or by the VTA, and while the DID document cannot be read
 
   -h, --help
           Print help (see a summary with '-h')
@@ -3770,10 +3758,7 @@ Options:
           The public key (`publicKeyMultibase`) that is withdrawn
 
       --undo <MULTIKEY>
-          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that
-
-      --offline
-          Take it back even when the DID's current document cannot be read, with a warning. If that document marks the key revoked, the service refuses it again
+          Take the confirmation of this public key back: the service uses the key again when the VTA releases it. A key that was destroyed does not come back before that. Refused if this service has seen the key revoked by the DID's document or history, or by the VTA, and while the DID document cannot be read
 
   -h, --help
           Print help (see a summary with '-h')

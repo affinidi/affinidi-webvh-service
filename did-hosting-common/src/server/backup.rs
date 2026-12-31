@@ -241,7 +241,17 @@ pub async fn restore_store(
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .partition(|(key, _)| crate::server::key_pull::is_state_row(key));
-            let mut count = write_pairs(store, &ks, rest).await?;
+            let mut write = Vec::with_capacity(rest.len());
+            for (key, value) in rest {
+                // Never over what the store knows of the key.
+                if crate::server::revocation::is_confirmed_row(&key, &value)
+                    && ks.get_raw(key.clone()).await?.is_some()
+                {
+                    continue;
+                }
+                write.push((key, value));
+            }
+            let mut count = write_pairs(store, &ks, write).await?;
             let restored = crate::server::key_pull::restore_state_rows(&ks, &state).await?;
             count += restored.written;
             counts.insert(name.clone(), count);

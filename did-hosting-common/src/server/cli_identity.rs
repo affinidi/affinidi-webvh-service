@@ -348,7 +348,9 @@ pub async fn run_confirm_withdrawn(
             "  Confirmed as withdrawn and refused since (--undo has the service take the key"
         );
         eprintln!("  again when the VTA releases it):");
-        list(refused);
+        for (public, kid) in refused {
+            println!("{public} {kid}");
+        }
     }
     eprintln!();
     Ok(())
@@ -360,12 +362,11 @@ pub async fn run_undo_withdrawn(
     store_config: &StoreConfig,
     server_did: Option<&str>,
     key: &str,
-    offline: bool,
 ) -> CliResult {
     use crate::server::{key_pull, revocation};
     let did = server_did.ok_or("server_did is not set — this service has no identity")?;
     let store = Store::open(store_config).await?;
-    let document = revocation::current_document(&store, did, offline).await?;
+    let document = revocation::readable_document(&store, did).await?;
     let kid = key_pull::undo_confirmation(&store, did, document.as_ref(), key).await?;
     eprintln!();
     eprintln!("  Taken back: {kid} no longer counts as withdrawn.");

@@ -2319,6 +2319,11 @@ impl KeyPull {
                     .cloned()
                     .collect::<Vec<String>>()
             };
+            // Nor does an operator take back what they confirmed before it.
+            let confirmed = revocation::confirmed(&identity_ks)
+                .await
+                .map_err(|e| format!("the confirmed keys cannot be read: {e}"))?;
+            withdrawn.add(confirmed.iter().map(|(public, _)| public));
             // A withdrawal remembers them revoked (and the purge follows); a
             // halt remembers them refused: rows never deleted; the keys stay
             // until the operator's clear destroys them.
@@ -2478,7 +2483,6 @@ pub async fn state_rows(identity_ks: &KeyspaceHandle) -> Result<Vec<RawKvPair>, 
         BUNDLE_VERSION_PREFIX,
         STAGED_PREFIX,
         BEHIND_PREFIX,
-        GIVEN_UP_PREFIX,
     ] {
         rows.extend(
             identity_ks
@@ -2537,8 +2541,7 @@ pub fn check_state_rows(pairs: &[RawKvPair]) -> Result<(), AppError> {
 /// - A staged row (which held keys are staged) is written where the store has
 ///   none and it parses.
 /// - So is the row of the listed keys that are not to be used
-///   (`key_order`), and that of the keys an operator gave up, which are
-///   restored as revoked beside it.
+///   (`key_order`).
 /// - A `bundleVersion` is written where the store has none or a lower one:
 ///   only ever raised, so a restore never lets an older bundle in.
 /// - A record that does not parse is refused ([`check_state_rows`]).
@@ -2560,7 +2563,7 @@ pub async fn restore_state_rows(
         } else if name.starts_with(STAGED_PREFIX) {
             serde_json::from_slice::<Vec<String>>(value).is_ok()
                 && identity_ks.get_raw(key.clone()).await?.is_none()
-        } else if name.starts_with(BEHIND_PREFIX) || name.starts_with(GIVEN_UP_PREFIX) {
+        } else if name.starts_with(BEHIND_PREFIX) {
             serde_json::from_slice::<Vec<MethodRef>>(value).is_ok()
                 && identity_ks.get_raw(key.clone()).await?.is_none()
         } else if name.starts_with(BUNDLE_VERSION_PREFIX) {
@@ -3592,11 +3595,6 @@ fn missing_keys(
 const MISSING_PREFIX: &str = "key-pull:missing:";
 const CONFIRMED_PREFIX: &str = "key-pull:confirmed:";
 
-/// The confirmed keys that were destroyed, and are refused from then on
-/// (`key-pull:given-up:<did>` → their [`MethodRef`]s). What an operator may take
-/// back ([`undo_confirmation`]) is known from here alone.
-const GIVEN_UP_PREFIX: &str = "key-pull:given-up:";
-
 async fn method_row(store: &Store, prefix: &str, did: &str) -> Result<Vec<MethodRef>, String> {
     let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
     ks.get::<Vec<MethodRef>>(format!("{prefix}{did}").into_bytes())
@@ -3659,14 +3657,16 @@ pub async fn confirm_withdrawn(store: &Store, did: &str, public: &str) -> Result
 }
 
 /// The keys the operator confirmed as withdrawn: those the next fetch destroys,
-/// and those destroyed and refused since.
+/// and the public key and id of those destroyed and refused since.
 pub async fn confirmed_keys(
     store: &Store,
     did: &str,
-) -> Result<(Vec<MethodRef>, Vec<MethodRef>), String> {
+) -> Result<(Vec<MethodRef>, Vec<(String, String)>), String> {
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    let refused = revocation::confirmed(&ks).await;
     Ok((
         method_row(store, CONFIRMED_PREFIX, did).await?,
-        method_row(store, GIVEN_UP_PREFIX, did).await?,
+        refused.map_err(|e| e.to_string())?,
     ))
 }
 
@@ -3689,38 +3689,23 @@ pub async fn undo_confirmation(
     document: Option<&Value>,
     public: &str,
 ) -> Result<String, String> {
-    let (mut confirmed, mut given_up) = confirmed_keys(store, did).await?;
-    // Not carried out yet.
-    if let Some(key) = without(&mut confirmed, public) {
-        set_method_row(store, CONFIRMED_PREFIX, did, &confirmed).await?;
-        let kid = key.kid.clone();
-        // Destroyed all the same when the service stopped in between.
-        if !given_up.contains(&key) {
-            return Ok(kid);
-        }
-    }
-    let Some(key) = without(&mut given_up, public) else {
-        return Err(format!(
-            "{public} is not a key confirmed as withdrawn; nothing is changed"
-        ));
-    };
-    revocation::forget_revoked(store, did, document, public)
+    let ks = store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+    let revoked = revocation::remembered(&ks)
         .await
         .map_err(|e| e.to_string())?;
-    set_method_row(store, GIVEN_UP_PREFIX, did, &given_up).await?;
-    Ok(key.kid)
-}
-
-/// The keys `kids` are revoked on other grounds than an operator's word, so
-/// that word cannot be taken back any more.
-pub(super) async fn forget_confirmed(
-    store: &Store,
-    did: &str,
-    kids: &[String],
-) -> Result<(), String> {
-    let mut given_up = method_row(store, GIVEN_UP_PREFIX, did).await?;
-    given_up.retain(|m| !kids.contains(&m.kid));
-    set_method_row(store, GIVEN_UP_PREFIX, did, &given_up).await
+    let mut confirmed = method_row(store, CONFIRMED_PREFIX, did).await?;
+    let waiting = without(&mut confirmed, public);
+    let kid = match &waiting {
+        // Not carried out yet.
+        Some(key) if !revoked.contains(public) => key.kid.clone(),
+        _ => revocation::forget_confirmed(store, did, document, public)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    if waiting.is_some() {
+        set_method_row(store, CONFIRMED_PREFIX, did, &confirmed).await?;
+    }
+    Ok(kid)
 }
 
 /// What to do about the keys a release lacks.
@@ -3740,21 +3725,19 @@ async fn settle_missing(ctx: &PullContext<'_>, missing: Vec<MethodRef>) -> Resul
     let confirmed = method_row(ctx.store, CONFIRMED_PREFIX, did).await?;
     let gone: Vec<&MethodRef> = missing.iter().filter(|m| confirmed.contains(m)).collect();
     if !gone.is_empty() {
-        // First: a key that is refused and not noted here could never be used
-        // again.
-        let mut given_up = method_row(ctx.store, GIVEN_UP_PREFIX, did).await?;
+        let ks = ctx.store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
         for key in &gone {
-            if !given_up.contains(key) {
-                given_up.push((*key).clone());
+            if let Some(public) = &key.public_multibase {
+                revocation::remember_confirmed(&ks, &key.kid, public)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
         }
-        set_method_row(ctx.store, GIVEN_UP_PREFIX, did, &given_up).await?;
-        let keys = gone.iter().filter_map(|m| m.public_multibase.as_deref());
         super::identity::enforce_revocations(
             ctx.identity,
             ctx.store,
             ctx.secret_store,
-            &RevokedSet::from_keys(keys),
+            &RevokedSet::default(),
         )
         .await
         .map_err(|e| format!("a key confirmed as withdrawn could not be destroyed yet: {e}"))?;
@@ -4151,16 +4134,16 @@ async fn install_release(
         ));
     }
     if !refused_keys.is_empty() {
-        let given_up = match method_row(ctx.store, GIVEN_UP_PREFIX, &identity.did).await {
-            Ok(keys) => keys,
+        let confirmed = match confirmed_keys(ctx.store, &identity.did).await {
+            Ok((_, refused)) => refused,
             Err(reason) => return Ok(PullOutcome::Failed { reason }),
         };
-        let taken_back: Vec<&str> = given_up
+        let taken_back: Vec<&str> = confirmed
             .iter()
-            .filter_map(|m| m.public_multibase.as_deref())
+            .map(|(public, _)| public.as_str())
             .filter(|p| {
                 let mut given = entries.iter();
-                revoked.contains(p) && given.any(|e| revocation::same_multikey(&e.public, p))
+                given.any(|e| revocation::same_multikey(&e.public, p))
             })
             .collect();
         if !taken_back.is_empty() {

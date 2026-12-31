@@ -1185,8 +1185,15 @@ $BIN --config config.toml identity-confirm-withdrawn --undo <multikey>
 # Start the service: it takes the key from the VTA's release.
 ```
 
-This is refused for a key that is revoked in the DID document's history, or by a
-notice from the VTA.
+`--undo` takes back only what an operator confirmed. It is refused if this
+service has seen the key revoked by the DID's document or history, or by the VTA,
+if the service was halted or withdrawn since, and while the DID document cannot
+be read. Such a key does not come back: rotate the DID's keys through the VTA,
+and the service gets a new one.
+
+After restoring an older backup, or if the service was stopped for a time, ask
+the VTA's administrator before `--undo`: a revocation from that time may be
+unknown here.
 
 A signing key that the VTA has told the service to replace is not counted as
 missing, though the document lists it until the change ends: the VTA does not

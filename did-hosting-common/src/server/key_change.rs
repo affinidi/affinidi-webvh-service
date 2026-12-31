@@ -1211,7 +1211,10 @@ impl KeyPull {
             ctx.store.persist().await.map_err(|e| e.to_string())
         };
         // The VTA's word now, which no operator takes back.
-        super::key_pull::forget_confirmed(ctx.store, &ctx.identity.did, &change.remove).await?;
+        let ks = ctx.store.keyspace(KS_IDENTITY).map_err(|e| e.to_string())?;
+        revocation::revoke_confirmed(&ks, &change.remove)
+            .await
+            .map_err(|e| e.to_string())?;
         refuse(&change.revoked_keys()).await?;
         // One this process has not loaded yet, though it may be stored: the
         // document says which it is.

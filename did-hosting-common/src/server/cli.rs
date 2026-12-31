@@ -293,14 +293,11 @@ pub struct ConfirmWithdrawnArgs {
     pub key: Option<String>,
     /// Take the confirmation of this public key back: the service uses the key
     /// again when the VTA releases it. A key that was destroyed does not come
-    /// back before that.
+    /// back before that. Refused if this service has seen the key revoked by
+    /// the DID's document or history, or by the VTA, and while the DID document
+    /// cannot be read.
     #[arg(long, value_name = "MULTIKEY", conflicts_with = "key")]
     pub undo: Option<String>,
-    /// Take it back even when the DID's current document cannot be read, with a
-    /// warning. If that document marks the key revoked, the service refuses it
-    /// again.
-    #[arg(long, requires = "undo")]
-    pub offline: bool,
 }
 
 impl ConfirmWithdrawnArgs {
@@ -311,8 +308,7 @@ impl ConfirmWithdrawnArgs {
         // tracing up otherwise.
         super::config::init_tracing(&super::config::LogConfig::default());
         if let Some(key) = &self.undo {
-            return super::cli_identity::run_undo_withdrawn(store, server_did, key, self.offline)
-                .await;
+            return super::cli_identity::run_undo_withdrawn(store, server_did, key).await;
         }
         super::cli_identity::run_confirm_withdrawn(store, server_did, self.key.as_deref()).await
     }

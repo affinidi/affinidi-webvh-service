@@ -1459,14 +1459,7 @@ async fn the_operator_confirms_that_a_lacking_key_is_withdrawn() {
     let version = stored_bundle_version(&c.fx.store, &c.fx.did).await;
     assert_eq!(version.unwrap(), Some(5));
 
-    // The VTA gives it again: refused until the operator takes his word back,
-    // also after a restore from a backup.
-    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
-    let rows = state_rows(&ks).await.unwrap();
-    assert!(
-        rows.iter()
-            .any(|(k, _)| k.starts_with(b"key-pull:given-up:"))
-    );
+    // The VTA gives it again: refused until the operator takes his word back.
     let fetch = async |at| {
         c.pull.fetch_soon();
         c.pull.tick_at(&c.fx.ctx(), at).await
@@ -1509,11 +1502,77 @@ async fn a_confirmation_is_taken_back_unless_the_key_is_revoked() {
     c.tick(t + 3).await;
     assert!(!c.fx.holds(&c.fx.new_ka));
 
+    // Its id is all that is known of it by then.
+    c.unpublish("key-2").await;
     c.hears(c.later("revoke", &[], &["key-2"], t + 4).await)
         .await;
     let undone = undo_confirmation(&c.fx.store, &c.fx.did, None, &public).await;
     assert!(undone.is_err());
     assert!(c.fx.remembered().await.contains(&public));
+}
+
+/// Only the operator's own word is taken back: once the key is revoked on any
+/// other ground, or was before, it stays refused.
+#[tokio::test]
+async fn a_confirmation_is_not_taken_back_once_there_is_another_ground() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Ground {
+        None,
+        Before,
+        Document,
+        Withdrawal,
+        Halt,
+        Suspended,
+    }
+    use Ground::*;
+    for ground in [None, Before, Document, Withdrawal, Halt, Suspended] {
+        let c = Change::new().await;
+        let (t, public, did) = (c.now, public_of(&c.fx.new_ka), c.fx.did.as_str());
+        let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+        let sole = vec![c.fx.entry("key-0", &c.fx.signing, "active")];
+        c.vta.releases(3, sole);
+        c.pull.fetch_soon();
+        c.tick(t).await;
+        confirm_withdrawn(&c.fx.store, did, &public).await.unwrap();
+        if ground == Before {
+            let seen = RevokedSet::from_keys([&public]);
+            revocation::remember(&ks, &seen).await.unwrap();
+        }
+        c.pull.fetch_soon();
+        c.tick(t + 1).await;
+        assert!(!c.fx.holds(&c.fx.new_ka), "{ground:?}");
+
+        // The document as it is again later: it lists the key no more.
+        let document = json!({ "id": did });
+        let revokes = json!({ "id": did, "verificationMethod": [{
+            "id": c.kid("key-2"), "type": "Multikey", "controller": did,
+            "publicKeyMultibase": public, "revoked": "2026-01-01T00:00:00Z",
+        }]});
+        match ground {
+            None | Before => {}
+            Document => {
+                let stated = RevokedSet::in_document(Some(did), Some(&revokes));
+                assert_eq!(stated.keys(), std::slice::from_ref(&public));
+                let secrets = &c.fx.secret_store;
+                identity::enforce_revocations(&c.fx.identity, &c.fx.store, secrets, &stated)
+                    .await
+                    .unwrap();
+            }
+            Withdrawal | Halt => {
+                let destroy = ground == Withdrawal;
+                c.pull.stop(&c.fx.identity, destroy, "test".into()).await;
+                c.pull.persist_withdrawal(&c.fx.ctx(), t + 2).await;
+            }
+            Suspended => {
+                let stated = RevokedSet::in_document(Some("did:web:example.com"), Some(&revokes));
+                revocation::remember(&ks, &stated).await.unwrap();
+            }
+        }
+        let undone = undo_confirmation(&c.fx.store, did, Some(&document), &public).await;
+        assert_eq!(undone.is_ok(), ground == None, "{ground:?}: {undone:?}");
+        let refused = c.fx.remembered().await.contains(&public);
+        assert_eq!(refused, ground != None, "{ground:?}");
+    }
 }
 
 /// While the document cannot be read, a release older than the one installed
