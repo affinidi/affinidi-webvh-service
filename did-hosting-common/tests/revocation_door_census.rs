@@ -251,6 +251,12 @@ const EXEMPT: &[Exemption] = &[
         "setup's reprovision scan: whether a blob exists; uses no key",
     ),
     (
+        "did-hosting-common/src/server/setup_recipe/reprovision.rs::check_before_completing",
+        "fn check_before_completing(secrets_config:&SecretsConfig",
+        1,
+        "offline setup: whether the stored key is the bundle's; uses no key",
+    ),
+    (
         "did-hosting-common/src/server/cli_trust_task.rs::load_signer",
         "fn load_signer(path:&Path,resolver:&DIDCacheClient",
         1,
