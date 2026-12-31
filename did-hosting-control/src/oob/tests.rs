@@ -90,6 +90,15 @@ async fn post_from(
     if let Some(o) = origin {
         headers.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
     }
+    post_with(state, ip, doc, headers).await
+}
+
+async fn post_with(
+    state: &AppState,
+    ip: &str,
+    doc: &Value,
+    mut headers: HeaderMap,
+) -> (u16, HeaderMap, Value) {
     headers.insert(
         header::USER_AGENT,
         HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) Firefox/131.0"),
@@ -985,6 +994,88 @@ async fn redeem_0_7_issues_a_console_session_once() {
     let (status, _, body) = w.redeem_as(REDEEM_V0_7_TYPE, &rid).await;
     assert_ne!(status, 200, "{body}");
     assert_eq!(code(&body), "requestExpired", "{body}");
+}
+
+/// The console's `redeem`: its tokens are in cookies, and the signed answer
+/// says who signed in. Only from the console's origin, and only as `issue`.
+#[tokio::test]
+async fn a_console_redeem_puts_the_session_into_cookies() {
+    let w = world(true).await;
+    for version in [REDEEM_TYPE, REDEEM_V0_7_TYPE] {
+        let rid = w.approved(Exchange::Operational).await;
+        let redeem = async |console: &'static str, origin: Option<&str>| {
+            let doc = doc(
+                &w.starter,
+                version,
+                json!({"requestId": rid}),
+                "authentication",
+                Some(&rid),
+            )
+            .await;
+            let mut headers = HeaderMap::new();
+            headers.insert("x-console-session", HeaderValue::from_static(console));
+            if let Some(o) = origin {
+                headers.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+            }
+            post_with(&w.state, "198.51.100.4", &doc, headers).await
+        };
+        for origin in [None, Some("null"), Some("https://evil.example")] {
+            let (status, h, _) = redeem("issue", origin).await;
+            assert_eq!(status, 403, "{origin:?}");
+            assert!(h.get(header::SET_COOKIE).is_none());
+        }
+        let (status, h, body) = redeem("current", Some(PORTAL)).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(h.get(header::SET_COOKIE).is_none());
+
+        // None of those spent the approval.
+        let (status, h, body) = redeem("issue", Some(PORTAL)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["proof"]["proofPurpose"], "authentication", "{body}");
+        let set: Vec<&str> = h
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(set.len(), 2, "{set:?}");
+        let refresh = set[1]
+            .strip_prefix("__Host-did-hosting-refresh=")
+            .and_then(|c| c.split(';').next())
+            .unwrap();
+        assert!(
+            get_session_by_refresh(&w.state.sessions_ks, refresh)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let ext = &body["payload"]["ext"][super::http::SESSION_EXT_NAMESPACE];
+        assert!(ext.get("tokens").is_none(), "{body}");
+        assert_eq!(ext["session"]["subject"], w.member.did, "{body}");
+        assert!(!body.to_string().contains(refresh), "{body}");
+    }
+}
+
+/// A `redeem` that completes nothing sets no cookie.
+#[tokio::test]
+async fn a_console_redeem_that_is_not_done_sets_no_cookie() {
+    let w = world(true).await;
+    let rid = w.request().await;
+    w.claim(Exchange::Operational, &rid).await;
+    let redeem = doc(
+        &w.starter,
+        REDEEM_V0_7_TYPE,
+        json!({"requestId": rid}),
+        "authentication",
+        Some(&rid),
+    )
+    .await;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-console-session", HeaderValue::from_static("issue"));
+    headers.insert(header::ORIGIN, HeaderValue::from_static(PORTAL));
+    let (status, h, body) = post_with(&w.state, "198.51.100.4", &redeem, headers).await;
+    assert_eq!(status, 202, "{body}");
+    assert!(h.get(header::SET_COOKIE).is_none());
+    assert_signed_without_tokens(&body);
 }
 
 /// "Not yet" under `redeem/0.7` is a signed next step, answered 202.

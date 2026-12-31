@@ -42,6 +42,8 @@ use trust_tasks_rs::{
 };
 
 use did_hosting_common::did_ops::DidRecord;
+use did_hosting_common::server::auth::console_session::session_token;
+use did_hosting_common::server::auth::extractor::AuthState;
 use did_hosting_common::server::error::{AgentNameError, ValidationKind};
 use did_hosting_common::server::trust_tasks::{DispatchOutcome, ProofRule, run_pipeline};
 
@@ -149,7 +151,7 @@ macro_rules! control_tasks {
                         Box::pin(serve::<$($seg)::+::Payload, _>(
                             state,
                             bearer,
-                            https.map(|h| h.headers),
+                            https,
                             self_certified,
                             self_registered,
                             transport,
@@ -379,7 +381,7 @@ pub(crate) static SERVED_TRUST_TASK_URIS: std::sync::LazyLock<Vec<&'static str>>
 async fn serve<P, V>(
     state: &AppState,
     bearer: Option<&AuthClaims>,
-    headers: Option<&axum::http::HeaderMap>,
+    https: Option<&crate::messaging::HttpsFacts<'_>>,
     self_certified: Option<&crate::webs_self_register::SelfCertifiedWebs>,
     self_registered: Option<&crate::account_register::SelfRegisteredAccount>,
     transport: &(impl TransportHandler + Sync),
@@ -423,7 +425,7 @@ where
                 // The identity: a did:scid issuer without its `src` locator.
                 caller: parties.issuer.as_deref().map(did_hosting_common::scid::identity),
                 bearer,
-                headers,
+                https,
                 // Only the type the gate verified it for: a self-certified
                 // did:webs has no standing on any other row.
                 self_certified: self_certified.filter(|_| {
@@ -461,8 +463,9 @@ pub(crate) struct Cx<'a> {
     /// The bearer session an HTTPS request presented, if any. Its assurance
     /// level applies only when its subject is the proven caller.
     bearer: Option<&'a AuthClaims>,
-    /// The headers of an HTTPS request, for [`Cx::bearer_token_id`].
-    headers: Option<&'a axum::http::HeaderMap>,
+    /// What HTTPS knows of the request, for [`Cx::bearer_token_id`] and the
+    /// tokens of a sign-in.
+    https: Option<&'a crate::messaging::HttpsFacts<'a>>,
     /// A `did:webs` outside the ACL that the gate verified against the key
     /// event log its own `did/register/0.1` submits
     /// ([`crate::webs_self_register`]). Set on that row alone; `None` on every
@@ -489,7 +492,14 @@ impl Cx<'_> {
         })
     }
 
-    /// The bearer session the request presented, when it presented one.
+    /// Where a session this task issues puts its tokens
+    /// ([`crate::console::delivery`]).
+    pub fn console_delivery(&self) -> Result<Option<&crate::console::ConsoleExchange>, AppError> {
+        crate::console::delivery(self.https)
+    }
+
+    /// The bearer session the request presented (or the console's, from its
+    /// cookie), when it presented one.
     pub fn bearer_session(&self) -> Option<&AuthClaims> {
         self.bearer
     }
@@ -499,13 +509,10 @@ impl Cx<'_> {
     /// it came from apart from a later one under the same session id.
     pub fn bearer_token_id(&self) -> Option<String> {
         let bearer = self.bearer?;
-        let header = self.headers?.get(axum::http::header::AUTHORIZATION)?;
-        let (scheme, token) = header.to_str().ok()?.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return None;
-        }
+        let console = self.state.console_origin();
+        let token = session_token(self.https?.headers, console.as_ref()).ok()??;
         let keys = self.state.jwt_keys.as_deref()?;
-        let claims = keys.decode(token.trim()).ok()?;
+        let claims = keys.decode(&token).ok()?;
         (claims.session_id == bearer.session_id && !claims.jti.is_empty()).then_some(claims.jti)
     }
 

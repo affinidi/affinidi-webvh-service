@@ -11,7 +11,8 @@ use super::*;
 ///
 /// Read by a bound-key row's admission and handler (`ProofRule::BoundKey`),
 /// which is served over HTTPS alone, and for the id of the access token a
-/// step-up is opened with (`Cx::bearer_token_id`).
+/// step-up is opened with (`Cx::bearer_token_id`), and by the tasks that
+/// issue a session (`console`).
 pub(crate) struct HttpsFacts<'a> {
     /// The client address, as `routes::trust_tasks` resolved it; `None` for a
     /// direct call with no socket (tests), which shares one bucket.
@@ -22,6 +23,9 @@ pub(crate) struct HttpsFacts<'a> {
     /// than look up again: wallet sign-in's request the document names
     /// (`oob::http::admit`). Unset until admission runs.
     pub admitted: std::sync::OnceLock<Option<String>>,
+    /// Set when the request is the console's: a session it issues goes into
+    /// cookies.
+    pub console: Option<crate::console::ConsoleExchange>,
 }
 
 /// Route one Trust Task document, for **every** transport.
@@ -985,7 +989,7 @@ impl Gate<'_, '_> {
         // refused below as `unsupportedType`.
         if crate::trust_tasks_auth::owns(type_uri) {
             return Ok(RoutedReply::Document(
-                crate::trust_tasks_auth::dispatch(state, transport, policy, doc)
+                crate::trust_tasks_auth::dispatch(state, self.https, transport, policy, doc)
                     .await
                     .ok_or(DIDCommServiceError::Internal(
                         "auth dispatch produced no reply".into(),

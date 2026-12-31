@@ -185,7 +185,9 @@ pub async fn security_headers(
 /// This is deliberately permissive but safe: credentials are never reflected
 /// (wildcard origin forbids `Access-Control-Allow-Credentials: true`), and
 /// management (`POST /api/trust-tasks`) authenticates with signed documents
-/// and bearer JWTs rather than cookies — so a
+/// and bearer JWTs, or on the control plane with the console's cookies, which
+/// it takes only from the console's own origin
+/// ([`auth::console_session`]) — so a
 /// wildcard origin grants a cross-origin page nothing it could not already
 /// fetch server-to-server, while still blocking it from reading authenticated
 /// responses it has no token for.

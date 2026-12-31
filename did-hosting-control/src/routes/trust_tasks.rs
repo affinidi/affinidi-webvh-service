@@ -271,6 +271,10 @@ pub async fn dispatch_trust_task(
         .as_deref()
         .ok_or_else(|| AppError::Config("server_did not configured".into()))?;
 
+    // Whether this is the console's, before anything else is done for it: a
+    // forged one is refused here, whatever its document says.
+    let console = crate::console::ConsoleExchange::open(&state, headers)?;
+
     // ─── 1b. Per-type document size, decided from the body alone —
     //         before it is parsed into `TrustTask<Value>` — on every
     //         transport (`size`). The route mount already caps the raw
@@ -413,8 +417,9 @@ pub async fn dispatch_trust_task(
         headers,
         body_len: body.len(),
         admitted: std::sync::OnceLock::new(),
+        console,
     };
-    match crate::messaging::dispatch_trust_task_doc(
+    let answer = match crate::messaging::dispatch_trust_task_doc(
         &state,
         &peer,
         auth.as_ref(),
@@ -425,12 +430,12 @@ pub async fn dispatch_trust_task(
         large_doc_charge,
     )
     .await
-    .map_err(|e| AppError::Internal(e.to_string()))?
     {
+        Err(e) => Err(AppError::Internal(e.to_string())),
         // The framework outcome keeps its reject code, which is the whole reason
         // the router hands it back whole: SPEC's status table is HTTPS's alone.
-        crate::messaging::RoutedReply::Framework(outcome) => Ok(into_response(*outcome)),
-        crate::messaging::RoutedReply::Document(value) => {
+        Ok(crate::messaging::RoutedReply::Framework(outcome)) => Ok(into_response(*outcome)),
+        Ok(crate::messaging::RoutedReply::Document(value)) => {
             // `trust_tasks_auth::dispatch` (the auth family's own local
             // dispatcher — see `messaging::route_trust_task_doc`) hands back a
             // bare serialised document, success or `trust-task-error` alike,
@@ -456,9 +461,10 @@ pub async fn dispatch_trust_task(
             set_retry_after(&mut response, retry_after);
             Ok(response)
         }
-        crate::messaging::RoutedReply::Terminal => Ok(StatusCode::NO_CONTENT.into_response()),
-        crate::messaging::RoutedReply::Sealed(sealed) => Ok(sealed_response(sealed)),
-    }
+        Ok(crate::messaging::RoutedReply::Terminal) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Ok(crate::messaging::RoutedReply::Sealed(sealed)) => Ok(sealed_response(sealed)),
+    };
+    crate::console::deliver(&state, https.console, answer).await
 }
 
 /// A bound-key row's reply (`RoutedReply::Sealed`), with the status its

@@ -2,6 +2,7 @@
 //! the session-store backend and the request extractors.
 
 pub mod backend;
+pub mod console_session;
 pub mod extractor;
 pub mod jwt;
 pub mod session;

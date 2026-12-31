@@ -15,6 +15,8 @@
 //!   VTI Wallet extension, the did-hosting UI's own wallet login and its
 //!   VTA-proxied SIOP login — see `trust_tasks_auth`). The console's session refresh went the same
 //!   way: `auth/refresh/0.2` over `/api/trust-tasks`, not a REST route;
+//! - `POST /api/auth/sign-out`, which ends the console's session and clears its
+//!   cookies (`crate::console`): only an HTTP answer can clear them;
 //! - the admin console's static assets, as the fallback (standalone mode).
 
 pub(crate) mod auth;
@@ -59,6 +61,10 @@ pub fn router_without_fallback() -> Router<AppState> {
         .route(
             "/api/auth/challenge",
             post(auth::challenge).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/api/auth/sign-out",
+            post(crate::console::sign_out).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)),
         )
         .route("/api/health", get(health::health))
         .route(

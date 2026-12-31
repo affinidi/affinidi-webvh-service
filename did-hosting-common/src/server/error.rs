@@ -111,6 +111,14 @@ pub enum AppError {
     #[error("step-up required: {0}")]
     StepUpRequired(String),
 
+    /// A console request that did not come from the console's own address
+    /// (`auth::console_session`). Renders to **403** with `{ "error":
+    /// "console_origin", "console": "<address>" }`, so the console can say
+    /// where to open it; `null` when `public_url` allows no cookie session.
+    /// The address is `public_url`'s, which is public.
+    #[error("not sent from the console's own address")]
+    ConsoleOrigin { console: Option<String> },
+
     /// The request is malformed or refused on its content. `kind` is the
     /// machine-readable classification wire codes are chosen from; `message`
     /// is for people and never read for that purpose.
@@ -526,6 +534,7 @@ impl AppError {
             AppError::Unauthorized(_) => "unauthorized".into(),
             AppError::Forbidden(_) => "forbidden".into(),
             AppError::StepUpRequired(_) => "step_up_required".into(),
+            AppError::ConsoleOrigin { .. } => "console_origin".into(),
             AppError::Validation { message, .. } => sanitize_user_message(message),
             AppError::Conflict(msg) => sanitize_user_message(msg),
             AppError::QuotaExceeded { message, .. } => sanitize_user_message(message),
@@ -556,6 +565,7 @@ impl IntoResponse for AppError {
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
             AppError::StepUpRequired(_) => StatusCode::FORBIDDEN,
+            AppError::ConsoleOrigin { .. } => StatusCode::FORBIDDEN,
             AppError::Validation { .. } => StatusCode::BAD_REQUEST,
             AppError::QuotaExceeded { .. } => StatusCode::FORBIDDEN,
             AppError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -643,6 +653,10 @@ impl IntoResponse for AppError {
             AppError::StepUpRequired(_) => serde_json::json!({
                 "error": "step_up_required",
                 "required_acr": "aal2",
+            }),
+            AppError::ConsoleOrigin { console } => serde_json::json!({
+                "error": "console_origin",
+                "console": console,
             }),
             _ => serde_json::json!({ "error": self.user_message() }),
         };

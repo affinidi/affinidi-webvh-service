@@ -145,6 +145,7 @@ control plane on every connect.
 | Symptom | Cause and fix |
 |---|---|
 | The passkey prompt never appears | WebAuthn needs `public_url` set and the console served from that origin over `https` (or `http://localhost`). |
+| `403` `console_origin` | The console was opened at another address than `public_url`, which the answer names as `console`. Open it there, or correct `public_url` (`null`: `public_url` is unset, or plain `http` on another machine). See [deployment](deployment.md#the-consoles-address). |
 | An invite fails after a few attempts | Five wrong claim codes cancel the invite. Mint a new one: `invite --did <did> --role <role>`, or from the console. |
 | A wallet sign-in shows no location | No GeoIP database is configured; see [GeoIP](geoip.md). |
 | `429 Too Many Requests` on `POST /api/trust-tasks` | A per-address limit: challenges, passkey logins, invite redemption, self-registration, or `server/info` and capability discovery (120 a minute together; over TSP and DIDComm the answer is `unavailable`, and senders outside the ACL also share 600 a minute). Behind a reverse proxy, set `server.trusted_proxies` so clients are told apart (see [deployment](deployment.md)). |

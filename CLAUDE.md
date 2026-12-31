@@ -268,6 +268,13 @@ is `did_hosting_common::server::trust_tasks::bound::verify_sender_bound`
   new row; never a hand-built reply. `POST /api/trust-tasks` is the HTTPS
   binding of the same dispatch: the document's proof authorises, a bearer
   session is optional context.
+- **Console sessions in cookies** (`did_hosting_common::server::auth::console_session`,
+  `did-hosting-control/src/console.rs`). A cookie is read, or set, only for a
+  request with `X-Console-Session` that passed `console_request` (its `Origin`
+  is `public_url`'s); never as a fallback for a bearer. A new task that issues
+  tokens asks `console::delivery` before it spends anything, and keeps the
+  tokens out of the answer with `ConsoleExchange::keep` or `withhold`: replies
+  are signed, so nothing can take them out later.
 - **Bound-key rows: `auth/oob/*`** (wallet sign-in with a trigger link,
   `did-hosting-control/src/oob`). Served through **`vti_oob_server`**, the
   one implementation of the exchange the VTI services share: never extend a
