@@ -101,10 +101,14 @@ fn legacy_refresh_key(token: &str) -> Option<String> {
 /// Lets [`demote_non_passkey_step_up_sessions`] find one subject's sessions
 /// without a full `session:` table scan. Written by [`store_session`],
 /// removed by [`delete_session`] and [`cleanup_expired_sessions`] — every
-/// path that writes or removes a `session:` row keeps this in lockstep.
+/// path that writes or removes a `session:` row keeps this in lockstep. What
+/// a stop between two writes leaves without its session, the sweep removes.
 fn session_did_key(did: &str, session_id: &str) -> String {
-    format!("session-did:{did}:{session_id}")
+    format!("{SESSION_DID_INDEX_PREFIX}{did}:{session_id}")
 }
+
+/// Every `session_did_key` row starts with this.
+const SESSION_DID_INDEX_PREFIX: &str = "session-did:";
 
 /// Prefix over `session_did_key` entries for `did` — every one of its
 /// sessions. The trailing colon disambiguates DIDs that are a prefix of one
@@ -1169,6 +1173,36 @@ pub async fn cleanup_expired_sessions(
             }
         }
     }
+    // The same for the index by subject. Read and removed under the row's lock,
+    // and written again when another process stored the session in between: a
+    // demotion finds a subject's sessions by this index alone.
+    let mut did_walk = sessions.walk(SESSION_DID_INDEX_PREFIX, CLEANUP_PAGE_ROWS);
+    while let Some(rows) = did_walk.next_page().await? {
+        for (key, value) in rows {
+            let Ok(session_id) = String::from_utf8(value) else {
+                sessions.remove(key).await?;
+                removed += 1;
+                continue;
+            };
+            let indexes = |s: &Session| session_did_key(&s.did, &s.session_id).into_bytes() == key;
+            if get_session(sessions, &session_id)
+                .await?
+                .is_some_and(|s| indexes(&s))
+            {
+                continue;
+            }
+            let _row = lock_session(&session_id).await;
+            if get_session(sessions, &session_id)
+                .await?
+                .is_some_and(|s| indexes(&s))
+            {
+                continue;
+            }
+            sessions.remove(key.clone()).await?;
+            restore_session_indexes(sessions, &session_id).await?;
+            removed += 1;
+        }
+    }
     // The first index shape, without the subject: never read, so dropped.
     let mut legacy_walk = sessions.walk(LEGACY_SESSION_KEY_INDEX_PREFIX, CLEANUP_PAGE_ROWS);
     while let Some(rows) = legacy_walk.next_page().await? {
@@ -2078,6 +2112,78 @@ mod demotion_index_tests {
                 .unwrap(),
             "cleanup_expired_sessions must remove the did-index entry too"
         );
+    }
+
+    /// An index entry without its session, or that names a subject the session
+    /// does not have, goes with the sweep; those of live sessions stay.
+    #[tokio::test]
+    async fn the_sweep_removes_did_index_entries_without_their_session() {
+        let (ks, _dir) = make_ks().await;
+        let mut live = session("did:example:carol", "s-carol-1", "aal1", vec!["did".into()]);
+        live.refresh_expires_at = Some(now_epoch() + 3600);
+        store_session(&ks, &live).await.unwrap();
+        let challenge = Session {
+            state: SessionState::ChallengeSent,
+            created_at: now_epoch(),
+            refresh_token: None,
+            refresh_expires_at: None,
+            ..session("did:example:erin", "s-erin-1", "aal1", vec![])
+        };
+        store_session(&ks, &challenge).await.unwrap();
+        for (key, id) in [
+            (session_did_key("did:example:dana", "s-gone"), "s-gone"),
+            (
+                session_did_key("did:example:dana", "s-carol-1"),
+                "s-carol-1",
+            ),
+        ] {
+            ks.insert_raw(key, id.as_bytes().to_vec()).await.unwrap();
+        }
+        ks.insert_raw(session_did_key("did:example:dana", "odd"), vec![0xff])
+            .await
+            .unwrap();
+
+        cleanup_expired_sessions(&ks, 300).await.unwrap();
+
+        let mut left = ks.prefix_keys_raw(SESSION_DID_INDEX_PREFIX).await.unwrap();
+        left.sort();
+        assert_eq!(
+            left,
+            [&live, &challenge].map(|s| session_did_key(&s.did, &s.session_id).into_bytes())
+        );
+    }
+
+    /// Another process that stores the session while the sweep removes its
+    /// entry: whenever that lands, a stored session can be found by subject.
+    #[tokio::test]
+    async fn the_sweep_leaves_a_session_stored_meanwhile_its_did_index() {
+        use crate::server::store::test_support::Turns;
+        let mut met = false;
+        for pause in 0.. {
+            let (ks, _dir) = make_ks().await;
+            let mut stored = session("did:example:dana", "s-1", "aal1", vec!["did".into()]);
+            stored.refresh_expires_at = Some(now_epoch() + 3600);
+            let key = session_did_key(&stored.did, &stored.session_id);
+            ks.insert_raw(key.clone(), b"s-1".to_vec()).await.unwrap();
+            let mut sweep = Turns::new(cleanup_expired_sessions(&ks, 300));
+            let done = sweep.pause(pause).await;
+            if let Some(result) = done {
+                result.unwrap();
+                break;
+            }
+            met = true;
+            let mut batch = ks.batch();
+            batch.insert_raw(
+                &ks,
+                session_key(&stored.session_id),
+                serde_json::to_vec(&stored).unwrap(),
+            );
+            batch.insert_raw(&ks, key.clone(), b"s-1".to_vec());
+            batch.commit().await.unwrap();
+            sweep.finish().await.unwrap();
+            assert!(ks.contains_key(key).await.unwrap(), "pause {pause}");
+        }
+        assert!(met, "the sweep never paused");
     }
 }
 
