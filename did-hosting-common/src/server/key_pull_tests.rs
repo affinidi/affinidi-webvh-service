@@ -4748,7 +4748,12 @@ async fn an_incomplete_release_withdraws_nothing_and_brings_its_new_key() {
 
     let before = fx.secret_store.snapshot();
     for first in [true, false] {
-        let v2 = release(&fx.did, 2, all[1..].to_vec()).await;
+        // Of its keys only the new one, and the held key-agreement key.
+        let some = [&kem, &fx.kid("key-1")];
+        let some = all
+            .iter()
+            .filter(|e| some.iter().any(|k| e["keyId"] == k.as_str()));
+        let v2 = release(&fx.did, 2, some.cloned().collect()).await;
         let outcome = sealed_pull_at(&fx.ctx(), v2, now_epoch()).await;
         let expected = match &outcome {
             PullOutcome::Installed { .. } => first,
@@ -4765,6 +4770,13 @@ async fn an_incomplete_release_withdraws_nothing_and_brings_its_new_key() {
             before.signing_key,
             "nor destroyed"
         );
+        let kept = fx.secret_store.snapshot();
+        assert!(before.operating_keys.len() >= 2);
+        for key in before.operating_keys.iter() {
+            let same = |k: &OperatingKey| k.kid == key.kid && k.private == key.private;
+            assert!(kept.operating_keys.iter().any(same), "{}", key.kid);
+        }
+        assert!(kept.retired.is_empty(), "none is moved to the retired ones");
         let _ = fx.reload().await;
         assert!(fx.resolves(&fx.kid("key-0")).await);
         assert!(fx.identity.signing_suspension().is_none(), "still signs");

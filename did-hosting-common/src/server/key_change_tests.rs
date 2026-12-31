@@ -1233,7 +1233,12 @@ async fn a_key_agreement_key_left_out_is_kept_beside_the_new_one() {
         }
         assert_eq!(c.uses(), [c.kid("sig-3"), c.kid("ka-3")]);
         assert!(c.fx.decrypts(&c.kid("key-2")).await);
-        assert!(c.fx.holds(&c.fx.signing) && c.fx.holds(&c.fx.new_ka));
+        // As keys in use, not as replaced ones that a grace period ends.
+        let held = c.fx.secret_store.snapshot();
+        for old in ["key-0", "key-2"] {
+            let old = c.kid(old);
+            assert!(held.operating_keys.iter().any(|k| k.kid == old), "{old}");
+        }
     }
     assert_eq!(c.vta.answers().len(), said);
     assert_eq!(lacked(&c).await, [c.kid("key-2")]);
@@ -1246,6 +1251,53 @@ async fn a_key_agreement_key_left_out_is_kept_beside_the_new_one() {
     assert!(c.vta.fetches() > fetches);
     assert!(!c.fx.holds(&c.fx.signing));
     assert!(lacked(&c).await.is_empty());
+}
+
+/// A signing key left out counts as replaced only when the VTA's notice had the
+/// service switch to another. Delivery alone does not say so.
+#[tokio::test]
+async fn a_signing_key_left_out_is_replaced_only_after_the_switch() {
+    let c = Change::new().await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    c.publish(&[]).await;
+    c.fx.reload().await;
+    c.switch(3);
+    c.pull.fetch_soon();
+    c.tick(c.now + 1).await;
+    assert_eq!(lacked(&c).await, [c.kid("key-0")]);
+    assert!(c.fx.holds(&c.fx.signing));
+
+    assert!(c.hear(&c.notice("switch").await).await);
+    c.tick(c.now + 2).await;
+    assert!(lacked(&c).await.is_empty());
+    assert!(!c.fx.holds(&c.fx.signing));
+}
+
+/// An incomplete release changes the state of no key: one that the document
+/// lists no more stays in the secret store as it was, until a complete one.
+#[tokio::test]
+async fn an_incomplete_release_leaves_a_key_the_document_dropped() {
+    let c = Change::new().await;
+    assert!(c.hear(&c.notice("deliver").await).await);
+    c.tick(c.now).await;
+    c.publish(&[]).await;
+    c.unpublish("key-0").await;
+    let entries = vec![
+        c.fx.entry("sig-3", &c.signing, "active"),
+        c.fx.entry("ka-3", &c.ka, "active"),
+    ];
+    c.vta.releases(3, entries);
+    c.pull.fetch_soon();
+    c.tick(c.now + 1).await;
+    assert_eq!(lacked(&c).await, [c.kid("key-2")]);
+    assert!(c.fx.holds(&c.fx.signing));
+
+    c.switch(4);
+    c.pull.fetch_soon();
+    c.tick(c.now + 600).await;
+    assert!(lacked(&c).await.is_empty());
+    assert!(!c.fx.holds(&c.fx.signing));
 }
 
 /// The ids of the keys the last release lacked.
