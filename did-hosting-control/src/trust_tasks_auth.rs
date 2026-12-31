@@ -1087,7 +1087,7 @@ async fn refresh_v2_arm(
         }
     }
 
-    let backend = crate::auth::DidHostingControlAuthBackend::for_refresh(state, &refresh_token)
+    let backend = crate::auth::DidHostingControlAuthBackend::from_state(state)
         .map_err(|e| denied(&doc, "refresh/backend", e))?
         .keeping_step_up(read_token_id);
 
@@ -1110,8 +1110,8 @@ async fn refresh_v2_arm(
     let mut value = serde_json::to_value(&resp).map_err(|e| denied(&doc, "refresh/response", e))?;
 
     // A session ended or demoted while this refresh was in flight (its
-    // passkey revoked, its ACL entry removed) stays so: the rotation was
-    // written from the row as it stood before.
+    // passkey revoked, its ACL entry removed) stays so, whatever the refresh
+    // had read by then.
     // The rotation this refresh wrote: a row that has moved on since is not
     // this refresh's to settle.
     let rotated_refresh_token = value["tokens"]["refreshToken"]
