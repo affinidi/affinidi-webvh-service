@@ -120,6 +120,7 @@ enum Command {
         strict: bool,
     },
     IdentityLiftSuspension(did_hosting_common::server::cli::LiftSuspensionArgs),
+    IdentityConfirmWithdrawn(did_hosting_common::server::cli::ConfirmWithdrawnArgs),
     IdentityClearWithdrawal(did_hosting_common::server::cli::ClearWithdrawalArgs),
     /// Add an access control entry
     AddAcl {
@@ -299,6 +300,13 @@ async fn main() {
             std::process::exit(code);
         }
         Some(Command::IdentityLiftSuspension(args)) => {
+            let result = match AppConfig::load(config) {
+                Ok(config) => args.run(&config.store, config.server_did.as_deref()).await,
+                Err(e) => Err(e.into()),
+            };
+            or_exit("Error", result);
+        }
+        Some(Command::IdentityConfirmWithdrawn(args)) => {
             let result = match AppConfig::load(config) {
                 Ok(config) => args.run(&config.store, config.server_did.as_deref()).await,
                 Err(e) => Err(e.into()),

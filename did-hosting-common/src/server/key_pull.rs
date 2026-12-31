@@ -134,15 +134,21 @@
 //!   `holdUntil`. Only the release in hand shows holder status, and a higher
 //!   `bundleVersion` with the same keys is normal for a non-holder. The
 //!   first 2.0 release has nothing to compare with and destroys nothing;
-//! - never leaving the service without a key its DID document lists for it
-//!   (its signing and key-agreement key, and a held post-quantum key peers
-//!   rely on): a release that does (an empty one, or one with a key missing)
-//!   is **incomplete**. It is an error, not a withdrawal:
-//!   nothing is installed, every held key stays, and the VTA is asked again
-//!   at the backoff, however many attempts that takes, as it is while it
-//!   answers `unavailable` (a change of the DID is unfinished). A key the DID log
-//!   revokes is refused and destroyed all the same, and a VTA withdraws a
-//!   DID's whole key set with `failedPrecondition` (below);
+//! - never ending a key that is still in use: a release that carries, in no
+//!   state, a key the service holds as active and the document still lists
+//!   under a verification relationship is **incomplete** (`missing_keys`; the
+//!   key is the same only by id and public key). So is one that lacks another
+//!   held, listed key its omission would withdraw. An incomplete release
+//!   destroys nothing, changes the state of no key, is not recorded and not
+//!   answered `adopted`. The `active` keys it brings are installed beside those
+//!   held, and the VTA is asked again at the backoff, however many attempts
+//!   that takes, as it is while it answers `unavailable` (a change of the DID
+//!   is unfinished). An operator who knows that the release is right confirms
+//!   it (`confirm_withdrawn`), and the key is destroyed. A key the DID log
+//!   revokes is refused and destroyed all the same, and a VTA withdraws a DID's
+//!   whole key set with `failedPrecondition` (below). One exception, a
+//!   deliberate departure from the definition: a signing key that the VTA's own
+//!   verified notice had the service switch away from (`replaced_keys`);
 //! - `active` keys installed; `staged` keys the document does not list yet
 //!   installed to decrypt only (only keys the document lists ever sign), and
 //!   a staged key the document already lists not loaded until it is released
@@ -236,7 +242,7 @@ use super::key_change::{self, KeyState, LoadedRelease};
 use super::key_import::{ImportFlags, InstallTarget};
 use super::key_order::{self, BEHIND_PREFIX};
 use super::revocation::{self, RevokedSet};
-use super::secret_store::{OperatingKey, SecretStore, ServerSecrets};
+use super::secret_store::{OperatingKey, OperatingKeyRole, SecretStore, ServerSecrets};
 use super::store::{KS_IDENTITY, KeyspaceHandle, RawKvPair, Store};
 
 /// The refusal that says the context has no DID whose keys may be used:
@@ -3274,10 +3280,14 @@ fn holder_of_record(entries: &[ReleasedEntry]) -> bool {
 ///
 /// - One the document lists no more, that is not staged.
 /// - One it still lists, when the VTA's verified notice had the service switch
-///   to another of its kind (`switched`), and the release gives that one. The
-///   VTA releases no signing key past its switch, and takes it out of the
-///   document only after the service has answered. On no other ground is a
-///   listed key taken to be replaced ([`missing_keys`]).
+///   to another key of its type (`switched`), and the release gives that one.
+///
+/// The second is a deliberate departure from the definition of an incomplete
+/// bundle, by which such a key is missing. The VTA releases no signing key past
+/// its switch, and takes it out of the document only after the service has
+/// answered, so by the definition no change of a signing key would end. The
+/// notice is the VTA's own word that this key is replaced. On no other ground
+/// is a listed key taken to be ([`missing_keys`]).
 fn replaced_keys(
     did: &str,
     keys: &[HeldKey],
@@ -3488,9 +3498,7 @@ fn keys_held(
     for old in &held.retired {
         let pair = OperatingKey {
             kid: old.ka_kid.clone(),
-            role: OperatingKeyRole::of_key_type(
-                &vta_sdk::keys::KeyType::X25519,
-            ),
+            role: OperatingKeyRole::of_key_type(&vta_sdk::keys::KeyType::X25519),
             key_type: vta_sdk::keys::KeyType::X25519,
             private: old.key_agreement_key.clone(),
         };
@@ -3739,6 +3747,7 @@ fn keep_held(
             || !(r.key_agreement_key.is_empty() || kept.contains(&r.key_agreement_key))
             || r.operating_keys.iter().any(|k| !kept.contains(&k.private))
     });
+    revocation::purge(secrets, revoked);
 }
 
 /// The highest `bundleVersion` installed for `did`, if any.
@@ -3929,9 +3938,12 @@ fn hold_retiring(
 ///    the held *active* keys it omits ([`held_active_keys`]), never a held
 ///    staged key or a key held to decrypt, whose hold runs to its end. A key
 ///    only an unverified document shows to be active is suspended, not
-///    destroyed ([`omitted_keys`]). A release that would leave the service
-///    without a key the document lists for it ([`missing_listed_keys`]) is
-///    [`Incomplete`]: nothing is installed, withdrawn or recorded;
+///    destroyed ([`omitted_keys`]). A release that lacks a key still in use
+///    ([`missing_keys`]) is [`Incomplete`]: it withdraws and replaces nothing
+///    and is not recorded, and of steps 6 and 7 only the install of its
+///    `active` keys happens, beside every key held. Those the operator
+///    confirmed as withdrawn ([`confirm_withdrawn`]) are destroyed instead,
+///    and the release is looked at again;
 /// 6. the `active` keys, and the `staged` keys the document does not list
 ///    yet, through the one install path ([`super::key_import::install_bundle_with`]);
 ///    a `staged` key loads to decrypt only and never signs, because only the
@@ -4130,6 +4142,15 @@ async fn install_release(
     };
     let incomplete =
         (!missing.is_empty()).then(|| incomplete_reason(version, carried, &missing, false));
+    let publics = |active: bool| -> Vec<String> {
+        entries
+            .iter()
+            .filter(|e| matches!(e.state, ReleasedKeyState::Active) == active)
+            .map(|e| e.public.clone())
+            .collect()
+    };
+    let (active, mut held_back) = (publics(true), publics(false));
+    held_back.extend(missing.iter().filter_map(|m| m.public_multibase.clone()));
     if incomplete.is_some() {
         // It destroys nothing and changes no key's state: only the `active`
         // keys it brings are installed, beside those held.
@@ -4141,13 +4162,6 @@ async fn install_release(
     // Which of the keys the document lists are used from here on, and what the
     // release is planned against: where it gives one key of a kind, the service
     // uses that one, and a listed key it holds back or lacks goes behind it.
-    let (active, held_back): (Vec<_>, Vec<_>) = entries
-        .iter()
-        .partition(|e| matches!(e.state, ReleasedKeyState::Active));
-    let publics =
-        |of: &[&ReleasedEntry]| -> Vec<String> { of.iter().map(|e| e.public.clone()).collect() };
-    let (active, mut held_back) = (publics(&active), publics(&held_back));
-    held_back.extend(missing.iter().filter_map(|m| m.public_multibase.clone()));
     let behind = key_order::behind(&identity.did, &document, &active, &held_back);
     let behind_before = match key_order::load(ctx.store, &identity.did).await {
         Ok(keys) => keys,
@@ -4265,6 +4279,16 @@ async fn install_release(
             .0
             .secrets
             .extend(still_staged.iter().map(|(k, _)| entry_of(k)));
+        // The plan needs the pair the document lists. A key of it that the
+        // release lacks is the one held.
+        if let Some(pair) = super::identity::kids_from_document(&identity.did, &document) {
+            let lacking = held_now.iter().filter(|k| {
+                let kid = &k.key.kid;
+                (*kid == pair.signing_kid || *kid == pair.ka_kid)
+                    && missing.iter().any(|m| m.kid == *kid)
+            });
+            bundle.0.secrets.extend(lacking.map(|k| entry_of(&k.key)));
+        }
         let target = InstallTarget {
             document: Some(&document),
             server_did: ctx.server_did,
@@ -4282,11 +4306,19 @@ async fn install_release(
         .await
         {
             Ok(mut plan) => {
-                notes.append(&mut plan.notes);
+                // An incomplete release replaces nothing, whatever the plan says.
+                if incomplete.is_none() {
+                    notes.append(&mut plan.notes);
+                }
                 hold_retiring(&mut plan.secrets, &retiring, &mut notes);
                 revocation::purge(&mut plan.secrets, &replaced);
                 if let (Some(held), true) = (&existing, incomplete.is_some()) {
                     keep_held(&mut plan.secrets, held, &held_now, &revoked);
+                    notes.push(
+                        "The active keys of an incomplete release are installed beside the held \
+                         ones."
+                            .into(),
+                    );
                 }
                 Some(plan.secrets)
             }

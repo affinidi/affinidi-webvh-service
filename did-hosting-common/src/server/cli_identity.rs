@@ -304,6 +304,41 @@ pub async fn run_lift_suspension(
     Ok(())
 }
 
+/// `identity-confirm-withdrawn` — list the keys the VTA's last release lacked,
+/// or confirm that `key` is withdrawn
+/// ([`crate::server::key_pull::confirm_withdrawn`]). Offline.
+pub async fn run_confirm_withdrawn(
+    store_config: &StoreConfig,
+    server_did: Option<&str>,
+    key: Option<&str>,
+) -> CliResult {
+    use crate::server::key_pull::{confirm_withdrawn, keys_the_release_lacks};
+    let did = server_did.ok_or("server_did is not set — this service has no identity")?;
+    let store = Store::open(store_config).await?;
+    eprintln!();
+    if let Some(key) = key {
+        let kid = confirm_withdrawn(&store, did, key).await?;
+        eprintln!("  Confirmed: {kid} is withdrawn.");
+        eprintln!("  Start the service: it destroys the key at its next fetch from the VTA,");
+        eprintln!("  unless the VTA gives it again.");
+        eprintln!();
+        return Ok(());
+    }
+    let missing = keys_the_release_lacks(&store, did).await?;
+    if missing.is_empty() {
+        eprintln!("  The VTA's last release lacked no key this service needs.");
+    } else {
+        eprintln!("  Kept, though the VTA's last release lacks them (--key confirms that one is");
+        eprintln!("  withdrawn):");
+    }
+    for method in missing {
+        let public = method.public_multibase.unwrap_or_default();
+        println!("{public} {}", method.kid);
+    }
+    eprintln!();
+    Ok(())
+}
+
 /// `identity-accept-older-log` — accept a local DID log older than the
 /// newest version recorded, resetting the mark. Offline.
 pub async fn run_accept_older_log(

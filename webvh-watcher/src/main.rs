@@ -107,6 +107,7 @@ enum Command {
         strict: bool,
     },
     IdentityLiftSuspension(did_hosting_common::server::cli::LiftSuspensionArgs),
+    IdentityConfirmWithdrawn(did_hosting_common::server::cli::ConfirmWithdrawnArgs),
     IdentityClearWithdrawal(did_hosting_common::server::cli::ClearWithdrawalArgs),
     #[command(flatten)]
     Keys(did_hosting_common::server::cli::KeysCommand),
@@ -146,6 +147,13 @@ async fn main() {
             std::process::exit(code);
         }
         Some(Command::IdentityLiftSuspension(args)) => {
+            let result = match AppConfig::load(cli.config) {
+                Ok(config) => args.run(&config.store, config.server_did.as_deref()).await,
+                Err(e) => Err(e.into()),
+            };
+            did_hosting_common::server::cli::exit_on_error("Error", result);
+        }
+        Some(Command::IdentityConfirmWithdrawn(args)) => {
             let result = match AppConfig::load(cli.config) {
                 Ok(config) => args.run(&config.store, config.server_did.as_deref()).await,
                 Err(e) => Err(e.into()),
