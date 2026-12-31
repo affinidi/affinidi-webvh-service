@@ -9,4 +9,6 @@
 - Each document gets at most one such signature. A copy gets the same error
   unsigned, as does a sender outside the ACL. This also applies to a member who
   sends the same document again after the control plane was too busy or its record
-  full: the second refusal is unsigned. A new document gets a signed one.
+  full: the second refusal is unsigned. A new document gets a signed one. A
+  document refused as too busy and later answered for good gets that answer
+  signed too.
