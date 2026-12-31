@@ -401,7 +401,7 @@ async fn write_config_and_secrets(
 ) -> Result<(), AppError> {
     let toml_str = toml::to_string_pretty(config)
         .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
-    std::fs::write(output_path, &toml_str)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(output_path, &toml_str)?;
     eprintln!("  Configuration written to {}", output_path.display());
 
     let secret_store = create_secret_store(config)?;
@@ -940,7 +940,7 @@ pub async fn run_setup_offline_prepare(
     if let Some(parent) = state_out.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&state_out, &state_toml)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(&state_out, &state_toml)?;
 
     eprintln!();
     eprintln!("  Offline setup step 1/2 complete.");
@@ -1102,7 +1102,7 @@ pub async fn run_setup_offline_complete(
 
     let toml_str = toml::to_string_pretty(&config)
         .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
-    std::fs::write(&state.config_output, &toml_str)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(&state.config_output, &toml_str)?;
     eprintln!(
         "  Configuration written to {}",
         state.config_output.display()

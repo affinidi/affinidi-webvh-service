@@ -371,6 +371,9 @@ holds a service's keys under the chosen name, setup refuses (exit code 4) unless
 `--force-reprovision` or `[reprovision].force = true` is set. A second service
 needs a secret name of its own.
 
+Files that setup creates are readable by their owner only. If the service runs as
+another user, give that user the right to read its config.
+
 **Uninstall.** `did-hosting-{daemon,server,control} uninstall` and
 `webvh-witness uninstall` list the managed secret entries and companion files,
 ask for a typed `DELETE`, and remove them (`--yes` skips the prompt). The store

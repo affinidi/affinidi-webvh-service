@@ -114,6 +114,24 @@ fn check_config_writable(config_path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(probe)
 }
 
+/// Write a file setup makes (the config, or an offline setup's state). It may
+/// hold a secret store's credential, so a new one is readable by its owner
+/// only. An existing one keeps its rights.
+pub fn write_setup_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
 /// Refuse to overwrite. Prints a stable-formatted message to stderr so
 /// CI scripts can grep for it, and returns an error suitable for
 /// bubbling up to the binary's exit-code mapper.
@@ -426,6 +444,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("cannot be written"), "{e}");
+    }
+
+    /// A new file is its owner's only; an existing one keeps its rights.
+    #[cfg(unix)]
+    #[test]
+    fn a_setup_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("config.toml");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        write_setup_file(&path, "a longer text").unwrap();
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_setup_file(&path, "short").unwrap();
+        assert_eq!(mode(), 0o640);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "short");
     }
 
     #[test]

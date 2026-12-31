@@ -239,7 +239,10 @@ pub async fn apply_recipe(
     }
     let toml_str = toml::to_string_pretty(&config)
         .map_err(|e| AppError::Config(format!("toml encode: {e}")))?;
-    std::fs::write(&recipe.output.config_path, &toml_str)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(
+        &recipe.output.config_path,
+        &toml_str,
+    )?;
     eprintln!(
         "  [setup-recipe] config written to {}",
         recipe.output.config_path.display()

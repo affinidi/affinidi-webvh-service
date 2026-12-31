@@ -1390,7 +1390,7 @@ pub async fn run_setup_offline_prepare(
     if let Some(parent) = state_out.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&state_out, &state_toml)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(&state_out, &state_toml)?;
 
     eprintln!();
     eprintln!("  Offline setup step 1/2 complete.");
@@ -1676,7 +1676,7 @@ async fn finalize_daemon_setup(
     context: Option<vta_setup::MintedContext>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let toml_str = toml::to_string_pretty(config)?;
-    std::fs::write(output_path, &toml_str)?;
+    did_hosting_common::server::setup_recipe::write_setup_file(output_path, &toml_str)?;
     eprintln!("  Configuration written to {}", output_path.display());
 
     // Persist secrets via the configured backend. `create_secret_store`

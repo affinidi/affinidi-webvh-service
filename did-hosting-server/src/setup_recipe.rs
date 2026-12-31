@@ -298,7 +298,7 @@ pub async fn apply_recipe(
         config_path: recipe.output.config_path.clone(),
     };
 
-    std::fs::write(
+    did_hosting_common::server::setup_recipe::write_setup_file(
         &recipe.output.config_path,
         &toml::to_string_pretty(&config)
             .map_err(|e| AppError::Config(format!("toml encode: {e}")))?,

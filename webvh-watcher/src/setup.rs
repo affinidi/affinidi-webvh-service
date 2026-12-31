@@ -374,7 +374,7 @@ pub async fn apply_recipe(
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(
+    did_hosting_common::server::setup_recipe::write_setup_file(
         &recipe.output.config_path,
         &toml::to_string_pretty(&config)?,
     )?;

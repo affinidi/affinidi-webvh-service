@@ -17,6 +17,9 @@
   name, or replace the keys with `--force-reprovision`, which `setup` now also
   takes without a recipe, and `setup-offline-prepare` too. A store that cannot be
   read is refused, not taken for empty.
+- Files that setup creates (the config, and the state of an offline setup) are
+  readable by their owner only. A service that runs as another user than setup
+  needs to be given the right to read its config.
 - Breaking for users of the library: `inspect_existing` returns a `Result`, and
   the wizards take a `force_reprovision` argument.
 - Breaking for users of the library: `OnlineProvisionOutcome::context_id` and

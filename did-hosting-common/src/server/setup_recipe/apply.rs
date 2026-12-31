@@ -120,7 +120,7 @@ pub enum VtaSetupOutcome {
 
 impl VtaSetupOutcome {
     /// The VTA context to record once the config and the secrets are saved
-    /// ([`SavedContext::record`](vta_setup::SavedContext::record)); `None` for a mode that leaves the service
+    /// ([`MintedContext::saved`]); `None` for a mode that leaves the service
     /// no credential to fetch keys with.
     pub fn context(&self) -> Option<MintedContext> {
         match self {
