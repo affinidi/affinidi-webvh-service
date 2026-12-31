@@ -14,8 +14,7 @@ import {
   installControlPlane,
   rejection,
   seal,
-  stubStorage,
-  tokenFor,
+  seedSession,
   type Sent,
 } from "./fake-control-plane";
 
@@ -70,10 +69,7 @@ afterEach(() => {
 
 describe("issuing an invite", () => {
   beforeEach(async () => {
-    stubStorage({
-      webvh_token: tokenFor(ADMIN, { session_id: "s" }),
-      webvh_auth_method: "passkey",
-    });
+    seedSession(ADMIN);
     await generateSessionKeypair();
   });
 
@@ -124,7 +120,7 @@ describe("issuing an invite", () => {
 describe("redeeming an invite", () => {
   beforeEach(() => {
     // A previous session in this browser must not ride along.
-    stubStorage({ webvh_token: tokenFor("did:web:someone-else.example") });
+    seedSession("did:web:someone-else.example");
   });
 
   it("presents both halves anonymously and unsigned, then binds the new passkey", async () => {
@@ -152,11 +148,12 @@ describe("redeeming an invite", () => {
     expect(get).not.toHaveBeenCalled();
     expect(create).toHaveBeenCalledWith({ publicKey: OPTIONS });
     const [first, second] = tasks(sent);
-    for (const { doc, bearer } of [first!, second!]) {
+    for (const { doc, console, credentials } of [first!, second!]) {
       expect(doc.proof).toBeUndefined();
       expect(doc.issuer).toBeUndefined();
       expect(doc.recipient).toBe(SERVICE_DID);
-      expect(bearer).toBeUndefined();
+      expect(console).toBeUndefined();
+      expect(credentials).toBe("omit");
     }
     expect(first!.doc.payload).toEqual({ token: "inv_tok", claimCode: "7kq4-mx2p-9tda" });
     expect(second!.doc.payload).toEqual({

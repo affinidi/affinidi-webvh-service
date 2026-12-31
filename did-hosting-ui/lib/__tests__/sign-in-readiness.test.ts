@@ -10,6 +10,7 @@ import {
   notSetUpNote,
   offersWalletSignIn,
   parseReadiness,
+  wrongAddressNote,
 } from "../sign-in-readiness";
 
 function fakeFetch(status: number, body: unknown): typeof fetch {
@@ -110,5 +111,18 @@ describe("sign-in readiness", () => {
         parseReadiness({ walletSignIn: "not-set-up", missingServices: ["SignInPortal", "Other"] }),
       ),
     ).toBe("Wallet sign-in isn't set up on this server yet: its DID doesn't list SignInPortal.");
+  });
+
+  it("says where the console works when it was opened elsewhere", () => {
+    const at = "https://dids.example.org";
+    expect(wrongAddressNote({ walletSignIn: "ready", console: at }, at)).toBeNull();
+    expect(wrongAddressNote({ console: at }, "https://10.0.0.5")).toContain(`only at ${at}.`);
+    // The port is part of the address.
+    expect(wrongAddressNote({ console: at }, `${at}:8443`)).toContain(`only at ${at}.`);
+    // No address allows sign-in: not a link to nowhere.
+    expect(wrongAddressNote({ console: null }, at)).toContain("public_url");
+    // A control plane that does not say.
+    expect(wrongAddressNote({ walletSignIn: "ready" }, at)).toBeNull();
+    expect(wrongAddressNote(null, at)).toBeNull();
   });
 });

@@ -60,7 +60,6 @@ import type * as AclShow from "./trust-tasks/acl/show/0.2/payload";
 import type * as AclGrant from "./trust-tasks/acl/grant/0.2/payload";
 import type * as AclRevoke from "./trust-tasks/acl/revoke/0.2/payload";
 import type * as AclChangeRole from "./trust-tasks/acl/change-role/0.2/payload";
-import type * as RevokeSession from "./trust-tasks/auth/revoke-session/0.2/payload";
 import type * as StepUpStart from "./trust-tasks/auth/step-up/start/0.2/payload";
 import type * as StepUpApprove from "./trust-tasks/auth/step-up/approve-response/0.7/payload";
 import type * as StepUpApproveRequest from "./trust-tasks/auth/step-up/approve-request/0.5/payload";
@@ -133,7 +132,6 @@ export const T = {
   passkeyRevokeFinish:
     `${TT}auth/passkey/revoke/finish/0.2` as const satisfies typeof PasskeyRevokeFinish.TYPE_URI,
   aclList: `${TT}acl/list/0.3` as const satisfies typeof AclList.TYPE_URI,
-  revokeSession: `${TT}auth/revoke-session/0.2` as const satisfies typeof RevokeSession.TYPE_URI,
   stepUpStart: `${TT}auth/step-up/start/0.2` as const satisfies typeof StepUpStart.TYPE_URI,
   stepUpApproveRequest:
     `${TT}auth/step-up/approve-request/0.5` as const satisfies typeof StepUpApproveRequest.TYPE_URI,

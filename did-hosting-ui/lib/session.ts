@@ -1,32 +1,27 @@
 /**
- * The browser's session state: the bearer tokens, which login produced them,
- * and what the access token says about the session.
+ * The browser's session state: who is signed in, until when, and by which
+ * login. Never a token: the control plane keeps the access and refresh tokens
+ * in `HttpOnly` cookies this page cannot read (`X-Console-Session`, see
+ * docs/architecture.md), and tells it only the facts below.
  *
- * Nothing here is trusted for authorisation — the control plane verifies the
- * token and the document proof on every request. The UI reads the claims only
- * to name its own `issuer` and the session it asks to step up.
+ * Nothing here is trusted for authorisation — the control plane checks the
+ * cookie and the document proof on every request. The UI reads it to name its
+ * own `issuer`, to renew in time, and to show whose session this is.
  *
- * Storage: the access token, refresh token and auth method live in an
- * in-memory cache first — every read in this module is synchronous and never
- * touches storage. The cache is mirrored to IndexedDB (fire-and-forget on
- * write) so a reload can restore it, and lazily restored from there the same
- * way `session-key.ts` restores the signing keypair. Never `localStorage`,
- * which a generic scrape enumerates in one line
- * (`Object.entries(localStorage)`).
+ * Storage: an in-memory cache first — every read in this module is synchronous
+ * — mirrored to IndexedDB so a reload can restore it, the same way
+ * `session-key.ts` restores the signing keypair. Consoles before this one kept
+ * the tokens themselves there; that database is deleted on first load.
  *
- * IndexedDB is not a boundary, though: any script running on this origin can
- * read these tokens from it, or from this module's memory. What protects a
- * session against such a script is the session keypair, which is generated
- * non-extractable (`session-key.ts`) and so cannot be copied out. The control
- * plane requires a proof on every task that acts (a bearer token alone is
- * refused with `proofRequired`), and a browser session's proofs are made with
- * that key; refreshing a session that bound a key also needs its proof. A
- * script on the origin can still use the key while the page is open — keeping
- * script off the origin (the CSP) is the boundary for that.
+ * What protects a session against a script on this origin is that it can copy
+ * neither the cookies nor the session keypair, which is generated
+ * non-extractable (`session-key.ts`) and signs every task that acts. A script
+ * can still use both while the page is open — keeping script off the origin
+ * (the CSP) is the boundary for that.
  *
- * Sign-out reaches every tab: `clearToken` announces it on a
- * `BroadcastChannel`, and a tab holding the same session drops its copy
- * ([`listenForSignOut`]).
+ * The cookies belong to the browser, so every tab is in the same session. A
+ * sign-in, a renewal and a sign-out are announced to the other tabs
+ * ([`listenForSession`]), and tabs take turns to renew.
  */
 
 import {
@@ -40,13 +35,13 @@ import type {
   Payload as RefreshPayload,
   Response as RefreshResponse,
 } from "./trust-tasks/auth/refresh/0.2/payload";
-// `trust-task.ts` imports `clearToken`/`getSessionSubjectDid` from this
+// `trust-task.ts` imports `endSession`/`getSessionSubjectDid` from this
 // module, so a static top-level import back the other way is a genuine
 // cycle, not one that "resolves fine": `trust-task.ts` declares `class
 // TrustTaskRejection extends ApiError` at module-eval time, and whichever of
 // the two modules a caller reaches first leaves the other only partially
 // evaluated when that class body runs — `ApiError` is still unbound and the
-// `extends` throws. A dynamic `import()` inside `refreshWithSessionKey` below defers
+// `extends` throws. A dynamic `import()` inside `sendRefresh` below defers
 // the load until first call, by which point both modules have finished
 // evaluating.
 
@@ -57,13 +52,83 @@ import type {
  *  wallet. */
 export type AuthMethod = "passkey" | "wallet";
 
+/** What the console knows of its session. Times are epoch seconds. */
+export interface ConsoleSession {
+  id: string;
+  /** The DID signed in: the `issuer` of every document the session signs. */
+  subject: string;
+  role: string;
+  /** When the access cookie lapses. */
+  expiresAt: number;
+  /** When the refresh cookie lapses; `null` if the session cannot be renewed. */
+  renewableUntil: number | null;
+  authMethod: AuthMethod;
+}
+
+/** The request header that makes a request the console's: `current` acts in
+ *  the cookies' session, `issue` signs in or renews. */
+export const CONSOLE_SESSION_HEADER = "X-Console-Session";
+
+/** What `auth/refresh` carries for a refresh token, which is in a cookie. */
+export const REFRESH_COOKIE_REFERENCE = "cookie:did-hosting-refresh";
+
+/** The `ext` namespace a sign-in's answer describes the session under. */
+const SESSION_EXT = "com.affinidi.did-hosting";
+
+function parseSession(value: unknown): ConsoleSession | null {
+  if (typeof value !== "object" || value === null) return null;
+  const v = value as Partial<ConsoleSession>;
+  const ok =
+    typeof v.id === "string" &&
+    v.id.length > 0 &&
+    typeof v.subject === "string" &&
+    v.subject.length > 0 &&
+    typeof v.role === "string" &&
+    Number.isFinite(v.expiresAt) &&
+    (v.renewableUntil === null || Number.isFinite(v.renewableUntil)) &&
+    (v.authMethod === "passkey" || v.authMethod === "wallet");
+  if (!ok) return null;
+  // Only these members: a stored record never carries anything else along.
+  return {
+    id: v.id!,
+    subject: v.subject!,
+    role: v.role!,
+    expiresAt: v.expiresAt!,
+    renewableUntil: v.renewableUntil!,
+    authMethod: v.authMethod!,
+  };
+}
+
+/**
+ * The session a sign-in or renewal issued, from its answer's `ext`. Throws
+ * when there is none: the control plane then set no cookies, and there is no
+ * session to go on with.
+ */
+export function sessionFromReply(payload: unknown, authMethod: AuthMethod): ConsoleSession {
+  const ext = (payload as { ext?: Record<string, { session?: Record<string, unknown> }> } | null)
+    ?.ext;
+  const s = ext?.[SESSION_EXT]?.session;
+  const seconds = (t: unknown) =>
+    typeof t === "string" ? Math.floor(Date.parse(t) / 1000) : undefined;
+  const session = parseSession({
+    id: s?.id,
+    subject: s?.subject,
+    role: s?.role,
+    expiresAt: seconds(s?.expiresAt),
+    renewableUntil: s?.renewableUntil === undefined ? null : seconds(s.renewableUntil),
+    authMethod,
+  });
+  if (!session) {
+    throw new Error("The control plane signed in without setting the session's cookies.");
+  }
+  return session;
+}
+
 // ---------------------------------------------------------------------------
 // In-memory cache + IndexedDB persistence
 // ---------------------------------------------------------------------------
 
-let accessTokenMem: string | null = null;
-let refreshTokenMem: string | null = null;
-let authMethodMem: AuthMethod | null = null;
+let sessionMem: ConsoleSession | null = null;
 
 /** Cached promise of an in-flight IDB restore; coalesces concurrent callers
  *  onto one round-trip, exactly like `session-key.ts`'s `restoreInFlight`. */
@@ -72,17 +137,14 @@ let sessionRestoreInFlight: Promise<void> | null = null;
  *  everything after the first page paint — skip the round-trip entirely. */
 let sessionRestored = false;
 
-type PersistedSession = {
-  accessToken: string | null;
-  refreshToken: string | null;
-  authMethod: AuthMethod | null;
-};
-
-const IDB_NAME = "did-hosting-ui-session";
-const IDB_STORE = "tokens";
+const IDB_NAME = "did-hosting-console";
+const IDB_STORE = "session";
 const IDB_VERSION = 1;
 /** Stable key for the one-and-only persisted record. */
 const SESSION_KEY = "current";
+
+/** Where consoles before this one stored the access and refresh tokens. */
+const TOKEN_DATABASE = "did-hosting-ui-session";
 
 /** Open (or upgrade-and-open) the per-origin database. Returns `null` when
  *  IndexedDB is unavailable — callers then treat persistence as a no-op, the
@@ -106,85 +168,75 @@ function openDb(): Promise<IDBDatabase | null> {
   });
 }
 
-/** Persist the whole cache in one record, so a write to one field never
- *  clobbers the others — the caller always passes the in-memory values it
- *  just updated alongside whatever it did not touch. */
-async function idbPutSession(value: PersistedSession): Promise<void> {
-  const db = await openDb();
-  if (!db) return;
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readwrite");
-    tx.objectStore(IDB_STORE).put(value, SESSION_KEY);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error("IDB put failed"));
-    tx.onabort = () => reject(tx.error ?? new Error("IDB put aborted"));
-  });
-  db.close();
-}
-
-async function idbGetSession(): Promise<PersistedSession | undefined> {
+/** Run `op` on the one record's store, and resolve with its result once the
+ *  transaction has completed. `undefined` without IndexedDB. */
+async function withStore(
+  mode: IDBTransactionMode,
+  op: (store: IDBObjectStore) => IDBRequest,
+): Promise<unknown> {
   const db = await openDb();
   if (!db) return undefined;
   try {
-    return await new Promise<PersistedSession | undefined>((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, "readonly");
-      const req = tx.objectStore(IDB_STORE).get(SESSION_KEY);
-      req.onsuccess = () => resolve(req.result as PersistedSession | undefined);
-      req.onerror = () => reject(req.error ?? new Error("IDB get failed"));
+    return await new Promise<unknown>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, mode);
+      const req = op(tx.objectStore(IDB_STORE));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB failed"));
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB aborted"));
     });
   } finally {
     db.close();
   }
 }
 
-async function idbDeleteSession(): Promise<void> {
-  const db = await openDb();
-  if (!db) return;
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readwrite");
-    tx.objectStore(IDB_STORE).delete(SESSION_KEY);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error("IDB delete failed"));
-    tx.onabort = () => reject(tx.error ?? new Error("IDB delete aborted"));
-  });
-  db.close();
+/** Mirror the cache to IndexedDB. Never rejects: storage that fails costs a
+ *  sign-in after the next reload, nothing else. */
+async function persistSession(): Promise<void> {
+  const session = sessionMem;
+  try {
+    await withStore("readwrite", (store) =>
+      session ? store.put(session, SESSION_KEY) : store.delete(SESSION_KEY),
+    );
+  } catch (e) {
+    console.warn("session: IDB persist failed", e);
+  }
 }
 
-/** Best-effort mirror of the in-memory cache to IndexedDB. Fire-and-forget —
- *  callers never await this, so a slow or failing write cannot block login,
- *  a request, or logout. */
-function persistSession(): void {
-  idbPutSession({
-    accessToken: accessTokenMem,
-    refreshToken: refreshTokenMem,
-    authMethod: authMethodMem,
-  }).catch((e) => {
-    console.warn("session: IDB persist failed", e);
-  });
+async function readStoredSession(): Promise<ConsoleSession | null> {
+  return parseSession(await withStore("readonly", (store) => store.get(SESSION_KEY)));
+}
+
+/** Delete the tokens an earlier console stored. Asked on every load: a tab
+ *  still running that console can write them again. */
+function deleteStoredTokens(): void {
+  if (typeof indexedDB === "undefined") return;
+  try {
+    const req = indexedDB.deleteDatabase(TOKEN_DATABASE);
+    req.onerror = () => console.warn("session: could not delete the old token database");
+  } catch (e) {
+    console.warn("session: could not delete the old token database", e);
+  }
 }
 
 /**
- * Restore the access token, refresh token and auth method from IndexedDB
- * into the in-memory cache. No-op once a restore has already run this page
- * load (successful or not) — the cache is then the single source of truth
- * and only this module's own writes change it.
+ * Restore the session from IndexedDB into the in-memory cache. No-op once a
+ * restore has already run this page load (successful or not) — the cache is
+ * then the single source of truth.
  *
  * Callers that read the cache without going through `request()` first
- * (`AuthProvider`'s mount effect, `api.logout()`, `api.stepUp()`) await this
- * so a cold reload sees the same session `request()` would.
+ * (`AuthProvider`'s mount effect, `api.stepUp()`) await this so a cold reload
+ * sees the same session `request()` would.
  */
 export async function restoreSession(): Promise<void> {
   if (sessionRestored) return;
   if (sessionRestoreInFlight) return sessionRestoreInFlight;
 
   sessionRestoreInFlight = (async () => {
+    deleteStoredTokens();
     try {
-      const persisted = await idbGetSession();
-      if (persisted) {
-        accessTokenMem = persisted.accessToken;
-        refreshTokenMem = persisted.refreshToken;
-        authMethodMem = persisted.authMethod;
-      }
+      const stored = await readStoredSession();
+      // Unless a sign-in or sign-out settled it meanwhile.
+      if (!sessionRestored) sessionMem = stored;
     } catch (e) {
       console.warn("session: IDB restore failed", e);
     } finally {
@@ -195,85 +247,84 @@ export async function restoreSession(): Promise<void> {
   return sessionRestoreInFlight;
 }
 
-export function getToken(): string | null {
-  return accessTokenMem;
+export function getSession(): ConsoleSession | null {
+  return sessionMem;
 }
 
-export function setToken(token: string): void {
-  accessTokenMem = token;
-  persistSession();
-}
-
-/// The refresh token, which login used to hand us and we used to discard.
-///
-/// Without it the console could not renew: the access token is a fixed
-/// 15-minute JWT, nothing extended it, and the first sign of expiry was a
-/// request failing. It lives beside the access token in the same in-memory
-/// cache and the same IndexedDB record — no worse a place, since a reader of
-/// one already has the other.
-export function getRefreshToken(): string | null {
-  return refreshTokenMem;
-}
-
-export function setRefreshToken(token: string | null): void {
-  refreshTokenMem = token;
-  persistSession();
+/** Go on with `session`, whose cookies this browser now holds, here and in
+ *  the other tabs. */
+export function startSession(session: ConsoleSession): void {
+  sessionMem = session;
+  sessionRestored = true;
+  void persistSession();
+  announce({ type: "signed-in", session });
 }
 
 /**
- * Reset the in-memory token cache to empty, without touching IndexedDB or
- * the session keypair. For tests: a suite that seeds one session per `it()`
- * (`fake-control-plane.ts`'s `stubStorage`) needs a clean cache first, since
- * the cache is a module-scope singleton that otherwise leaks a token from
+ * Reset the in-memory cache to empty, without touching IndexedDB or the
+ * session keypair. For tests: a suite that seeds one session per `it()`
+ * (`fake-control-plane.ts`'s `seedSession`) needs a clean cache first, since
+ * the cache is a module-scope singleton that otherwise leaks a session from
  * one test into the next.
  */
 export function resetSessionCacheForTests(): void {
-  accessTokenMem = null;
-  refreshTokenMem = null;
-  authMethodMem = null;
+  sessionMem = null;
   sessionRestored = true;
   sessionRestoreInFlight = null;
+  signOutInFlight = null;
   renewInFlight = null;
   lastRenewAttemptMs = 0;
   transientRenewFailures = 0;
 }
 
-const REFRESH_TASK_URI = T.refresh;
+// ---------------------------------------------------------------------------
+// One tab at a time
+// ---------------------------------------------------------------------------
+
+const SESSION_LOCK = "did-hosting-console-session";
+/** Longest wait for another tab's renewal or sign-out. */
+const LOCK_WAIT_MS = 15_000;
 
 /**
- * A JWT's payload claims, read without verification — the one decoder the
- * console has (see the module doc for why reading unverified is fine here).
- *
- * The payload is base64url: `-` and `_` in place of `+` and `/`, and no `=`
- * padding. Plain `atob` refuses those, so they are mapped back and the
- * padding restored first; the bytes are then decoded as UTF-8, so a claim
- * with non-ASCII text survives. `null` for anything that is not a JWT with a
- * JSON-object payload.
+ * Run `run` while no other tab renews or ends the session: a renewal spends
+ * the refresh cookie all tabs share. Browsers without Web Locks run it at
+ * once; a renewal that loses the race there is refused, and signs out.
  */
-export function decodeJwtPayload(token: string | null | undefined): Record<string, unknown> | null {
-  const payload = token?.split(".")[1];
-  if (!payload) return null;
-  try {
-    const b64 = payload.replace(/-/g, "+").replace(/_/g, "/");
-    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-    const binary = atob(padded);
-    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-    const claims: unknown = JSON.parse(new TextDecoder().decode(bytes));
-    return claims !== null && typeof claims === "object" && !Array.isArray(claims)
-      ? (claims as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
+async function exclusively<R>(run: () => Promise<R>): Promise<R> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (!locks) return run();
+  return (await locks.request(
+    SESSION_LOCK,
+    { signal: AbortSignal.timeout(LOCK_WAIT_MS) },
+    run,
+  )) as R;
+}
+
+/** Take over what another tab renewed. Only the session held here, and only
+ *  when it is newer. */
+async function catchUp(): Promise<void> {
+  const stored = await readStoredSession().catch(() => null);
+  if (stored && sessionMem && stored.id === sessionMem.id) {
+    if (stored.expiresAt > sessionMem.expiresAt) sessionMem = stored;
   }
 }
 
-/** Seconds since the epoch at which `token` expires, or null if unreadable. */
-function tokenExpiry(token: string): number | null {
-  const exp = decodeJwtPayload(token)?.exp;
-  return typeof exp === "number" ? exp : null;
+/** Whether the session was renewed since `held` was read, here or in another
+ *  tab: a request refused with the cookies of before can go again. Not when
+ *  another session took its place, whose key did not sign that request. */
+export async function sessionRenewedSince(held: ConsoleSession): Promise<boolean> {
+  try {
+    // Waits for a renewal under way.
+    await exclusively(catchUp);
+  } catch {
+    return false;
+  }
+  return sessionMem !== null && sessionMem !== held && sessionMem.id === held.id;
 }
 
-/** Renew when the access token has this long or less to live. */
+const REFRESH_TASK_URI = T.refresh;
+
+/** Renew when the access cookie has this long or less to live. */
 const RENEW_WITHIN_SECS = 60;
 /** Floor between renewal attempts, so a failing one cannot spin. Doubled
  *  after each consecutive transient failure, up to {@link MAX_RETRY_GAP_MS}. */
@@ -332,56 +383,30 @@ function isTerminalRefusal(e: unknown): boolean {
 }
 
 /**
- * End the session after the control plane refused to renew it for good —
- * once: the tokens are gone after this, so no later renewal starts. Clears
- * the tokens and the session key here, tells the other tabs holding the
- * session (`clearToken`'s broadcast) so they stop renewing it too, and raises
- * the "session expired — sign in again" prompt (`webvh:unauthorized`).
+ * Renew the session if its access cookie is nearly out.
  *
- * Only while `refused` is still the refresh token held: a sign-in that landed
- * while the renewal was in flight is a different session, and stays.
- */
-function endSessionAfterRefusal(refused: string): void {
-  if (refreshTokenMem !== refused) return;
-  clearToken();
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new Event("webvh:unauthorized"));
-  }
-}
-
-/**
- * Renew the session if the access token is nearly out.
+ * Single-flight, in this tab and across tabs, and that matters more than
+ * ordinary dedupe: a refresh **rotates** the token and the control plane
+ * claims the old one atomically, so a second simultaneous renewal would
+ * present a token the first had already consumed and be rejected.
  *
- * Single-flight, and that matters more than ordinary dedupe: refresh
- * **rotates** the token and the daemon claims the old one atomically, so a
- * second simultaneous renewal would present a token the first had already
- * consumed and be rejected.
- *
- * Sent as an `auth/refresh/0.2` Trust Task over `POST /api/trust-tasks` —
- * there is no dedicated REST refresh route any more. The daemon refuses a
- * renewal once the session has been idle past `auth.admin_idle_timeout`
- * (its own policy layered in front of the shared handler, unrelated to the
- * Trust Task spec), which is what stops this timer from keeping a tab
- * signed in forever, and once the session has reached its
- * `absoluteExpiresAt` — that one only a fresh sign-in can lift.
+ * Sent as an `auth/refresh/0.2` Trust Task. The control plane refuses a
+ * renewal once the session has been idle past `auth.admin_idle_timeout` (its
+ * own policy layered in front of the shared handler, unrelated to the Trust
+ * Task spec), which is what stops this timer from keeping a tab signed in
+ * forever, and once the session has reached its `absoluteExpiresAt` — that one
+ * only a fresh sign-in can lift.
  *
  * Never throws. A refusal no retry can change ends the session here, once,
- * in every tab (see {@link endSessionAfterRefusal}), so nothing sends the
- * refused token again. Any other failure leaves the session alone, backs the
- * next attempt off, and lets the caller's own request report it.
+ * in every tab (see {@link endSession}). Any other failure leaves the session
+ * alone, backs the next attempt off, and lets the caller's own request report
+ * it.
  */
 export async function renewIfNeeded(): Promise<void> {
   // After a reload the cache is empty until this restores it — same reason
   // the session keypair restore below exists.
   await restoreSession();
-  const access = getToken();
-  const refresh = getRefreshToken();
-  if (!access || !refresh) return;
-
-  const exp = tokenExpiry(access);
-  if (exp === null) return;
-  const now = Math.floor(Date.now() / 1000);
-  if (now < exp - RENEW_WITHIN_SECS) return;
+  if (!sessionMem || sessionMem.renewableUntil === null || !nearlyOut(sessionMem)) return;
 
   if (renewInFlight) return renewInFlight;
   if (Date.now() - lastRenewAttemptMs < renewRetryGapMs()) return;
@@ -389,10 +414,10 @@ export async function renewIfNeeded(): Promise<void> {
 
   renewInFlight = (async () => {
     try {
-      await refreshWithSessionKey(refresh);
+      await renew({ evenIfFresh: false });
     } catch {
       // Swallowed by design — see the doc comment. A terminal refusal has
-      // already ended the session inside `refreshWithSessionKey`.
+      // already ended the session inside `renew`.
     } finally {
       renewInFlight = null;
     }
@@ -400,25 +425,26 @@ export async function renewIfNeeded(): Promise<void> {
   return renewInFlight;
 }
 
+function nearlyOut(session: ConsoleSession): boolean {
+  return Math.floor(Date.now() / 1000) >= session.expiresAt - RENEW_WITHIN_SECS;
+}
+
 /**
- * Renew the session now, whatever the access token's remaining life, and
+ * Renew the session now, whatever the access cookie's remaining life, and
  * throw if it does not renew. A step-up calls this once the control plane has
  * raised the session's level: `auth/refresh` re-reads the session, so the
  * tokens it mints carry the new level.
  *
- * The renewal is signed by this browser's session key and spends the refresh
- * token held here — neither leaves the console. A timer renewal already in
- * flight is waited for first, because it rotates the refresh token this one
- * would otherwise present.
+ * A timer renewal already in flight is waited for first, because it rotates
+ * the refresh token this one would otherwise present.
  */
 export async function renewSessionNow(): Promise<void> {
   await restoreSession();
   if (renewInFlight) await renewInFlight;
-  const refresh = getRefreshToken();
-  if (!refresh) {
-    throw new Error("No refresh token for this session — sign in again.");
+  if (!sessionMem || sessionMem.renewableUntil === null) {
+    throw new Error("This session cannot be renewed — sign in again.");
   }
-  const run = refreshWithSessionKey(refresh);
+  const run = renew({ evenIfFresh: true });
   const slot: Promise<void> = run
     .then(
       () => undefined,
@@ -433,35 +459,72 @@ export async function renewSessionNow(): Promise<void> {
 }
 
 /**
- * Send one `auth/refresh/0.2`, signed by the session key, and keep the tokens
- * it returns. Throws on any failure; the callers decide whether that matters.
+ * Take this tab's turn, and send one `auth/refresh/0.2` signed by the session
+ * key, unless another tab has renewed meanwhile and that is enough. Throws on
+ * any failure; the callers decide whether that matters.
  *
  * A terminal refusal ({@link isTerminalRefusal}) ends the session before it
  * is thrown, as a {@link SessionEndedError}, whichever caller asked; a
  * transient failure is rethrown as it is and counted towards the backoff.
  */
-async function refreshWithSessionKey(refresh: string): Promise<void> {
+async function renew({ evenIfFresh }: { evenIfFresh: boolean }): Promise<void> {
   try {
-    await sendRefresh(refresh);
+    await exclusively(async () => {
+      await catchUp();
+      const held = sessionMem;
+      if (!held) throw new SessionEndedError("The session ended — sign in again.");
+      if (!evenIfFresh && !nearlyOut(held)) return;
+      try {
+        await sendRefresh(held);
+      } catch (e) {
+        if (!isTerminalRefusal(e)) throw e;
+        endSession(held);
+        throw e instanceof SessionEndedError
+          ? e
+          : new SessionEndedError(
+              e instanceof Error ? e.message : "The session ended — sign in again.",
+            );
+      }
+    });
     transientRenewFailures = 0;
   } catch (e) {
-    if (isTerminalRefusal(e)) {
-      endSessionAfterRefusal(refresh);
-      throw e instanceof SessionEndedError
-        ? e
-        : new SessionEndedError(
-            e instanceof Error ? e.message : "The session ended — sign in again.",
-          );
-    }
-    transientRenewFailures += 1;
+    if (!(e instanceof SessionEndedError)) transientRenewFailures += 1;
     throw e;
   }
 }
 
-async function sendRefresh(refresh: string): Promise<void> {
+async function sendRefresh(held: ConsoleSession): Promise<void> {
+  const next = await refreshIntoCookies(REFRESH_COOKIE_REFERENCE, held.authMethod, "renewal");
+  // Signed out, or in as someone else, while this was in flight.
+  if (sessionMem !== held) return;
+  sessionMem = next;
+  announce({ type: "renewed", session: next });
+  // Before the lock is released: the next tab reads it from there.
+  await persistSession();
+}
+
+/**
+ * Turn a refresh token an older wallet extension handed this page into a
+ * session in cookies. The renewal spends the token and replaces the access
+ * token that came with it, so what the page was handed is worthless after.
+ */
+export async function adoptHandedSession(
+  refreshToken: string,
+  authMethod: AuthMethod,
+): Promise<ConsoleSession> {
+  if (!refreshToken) {
+    throw new Error("The wallet signed in without a session this console can keep.");
+  }
+  return refreshIntoCookies(refreshToken, authMethod, "sign-in");
+}
+
+async function refreshIntoCookies(
+  refreshToken: string,
+  authMethod: AuthMethod,
+  issuesSession: "sign-in" | "renewal",
+): Promise<ConsoleSession> {
   // After a reload the key is only in IndexedDB. Without restoring it
-  // first, the refresh would go out unsigned and be refused — every
-  // login this UI offers binds one, so in practice this always signs.
+  // first, the refresh would go out unsigned and be refused.
   if (!hasSessionKeypair()) {
     await restoreSessionKeypair();
   }
@@ -475,92 +538,150 @@ async function sendRefresh(refresh: string): Promise<void> {
   // its own `issuer` — the session key signs as *itself*
   // (`"session-key"`), not as a delegate for the session's subject (unlike
   // an ordinary authenticated call; see `trust-task.ts`'s `"session"`
-  // signer). Mirrors the session-key binding `auth/authenticate/0.2`/`0.3`
-  // established at login. No bearer: the refresh token in the payload is
-  // the credential, and `request()` must not try to renew from inside a
-  // renewal.
+  // signer). `issuesSession`: the current session is not presented, and
+  // `request()` must not try to renew from inside a renewal.
   const { trustTask } = await import("./trust-task");
   const reply = await trustTask<RefreshPayload, RefreshResponse>(
     REFRESH_TASK_URI,
-    { refreshToken: refresh },
-    { signer: "session-key", anonymous: true },
+    { refreshToken },
+    { signer: "session-key", issuesSession },
   );
-  const nextAccess = reply?.tokens?.accessToken;
-  const nextRefresh = reply?.tokens?.refreshToken;
-  if (typeof nextAccess !== "string" || nextAccess === "") {
-    throw new Error("auth/refresh answered without an access token");
-  }
-  setToken(nextAccess);
-  if (typeof nextRefresh === "string") setRefreshToken(nextRefresh);
+  return sessionFromReply(reply, authMethod);
 }
 
 export function getAuthMethod(): AuthMethod | null {
-  return authMethodMem;
+  return sessionMem?.authMethod ?? null;
 }
 
-export function setAuthMethod(method: AuthMethod): void {
-  authMethodMem = method;
-  persistSession();
+/** The DID signed in. Every signed document names it as its `issuer`. */
+export function getSessionSubjectDid(): string | null {
+  return sessionMem?.subject ?? null;
 }
 
-export function clearToken(): void {
-  announceSignOut(getSessionId());
-  accessTokenMem = null;
-  // Clear the renewal credential too: a refresh token outliving a logout
-  // would leave the browser able to mint fresh access tokens.
-  refreshTokenMem = null;
-  authMethodMem = null;
-  // A restore that is still in flight (or has not run yet) must not resurrect
-  // what logout just cleared, and a repeat logout must not resurrect the
-  // record if this delete races the last renewal's persist — so mark the
-  // cache settled and overwrite the IDB record, rather than leaving it to
-  // `persistSession()`'s put racing `idbDeleteSession()` below.
-  sessionRestored = true;
-  idbDeleteSession().catch((e) => {
-    console.warn("session: IDB clear failed", e);
+/** The session's id — what a step-up elevates. */
+export function getSessionId(): string | null {
+  return sessionMem?.id ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Ending the session
+// ---------------------------------------------------------------------------
+
+/** The sign-outs that are not finished, waiting for their turn included. */
+let signOutInFlight: Promise<void> | null = null;
+
+/** Resolves when no sign-out is on its way. A sign-in waits for it, or the
+ *  sign-out could end the new session and clear its cookies. A renewal must
+ *  not: a sign-out waits for that. */
+export async function signOutSettled(): Promise<void> {
+  while (signOutInFlight) await signOutInFlight;
+}
+
+function track(signingOut: Promise<void>): Promise<void> {
+  const slot: Promise<void> = Promise.all([signOutInFlight, signingOut]).then(() => {
+    if (signOutInFlight === slot) signOutInFlight = null;
   });
-  // Drop the session keypair from both memory and IndexedDB.
-  // Fire-and-forget; logout shouldn't block on storage.
-  clearSessionKeypair();
-}
-
-/** The access token's claims, read without verification. See the module doc. */
-function tokenClaims(): Record<string, unknown> | null {
-  return decodeJwtPayload(getToken());
+  signOutInFlight = slot;
+  return signingOut;
 }
 
 /**
- * The DID the current bearer session authenticated — the access token's
- * `sub`. Every signed document names it as its `issuer`.
+ * Have the control plane end the cookies' session and clear them. Only it can:
+ * this page does not see them. It needs no proof, so it works after the session
+ * key is gone.
+ *
+ * Never throws. When it does not get through, the cookies stay until they
+ * lapse; without the session key, which signing out drops, the session behind
+ * them can do nothing.
  */
-export function getSessionSubjectDid(): string | null {
-  const sub = tokenClaims()?.sub;
-  return typeof sub === "string" ? sub : null;
+export function signOutAtServer(): Promise<void> {
+  return track(postSignOut());
 }
 
-/** The session the access token belongs to — what a step-up elevates. */
-export function getSessionId(): string | null {
-  const sid = tokenClaims()?.session_id;
-  return typeof sid === "string" && sid.length > 0 ? sid : null;
+async function postSignOut(): Promise<void> {
+  try {
+    const res = await fetch("/api/auth/sign-out", {
+      method: "POST",
+      headers: { [CONSOLE_SESSION_HEADER]: "current" },
+      credentials: "same-origin",
+      // Also when the page is on its way out.
+      keepalive: true,
+    });
+    if (!res.ok) console.warn(`session: sign-out answered ${res.status}`);
+  } catch (e) {
+    console.warn("session: sign-out did not reach the control plane", e);
+  }
+}
+
+/** Forget the session and its key here, and tell the other tabs. */
+function forgetSession(): void {
+  announce({ type: "signed-out", sessionId: getSessionId() });
+  sessionMem = null;
+  // A restore that is still in flight (or has not run yet) must not resurrect
+  // what sign-out just cleared.
+  sessionRestored = true;
+  void persistSession();
+  // Drop the session keypair from both memory and IndexedDB.
+  // Fire-and-forget; sign-out shouldn't block on storage.
+  clearSessionKeypair();
+}
+
+/**
+ * Sign out: forget the session here at once, then end it at the control plane.
+ * Waits for a renewal under way, in any tab, so that the cookies it is about
+ * to set are the ones ended.
+ */
+export function signOut(): Promise<void> {
+  const renewing = renewInFlight;
+  forgetSession();
+  return track(signOutAfter(renewing));
+}
+
+async function signOutAfter(renewing: Promise<void> | null): Promise<void> {
+  await renewing;
+  try {
+    await exclusively(postSignOut);
+  } catch {
+    // Another tab holds the lock too long, or locks are refused.
+    await postSignOut();
+  }
+}
+
+/**
+ * End the session `held` because the control plane, or a lost key, ended it:
+ * as a sign-out, and with the "session expired — sign in again" prompt
+ * (`webvh:unauthorized`). Once: nothing starts another renewal after it.
+ *
+ * Only while `held` is still the session: a sign-in that landed since is a
+ * different one, and stays.
+ */
+export function endSession(held: ConsoleSession | null): void {
+  if (!held || sessionMem !== held) return;
+  forgetSession();
+  void signOutAtServer();
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("webvh:unauthorized"));
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Sign-out across tabs
+// Across tabs
 // ---------------------------------------------------------------------------
 
-/** The `BroadcastChannel` a sign-out is announced on. */
-const SIGN_OUT_CHANNEL = "did-hosting-ui-session";
+/** The `BroadcastChannel` the tabs of this origin share. */
+const SESSION_CHANNEL = "did-hosting-console";
 
-type SignOutMessage = { type: "signed-out"; sessionId: string | null };
+type SessionMessage =
+  | { type: "signed-out"; sessionId: string | null }
+  | { type: "signed-in"; session: ConsoleSession }
+  | { type: "renewed"; session: ConsoleSession };
 
-/** Tell the other tabs of this origin that `sessionId` has signed out. Not
- *  delivered to the posting channel itself. No-op where `BroadcastChannel`
- *  does not exist (native builds). */
-function announceSignOut(sessionId: string | null): void {
+/** Tell the other tabs. Not delivered to the posting channel itself. No-op
+ *  where `BroadcastChannel` does not exist (native builds). */
+function announce(message: SessionMessage): void {
   if (typeof BroadcastChannel === "undefined") return;
   try {
-    const channel = new BroadcastChannel(SIGN_OUT_CHANNEL);
-    const message: SignOutMessage = { type: "signed-out", sessionId };
+    const channel = new BroadcastChannel(SESSION_CHANNEL);
     channel.postMessage(message);
     channel.close();
   } catch {
@@ -569,31 +690,49 @@ function announceSignOut(sessionId: string | null): void {
 }
 
 /**
- * Drop this tab's copy of the session when another tab signs it out, then
- * call `onSignedOut`. A message for a different session (this tab signed in
- * again since) is ignored. Storage is not touched: the tab that signed out
- * has already cleared it. Returns a function that stops listening.
+ * Follow what other tabs do to the session this tab is in. A sign-out drops
+ * this tab's copy (`onSignedOut`). A sign-in replaced the cookies, so this tab
+ * goes on in the new session with its key (`onSignedIn`). A renewal moves the
+ * expiry. A tab that is signed out ignores them all. Storage is not touched:
+ * the other tab has done that. Returns a function that stops listening.
  */
-export function listenForSignOut(onSignedOut: () => void): () => void {
+export function listenForSession(on: {
+  onSignedOut: () => void;
+  onSignedIn: (session: ConsoleSession) => void;
+}): () => void {
   if (typeof BroadcastChannel === "undefined") return () => {};
   let channel: BroadcastChannel;
   try {
-    channel = new BroadcastChannel(SIGN_OUT_CHANNEL);
+    channel = new BroadcastChannel(SESSION_CHANNEL);
   } catch {
     return () => {};
   }
   channel.onmessage = (event: MessageEvent) => {
-    const message = event.data as Partial<SignOutMessage> | null;
-    if (message?.type !== "signed-out") return;
-    if (accessTokenMem === null) return;
-    const mine = getSessionId();
-    if (message.sessionId && mine && message.sessionId !== mine) return;
-    accessTokenMem = null;
-    refreshTokenMem = null;
-    authMethodMem = null;
-    sessionRestored = true;
-    forgetSessionKeypair();
-    onSignedOut();
+    const message = event.data as Partial<{
+      type: string;
+      sessionId: string | null;
+      session: unknown;
+    }> | null;
+    const mine = sessionMem;
+    if (!mine) return;
+    if (message?.type === "signed-out") {
+      if (message.sessionId && message.sessionId !== mine.id) return;
+      sessionMem = null;
+      sessionRestored = true;
+      forgetSessionKeypair();
+      on.onSignedOut();
+      return;
+    }
+    const session = parseSession(message?.session);
+    if (!session) return;
+    if (message?.type === "renewed" && session.id === mine.id) {
+      sessionMem = session;
+    } else if (message?.type === "signed-in") {
+      sessionMem = session;
+      // The new session is bound to the key that tab made and stored.
+      forgetSessionKeypair();
+      on.onSignedIn(session);
+    }
   };
   return () => channel.close();
 }

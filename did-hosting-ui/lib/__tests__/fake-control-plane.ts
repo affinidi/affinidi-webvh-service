@@ -13,14 +13,9 @@ import { vi } from "vitest";
 
 import {
   type AuthMethod,
-  clearToken,
-  getAuthMethod,
-  getRefreshToken,
-  getToken,
+  type ConsoleSession,
   resetSessionCacheForTests,
-  setAuthMethod,
-  setRefreshToken,
-  setToken,
+  startSession,
 } from "../session";
 
 export const SERVICE_DID = "did:webvh:QmTest:control.example.com";
@@ -29,11 +24,36 @@ export const TT_ERROR = "https://trusttasks.org/spec/trust-task-error/0.3";
 
 export type Doc = Record<string, any>;
 
-/** An unsigned JWT carrying `claims` — all the UI reads from a token. */
-export function tokenFor(sub: string, extra: Record<string, unknown> = {}): string {
-  const b64url = (v: unknown) =>
-    btoa(JSON.stringify(v)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  return `${b64url({ alg: "none" })}.${b64url({ sub, ...extra })}.`;
+/**
+ * What a sign-in or renewal answers a console with, beside the task's own
+ * members: the session in `ext`, and references where the tokens would be.
+ */
+export function inCookies(session: {
+  id: string;
+  subject: string;
+  role?: string;
+  expiresIn?: number;
+}): Doc {
+  const at = (secs: number) => new Date(Date.now() + secs * 1000).toISOString();
+  return {
+    tokens: {
+      accessToken: "cookie:did-hosting-access",
+      refreshToken: "cookie:did-hosting-refresh",
+      tokenType: "Bearer",
+      expiresIn: session.expiresIn ?? 900,
+    },
+    ext: {
+      "com.affinidi.did-hosting": {
+        session: {
+          id: session.id,
+          subject: session.subject,
+          role: session.role ?? "admin",
+          expiresAt: at(session.expiresIn ?? 900),
+          renewableUntil: at(86_400),
+        },
+      },
+    },
+  };
 }
 
 /** The control plane's signed reply to `req`. `overrides` replace members
@@ -108,11 +128,16 @@ function asResponse(doc: Doc): StubResponse {
 
 export interface Sent {
   doc: Doc;
-  /** The `Authorization` header, when one was sent. */
-  bearer: string | undefined;
+  /** The `X-Console-Session` header, when one was sent. */
+  console: string | undefined;
+  /** Whether the browser was allowed to attach cookies. */
+  credentials: RequestCredentials | undefined;
   /** Whether the request was marked as a background (timer-driven) one. */
   background: boolean;
 }
+
+/** The sign-outs the fake was sent since it was installed. */
+export const signOuts: RequestInit[] = [];
 
 /** What the fake answers a request with: a reply document, or `undefined` for
  *  "not expected". */
@@ -125,15 +150,23 @@ export type Handler = (req: Doc) => Doc | undefined;
  */
 export function installControlPlane(handler: Handler, serverInfo?: Handler): Sent[] {
   const sent: Sent[] = [];
+  signOuts.length = 0;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/auth/sign-out") {
+        signOuts.push(init ?? {});
+        return jsonResponse(null, 204);
+      }
       if (path !== "/api/trust-tasks") throw new Error(`unexpected fetch: ${path}`);
       const doc = JSON.parse(String(init?.body ?? "{}")) as Doc;
       const headers = (init?.headers ?? {}) as Record<string, string>;
+      // No request of the console's ever carries a token.
+      if ("Authorization" in headers) throw new Error("the console sent a bearer token");
       sent.push({
         doc,
-        bearer: headers["Authorization"],
+        console: headers["X-Console-Session"],
+        credentials: init?.credentials,
         background: headers["X-Background-Request"] === "1",
       });
       if (doc.type === SERVER_INFO) {
@@ -150,68 +183,22 @@ export function installControlPlane(handler: Handler, serverInfo?: Handler): Sen
   return sent;
 }
 
-/**
- * Seed the session module's in-memory cache with `entries` — the same
- * `webvh_token` / `webvh_refresh_token` / `webvh_auth_method` keys the old
- * `localStorage`-backed store used, now routed through `session.ts`'s own
- * getters/setters (tokens no longer touch `localStorage` at all).
- *
- * Returns a `Map`-shaped view over that cache so existing assertions
- * (`store.get("webvh_token")`) and mid-test mutations (`store.set(...)`,
- * simulating another tab racing a sign-in) keep working unchanged.
- */
-export function stubStorage(entries: Record<string, string>): Map<string, string> {
-  // The cache is a module-scope singleton: without this, a token seeded by
-  // an earlier test would still be there for one that expects none.
+/** Be signed in as `subject`, or signed out. The cache is a module-scope
+ *  singleton, so a test that expects no session asks for that. */
+export function seedSession(
+  subject: string | null,
+  over: Partial<ConsoleSession> & { authMethod?: AuthMethod } = {},
+): void {
   resetSessionCacheForTests();
-  if ("webvh_token" in entries) setToken(entries.webvh_token!);
-  if ("webvh_refresh_token" in entries) setRefreshToken(entries.webvh_refresh_token ?? null);
-  if ("webvh_auth_method" in entries) {
-    setAuthMethod(entries.webvh_auth_method as AuthMethod);
-  }
-
-  interface StorageView {
-    get(key: string): string | undefined;
-    set(key: string, value: string): StorageView;
-    delete(key: string): boolean;
-  }
-  const view: StorageView = {
-    get(key: string): string | undefined {
-      switch (key) {
-        case "webvh_token":
-          return getToken() ?? undefined;
-        case "webvh_refresh_token":
-          return getRefreshToken() ?? undefined;
-        case "webvh_auth_method":
-          return getAuthMethod() ?? undefined;
-        default:
-          return undefined;
-      }
-    },
-    set(key: string, value: string): StorageView {
-      switch (key) {
-        case "webvh_token":
-          setToken(value);
-          break;
-        case "webvh_refresh_token":
-          setRefreshToken(value);
-          break;
-        case "webvh_auth_method":
-          setAuthMethod(value as AuthMethod);
-          break;
-      }
-      return view;
-    },
-    delete(key: string): boolean {
-      if (key === "webvh_token" || key === "webvh_refresh_token" || key === "webvh_auth_method") {
-        // No single-field delete on the session cache — a test that needs
-        // one has none today; clearing everything would be the wrong
-        // simulation of "one key vanished".
-        clearToken();
-        return true;
-      }
-      return false;
-    },
-  };
-  return view as unknown as Map<string, string>;
+  if (subject === null) return;
+  const now = Math.floor(Date.now() / 1000);
+  startSession({
+    id: "sess-1",
+    subject,
+    role: "admin",
+    expiresAt: now + 900,
+    renewableUntil: now + 86_400,
+    authMethod: "passkey",
+    ...over,
+  });
 }

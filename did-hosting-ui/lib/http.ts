@@ -2,7 +2,15 @@
  *  `GET /api/health` and the Trust Task binding (`POST /api/trust-tasks`) go
  *  through. */
 
-import { clearToken, getToken, renewIfNeeded, restoreSession } from "./session";
+import {
+  CONSOLE_SESSION_HEADER,
+  endSession,
+  getSession,
+  renewIfNeeded,
+  restoreSession,
+  sessionRenewedSince,
+  signOutSettled,
+} from "./session";
 
 export class ApiError extends Error {
   constructor(
@@ -34,14 +42,18 @@ export class ApiError extends Error {
 export const BACKGROUND_REQUEST_HEADER = "X-Background-Request";
 
 export interface RequestOptions extends RequestInit {
-  /** Send no bearer token, whatever the session holds — for a public read. */
+  /** Take no part in the session, whatever is held — for a public read. Sends
+   *  no cookie. */
   anonymous?: boolean;
+  /** Signs in or renews: the answer sets the session's cookies. The current
+   *  session is not presented. */
+  issuesSession?: "sign-in" | "renewal";
   /** Sent by a timer, not by the operator: marked with
    *  {@link BACKGROUND_REQUEST_HEADER} so it does not keep the session alive. */
   background?: boolean;
   /**
    * The body was signed as the session's subject, so it is only good with the
-   * session's bearer. When the session has ended by the time it is sent — a
+   * session. When the session has ended by the time it is sent — a
    * renewal just ahead of it was refused — it is not sent bare: the control
    * plane could only answer `proofInvalid`, which says nothing about why. It
    * fails here as the 401 it is, and raises the "session expired" prompt.
@@ -51,17 +63,27 @@ export interface RequestOptions extends RequestInit {
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   // Renew ahead of expiry, so an operator who is using the console is not
-  // signed out mid-task. Skipped for an anonymous request — which the
-  // renewal itself is (`auth/refresh` is sent anonymous), so it cannot recurse.
-  // The token cache lives in memory, restored from IndexedDB lazily — a
+  // signed out mid-task. Skipped for a request that issues a session,
+  // which the renewal itself is, so it cannot recurse.
+  // The session cache lives in memory, restored from IndexedDB lazily — a
   // fresh page load has not populated it yet. No-op after the first call.
   await restoreSession();
-  const { anonymous = false, background = false, requireSession = false, ...init } = options;
-  if (!anonymous) {
+  const {
+    anonymous = false,
+    issuesSession,
+    background = false,
+    requireSession = false,
+    ...init
+  } = options;
+  const inSession = !anonymous && !issuesSession;
+  if (inSession) {
     await renewIfNeeded();
   }
-  const token = anonymous ? null : getToken();
-  if (!anonymous && requireSession && !token) {
+  if (issuesSession === "sign-in") {
+    await signOutSettled();
+  }
+  let held = inSession ? getSession() : null;
+  if (inSession && requireSession && !held) {
     if (typeof window !== "undefined") {
       window.dispatchEvent(new Event("webvh:unauthorized"));
     }
@@ -71,24 +93,33 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     ...(init.headers as Record<string, string>),
   };
 
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
+  // The cookies carry the session, and only a request with this header may use
+  // them (docs/architecture.md, "Console sessions in cookies").
+  if (issuesSession) {
+    headers[CONSOLE_SESSION_HEADER] = "issue";
+  } else if (held) {
+    headers[CONSOLE_SESSION_HEADER] = "current";
   }
   if (background) {
     headers[BACKGROUND_REQUEST_HEADER] = "1";
   }
 
-  const res = await fetch(path, { ...init, headers });
+  const credentials: RequestCredentials = held || issuesSession ? "same-origin" : "omit";
+  const send = () => fetch(path, { ...init, headers, credentials });
+  let res = await send();
+  // Sent with the cookies from before a renewal in this or another tab. A 401
+  // is decided before the document is read, so the same one can go again.
+  if (res.status === 401 && held && (await sessionRenewedSince(held))) {
+    held = getSession();
+    res = await send();
+  }
 
   if (!res.ok) {
     // A 401 on a request that carried the session means the session is gone.
     // One that carried none says nothing about it.
-    if (res.status === 401 && token) {
-      clearToken();
-      window.dispatchEvent(new Event("webvh:unauthorized"));
-    }
+    if (res.status === 401) endSession(held);
     const text = await res.text().catch(() => res.statusText);
-    throw new ApiError(res.status, text, text);
+    throw new ApiError(res.status, wrongAddress(res.status, text) ?? text, text);
   }
 
   if (res.status === 204) {
@@ -105,4 +136,29 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   }
 
   return res.json() as Promise<T>;
+}
+
+/**
+ * What to tell someone whose console was opened at another address than the
+ * control plane's `public_url`, which refuses its session with `403
+ * console_origin`; `null` for any other answer.
+ */
+export function wrongAddress(status: number, body: string): string | null {
+  if (status !== 403) return null;
+  let answer: { error?: unknown; console?: unknown } | null;
+  try {
+    answer = JSON.parse(body) as typeof answer;
+  } catch {
+    return null;
+  }
+  return answer?.error === "console_origin"
+    ? wrongAddressMessage(typeof answer.console === "string" ? answer.console : null)
+    : null;
+}
+
+/** `console` is the right address, or `null` when the server allows none. */
+export function wrongAddressMessage(console: string | null): string {
+  return console
+    ? `This console works only at ${console}. Open it there to sign in.`
+    : "Nobody can sign in to this console yet: the server's public_url is not set to an https address. Ask its administrator.";
 }

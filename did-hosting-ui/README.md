@@ -8,8 +8,12 @@ ship the same console.
 
 Every management action the console takes is a signed Trust Task sent to the
 control plane's `POST /api/trust-tasks` (`lib/trust-task.ts`). Apart from
-that, it calls only `GET /api/health`, `GET /api/sign-in/readiness` and
-`POST /api/auth/challenge` (the legacy wallet sign-in).
+that, it calls only `GET /api/health`, `GET /api/sign-in/readiness`,
+`POST /api/auth/sign-out` and `POST /api/auth/challenge` (the legacy wallet
+sign-in).
+
+The session's tokens are in cookies the page cannot read (`lib/session.ts`).
+The control plane takes them only from the origin of its `public_url`.
 
 ## Requirements
 
@@ -29,18 +33,19 @@ npm start            # Expo's web dev server (same as `npm run web`)
 The console sends its API calls to paths on its own origin (`/api/...`), so
 the dev server by itself has no control plane behind it. To work against a
 real one, export the bundle and run the control plane (below), or put both
-behind one origin.
+behind one origin. Either way, set the control plane's `public_url` to the
+address in the browser (`http://localhost:<port>` is allowed), or it refuses
+the sign-in.
 
 ### Environment variables
 
 Expo inlines `EXPO_PUBLIC_*` variables at build time, so set them when you
 run `npm start` or `npm run build:web`. All are optional.
 
-| Variable                        | Default                                         | Used for                                                                                                                     |
-| ------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `EXPO_PUBLIC_API_BASE`          | `<page origin>/api`                             | The API base the wallet is given for sign-in and step-up (`lib/api-base.ts`). Set it only when the API is on another origin. |
-| `EXPO_PUBLIC_RP_DID`            | the control plane's own DID, from `server/info` | The DID the wallet signs the legacy SIOPv2 login for (`lib/wallet.ts`).                                                      |
-| `EXPO_PUBLIC_TRIGGER_LINK_HOST` | `link.trustoverip.org`                          | The host of the trigger link for wallet sign-in (`lib/oob-sign-in.ts`).                                                      |
+| Variable                        | Default                                         | Used for                                                                |
+| ------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------- |
+| `EXPO_PUBLIC_RP_DID`            | the control plane's own DID, from `server/info` | The DID the wallet signs the legacy SIOPv2 login for (`lib/wallet.ts`). |
+| `EXPO_PUBLIC_TRIGGER_LINK_HOST` | `link.trustoverip.org`                          | The host of the trigger link for wallet sign-in (`lib/oob-sign-in.ts`). |
 
 ## Building for the control plane
 

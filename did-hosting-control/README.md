@@ -356,7 +356,7 @@ The control plane has no REST management API. Its HTTP surface is:
 | `GET` | `/api/health` | Unauthenticated health check, not liveness; `503` while the own DID is not served locally or the identity is degraded |
 | `GET` | `/livez` | Kubernetes liveness: always `200 {"status":"ok"}`, no checks |
 | `GET` | `/readyz` | Kubernetes readiness: `503` while the store is unavailable; see [docs/deployment.md](../docs/deployment.md#health-checks) |
-| `GET` | `/api/sign-in/readiness` | Whether this service's DID lists the services wallet sign-in needs (read by the login page) |
+| `GET` | `/api/sign-in/readiness` | Whether this service's DID lists the services wallet sign-in needs, and the only address the console works at (`console`; `null`: none). Read by the login page |
 | `POST` | `/api/auth/challenge` | Mint a sign-in challenge nonce, for a browser that holds no key to sign a Trust Task with yet. The same challenge is the `auth/challenge/0.1` Trust Task. |
 | `POST` | `/api/auth/sign-out` | End the console's cookie session and clear its cookies (`204`). Needs `X-Console-Session: current` and the console's own `Origin`; see [docs/architecture.md](../docs/architecture.md) |
 | `GET` | `/*` | The management UI (`ui` feature), for any other path |

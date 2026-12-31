@@ -58,6 +58,7 @@ use did_hosting_common::did::{
     SERVICE_TYPE_SIGN_IN_PORTAL, add_sign_in_portal_service, add_trust_task_https_service,
     add_webvh_hosting_service, is_https_or_loopback, is_sign_in_portal_url,
 };
+use did_hosting_common::server::auth::extractor::AuthState;
 use did_hosting_common::server::config::IdentityMode;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -637,7 +638,8 @@ pub fn spawn(state: &AppState) {
 /// The public body of `GET /api/sign-in/readiness`: the state; for
 /// `not-set-up` the required service types that are missing or wrong
 /// (`missingServices`); and, in either checked state, the recommended ones
-/// (`missingRecommended`), when there are any. Nothing else.
+/// (`missingRecommended`), when there are any. [`readiness_endpoint`] adds
+/// where the console works. Nothing else.
 pub fn response_body(readiness: &Readiness) -> Value {
     let names = |ps: Vec<&Problem>| -> Vec<&'static str> {
         ps.iter().map(|p| p.service.type_name()).collect()
@@ -658,12 +660,13 @@ pub fn response_body(readiness: &Readiness) -> Value {
 }
 
 /// `GET /api/sign-in/readiness`: the latest self-check result. Reads the
-/// cache only; it never triggers a resolution.
+/// cache only; it never triggers a resolution. `console` is the only origin
+/// the console's cookie sessions work at, or `null` when `public_url` allows
+/// none, so that a page opened elsewhere can say so before anyone signs in.
 pub async fn readiness_endpoint(State(state): State<AppState>) -> impl IntoResponse {
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(response_body(&latest(state.config.server_did.as_deref()))),
-    )
+    let mut body = response_body(&latest(state.config.server_did.as_deref()));
+    body["console"] = json!(state.console_origin().as_ref().map(|o| o.as_str()));
+    ([(header::CACHE_CONTROL, "no-store")], Json(body))
 }
 
 #[cfg(test)]

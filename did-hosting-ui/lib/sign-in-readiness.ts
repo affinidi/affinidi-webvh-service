@@ -19,6 +19,7 @@
  */
 
 import { getApiBase } from "./api-base";
+import { wrongAddressMessage } from "./http";
 
 /** The services sign-in cannot work without, in the order the note lists them. */
 export const REQUIRED_SERVICES = ["SignInPortal", "TrustTaskHTTPS"] as const;
@@ -59,6 +60,18 @@ export function parseReadiness(body: unknown): SignInReadiness {
   return UNKNOWN;
 }
 
+/**
+ * Why nobody can sign in at this address, from the same answer; `null` when
+ * they can, or when the control plane did not say. Its session cookies work
+ * only at the address in its `public_url`, which it names as `console`
+ * (`null`: it has none that allows them).
+ */
+export function wrongAddressNote(body: unknown, pageOrigin: string): string | null {
+  const console = (body as { console?: unknown } | null)?.console;
+  if (console === undefined || console === pageOrigin) return null;
+  return wrongAddressMessage(typeof console === "string" ? console : null);
+}
+
 /** Whether the page should offer wallet sign-in: yes unless clearly not set up. */
 export function offersWalletSignIn(r: SignInReadiness): boolean {
   return r.walletSignIn !== "not-set-up";
@@ -83,13 +96,16 @@ export function notSetUpNote(r: SignInReadiness): string | null {
 export async function fetchSignInReadiness(
   fetchImpl: typeof fetch = fetch,
   base: string = getApiBase(),
-): Promise<SignInReadiness> {
+): Promise<SignInReadiness & { wrongAddress?: string }> {
   try {
     const res = await fetchImpl(`${base}/sign-in/readiness`, {
       headers: { Accept: "application/json" },
     });
     if (!res.ok) return UNKNOWN;
-    return parseReadiness(await res.json());
+    const body: unknown = await res.json();
+    const wrongAddress =
+      typeof window === "undefined" ? null : wrongAddressNote(body, window.location.origin);
+    return { ...parseReadiness(body), ...(wrongAddress ? { wrongAddress } : {}) };
   } catch {
     return UNKNOWN;
   }

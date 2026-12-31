@@ -17,21 +17,18 @@ import type * as PasskeyList from "../trust-tasks/auth/passkey/list/0.1/payload"
 import type * as PasskeyAdminList from "../trust-tasks/auth/passkey/admin-list/0.1/payload";
 import type * as PasskeyRevokeStart from "../trust-tasks/auth/passkey/revoke/start/0.2/payload";
 import type * as PasskeyRevokeFinish from "../trust-tasks/auth/passkey/revoke/finish/0.2/payload";
-import type * as RevokeSession from "../trust-tasks/auth/revoke-session/0.2/payload";
 import type * as StepUpStart from "../trust-tasks/auth/step-up/start/0.2/payload";
 import type * as StepUpApprove from "../trust-tasks/auth/step-up/approve-response/0.7/payload";
 import { ApiError } from "../http";
 import { STEP_UP_GUIDANCE } from "../errors";
 import {
-  clearToken,
-  getAuthMethod,
-  getRefreshToken,
-  getSessionId,
-  getToken,
+  getSession,
   renewSessionNow,
   restoreSession,
+  sessionFromReply,
+  signOut,
+  type ConsoleSession,
 } from "../session";
-import { hasSessionKeypair, restoreSessionKeypair } from "../session-key";
 import {
   getServiceInfo,
   isRejection,
@@ -49,7 +46,6 @@ import type {
   InviteListResponse,
   InvitePurpose,
   LoginStartResponse,
-  LoginTokens,
   PasskeyCredential,
   RedeemFinishResponse,
   RedeemStartResponse,
@@ -92,41 +88,12 @@ export async function withStepUp<R>(send: () => Promise<R>): Promise<R> {
 
 export const authApi = {
   /**
-   * Sign out: end this session at the control plane, then forget it here.
-   *
-   * Clearing the browser's copy alone would leave the session, and any session
-   * key bound to it, live until it expires. `auth/revoke-session` deletes the
-   * row, and every later request made with the token or the key is refused.
-   * It is signed with the session key, so signing out never prompts the wallet.
-   * A session with no bound key (a proxy login) is cleared locally only,
-   * because revoking it would cost a wallet prompt to sign out.
-   *
-   * Best effort. A failed revoke still signs this browser out; the session
-   * then lapses at its expiry.
+   * Sign out: forget the session here, and have the control plane end it and
+   * clear its cookies (`POST /api/auth/sign-out`). No prompt, and no session
+   * key needed. Best effort: a sign-out that does not get through still signs
+   * this browser out; the session then lapses at its expiry.
    */
-  logout: async (): Promise<void> => {
-    // The token/session cache lives in memory, restored from IndexedDB — a
-    // logout clicked before anything else has read the session must still
-    // see it.
-    await restoreSession();
-    const token = getToken();
-    const sessionId = getSessionId();
-    try {
-      if (!hasSessionKeypair()) await restoreSessionKeypair();
-      if (sessionId && hasSessionKeypair()) {
-        await trustTask<RevokeSession.Payload, RevokeSession.Response>(T.revokeSession, {
-          sessionId,
-          reason: "logout",
-        });
-      }
-    } catch {
-      // Signed out locally regardless; see above.
-    } finally {
-      // Unless a new sign-in has replaced this session while the revoke was
-      // in flight: clearing then would drop the new session's token and key.
-      if (getToken() === token) clearToken();
-    }
-  },
+  logout: (): Promise<void> => signOut(),
 
   /**
    * Raise this session to `aal2` through the wallet, without handing the
@@ -144,19 +111,19 @@ export const authApi = {
    *    the pending challenge for this session, signed by its subject, and
    *    raises the session's level.
    * 4. The console renews the session with `auth/refresh`, signed by the
-   *    session key with the refresh token held here, so the new tokens carry
-   *    the raised level.
+   *    session key, so the new tokens carry the raised level.
    *
    * Only a wallet session can do this; a passkey session is `aal2` from login.
    */
   stepUp: async (): Promise<void> => {
     await restoreSession();
     const wallet = typeof window !== "undefined" ? window.vtaWallet : undefined;
-    const sessionId = getSessionId();
-    if (getAuthMethod() !== "wallet" || !wallet?.approveSessionStepUp) {
+    const session = getSession();
+    const sessionId = session?.id;
+    if ((session && session.authMethod !== "wallet") || !wallet?.approveSessionStepUp) {
       throw new ApiError(403, STEP_UP_GUIDANCE);
     }
-    if (!getToken() || !getRefreshToken() || !sessionId) {
+    if (!sessionId || session.renewableUntil === null) {
       throw new ApiError(401, "No session to step up — sign in again.");
     }
     const { serviceDid } = await getServiceInfo();
@@ -233,16 +200,16 @@ export const authApi = {
   passkeyLoginFinish: async (
     authId: string,
     credential: LoginFinish.Payload["credential"],
-  ): Promise<LoginTokens> => {
+  ): Promise<ConsoleSession> => {
     const r = await trustTask<LoginFinish.Payload, LoginFinish.Response>(
       T.loginFinish,
       { authId, credential },
-      { signer: "fresh-session-key", anonymous: true },
+      { signer: "fresh-session-key", issuesSession: "sign-in" },
     );
-    if (r.purpose !== "login" || !r.tokens) {
+    if (r.purpose !== "login") {
       throw new ApiError(502, "the control plane finished a login without issuing a session");
     }
-    return { accessToken: r.tokens.accessToken, refreshToken: r.tokens.refreshToken ?? null };
+    return sessionFromReply(r, "passkey");
   },
 
   // ---- Passkey enrolment (Trust Tasks) ----
