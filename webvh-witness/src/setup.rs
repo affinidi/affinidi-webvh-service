@@ -830,6 +830,7 @@ pub async fn run_setup_offline_complete(
         &state.secrets,
         &state.config_output,
         &result.signing_key_multibase,
+        &result.operating_keys,
         state.force_reprovision,
     )
     .await?;

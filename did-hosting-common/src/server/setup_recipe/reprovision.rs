@@ -15,7 +15,7 @@ use std::path::Path;
 
 use crate::server::config::SecretsConfig;
 use crate::server::error::AppError;
-use crate::server::secret_store::{ServerSecrets, create_secret_store};
+use crate::server::secret_store::{OperatingKey, ServerSecrets, create_secret_store};
 
 /// Outcome of probing a configured secret backend.
 #[derive(Debug)]
@@ -96,20 +96,30 @@ pub async fn check_before_provisioning(
 /// What the second step of an offline setup checks before it writes anything:
 /// the store holds no other service's keys, unless the first step was told that
 /// they may be replaced (`replace`). They can have been stored since that step.
-/// The bundle's own `signing_key` is there when the step is repeated.
+/// The bundle's own keys, `signing_key` and `operating_keys`, are there when the
+/// step is repeated after it failed part-way; anything beyond them was stored by
+/// a service that has run since.
 pub async fn check_before_completing(
     secrets_config: &SecretsConfig,
     config_path: &Path,
     signing_key: &str,
+    operating_keys: &[OperatingKey],
     replace: bool,
 ) -> Result<(), AppError> {
     let stored = create_secret_store(secrets_config, config_path)?
         .get()
         .await?;
+    let of_the_bundle = |stored: &ServerSecrets| {
+        stored.signing_key == signing_key
+            && stored.retired.is_empty()
+            && stored.operating_keys.unreadable_count() == 0
+            && stored
+                .operating_keys
+                .iter()
+                .all(|held| operating_keys.iter().any(|key| key.kid == held.kid))
+    };
     match stored {
-        Some(stored)
-            if !replace && !stored.signing_key.is_empty() && stored.signing_key != signing_key =>
-        {
+        Some(stored) if !replace && !stored.signing_key.is_empty() && !of_the_bundle(&stored) => {
             Err(AppError::Config(
                 "refusing to overwrite the keys of a service: the secret store holds other keys \
                  under this name. Nothing was written. Prepare the offline setup again, with \
@@ -357,6 +367,7 @@ pub fn prompt_uninstall_confirmation(config_path: &Path) -> Result<bool, AppErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::secret_store::OperatingKeyRole;
     use std::path::PathBuf;
 
     #[test]
@@ -453,7 +464,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let complete = async |key: &str, replace| {
-            check_before_completing(&file_store(), &path, key, replace).await
+            check_before_completing(&file_store(), &path, key, &[], replace).await
         };
         complete("z-new", false).await.unwrap();
         let store = create_secret_store(&file_store(), &path).unwrap();
@@ -465,6 +476,21 @@ mod tests {
             wizard_exit_code(&refused),
             crate::server::setup_recipe::EXIT_REPROVISION_REFUSED
         );
+
+        // The bundle's service has run since, and got a key the bundle lacks.
+        let added = OperatingKey {
+            kid: "did:example:service#key-9".into(),
+            role: OperatingKeyRole::Operational,
+            key_type: vta_sdk::keys::KeyType::Ed25519,
+            private: "z-added".into(),
+        };
+        let mut later = keys();
+        later.operating_keys = vec![added.clone()].into();
+        store.set(&later).await.unwrap();
+        complete("z-signing", false).await.unwrap_err();
+        check_before_completing(&file_store(), &path, "z-signing", &[added], false)
+            .await
+            .unwrap();
     }
 
     /// A store that cannot be read is not an empty one, also when its keys may
