@@ -225,9 +225,20 @@ pub(super) async fn route_trust_task_doc(
         &verified.principal,
     ) {
         Ok(replay_cache) => replay_cache,
-        // A document already recorded says nothing about who sends it now:
+        // A document already answered says nothing about who sends it now:
         // whoever saw it pass can. Its refusal is not signed again each time.
-        Err(refused) => return Ok((refused, Requester::Unproven)),
+        Err((refused, Refused::Copy)) => return Ok((refused, Requester::Unproven)),
+        // A new one, which is not recorded: a full record, or too old for it.
+        Err((refused, Refused::New)) => {
+            let requester = signed_once(
+                state,
+                requester,
+                &verified.principal,
+                &doc.id,
+                doc.issued_at.as_ref().map(|t| t.system_time()),
+            );
+            return Ok((refused, requester));
+        }
     };
     let recorded = replay_cache.map(|_| {
         (
@@ -236,6 +247,12 @@ pub(super) async fn route_trust_task_doc(
             doc.issued_at.as_ref().map(|t| t.system_time()),
         )
     });
+
+    let bound_key = matches!(gate.rule, ProofRule::BoundKey(_));
+    let (doc_id, doc_issued_at) = (
+        doc.id.clone(),
+        doc.issued_at.as_ref().map(|t| t.system_time()),
+    );
 
     let (reply, wrote) = did_hosting_common::server::store::track_writes(Box::pin(
         gate.route(bearer, transport, signed, &verified, doc),
@@ -247,14 +264,58 @@ pub(super) async fn route_trust_task_doc(
     // retry: forget its record, or the resend would be refused as a replay.
     // One that attempted a write may have applied part of it, so its record
     // stays and a retry must be a new document.
+    let mut released = false;
     if let Some((signer, id, issued_at)) = &recorded
         && let Some(replay_cache) = replay_cache
         && !wrote
         && matches!(&reply, Ok(r) if r.is_unavailable())
     {
         replay_cache.release(signer, id, *issued_at);
+        released = true;
     }
-    Ok((reply?, requester))
+    let reply = reply?;
+    // A copy of a released document gets this far, and so does one for a
+    // bound-key row, which keeps its own record of ids.
+    let requester = if released || (bound_key && reply.is_unsigned_refusal()) {
+        signed_once(
+            state,
+            requester,
+            &verified.principal,
+            &doc_id,
+            doc_issued_at,
+        )
+    } else {
+        requester
+    };
+    Ok((reply, requester))
+}
+
+/// Why the replay gate refused a document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// It was answered before.
+    Copy,
+    /// It was not, and could not be recorded.
+    New,
+}
+
+/// `requester`, or [`Requester::Unproven`] for a member already sent a signed
+/// refusal of the document `id`.
+fn signed_once(
+    state: &AppState,
+    requester: Requester,
+    principal: &str,
+    id: &str,
+    issued_at: Option<std::time::SystemTime>,
+) -> Requester {
+    if requester == Requester::Member
+        && !state
+            .unlisted_signers
+            .signs_member_refusal(principal, id, issued_at)
+    {
+        return Requester::Unproven;
+    }
+    requester
 }
 
 /// The refusal of `doc` with `reason`, as the framework answers it.
@@ -840,7 +901,10 @@ impl Gate<'_, '_> {
         listed_signer: bool,
         self_registering: bool,
         principal: &str,
-    ) -> Result<Option<&did_hosting_common::server::replay::ReplayCache>, RoutedReply> {
+    ) -> Result<Option<&did_hosting_common::server::replay::ReplayCache>, (RoutedReply, Refused)>
+    {
+        use did_hosting_common::server::replay::ReplayError;
+
         let state = self.state;
         let replay_cache = if signed {
             state.unlisted_signers.cache(
@@ -866,11 +930,11 @@ impl Gate<'_, '_> {
                 )
             });
         let refusal = if replayed {
-            Some(did_hosting_common::server::replay::ReplayError::Duplicate.reject_reason())
+            Some((ReplayError::Duplicate.reject_reason(), Refused::Copy))
         } else if std::ptr::eq(cache, &state.unlisted_signers.sign_in)
             && let Err(reason) = state.unlisted_signers.charge_sign_in(self.source())
         {
-            Some(reason)
+            Some((reason, Refused::New))
         } else {
             cache
                 .check(
@@ -879,11 +943,17 @@ impl Gate<'_, '_> {
                     doc.issued_at.as_ref().map(|t| t.system_time()),
                 )
                 .err()
-                .map(|e| e.reject_reason())
+                .map(|e| {
+                    let refused = match e {
+                        ReplayError::Duplicate => Refused::Copy,
+                        ReplayError::Full | ReplayError::Stale => Refused::New,
+                    };
+                    (e.reject_reason(), refused)
+                })
         };
-        if let Some(reason) = refusal {
+        if let Some((reason, refused)) = refusal {
             warn!(did = %principal, doc_id = %doc.id, type_uri = %self.type_uri, ?reason, "trust task refused: replay cache");
-            return Err(rejected(doc, reason));
+            return Err((rejected(doc, reason), refused));
         }
         Ok(Some(cache))
     }
