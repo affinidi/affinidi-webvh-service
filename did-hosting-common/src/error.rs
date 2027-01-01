@@ -85,8 +85,8 @@ pub fn log_safe(raw: &str) -> String {
 /// around them, so a log line could display differently from what it holds:
 /// soft hyphen, Arabic letter mark, Mongolian vowel separator, zero-width
 /// space/joiners and LRM/RLM, bidi embeddings/overrides/isolates, invisible
-/// operators, BOM, and interlinear annotation marks.
-fn is_format_char(c: char) -> bool {
+/// operators, BOM, interlinear annotation marks, and tag characters.
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -98,6 +98,8 @@ fn is_format_char(c: char) -> bool {
             | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 
