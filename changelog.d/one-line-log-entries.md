@@ -9,4 +9,6 @@
   and invisible characters as JSON escapes too (`\u202e`). A parser reads the
   same text as before.
 - **Visible change, if you read or parse text logs:** a message of the service
-  itself that had several lines is now one line, with `\n` in it.
+  itself that had several lines is now one line, with `\n` in it. Joiners and
+  direction marks inside words (Persian, several Indian scripts, joined emoji)
+  show as escapes; the letters stay.

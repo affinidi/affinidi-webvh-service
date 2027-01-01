@@ -50,6 +50,10 @@ impl Default for LogConfig {
 /// or change how the line is displayed (CWE-117). For JSON output see
 /// [`VisibleJson`].
 ///
+/// The escapes are for reading, not for parsing: a sender who writes a backslash
+/// and an `n` looks the same as one who sent a line break. JSON output tells them
+/// apart.
+///
 /// Nothing is shortened. What a stranger can make long is cut where it is
 /// logged, with [`crate::log_safe`].
 pub(crate) struct OneLineFields;
@@ -98,6 +102,18 @@ impl Visit for OneLineVisitor<'_> {
             self.record_debug(field, &format_args!("{value}"));
         } else {
             self.record_debug(field, &value);
+        }
+    }
+
+    /// An error, and what caused it, as `tracing-subscriber` writes them.
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.record_debug(field, &format_args!("{value}"));
+        let causes: Vec<String> = std::iter::successors(value.source(), |e| e.source())
+            .map(ToString::to_string)
+            .collect();
+        if !causes.is_empty() && self.result.is_ok() {
+            let name = format!("{}.sources", field.name());
+            self.result = self.write(&name, &format_args!("[{}]", causes.join(", ")));
         }
     }
 
@@ -158,7 +174,9 @@ where
         self.0.format_event(ctx, Writer::new(&mut line), event)?;
         for c in line.chars() {
             if c != '\n' && hides(c) {
-                write!(writer, "\\u{:04x}", u32::from(c))?;
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    write!(writer, "\\u{unit:04x}")?;
+                }
             } else {
                 writer.write_char(c)?;
             }
@@ -254,6 +272,23 @@ mod tests {
         );
     }
 
+    /// An error given as such is shown with its causes, on the same line.
+    #[test]
+    fn the_causes_of_an_error_are_shown() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("outer\n{0}")]
+        struct Outer(#[source] std::io::Error);
+        let (log, _guard) = CapturedLog::start(tracing::Level::INFO);
+        let error = Outer(std::io::Error::other("inner\nx"));
+        tracing::info!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "failed"
+        );
+        let text = log.text();
+        let shown = r"failed error=outer\ninner\nx error.sources=[inner\nx]";
+        assert!(text.ends_with(&format!("{shown}\n")), "{text:?}");
+    }
+
     /// The formatter's own colours reach the terminal; the same codes in a
     /// message, a field's name or value, or a span's field do not.
     #[test]
@@ -292,7 +327,7 @@ mod tests {
             let subscriber = subscriber.json().map_event_format(VisibleJson);
             tracing::Dispatch::new(subscriber.finish())
         });
-        let sent = "a\n\u{1b}[31m\u{7f}\u{9b}\u{202e}\u{200b}\u{2028}\\é\"";
+        let sent = "a\n\u{1b}[31m\u{7f}\u{9b}\u{202e}\u{200b}\u{2028}\u{e0041}\\é\"";
         let span = tracing::info_span!("request", did = %sent);
         let _in = span.enter();
         tracing::info!(name = %sent, "a\u{202e}b" = 1, "said {sent}");
@@ -301,7 +336,7 @@ mod tests {
         assert_eq!(text.matches('\n').count(), 1, "{text:?}");
         assert!(!text.trim_end().contains(hides), "{text:?}");
         assert!(
-            text.contains(r"\u001b[31m\u007f\u009b\u202e\u200b\u2028\\é"),
+            text.contains(r"\u001b[31m\u007f\u009b\u202e\u200b\u2028\udb40\udc41\\é"),
             "{text}"
         );
         let line: serde_json::Value = serde_json::from_str(&text).unwrap();
