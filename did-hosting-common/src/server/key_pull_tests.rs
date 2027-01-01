@@ -5155,7 +5155,9 @@ impl Rotation {
         use affinidi_tdk::secrets_resolver::secrets::KeyType;
         let kind = match key.get_key_type() {
             KeyType::Ed25519 => "ed25519",
+            KeyType::MlDsa44 => "mldsa44",
             KeyType::MlDsa65 => "mldsa65",
+            KeyType::MlDsa87 => "mldsa87",
             _ => "x25519",
         };
         sealed_entry(

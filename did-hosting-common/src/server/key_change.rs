@@ -532,7 +532,8 @@ pub(super) async fn note_release(
 }
 
 /// What the VTA's last verified notice had the service switch to and from. Empty
-/// while it only delivered keys, or revoked others.
+/// while it only delivered keys, or revoked others, and in a raise, which adds
+/// keys beside the ones in use and replaces none.
 #[derive(Debug, Default)]
 pub(super) struct Switched {
     /// The ids of the keys to use.
@@ -544,6 +545,12 @@ pub(super) struct Switched {
 }
 
 impl Switched {
+    /// Whether the notice does not name the keys it replaces, only as many new
+    /// ones.
+    pub(super) fn one_for_one(&self) -> bool {
+        self.retires.is_empty()
+    }
+
     /// Whether the notice replaces the signing key `public`, held as `kid`.
     pub(super) fn replaces(&self, kid: &str, public: &str) -> bool {
         let mut noted = self.replaces.iter();
@@ -555,6 +562,9 @@ pub(super) async fn switched(store: &Store, did: &str) -> Result<Switched, Strin
     let Some(change) = load(store, did).await? else {
         return Ok(Switched::default());
     };
+    if change.carried.is_some() {
+        return Ok(Switched::default());
+    }
     Ok(match change.phase {
         Phase::Switch => Switched {
             to: change.add,

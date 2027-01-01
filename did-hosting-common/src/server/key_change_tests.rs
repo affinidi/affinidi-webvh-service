@@ -2016,7 +2016,7 @@ impl Swap {
         // The Ed25519 key signs, so it is the first to authenticate with.
         let (list, at) = match key.1.get_key_type() {
             KeyType::X25519 => ("keyAgreement", 0),
-            KeyType::MlDsa65 => ("authentication", 1),
+            KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => ("authentication", 1),
             _ => ("authentication", 0),
         };
         let (kid, public) = (c.kid(key.0), public_of(&key.1));
@@ -2410,4 +2410,308 @@ async fn a_change_of_the_post_quantum_key_is_answered_to_its_end() {
     c.tick(t + 601).await;
     assert_eq!(c.said().await, ["loaded", "switched", "retired"]);
     assert!(!c.fx.holds(&swap.old.1));
+}
+
+/// A service that also holds a post-quantum signing key `#pq-1`, and the key
+/// that is to take its place, `#pq-2`. The document lists both, the old one
+/// first.
+async fn post_quantum_swap(c: &Change, old: Secret, new: Secret) -> Swap {
+    let swap = Swap {
+        old: ("pq-1", old),
+        new: ("pq-2", new),
+        others: active(&c.fx),
+    };
+    swap.list(c, &swap.new, None).await;
+    swap.list(c, &swap.old, None).await;
+    c.vta.releases(2, swap.with(c, &[&swap.old]));
+    c.pull.fetch_soon();
+    c.tick(c.now).await;
+    assert!(c.fx.holds(&swap.old.1));
+    assert!(lacked(c).await.is_empty());
+    swap
+}
+
+/// A new signing key takes the place of the old one also when its algorithm is
+/// another, and the change is answered to its end.
+#[tokio::test]
+async fn a_signing_key_of_another_algorithm_takes_the_place_of_the_old_one() {
+    let c = Change::new().await;
+    let t = c.now;
+    let (old, new) = (
+        Secret::generate_ml_dsa_44(None, None),
+        Secret::generate_ml_dsa_65(None, None),
+    );
+    let swap = post_quantum_swap(&c, old, new).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new]));
+    c.hears(c.later("switch", &["pq-2"], &[], t + 1).await)
+        .await;
+    c.tick(t + 1).await;
+    assert!(lacked(&c).await.is_empty());
+    assert!(!c.fx.holds(&swap.old.1));
+    assert!(swap.uses(&c.fx, "pq-2"));
+    assert_eq!(c.uses()[0], c.kid("key-0"));
+    assert_eq!(c.said().await, ["switched"]);
+
+    c.unpublish("pq-1").await;
+    c.fx.reload().await;
+    c.hears(c.later("retire", &["pq-2"], &["pq-1"], t + 2).await)
+        .await;
+    c.tick(t + 2).await;
+    assert_eq!(c.said().await, ["switched", "retired"]);
+}
+
+/// The VTA makes one new key for each it replaces. A release that lacks more
+/// signing keys than that is faulty, and none of them is given up.
+#[tokio::test]
+async fn a_release_that_lacks_more_keys_than_it_replaces_takes_none() {
+    let c = Change::new().await;
+    let t = c.now;
+    let key = || Secret::generate_ml_dsa_65(None, None);
+    let swap = post_quantum_swap(&c, key(), key()).await;
+    let ka = || c.fx.entry("key-2", &c.fx.new_ka, "active");
+    let new = || c.fx.entry("pq-2", &swap.new.1, "active");
+    c.vta.releases(3, vec![ka(), new()]);
+    c.hears(c.later("switch", &["pq-2"], &[], t + 1).await)
+        .await;
+    c.tick(t + 1).await;
+    let mut lacks = lacked(&c).await;
+    lacks.sort();
+    assert_eq!(lacks, [c.kid("key-0"), c.kid("pq-1")]);
+    assert!(c.fx.holds(&c.fx.signing) && c.fx.holds(&swap.old.1));
+    assert!(c.vta.answers().is_empty());
+
+    c.vta.releases(4, swap.with(&c, &[&swap.new]));
+    c.pull.fetch_soon();
+    c.tick(t + 600).await;
+    assert!(lacked(&c).await.is_empty());
+    assert!(c.fx.holds(&c.fx.signing) && !c.fx.holds(&swap.old.1));
+    assert_eq!(c.said().await, ["switched"]);
+}
+
+/// A raise adds a key beside those in use. A release that leaves one of them
+/// out in a raise is incomplete.
+#[tokio::test]
+async fn a_raise_replaces_no_signing_key() {
+    let c = Change::new().await;
+    let t = c.now;
+    let (old, new) = (
+        Secret::generate_ml_dsa_44(None, None),
+        Secret::generate_ml_dsa_65(None, None),
+    );
+    let swap = post_quantum_swap(&c, old, new).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new]));
+    c.hears(c.later("switch", &["pq-2"], &[], t + 1).await)
+        .await;
+    // The schema this release knows has no `carried` yet, so a notice of a raise
+    // would not be followed: it is put into the row.
+    let mut row = c.row().await.unwrap();
+    row["carried"] = json!([c.kid("key-0")]);
+    let key = format!("key-pull:change:{}", c.fx.did).into_bytes();
+    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+    ks.insert(key, &row).await.unwrap();
+    c.tick(t + 1).await;
+    assert_eq!(lacked(&c).await, [c.kid("pq-1")]);
+    assert!(c.fx.holds(&swap.old.1));
+    assert!(c.vta.answers().is_empty());
+
+    c.vta.releases(4, swap.with(&c, &[&swap.old, &swap.new]));
+    c.pull.fetch_soon();
+    c.tick(t + 600).await;
+    assert!(lacked(&c).await.is_empty());
+    assert!(c.fx.holds(&swap.old.1) && c.fx.holds(&c.fx.signing));
+    assert_eq!(c.said().await, ["switched"]);
+}
+
+/// A service signs with an Ed25519 key. When the VTA replaces its only one by a
+/// key of another algorithm, it goes on with the old key and does not answer,
+/// until the VTA gives it another Ed25519 key.
+#[tokio::test]
+async fn the_only_ed25519_key_is_kept_when_another_algorithm_replaces_it() {
+    let mut c = Change::new().await;
+    let t = c.now;
+    let ka = || c.fx.entry("key-2", &c.fx.new_ka, "active");
+    let swap = Swap {
+        old: ("key-0", c.fx.signing.clone()),
+        new: ("pq-2", Secret::generate_ml_dsa_65(None, None)),
+        others: vec![ka()],
+    };
+    swap.list(&c, &swap.new, None).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new]));
+    c.hears(c.later("switch", &["pq-2"], &[], t + 1).await)
+        .await;
+    c.pull.fetch_soon();
+    let outcome = c.pull.tick_at(&c.fx.ctx(), t + 1).await;
+    assert!(
+        matches!(outcome, PullOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
+    c.fx.reload().await;
+    let version = stored_bundle_version(&c.fx.store, &c.fx.did).await;
+    assert_eq!(version.unwrap(), Some(1), "not taken over");
+    for restarted in [false, true] {
+        if restarted {
+            c.restart().await;
+        }
+        c.tick(t + 1).await;
+        assert_eq!(c.uses()[0], c.kid("key-0"), "restarted: {restarted}");
+        assert!(c.fx.holds(&c.fx.signing) && c.fx.holds(&swap.new.1));
+        assert!(c.vta.answers().is_empty());
+    }
+    // Not one an operator can confirm as withdrawn: that would destroy it.
+    assert!(lacked(&c).await.is_empty());
+    let confirmed = confirm_withdrawn(&c.fx.store, &c.fx.did, &public_of(&c.fx.signing)).await;
+    assert!(confirmed.is_err());
+    // The next attempt changes nothing, and says why.
+    let outcome = c.pull.tick_at(&c.fx.ctx(), t + 100_000).await;
+    let PullOutcome::Failed { reason } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(reason.contains(&c.kid("key-0")), "{reason}");
+    assert!(reason.contains("cannot sign without"), "{reason}");
+    assert!(!reason.contains("identity-confirm-withdrawn"), "{reason}");
+
+    let next = ("sig-3", c.signing.clone());
+    swap.list(&c, &next, None).await;
+    c.vta.releases(4, swap.with(&c, &[&swap.new, &next]));
+    c.pull.fetch_soon();
+    c.tick(t + 200_000).await;
+    assert_eq!(c.uses()[0], c.kid("sig-3"));
+    gives_up_signing_with(&c, "key-0", &c.fx.signing);
+}
+
+/// After its replacement a signing key is among the keys in use no more. The
+/// record of the identity before keeps it until the grace period ends, like
+/// that of any rotation, and nothing signs with it from there.
+fn gives_up_signing_with(c: &Change, fragment: &str, key: &Secret) {
+    let (kid, private) = (c.kid(fragment), private_of(key));
+    let held = c.fx.secret_store.snapshot();
+    assert_ne!(held.signing_key, private);
+    let in_use = |k: &OperatingKey| k.kid == kid || k.private == private;
+    assert!(!held.operating_keys.iter().any(in_use));
+    for before in &held.retired {
+        assert!(!before.operating_keys.iter().any(in_use));
+        assert!(before.signing_key != private || before.expires_at.is_some());
+    }
+}
+
+/// The same for a key replaced by one of its own algorithm.
+#[tokio::test]
+async fn a_signing_key_replaced_by_one_of_its_algorithm_is_given_up() {
+    let c = Change::new().await;
+    let t = c.now;
+    let swap = Swap::of(&c, "Ed25519").await;
+    swap.list(&c, &swap.new, None).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new]));
+    c.hears(c.later("switch", &["sig-3"], &[], t + 1).await)
+        .await;
+    c.tick(t + 1).await;
+    assert_eq!(c.uses()[0], c.kid("sig-3"));
+    gives_up_signing_with(&c, "key-0", &c.fx.signing);
+}
+
+/// While the document lists an ML-DSA-65 key, its readers expect a signature by
+/// one. The service keeps the one it has when a key of another algorithm
+/// replaces it, and gives it up once the document drops it.
+#[tokio::test]
+async fn the_only_ml_dsa_65_key_is_kept_while_the_document_lists_it() {
+    let c = Change::new().await;
+    let t = c.now;
+    let (old, new) = (
+        Secret::generate_ml_dsa_65(None, None),
+        Secret::generate_ml_dsa_87(None, None),
+    );
+    let swap = post_quantum_swap(&c, old, new).await;
+    c.vta.releases(3, swap.with(&c, &[&swap.new]));
+    c.hears(c.later("switch", &["pq-2"], &[], t + 1).await)
+        .await;
+    c.tick(t + 1).await;
+    assert!(swap.uses(&c.fx, "pq-1"));
+    assert!(c.fx.holds(&swap.new.1));
+    assert!(lacked(&c).await.is_empty());
+    assert!(c.vta.answers().is_empty());
+
+    c.unpublish("pq-1").await;
+    c.hears(c.later("retire", &["pq-2"], &["pq-1"], t + 2).await)
+        .await;
+    c.tick(t + 600).await;
+    assert!(!c.fx.holds(&swap.old.1));
+    assert!(c.fx.signs());
+}
+
+/// Every new signing key that the notice names has to be there, for use and in
+/// the document, before one replaces an old one.
+#[tokio::test]
+async fn every_new_signing_key_must_have_come() {
+    let c = Change::new().await;
+    let did = c.fx.did.clone();
+    let (one, two) = (c.signing.clone(), Secret::generate_ml_dsa_65(None, None));
+    let old = c.fx.signing.clone();
+    let spare = Secret::generate_ml_dsa_44(None, None);
+    let held: Vec<HeldKey> = [("key-0", &old), ("pq-1", &spare)]
+        .into_iter()
+        .map(|(fragment, secret)| HeldKey {
+            key: OperatingKey {
+                kid: c.kid(fragment),
+                role: OperatingKeyRole::Operational,
+                key_type: vta_sdk::keys::KeyType::from_public_multibase(&public_of(secret))
+                    .unwrap(),
+                private: private_of(secret),
+            },
+            public: public_of(secret),
+            slot: fragment == "key-0",
+            active: true,
+        })
+        .collect();
+    let given = |fragment: &str, secret: &Secret, state: ReleasedKeyState| ReleasedEntry {
+        key: OperatingKey {
+            kid: c.kid(fragment),
+            role: OperatingKeyRole::Operational,
+            key_type: vta_sdk::keys::KeyType::from_public_multibase(&public_of(secret)).unwrap(),
+            private: private_of(secret),
+        },
+        public: public_of(secret),
+        state,
+    };
+    let document = |listed: &[(&str, &Secret)]| {
+        let methods: Vec<Value> = listed
+            .iter()
+            .map(|(fragment, secret)| {
+                json!({ "id": c.kid(fragment), "type": "Multikey", "controller": did,
+                        "publicKeyMultibase": public_of(secret) })
+            })
+            .collect();
+        json!({ "id": did, "authentication": methods })
+    };
+    c.hears(c.later("switch", &["one", "two"], &[], c.now + 1).await)
+        .await;
+    let mut row = c.row().await.unwrap();
+    row["replaces"] = json!([public_of(&old), public_of(&spare)]);
+    let key = format!("key-pull:change:{did}").into_bytes();
+    let ks = c.fx.store.keyspace(KS_IDENTITY).unwrap();
+    ks.insert(key, &row).await.unwrap();
+    let switched = crate::server::key_change::switched(&c.fx.store, &did)
+        .await
+        .unwrap();
+    let replaced = |listed: &[(&str, &Secret)], entries: &[ReleasedEntry]| {
+        let none = RevokedSet::default();
+        let found = replaced_keys(&did, &held, &document(listed), entries, &none, &switched);
+        assert!(found.needed.is_empty());
+        found.keys.keys().len()
+    };
+    let all = [
+        ("key-0", &old),
+        ("pq-1", &spare),
+        ("one", &one),
+        ("two", &two),
+    ];
+    let active = || ReleasedKeyState::Active;
+    let both = [given("one", &one, active()), given("two", &two, active())];
+    assert_eq!(replaced(&all, &both), 2);
+    assert_eq!(replaced(&all, &both[..1]), 0, "one is not given");
+    let staged = [
+        given("one", &one, active()),
+        given("two", &two, ReleasedKeyState::Staged),
+    ];
+    assert_eq!(replaced(&all, &staged), 0, "one is not for use yet");
+    assert_eq!(replaced(&all[..3], &both), 0, "one is not listed");
 }
