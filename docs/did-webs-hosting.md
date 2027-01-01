@@ -86,7 +86,7 @@ the shared grammar really would have blocked it. If that ever starts failing,
 the split can be revisited.
 
 Every operation on an existing slot (`did/info`, `did/log`, `did/set-state`,
-`did/change-owner`, `did/delete`, `did/rollback`, `agent-name/*`,
+`did/change-owner`, `did/delete`, `agent-name/*`,
 `webvh/witness/publish`) takes the path's grammar from the stored record
 (`validate_slot_mnemonic`), never from the request: the AID grammar applies
 only to a slot already recorded as `did:webs`.
@@ -184,14 +184,12 @@ DID.
 ## Managing a `did:webs` slot
 
 A `did:webs` slot is read, suspended, transferred and deleted through the same
-Trust Tasks as any other slot. Two do not apply to it:
+Trust Tasks as any other slot. One does not apply to it:
+**`webvh/witness/publish` is refused** (`invalidWitness`), because a `did:webs`
+slot's witness receipts are part of its key event log.
 
-- **`did/rollback` is refused.** It truncates a `did:webvh` log by line. A key
-  event log is not line-delimited, and only its controller moves it on, by
-  publishing a longer one; a publish may not rewind it either (see
-  *Continuation* above).
-- **`webvh/witness/publish` is refused** (`invalidWitness`). A `did:webs`
-  slot's witness receipts are part of its key event log.
+Only its controller moves a key event log on, by publishing a longer one. A
+publish may not rewind it (see *Continuation* above).
 
 `did/info` returns no `logSummary`, which is read from a `did:webvh` log line.
 `did/log` returns one entry, the document the stored stream implies now

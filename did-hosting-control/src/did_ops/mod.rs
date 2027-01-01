@@ -14,7 +14,6 @@
 //! - `lifecycle` — read, suspend and delete a slot;
 //! - `owner` — owner transfers and offers;
 //! - `list` — the paged listing;
-//! - `rollback` — rolling a did:webvh log back;
 //! - `witness` — storing witness proofs;
 //! - `resolve` — agent name to DID, and back.
 
@@ -46,7 +45,6 @@ mod owner;
 mod quota;
 mod register;
 mod resolve;
-mod rollback;
 mod witness;
 
 pub use agent_names::{
@@ -63,7 +61,6 @@ pub(crate) use register::{check_webvh_slot_identifier, register_did_atomic_on_ba
 pub use resolve::{
     MAX_RESOLVE_DIDS, resolve_agent_name_to_did, resolve_agent_names, resolve_did_or_agent_name,
 };
-pub use rollback::rollback_did_to;
 pub use witness::upload_witness;
 
 // The tests reach the submodules' crate-private helpers through `super::*`.
@@ -77,7 +74,7 @@ use self::{agent_names::*, list::*, quota::*, register::*};
 /// Call this after every commit that changes or removes `content_log_key`,
 /// `content_witness_key`, or the record's `disabled`/`deleted_at`/`did_id`
 /// — create (replacing a slot), register, publish, agent-name set/remove,
-/// witness publish, disable, rollback, delete. A
+/// witness publish, disable, delete. A
 /// no-op for a standalone control plane; see `AppState::cache_invalidate`'s
 /// doc.
 fn invalidate_cached_content(state: &AppState, mnemonic: &str) {

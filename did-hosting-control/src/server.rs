@@ -196,7 +196,7 @@ pub struct AppState {
     /// its own, and a registered edge's cache is kept in step independently,
     /// by `webvh/sync/*` invalidating on receipt
     /// (`did-hosting-server::control_register`). Without this hook, a direct
-    /// mutation here (register, publish, disable, rollback, delete) would
+    /// mutation here (register, publish, disable, delete) would
     /// leave the daemon's embedded server serving a stale or since-deleted
     /// cache entry for up to its TTL — there is no sync round-trip within a
     /// single process to invalidate it the way a standalone edge does. The

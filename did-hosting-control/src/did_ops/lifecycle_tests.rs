@@ -198,10 +198,10 @@ fn the_admin_marker_defaults_to_unset() {
     assert!(back.get("disabled_by_admin").is_none());
 }
 
-/// `delete_did` and `rollback_did_to` wait for the per-path lock before
-/// reading the record they act on.
+/// `delete_did` waits for the per-path lock before reading the record it
+/// acts on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn delete_and_rollback_wait_for_the_path_lock() {
+async fn delete_waits_for_the_path_lock() {
     let (state, _dir) = test_state().await;
     let state = Arc::new(state);
     let owner = "did:example:owner";
@@ -211,26 +211,13 @@ async fn delete_and_rollback_wait_for_the_path_lock() {
         .unwrap();
 
     let guard = state.path_locks.guard(path).await;
-    let rollback = {
-        let state = state.clone();
-        tokio::spawn(async move {
-            rollback_did_to(&owner_auth(owner), &state, path, None)
-                .await
-                .map(|_| ())
-        })
-    };
     let delete = {
         let state = state.clone();
         tokio::spawn(async move { delete_did(&owner_auth(owner), &state, path, None).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(
-        !rollback.is_finished(),
-        "rollback ran without the path lock"
-    );
     assert!(!delete.is_finished(), "delete ran without the path lock");
     drop(guard);
-    let _ = rollback.await.unwrap();
     let _ = delete.await.unwrap();
 }
 

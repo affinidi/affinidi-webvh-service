@@ -1039,6 +1039,18 @@ impl Gate<'_, '_> {
             Err(unclaimed) => *unclaimed,
         };
 
+        // `did/rollback` was served until 0.14. A client that still sends it
+        // gets the code of any unserved type, with what to do instead.
+        if type_uri.starts_with(DID_ROLLBACK_PREFIX) {
+            return Ok(rejected(
+                &doc,
+                trust_tasks_rs::ErrorPayload::from(trust_tasks_rs::RejectReason::UnsupportedType {
+                    type_uri: type_uri.to_string(),
+                })
+                .with_message(DID_ROLLBACK_REMOVED),
+            ));
+        }
+
         self.route_framework(bearer, transport, signed, principal, policy, doc)
             .await
     }
@@ -1348,6 +1360,13 @@ pub(crate) fn replay_partition(
         ReplayPartition::SignIn
     }
 }
+
+/// Every version of `did/rollback`, which this service no longer serves.
+const DID_ROLLBACK_PREFIX: &str = "https://trusttasks.org/spec/did-management/did/rollback/";
+
+/// What a client that still sends `did/rollback` is told.
+const DID_ROLLBACK_REMOVED: &str = "did/rollback was removed in 0.14: the history of a DID only \
+     grows. To go back to earlier contents, publish them as a new version";
 
 /// The `auth/oob/*` family's Type URIs (see [`proof_rule`]).
 pub(super) const OOB_FAMILY_PREFIX: &str = "https://trusttasks.org/spec/auth/oob/";

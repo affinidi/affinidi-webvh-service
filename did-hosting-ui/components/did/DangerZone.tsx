@@ -9,54 +9,22 @@ import { Button } from "../Button";
 import { Card } from "../Card";
 import { didStyles } from "./styles";
 
-/** Suspend or resume, roll back the last log entry, or delete the DID. */
+/** Suspend or resume the DID, or delete it. */
 export function DangerZone({
   mnemonic,
-  versionCount,
-  logEntryCount,
   suspended,
-  onRolledBack,
   onStateChanged,
   onDeleted,
 }: {
   mnemonic: string;
-  /** The record's version count, which `did/rollback` is state-checked against. */
-  versionCount: number | null;
-  logEntryCount: number;
   /** Whether the DID is suspended now; `null` while unknown. */
   suspended: boolean | null;
-  onRolledBack: () => void;
   onStateChanged: () => void;
   onDeleted: () => void;
 }) {
   const api = useApi();
-  const [rollingBack, setRollingBack] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [switching, setSwitching] = useState(false);
-  const canRollBack = logEntryCount >= 2;
-
-  const rollback = async () => {
-    if (versionCount === null) return;
-    const ok = await confirm({
-      title: "Roll back the last entry?",
-      body:
-        `Version ${versionCount} of "${mnemonic}" is removed and resolvers get version ` +
-        `${versionCount - 1} again. This cannot be undone; to restore it, the DID's agent must ` +
-        `publish it again.`,
-      confirmLabel: "Roll back",
-    });
-    if (!ok) return;
-    setRollingBack(true);
-    try {
-      await api.rollbackDid(mnemonic, versionCount);
-      onRolledBack();
-      notify("success", "Rolled back", `"${mnemonic}" is at version ${versionCount - 1} again.`);
-    } catch (e: unknown) {
-      notify("error", "Could not roll back", errorMessage(e, "Rollback failed"));
-    } finally {
-      setRollingBack(false);
-    }
-  };
 
   const setState = async (next: "active" | "suspended") => {
     if (next === "suspended") {
@@ -133,21 +101,6 @@ export function DangerZone({
               : "Suspending stops it resolving without deleting anything."}
           </Text>
         </>
-      )}
-      <Button
-        variant="secondary"
-        label="Roll Back Last Entry"
-        busy={rollingBack}
-        busyLabel="Rolling back..."
-        disabled={!canRollBack}
-        onPress={() => void rollback()}
-        style={[styles.warning, suspended !== null && styles.gap]}
-        textStyle={styles.warningText}
-      />
-      {!canRollBack && logEntryCount > 0 && (
-        <Text style={[didStyles.hint, styles.note]}>
-          Cannot roll back — only one log entry exists.
-        </Text>
       )}
       <Button
         variant="danger"

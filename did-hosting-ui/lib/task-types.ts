@@ -19,7 +19,6 @@ import type * as DidCheckName from "./trust-tasks/did-management/did/check-name/
 import type * as DidRegister from "./trust-tasks/did-management/did/register/0.1/payload";
 import type * as DidDelete from "./trust-tasks/did-management/did/delete/0.1/payload";
 import type * as DidChangeOwner from "./trust-tasks/did-management/did/change-owner/0.1/payload";
-import type * as DidRollback from "./trust-tasks/did-management/did/rollback/0.1/payload";
 import type * as DidSetState from "./trust-tasks/did-management/did/set-state/0.1/payload";
 import type * as WitnessPublish from "./trust-tasks/webvh/witness/publish/0.1/payload";
 import type * as AgentNameCheck from "./trust-tasks/did-management/agent-name/check/0.1/payload";
@@ -81,7 +80,6 @@ export const T = {
   didRegister: `${DM}did/register/0.1` as const satisfies typeof DidRegister.TYPE_URI,
   didDelete: `${DM}did/delete/0.1` as const satisfies typeof DidDelete.TYPE_URI,
   didChangeOwner: `${DM}did/change-owner/0.1` as const satisfies typeof DidChangeOwner.TYPE_URI,
-  didRollback: `${DM}did/rollback/0.1` as const satisfies typeof DidRollback.TYPE_URI,
   didSetState: `${DM}did/set-state/0.1` as const satisfies typeof DidSetState.TYPE_URI,
   witnessPublish:
     `${TT}webvh/witness/publish/0.1` as const satisfies typeof WitnessPublish.TYPE_URI,

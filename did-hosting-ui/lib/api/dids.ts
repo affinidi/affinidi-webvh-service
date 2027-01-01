@@ -6,7 +6,6 @@ import type * as DidCheckName from "../trust-tasks/did-management/did/check-name
 import type * as DidRegister from "../trust-tasks/did-management/did/register/0.1/payload";
 import type * as DidDelete from "../trust-tasks/did-management/did/delete/0.1/payload";
 import type * as DidChangeOwner from "../trust-tasks/did-management/did/change-owner/0.1/payload";
-import type * as DidRollback from "../trust-tasks/did-management/did/rollback/0.1/payload";
 import type * as DidSetState from "../trust-tasks/did-management/did/set-state/0.1/payload";
 import type * as WitnessPublish from "../trust-tasks/webvh/witness/publish/0.1/payload";
 import type * as AgentNameCheck from "../trust-tasks/did-management/agent-name/check/0.1/payload";
@@ -231,18 +230,6 @@ export const didsApi = {
     const r = await trustTask<DidSetState.Payload, DidSetState.Response>(T.didSetState, {
       mnemonic,
       state,
-    });
-    return didRecordFromWire(r.record);
-  },
-
-  /** Discard the last log entry: roll back to `versionCount - 1`. */
-  rollbackDid: async (mnemonic: string, versionCount: number): Promise<DidRecord> => {
-    if (versionCount < 2) {
-      throw new ApiError(400, "the first log entry cannot be rolled back");
-    }
-    const r = await trustTask<DidRollback.Payload, DidRollback.Response>(T.didRollback, {
-      mnemonic,
-      targetVersion: versionCount - 1,
     });
     return didRecordFromWire(r.record);
   },

@@ -425,24 +425,6 @@ describe("management calls (passkey session)", () => {
     });
   });
 
-  it("rolls back exactly the last entry", async () => {
-    const sent = installControlPlane((req) =>
-      seal(req, {
-        record: {
-          mnemonic: "m",
-          owner: SUBJECT,
-          createdAt: "2026-01-01T00:00:00Z",
-          updatedAt: "2026-01-01T00:00:00Z",
-          versionCount: 2,
-        },
-        removedVersions: 1,
-      }),
-    );
-    await api.rollbackDid("m", 3);
-    expect(tasks(sent)[0]!.doc.payload).toEqual({ mnemonic: "m", targetVersion: 2 });
-    await expect(api.rollbackDid("m", 1)).rejects.toThrow(/first log entry/);
-  });
-
   it("maps a timeseries range onto the spec's names and back to epoch points", async () => {
     const sent = installControlPlane((req) =>
       seal(req, {

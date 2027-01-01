@@ -211,7 +211,7 @@ The control plane checks the registration's proof and that its signer has the
 `service` role, records the edge in the registry, and queues — in its
 **transactional outbox** — a `sync/*` row for each DID the edge is missing or
 behind on, and a delete for each slot it should no longer serve. Every later
-change (publish, delete, rollback, suspension, agent-name change, domain
+change (publish, delete, suspension, agent-name change, domain
 assign/unassign/purge) is queued in the same store transaction as the change
 itself. The outbox worker sends each row as a freshly signed document and
 removes it only when the edge returns a signed acknowledgement; unacknowledged

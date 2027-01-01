@@ -1147,7 +1147,7 @@ async fn build_control(
     use did_hosting_control::server::{AppState, AppStateOverrides};
 
     // Lets the control plane's own mutations (register, publish, disable,
-    // rollback, delete, and domain changes) evict what the embedded server
+    // delete, and domain changes) evict what the embedded server
     // cached from them in the same process — there is no sync round-trip to
     // do it the way a standalone edge does on receipt of `webvh/sync/*`.
     // `None` when the server component isn't enabled in this deployment:

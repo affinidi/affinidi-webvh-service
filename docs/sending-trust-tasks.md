@@ -180,3 +180,45 @@ The same documents are accepted over TSP and the DIDComm trust-task envelope
 (a VTA usually uses one of these). The control plane's DID document says which
 it listens on; see [TSP transport](tsp-transport.md). The authorisation is the
 same on every transport: the document's own proof.
+
+## Going back to earlier contents of a DID
+
+The history of a `did:webvh` DID only grows: no version can be taken back, and
+the control plane, the edges, the witnesses and the watchers refuse a log that
+is shorter than the one they hold or differs from it. To undo a change, publish
+the earlier document again as a **new version**. Only the DID's agent can do
+that (usually a VTA), because it holds the update key.
+
+**In the console**, with a wallet connected that can relay to your agent: open
+the DID, choose the earlier version under **DID Document**, press **Edit**,
+check the document, and publish it.
+
+**From the command line**, for a DID that a VTA manages:
+
+```bash
+# Every version, oldest first. Line 3 is version 3.
+did-hosting-control send-trust-task --key admin-key.json --type did/log/0.1 \
+  --payload '{"mnemonic": "alice", "raw": true}' | jq -r .logContent > did.jsonl
+
+# The document of version 3. Check it, then have the VTA publish it.
+sed -n 3p did.jsonl | jq .state > document.json
+pnm did-mgmt dids edit --did <did> --document document.json
+```
+
+An agent that is not a VTA signs a new log entry with the earlier document and
+sends the whole log with `did/register/0.1`, like any other change.
+
+Before you publish an earlier document:
+
+- **Look at its keys.** It lists the keys of its time. Take out every key that
+  was replaced because it was lost or exposed, and keep the keys in use now.
+- **Look at its services.** An endpoint may have moved since then.
+- **Look at its agent names** (`alsoKnownAs`). A name that another DID has taken
+  in the meantime is refused.
+
+The update keys, witnesses and watchers are not part of the document: none of
+them goes back to what it was. A DID that was deactivated cannot be changed again.
+
+Up to 0.13 the console had a **Roll Back Last Entry** button, and the control
+plane served `did-management/did/rollback`. Both are gone in 0.14. A client that
+still sends the task is refused with `unsupportedType`.
