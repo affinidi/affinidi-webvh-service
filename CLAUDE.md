@@ -628,7 +628,8 @@ state (`account::policy`, `did-management/account/policy/{list,set}`);
 - **The account is an ordinary owner; its terms set it apart.** While its
   `AccountRecord` (`account:{subject}`) exists: every DID it holds sits under
   the domain's path prefixes (`ensure_account_path`), it holds no agent names
-  (a publish whose document claims one is refused, not stripped), no
+  (a publish whose document claims one is refused, not stripped, and so is
+  `agent-name/check`), no
   `did/change-owner` (`Cx::auth_unrestricted`), and the terms' quotas — or the
   service's ordinary limits where they state none. Don't key any of this on a
   role.

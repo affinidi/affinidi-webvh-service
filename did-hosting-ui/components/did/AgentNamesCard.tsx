@@ -3,6 +3,7 @@ import { StyleSheet, Text, View } from "react-native";
 
 import type { AgentNameEntry } from "../../lib/api";
 import { colors, fonts, spacing } from "../../lib/theme";
+import { isRejection } from "../../lib/trust-task";
 import { useApi } from "../ApiProvider";
 import { Button } from "../Button";
 import { Card } from "../Card";
@@ -10,13 +11,14 @@ import { Field } from "../Field";
 import { agentNameLabel } from "./agent-names";
 import { didStyles } from "./styles";
 
-type NameStatus = "checking" | "available" | "taken" | "reserved" | "error" | null;
+type NameStatus = "checking" | "available" | "taken" | "reserved" | "notAllowed" | "error" | null;
 
 const STATUS_TEXT: Record<Exclude<NameStatus, null>, string> = {
   checking: "Checking…",
   available: "Available",
   taken: "Already taken on this domain",
   reserved: "Reserved by the host",
+  notAllowed: "This account may not hold agent names",
   error: "Could not check availability",
 };
 
@@ -91,8 +93,9 @@ export function AgentNamesCard({
             setNameStatus(r.reserved ? "reserved" : r.available ? "available" : "taken");
           }
         })
-        .catch(() => {
-          if (!cancelled) setNameStatus("error");
+        .catch((e) => {
+          if (!cancelled)
+            setNameStatus(isRejection(e, "permissionDenied") ? "notAllowed" : "error");
         });
     }, 400);
     return () => {

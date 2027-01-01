@@ -108,12 +108,15 @@ pub(crate) async fn list(
     typed(serde_json::Value::Object(body), "agent-name list response")
 }
 
-/// `agent-name/check/0.1`: is a name free on a domain?
+/// `agent-name/check/0.1`: may the caller claim this name on a domain?
+///
+/// A self-registered account is refused like in [`update`]: no name is free to
+/// it, and the answer has no member to say why.
 pub(crate) async fn check(
     cx: &Cx<'_>,
     p: check::v0_1::Payload,
 ) -> Result<check::v0_1::Response, TaskError> {
-    let auth = cx.auth().await?;
+    let auth = cx.auth_unrestricted("hold agent names").await?;
     let state = cx.state;
     let domain = super::queries::resolve_agent_name_domain(&auth, state, p.domain.as_deref())
         .await

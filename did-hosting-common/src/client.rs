@@ -235,7 +235,8 @@ impl WebVHClient {
 
     /// `agent-name/check/0.1`: is an agent name free on `domain`? The reply
     /// carries `available` and `reserved` — the latter distinct so a caller
-    /// can say *why* a name is unavailable.
+    /// can say *why* a name is unavailable. An account that may hold no agent
+    /// names is refused with `permissionDenied`.
     pub async fn check_agent_name(&self, name: &str, domain: Option<&str>) -> Result<Value> {
         let mut payload = json!({ "name": name });
         if let Some(d) = domain {
