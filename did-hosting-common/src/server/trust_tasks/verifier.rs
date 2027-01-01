@@ -399,7 +399,11 @@ async fn read_again(client: DIDCacheClient, deactivation: &DeactivationCache, di
         client.remove(did).await;
         return true;
     }
-    tracing::debug!(did, %error, "cannot read the DID document again; keeping the cached one");
+    tracing::debug!(
+        did = %crate::log_safe(did),
+        error = %crate::log_safe(&error.to_string()),
+        "cannot read the DID document again; keeping the cached one"
+    );
     false
 }
 
