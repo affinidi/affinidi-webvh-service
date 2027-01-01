@@ -641,8 +641,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..StoreConfig::default()
         };
-        std::mem::forget(dir);
-        let store = Store::open(&cfg).await.expect("open store");
+        let store = Store::open(&cfg).await.expect("open store").holding(dir);
         let acl_ks = store.keyspace(KS_ACL).expect("acl keyspace");
         acl::store_acl_entry(
             &acl_ks,
@@ -754,8 +753,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..StoreConfig::default()
         };
-        std::mem::forget(dir);
-        let store = Store::open(&cfg).await.expect("open store");
+        let store = Store::open(&cfg).await.expect("open store").holding(dir);
         let acl_ks = store.keyspace(KS_ACL).expect("acl keyspace");
         acl::store_acl_entry(
             &acl_ks,
@@ -871,8 +869,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..StoreConfig::default()
         };
-        std::mem::forget(dir);
-        let store = Store::open(&cfg).await.expect("open store");
+        let store = Store::open(&cfg).await.expect("open store").holding(dir);
         let acl_ks = store.keyspace(KS_ACL).expect("acl keyspace");
         let acl_locks = crate::server::path_locks::PathLocks::new();
         let ctx = TrustTaskContext {

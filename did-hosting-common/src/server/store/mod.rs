@@ -490,6 +490,20 @@ impl Store {
             inner: Arc::new(SharedForTests(self.inner.clone())),
         }
     }
+
+    /// For tests: keep `guard` until this store, every keyspace opened from it
+    /// after this call and the database have gone. A test hands over its
+    /// temporary directory, so that it is removed, and only once nothing can
+    /// write to it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn holding(self, guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            inner: Arc::new(Holding {
+                inner: self.inner,
+                _guard: guard,
+            }),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,6 +1051,44 @@ impl StorageBackend for FailingKeyspaceBackend {
                 return Box::pin(async { Err(AppError::Store("injected persist failure".into())) });
             }
         }
+        self.inner.persist()
+    }
+    fn probe<'a>(&'a self, ks: &'a dyn KeyspaceOps) -> BoxFuture<'a, Result<(), AppError>> {
+        self.inner.probe(ks)
+    }
+    fn max_item_bytes(&self) -> Option<usize> {
+        self.inner.max_item_bytes()
+    }
+    fn is_shared(&self) -> bool {
+        self.inner.is_shared()
+    }
+}
+
+/// [`Store::holding`]. The fields drop in this order: the database closes first.
+#[cfg(any(test, feature = "test-support"))]
+struct Holding<G> {
+    inner: Arc<dyn StorageBackend>,
+    _guard: G,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<G: Send + Sync> StorageBackend for Holding<G> {
+    fn keyspace(&self, name: &str) -> Result<(String, Arc<dyn KeyspaceOps>), AppError> {
+        self.inner.keyspace(name)
+    }
+    fn keyspace_consistent(&self, name: &str) -> Result<(String, Arc<dyn KeyspaceOps>), AppError> {
+        self.inner.keyspace_consistent(name)
+    }
+    fn keyspace_consistent_with_scans(
+        &self,
+        name: &str,
+    ) -> Result<(String, Arc<dyn KeyspaceOps>), AppError> {
+        self.inner.keyspace_consistent_with_scans(name)
+    }
+    fn batch(&self) -> Box<dyn BatchOps> {
+        self.inner.batch()
+    }
+    fn persist(&self) -> BoxFuture<'_, Result<(), AppError>> {
         self.inner.persist()
     }
     fn probe<'a>(&'a self, ks: &'a dyn KeyspaceOps) -> BoxFuture<'a, Result<(), AppError>> {

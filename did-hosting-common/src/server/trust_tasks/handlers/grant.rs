@@ -308,10 +308,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..StoreConfig::default()
         };
-        // Hold the tempdir for the test's lifetime via leak — fjall keeps
-        // the dir open and dropping it under the open keyspace is racy.
-        std::mem::forget(dir);
-        let store = Store::open(&cfg).await.expect("open fjall");
+        let store = Store::open(&cfg).await.expect("open fjall").holding(dir);
         let acl_ks = store.keyspace(KS_ACL).expect("acl keyspace");
 
         acl::store_acl_entry(

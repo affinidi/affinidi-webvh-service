@@ -208,8 +208,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..StoreConfig::default()
         };
-        std::mem::forget(dir);
-        Store::open(&cfg).await.expect("open fjall")
+        Store::open(&cfg).await.expect("open fjall").holding(dir)
     }
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
     use affinidi_did_resolver_cache_sdk::network_resolvers::ScidVersion;

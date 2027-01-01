@@ -561,8 +561,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..StoreConfig::default()
         };
-        std::mem::forget(dir);
-        Store::open(&cfg).await.expect("open fjall")
+        Store::open(&cfg).await.expect("open fjall").holding(dir)
     }
 
     fn entry(did: &str, role: Role, domains: DomainScope) -> AclEntry {
