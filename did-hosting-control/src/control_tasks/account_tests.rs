@@ -662,12 +662,12 @@ async fn a_vouchers_proof_is_held_to_its_suites_length() {
     );
 }
 
-/// How long a registration takes whose voucher's `proofValue` fills the
-/// document. A measurement; run it with `--ignored --nocapture`.
+/// How long a registration takes whose voucher's `proofValue` is as long as the
+/// schema allows. A measurement; run it with `--ignored --nocapture`.
 #[tokio::test]
 #[ignore = "a measurement"]
 async fn how_long_a_voucher_with_a_long_proof_takes() {
-    for length in [176, 8_192, 60_000] {
+    for length in [176, 1_024] {
         voucher_with_proof_value_of(length).await;
     }
 }
