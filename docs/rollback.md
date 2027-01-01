@@ -7,6 +7,9 @@ assignment or purge without changing binaries at all. Read
 [backup and upgrade](backup-and-upgrade.md) first: every rollback below that
 crosses a minor release starts from a backup taken **before** the upgrade.
 
+This page is about the software. To undo a change to one DID, [publish its
+earlier document as a new version](sending-trust-tasks.md#going-back-to-earlier-contents-of-a-did).
+
 Releases are `major.minor`, each on its own `release/<major.minor>` branch
 ([RELEASES.md](../RELEASES.md)). The newest two GA releases are supported;
 patches (`0.13.1`, …) only ever happen on the release branch and never change

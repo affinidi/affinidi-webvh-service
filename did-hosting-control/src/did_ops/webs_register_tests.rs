@@ -272,30 +272,6 @@ async fn a_webs_slot_can_be_deleted() {
     );
 }
 
-/// Rollback truncates a did:webvh log by line; it does not apply to a
-/// key event stream, which is left as it was.
-#[tokio::test]
-async fn a_webs_slot_is_not_rolled_back() {
-    let (state, _dir) = test_state().await;
-    let owner = "did:example:webs-owner";
-    register_webs(&state, owner).await;
-
-    let err = rollback_did_to(&owner_auth(owner), &state, AID, Some(1))
-        .await
-        .expect_err("rollback refused");
-    assert!(
-        matches!(&err, AppError::Validation { message: m, .. } if m.contains("did:webs")),
-        "got {err:?}"
-    );
-    let stored = state
-        .dids_ks
-        .get_raw(content_log_key(AID))
-        .await
-        .unwrap()
-        .expect("stored log");
-    assert_eq!(stored, KERI);
-}
-
 /// did-witness.json is a did:webvh artifact.
 #[tokio::test]
 async fn a_webs_slot_takes_no_witness_file() {

@@ -159,9 +159,8 @@ async fn a_document_publishing_ml_dsa_keys_registers() {
     }
 }
 
-/// The unified daemon's mutations (register, publish, disable, delete —
-/// rollback follows the identical one-line `invalidate_cached_content`
-/// call) must evict the embedded server's resolved-content cache in the
+/// The unified daemon's mutations (register, publish, disable, delete)
+/// must evict the embedded server's resolved-content cache in the
 /// same process, since there is no `webvh/sync/*` round-trip within a
 /// single process to do it the way a standalone edge does. A standalone
 /// control plane leaves `cache_invalidate: None` and none of these calls

@@ -416,7 +416,7 @@ async fn set_state_suspends_a_slot_and_queues_the_state_to_edges() {
 }
 
 #[tokio::test]
-async fn rollback_and_log_follow_the_slots_history() {
+async fn log_follows_the_slots_history() {
     let (state, _dir) = state().await;
     let owner = member(&state, 46, Role::Owner).await;
     seed_published(&state, &owner.did, "alpha").await;
@@ -434,33 +434,6 @@ async fn rollback_and_log_follow_the_slots_history() {
     let body = ok(&reply, &log);
     assert_eq!(body["entries"].as_array().unwrap().len(), 2);
     assert!(body["logContent"].as_str().unwrap().contains("2-b"));
-
-    let rollback = t("did-management/did/rollback/0.1");
-    let reply = call(
-        &state,
-        Via::Tsp,
-        &owner,
-        &rollback,
-        json!({ "mnemonic": "alpha", "targetVersion": 5 }),
-    )
-    .await;
-    assert_eq!(
-        code(&reply),
-        "did-management/did/rollback:invalidTargetVersion",
-        "{reply}"
-    );
-    let reply = call(
-        &state,
-        Via::Tsp,
-        &owner,
-        &rollback,
-        json!({ "mnemonic": "alpha", "targetVersion": 1 }),
-    )
-    .await;
-    conforms(&reply);
-    let body = ok(&reply, &rollback);
-    assert_eq!(body["removedVersions"], 1);
-    assert_eq!(body["record"]["versionCount"], 1);
 
     // Someone else's slot is answered exactly as a missing one.
     let other = member(&state, 47, Role::Owner).await;

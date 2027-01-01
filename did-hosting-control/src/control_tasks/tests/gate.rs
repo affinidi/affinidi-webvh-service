@@ -41,10 +41,6 @@ fn existing_rows_keep_their_proof_rules() {
             ProofRule::Authentication,
         ),
         (
-            "https://trusttasks.org/spec/did-management/did/rollback/0.1",
-            ProofRule::Authentication,
-        ),
-        (
             "https://trusttasks.org/spec/did-management/did/log/0.1",
             ProofRule::Authentication,
         ),

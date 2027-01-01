@@ -163,10 +163,6 @@ async fn sample(state: &AppState, admin: &Caller, n: usize, type_uri: &str) -> V
             seed_did(state, &admin.did, &slot).await;
             json!({ "mnemonic": slot, "state": "suspended" })
         }
-        "did-management/did/rollback/0.1" => {
-            seed_published(state, &admin.did, &slot).await;
-            json!({ "mnemonic": slot, "targetVersion": 1 })
-        }
         "did-management/did/log/0.1" => {
             seed_published(state, &admin.did, &slot).await;
             json!({ "mnemonic": slot, "raw": true })

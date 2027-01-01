@@ -52,7 +52,6 @@ const STANDING: &[(&str, &str)] = &[
         "did-management/did/set-state/0.1",
         "slot owner or admin (an administrator's suspension only an administrator lifts)",
     ),
-    ("did-management/did/rollback/0.1", "slot owner or admin"),
     ("did-management/did/log/0.1", "slot owner or admin"),
     ("webvh/witness/publish/0.1", "slot owner or admin"),
     // Agent names.

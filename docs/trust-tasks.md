@@ -33,7 +33,6 @@ The rows of the control plane's Trust Task table (`did-hosting-control/src/contr
 | `did-management/did/delete` | 0.1 | `Authentication` | slot owner or admin; an `aal2` session over HTTPS when one is presented |
 | `did-management/did/change-owner` | 0.1 | `Authentication` | slot owner or admin (the recipient accepts an owner's offer) |
 | `did-management/did/set-state` | 0.1 | `Authentication` | slot owner or admin (an administrator's suspension only an administrator lifts) |
-| `did-management/did/rollback` | 0.1 | `Authentication` | slot owner or admin |
 | `did-management/did/log` | 0.1 | `Authentication` | slot owner or admin |
 | `webvh/witness/publish` | 0.1 | `Authentication` | slot owner or admin |
 | `did-management/agent-name/update` | 0.1 | `Authentication` | owner of the DID, or admin (with a new signed log) |

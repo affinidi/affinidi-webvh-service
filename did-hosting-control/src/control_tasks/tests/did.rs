@@ -38,6 +38,35 @@ async fn an_unserved_type_is_refused_as_unsupported() {
     assert_eq!(code(&reply), "unsupportedType", "{reply}");
 }
 
+/// `did/rollback` is no longer served. A client that still sends it, in any
+/// version and over any transport, is told so and what to do instead, and the
+/// slot's history stays as it was.
+#[tokio::test]
+async fn a_rollback_request_is_refused_and_names_the_alternative() {
+    let (state, _dir) = state().await;
+    let owner = member(&state, 12, Role::Owner).await;
+    seed_published(&state, &owner.did, "alpha").await;
+    let history = || state.dids_ks.get_raw(content_log_key("alpha"));
+    let before = history().await.unwrap().expect("a published log");
+
+    for version in ["0.1", "0.2"] {
+        for via in VIAS {
+            let reply = call(
+                &state,
+                via,
+                &owner,
+                &format!("https://trusttasks.org/spec/did-management/did/rollback/{version}"),
+                json!({ "mnemonic": "alpha", "targetVersion": 1 }),
+            )
+            .await;
+            assert_eq!(code(&reply), "unsupportedType", "{reply}");
+            let message = reply["payload"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("publish them as a new version"), "{reply}");
+        }
+    }
+    assert_eq!(history().await.unwrap().as_deref(), Some(&before[..]));
+}
+
 /// A payload member the schema does not define is refused, not dropped.
 #[tokio::test]
 async fn an_unknown_payload_member_is_refused() {

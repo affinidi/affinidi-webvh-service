@@ -21,8 +21,7 @@ vi.mock("expo-clipboard", () => ({ setStringAsync: (v: string) => setStringAsync
 
 const setDidState = vi.fn();
 const deleteDid = vi.fn();
-const rollbackDid = vi.fn();
-const api = { setDidState, deleteDid, rollbackDid };
+const api = { setDidState, deleteDid };
 vi.mock("../ApiProvider", () => ({ useApi: () => api }));
 
 let role: "admin" | "owner" = "owner";
@@ -50,10 +49,7 @@ function zone(suspended: boolean, onDeleted = vi.fn(), onStateChanged = vi.fn())
     <>
       <DangerZone
         mnemonic="alice"
-        versionCount={3}
-        logEntryCount={3}
         suspended={suspended}
-        onRolledBack={vi.fn()}
         onStateChanged={onStateChanged}
         onDeleted={onDeleted}
       />

@@ -232,7 +232,6 @@ control_tasks! {
     tt_did::delete::v0_1 => Authentication, did::delete;
     tt_did::change_owner::v0_1 => Authentication, did::change_owner;
     tt_did::set_state::v0_1 => Authentication, did::set_state;
-    tt_did::rollback::v0_1 => Authentication, did::rollback;
     tt_did::log::v0_1 => Authentication, did::log;
     tt_witness::publish::v0_1 => Authentication, did::witness_publish;
     // Agent names.
@@ -817,9 +816,6 @@ fn map_app_error(e: &AppError, codes: &'static [DeclaredErrorCode]) -> Mapped {
                 }
                 ValidationKind::InvalidWitness => {
                     pick(&["invalidWitness"], StandardCode::MalformedRequest)
-                }
-                ValidationKind::InvalidTargetVersion => {
-                    pick(&["invalidTargetVersion"], StandardCode::MalformedRequest)
                 }
                 // An edge-side history refusal; on a publish the same check
                 // is reported as an invalid log (`publication_error`).

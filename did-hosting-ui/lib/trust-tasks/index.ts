@@ -65,7 +65,6 @@ export * as DidManagementDidInfo_v0_1 from "./did-management/did/info/0.1/payloa
 export * as DidManagementDidList_v0_2 from "./did-management/did/list/0.2/payload.js";
 export * as DidManagementDidLog_v0_1 from "./did-management/did/log/0.1/payload.js";
 export * as DidManagementDidRegister_v0_1 from "./did-management/did/register/0.1/payload.js";
-export * as DidManagementDidRollback_v0_1 from "./did-management/did/rollback/0.1/payload.js";
 export * as DidManagementDidSetState_v0_1 from "./did-management/did/set-state/0.1/payload.js";
 export * as DidManagementDomainAssign_v0_1 from "./did-management/domain/assign/0.1/payload.js";
 export * as DidManagementDomainCreate_v0_1 from "./did-management/domain/create/0.1/payload.js";

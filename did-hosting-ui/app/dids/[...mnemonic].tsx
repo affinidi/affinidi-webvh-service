@@ -410,7 +410,6 @@ function DidDetailScreen() {
       onPublishNow={task.resubmitNow}
     />
   );
-  const logEntryCount = didDetail?.log?.logEntryCount ?? 0;
   const canDelegate = isWalletTaskRelayAvailable();
 
   // A path that names no DID — or one this session may not see, which the
@@ -552,10 +551,7 @@ function DidDetailScreen() {
 
         <DangerZone
           mnemonic={mnemonic}
-          versionCount={didDetail.versionCount}
-          logEntryCount={logEntryCount}
           suspended={didDetail.disabled}
-          onRolledBack={reload}
           onStateChanged={() => {
             reload();
             void invalidateQueries(["dids"]);

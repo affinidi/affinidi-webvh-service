@@ -2,9 +2,7 @@
 
 use did_hosting_common::server::auth::session::now_epoch;
 use did_hosting_common::tasks::{
-    did_management::did::{
-        change_owner, check_name, delete, info, list, log, register, rollback, set_state,
-    },
+    did_management::did::{change_owner, check_name, delete, info, list, log, register, set_state},
     webvh::witness::publish as witness_publish,
 };
 use serde_json::json;
@@ -729,37 +727,6 @@ pub(crate) async fn set_state(
     typed(
         json!({ "record": spec_record::<set_state::v0_1::DidRecord>(state, &record)? }),
         "set-state response",
-    )
-}
-
-/// `did/rollback/0.1`: discard every entry after `targetVersion`.
-pub(crate) async fn rollback(
-    cx: &Cx<'_>,
-    p: rollback::v0_1::Payload,
-) -> Result<rollback::v0_1::Response, TaskError> {
-    let auth = cx.auth().await?;
-    let state = cx.state;
-    let (current, _) = did_ops::get_did_info(&auth, state, &p.mnemonic).await?;
-    did_ops::ensure_slot_domain_matches(&current, p.domain.as_deref())?;
-    let (record, _, removed) =
-        did_ops::rollback_did_to(&auth, state, &p.mnemonic, Some(p.target_version.get()))
-            .await
-            .map_err(|e| match e {
-                AppError::Validation {
-                    kind: did_hosting_common::server::error::ValidationKind::InvalidTargetVersion,
-                    message,
-                } => TaskError::Declared(
-                    rollback::v0_1::error_codes::INVALID_TARGET_VERSION,
-                    message,
-                ),
-                other => other.into(),
-            })?;
-    typed(
-        json!({
-            "record": spec_record::<rollback::v0_1::DidRecord>(state, &record)?,
-            "removedVersions": removed,
-        }),
-        "rollback response",
     )
 }
 
