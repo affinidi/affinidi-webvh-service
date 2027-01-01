@@ -437,8 +437,9 @@ pub async fn own_did_stored(
     }
 }
 
-/// Whether something answers on the address the service listens on.
-async fn listens(host: &str, port: u16) -> bool {
+/// Whether the service is stopped: its address refuses the connection. One that
+/// hangs, or an address that can't be reached, does not count as stopped.
+async fn is_stopped(host: &str, port: u16) -> bool {
     let host = match host.trim_matches(['[', ']']) {
         "" | "0.0.0.0" => "127.0.0.1",
         "::" => "::1",
@@ -447,7 +448,7 @@ async fn listens(host: &str, port: u16) -> bool {
     let connect = tokio::net::TcpStream::connect((host, port));
     matches!(
         tokio::time::timeout(std::time::Duration::from_secs(3), connect).await,
-        Ok(Ok(_))
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused
     )
 }
 
@@ -476,7 +477,7 @@ pub async fn check_own_did(
         Err(e) => e,
     };
     let (host, port) = listen;
-    if stored == OwnDidStored::No || listens(host, port).await {
+    if stored == OwnDidStored::No || !is_stopped(host, port).await {
         report.fail(&format!("Server DID resolves: {did} — {error}"));
         crate::server::own_messaging::check_health(report, did, features, mediator_did).await;
         return;
@@ -491,8 +492,8 @@ pub async fn check_own_did(
     }
     skip(&format!(
         "Not checked: whether the server DID resolves, and whether its document agrees with the \
-         config. This service serves that document itself, and it isn't running (nothing answers \
-         on {host}:{port}). Run `health` again once it runs."
+         config. This service serves that document itself, and it isn't running ({host}:{port} \
+         refuses connections). Run `health` again once it runs."
     ));
     if let Some(mediator) = mediator_did {
         check_did_resolution(report, "Mediator DID resolves", mediator).await;
@@ -814,6 +815,9 @@ mod own_did_served_locally_tests {
         let running = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = running.local_addr().unwrap().port();
         assert_eq!(checked(OwnDidStored::Servable, port).await.failed, 1);
+        // Not known to be stopped: the address can't be reached at all.
+        assert!(!is_stopped("host.invalid", port).await);
+        assert!(is_stopped("0.0.0.0", free_port()).await);
     }
 
     #[test]
