@@ -997,6 +997,142 @@ async fn an_uncached_deactivated_webvh_signer_is_refused_as_final() {
     assert!(failure.error.to_string().contains(DEACTIVATED));
 }
 
+/// Answers every resolution with what it serves, once `gate` is open.
+#[derive(Clone)]
+struct ScriptedHost {
+    serves: Arc<Mutex<Result<Value, &'static str>>>,
+    gate: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl affinidi_did_resolver_cache_sdk::AsyncResolver for ScriptedHost {
+    fn name(&self) -> &str {
+        "scripted host"
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        _did: &'a affinidi_did_common::DID,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = affinidi_did_resolver_cache_sdk::Resolution> + Send + 'a>,
+    > {
+        use affinidi_did_resolver_cache_sdk::ResolverError;
+        Box::pin(async move {
+            let _open = self.gate.read().await;
+            let answer = self.serves.lock().unwrap().clone();
+            Some(match answer {
+                Ok(document) => Ok(serde_json::from_value(document).unwrap()),
+                Err(error) => Err(ResolverError::ResolutionFailed(error.into())),
+            })
+        })
+    }
+}
+
+/// A DID cache over a [`ScriptedHost`] that does not answer, holding a document
+/// of `did` that says it is `old`.
+async fn cache_with_old_document(did: &str) -> (ScriptedHost, DIDCacheClient) {
+    use affinidi_did_resolver_cache_sdk::{MethodName, config::DIDCacheConfigBuilder};
+    let host = ScriptedHost {
+        serves: Arc::new(Mutex::new(Err("no answer"))),
+        gate: Arc::default(),
+    };
+    let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    client.set_resolver(MethodName::Web, Box::new(host.clone()));
+    let old = serde_json::from_value(document_saying(did, "old")).unwrap();
+    client.add_did_document(did, old).await;
+    (host, client)
+}
+
+/// A document of `did` with one service, called `word`.
+fn document_saying(did: &str, word: &str) -> Value {
+    json!({
+        "id": did,
+        "service": [{
+            "id": format!("{did}#{word}"),
+            "type": "Test",
+            "serviceEndpoint": "https://service.example",
+        }],
+    })
+}
+
+/// Whether the cache holds the document of `did` that says `word`.
+async fn holds(client: &DIDCacheClient, did: &str, word: &str) -> bool {
+    let key = DIDCacheClient::hash_did(did);
+    match client.get_cache().get(&key).await {
+        Some(document) => serde_json::to_string(&document)
+            .unwrap()
+            .contains(&format!("{did}#{word}")),
+        None => false,
+    }
+}
+
+/// The cached document is kept until the new one has been read, and when it
+/// cannot be read.
+#[tokio::test]
+async fn a_cached_document_is_kept_until_the_new_one_is_read() {
+    let did = "did:web:signer.example";
+    let (host, client) = cache_with_old_document(did).await;
+    let deactivation = Arc::new(DeactivationCache::default());
+
+    assert!(!read_again(client.clone(), &deactivation, did).await);
+    assert!(holds(&client, did, "old").await, "the DID did not resolve");
+
+    *host.serves.lock().unwrap() = Ok(document_saying(did, "new"));
+    let closed = host.gate.write().await;
+    let v = TransportBoundVerifier::with_did_cache(client.clone());
+    let refresher = v.refresher.clone().unwrap();
+    // The request ends before the document is read; the reading goes on.
+    let request = tokio::time::timeout(Duration::from_millis(50), refresher.refresh(did));
+    assert!(request.await.is_err());
+    assert!(holds(&client, did, "old").await, "not read yet");
+    drop(closed);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !holds(&client, did, "new").await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new document takes the place of the old one");
+    assert!(client.resolve(did).await.unwrap().cache_hit);
+}
+
+/// A deactivated DID loses its cached document.
+#[tokio::test]
+async fn a_deactivated_did_loses_its_cached_document() {
+    use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+    use affinidi_did_resolver_cache_sdk::network_resolvers::HostPolicy as CacheHostPolicy;
+
+    // did:webvh: its log says so.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let secret = Secret::generate_ed25519(None, Some(&[7u8; 32]));
+    let (did, log) = webvh_log(listener.local_addr().unwrap().port(), &secret, true).await;
+    serve(listener, log);
+    let mut client = DIDCacheClient::new(
+        DIDCacheConfigBuilder::default()
+            .with_host_policy(CacheHostPolicy::AllowPrivate)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let old = serde_json::from_value(document_saying(&did, "old")).unwrap();
+    client.add_did_document(&did, old).await;
+    let deactivation = DeactivationCache {
+        host_policy: HostPolicy::AllowPrivate,
+        ..DeactivationCache::default()
+    };
+    assert!(read_again(client.clone(), &deactivation, &did).await);
+    assert!(!holds(&client, &did, "old").await);
+
+    // did:webs: the resolver's error says so.
+    let did = "did:web:signer.example";
+    let (host, client) = cache_with_old_document(did).await;
+    *host.serves.lock().unwrap() = Err("did:webs:signer.example:E is deactivated");
+    assert!(read_again(client.clone(), &DeactivationCache::default(), did).await);
+    assert!(!holds(&client, did, "old").await);
+}
+
 // ─── Cross-language interop with the JS wallet ───
 //
 // `stepup-approval-fixture.json` is generated by the browser plugin's
