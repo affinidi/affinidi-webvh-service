@@ -91,7 +91,7 @@ pub fn validate_did_jsonl(content: &str) -> Result<(), String> {
 /// before any per-entry work); a line that is not a log entry (each line is
 /// parsed under the method version of the entry before it, as the chain
 /// itself is); an entry whose `versionId` is malformed; a proof with a member
-/// longer than [`MAX_PROOF_TEXT_CHARS`]; and a log whose last
+/// longer than `MAX_PROOF_TEXT_CHARS`; and a log whose last
 /// entry's `state.id` is not a `did:webvh:` identifier, which stops a
 /// leaked-push-token republish of arbitrary JSON that merely deserialises
 /// into the entry shape. Blank lines are skipped; line numbers in errors
