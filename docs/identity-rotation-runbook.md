@@ -1150,10 +1150,13 @@ credential each.
 
 ### A release that lacks a key
 
-The log says `sealed release is incomplete` and names each key that the VTA's
-release lacks and the DID document still lists. The service keeps and uses these
+The log says `sealed release is incomplete or cannot be taken over` and names
+each key that the VTA's release lacks and the DID document still lists. The service keeps and uses these
 keys, and asks the VTA again until a release carries them. Usually the VTA is
 part-way through changing the DID's keys: finish that change there.
+
+If the log says instead that the service cannot sign without a key that the VTA
+replaces, see "A key replaced by another algorithm" below.
 
 If the release is right as it is, because such a key was given to another
 service or removed, either revoke the key in the DID document, or confirm it on
@@ -1203,6 +1206,46 @@ or the signing keys that the service held when a `switch` notice came. A signing
 key that the service got later counts as missing.
 
 ---
+
+### A key replaced by another algorithm
+
+A rotation at the VTA can name another algorithm for the new key. The service
+follows that if it can sign with what it then has. It needs:
+
+- an Ed25519 key, always;
+- an ML-DSA-65 key, as long as its DID document lists one. It does not sign with
+  ML-DSA-44 or ML-DSA-87.
+
+If the VTA replaces the last such key by one of another algorithm, for example
+ML-DSA-65 by ML-DSA-87, the log says that the service cannot sign without the
+old key. The service goes on with that key and does not answer the change, so
+the VTA does not go on either.
+
+**Leaving the change open causes no outage.** The service works with the old key
+and repeats the message in its log. But the old key stays in use, which matters
+if that key was the reason for the change, and no other planned change of that
+role's keys can start. Ending the change costs an outage, so plan a time for it.
+
+The new key is published by then, so the change can no longer be ended with
+`pnm did-mgmt key-changes abort`, and the VTA refuses every other change of the
+role's keys until this one is finished. To get back to an algorithm the service can use:
+
+1. Have an administrator confirm each step of the change at the VTA with
+   `pnm did-mgmt key-changes advance`. The VTA then takes the old key out of the
+   DID document.
+2. At once, add a key of the old algorithm to the role with
+   `pnm did-mgmt role-keys add`. Retire the key that the service cannot use when
+   the service has the added one. Do not use `key-changes rotate --key-type` for
+   this where the role has keys of several algorithms: it turns all of them into
+   the one it names.
+
+**This costs an outage.** From the moment the document drops the old key until
+the service has the next one, it refuses requests, because it cannot sign its
+replies.
+
+Only where the DID is to have no ML-DSA key at all any more, the second step is
+not needed: the service then signs with its Ed25519 key alone. Parties that
+require a post-quantum signature refuse it from then on.
 
 ## Rollback
 

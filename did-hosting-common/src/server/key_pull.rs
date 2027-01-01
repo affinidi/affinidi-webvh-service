@@ -146,9 +146,10 @@
 //!   is unfinished). An operator who knows that the release is right confirms
 //!   it (`confirm_withdrawn`), and the key is destroyed. A key the DID log
 //!   revokes is refused and destroyed all the same, and a VTA withdraws a DID's
-//!   whole key set with `failedPrecondition` (below). One exception, a
-//!   deliberate departure from the definition: a signing key that the VTA's own
-//!   verified notice had the service switch away from (`replaced_keys`);
+//!   whole key set with `failedPrecondition` (below). A signing key that the
+//!   VTA's own verified notice had the service switch away from is not missing
+//!   (`replaced_keys`). If the service cannot sign without it, it is kept all
+//!   the same, and the VTA gets no answer;
 //! - `active` keys installed; `staged` keys the document does not list yet
 //!   installed to decrypt only (only keys the document lists ever sign), and
 //!   a staged key the document already lists not loaded until it is released
@@ -2071,8 +2072,8 @@ impl KeyPull {
                     did = %ctx.identity.did,
                     security_alert = true,
                     reason = %reason,
-                    "the VTA's sealed release is incomplete: every held key is kept, and the VTA \
-                     is asked again"
+                    "the VTA's sealed release is incomplete or cannot be taken over: every held \
+                     key is kept, and the VTA is asked again"
                 );
                 match installed {
                     Some(notes) => PullOutcome::Installed { notes },
@@ -3279,30 +3280,47 @@ fn holder_of_record(entries: &[ReleasedEntry]) -> bool {
         .any(|e| !matches!(e.state, ReleasedKeyState::Active))
 }
 
+/// What a release says of the held signing keys it leaves out
+/// ([`replaced_keys`]).
+#[derive(Default)]
+struct Replaced {
+    /// They are no longer to sign.
+    keys: RevokedSet,
+    /// Replaced as well, but the service cannot sign without them: the new keys
+    /// are of algorithms that do not do the same for it. As long as there is
+    /// one, no key is given up.
+    needed: Vec<MethodRef>,
+}
+
 /// The held signing keys the release leaves out because they are no longer to
 /// sign. They leave the secret store without counting as revoked: what they
 /// signed stays good.
 ///
 /// - One the document lists no more, that is not staged.
-/// - One it still lists, when the VTA's verified notice replaces it
-///   (`switched`) by another key of its type, and the release gives that one.
-///   A `retire` notice names the keys it replaces. A `switch` names only the
-///   new ones, so it replaces the signing keys that were held when it came. A
-///   key got later is not among them, and a finished change replaces none.
+/// - One the VTA's verified notice replaces (`switched`), also while the
+///   document lists it, when the release gives every new signing key of the
+///   notice as `active` and the document lists each. A `retire` notice names
+///   the keys it replaces. A `switch` names only the new ones, so it replaces
+///   signing keys that were held when it came. The VTA makes one new key for
+///   each it replaces, so a release that lacks more than that is faulty, and
+///   then none counts as replaced. A key got later is not among them, and
+///   neither a finished change nor a raise replaces any.
 ///
-/// The second is a deliberate departure from the definition of an incomplete
-/// bundle, by which such a key is missing. The VTA releases no signing key past
-/// its switch, and takes it out of the document only after the service has
-/// answered, so by the definition no change of a signing key would end. The
-/// notice is the VTA's own word that this key is replaced. On no other ground
-/// is a listed key taken to be ([`missing_keys`]).
+/// The new key may be of another algorithm, because a rotation can change it.
+///
+/// The second is `vta/contexts/secrets/2.0`, "A replaced signing key". The VTA
+/// releases no signing key past its switch, and takes it out of the document
+/// only after the service has answered, so without this rule no change of a
+/// signing key would end. On no other ground is a listed key taken to be
+/// replaced ([`missing_keys`]).
 fn replaced_keys(
     did: &str,
     keys: &[HeldKey],
     document: &Value,
     entries: &[ReleasedEntry],
+    revoked: &RevokedSet,
     switched: &key_change::Switched,
-) -> RevokedSet {
+) -> Replaced {
     let listed = listed_methods(did, document);
     let is_listed = |public: &str| {
         listed.iter().any(|m| {
@@ -3310,17 +3328,7 @@ fn replaced_keys(
             key.is_some_and(|p| revocation::same_multikey(p, public))
         })
     };
-    let taken_over = |key: &HeldKey| {
-        let replaced = switched.replaces(&key.key.kid, &key.public);
-        replaced
-            && entries.iter().any(|e| {
-                matches!(e.state, ReleasedKeyState::Active)
-                    && e.key.key_type == key.key.key_type
-                    && switched.to.contains(&e.key.kid)
-                    && is_listed(&e.public)
-            })
-    };
-    let left_out = keys
+    let left_out: Vec<&HeldKey> = keys
         .iter()
         .filter(|k| k.active && !k.key.is_key_agreement())
         .filter(|k| {
@@ -3328,9 +3336,104 @@ fn replaced_keys(
                 .iter()
                 .any(|e| revocation::same_multikey(&e.public, &k.public))
         })
-        .filter(|k| (!k.slot && !is_listed(&k.public)) || taken_over(k))
-        .map(|k| k.public.as_str());
-    RevokedSet::from_keys(left_out)
+        .collect();
+    let lacking = left_out
+        .iter()
+        .filter(|k| is_listed(&k.public) && !revoked.contains(&k.public))
+        .count();
+    let applies = new_signing_keys(&listed, entries, &switched.to)
+        .is_some_and(|new| new > 0 && (!switched.one_for_one() || lacking <= new));
+    let (mut gone, mut needed) = (Vec::new(), Vec::new());
+    for key in left_out {
+        if applies && switched.replaces(&key.key.kid, &key.public) {
+            if signs_for_the_service(did, document, key)
+                && !entries.iter().any(|e| {
+                    matches!(e.state, ReleasedKeyState::Active)
+                        && e.key.key_type == key.key.key_type
+                        && in_signing_set(did, document, &e.key.key_type, &e.public)
+                })
+            {
+                needed.push(MethodRef {
+                    kid: key.key.kid.clone(),
+                    public_multibase: Some(key.public.clone()),
+                });
+            }
+        } else if key.slot || is_listed(&key.public) {
+            continue;
+        }
+        gone.push(key.public.as_str());
+    }
+    Replaced {
+        keys: RevokedSet::from_keys(gone),
+        needed,
+    }
+}
+
+/// How many of the keys `named` in a notice sign, when `entries` gives each of
+/// those as `active` and the DID document lists it (`listed`); else `None`. One
+/// that is neither given nor listed is not known to be a key-agreement key, and
+/// counts as a missing signing key.
+fn new_signing_keys(
+    listed: &[MethodRef],
+    entries: &[ReleasedEntry],
+    named: &[String],
+) -> Option<usize> {
+    let named: BTreeSet<&String> = named.iter().collect();
+    let mut signing = 0;
+    for kid in named {
+        let methods = || listed.iter().filter(|m| m.kid == *kid);
+        let Some(entry) = entries.iter().find(|e| e.key.kid == *kid) else {
+            let agrees = |m: &MethodRef| {
+                let public = m.public_multibase.as_deref();
+                public
+                    .and_then(KeyType::from_public_multibase)
+                    .is_some_and(|t| super::secret_store::is_key_agreement_type(&t))
+            };
+            if methods().any(agrees) {
+                continue;
+            }
+            return None;
+        };
+        if entry.key.is_key_agreement() {
+            continue;
+        }
+        let same = |m: &MethodRef| {
+            let public = m.public_multibase.as_deref();
+            public.is_some_and(|p| revocation::same_multikey(p, &entry.public))
+        };
+        if !matches!(entry.state, ReleasedKeyState::Active) || !methods().any(same) {
+            return None;
+        }
+        signing += 1;
+    }
+    Some(signing)
+}
+
+/// Whether the service signs with keys like `key`, as `document` has them: with
+/// an Ed25519 key always, and with an ML-DSA-65 key while the document lists
+/// one, because its readers then expect both signatures.
+fn signs_for_the_service(did: &str, document: &Value, key: &HeldKey) -> bool {
+    match key.key.key_type {
+        KeyType::Ed25519 => {
+            key.slot || in_signing_set(did, document, &KeyType::Ed25519, &key.public)
+        }
+        KeyType::MlDsa65 => in_signing_set(did, document, &KeyType::MlDsa65, &key.public),
+        _ => false,
+    }
+}
+
+/// Whether `document` lists `public`, a key of `key_type`, among those the
+/// service signs with.
+fn in_signing_set(did: &str, document: &Value, key_type: &KeyType, public: &str) -> bool {
+    let set = match key_type {
+        KeyType::Ed25519 => super::identity::ed25519_signing_set(did, document),
+        KeyType::MlDsa65 => super::identity::pq_signing_set(did, document),
+        _ => Vec::new(),
+    };
+    set.iter().any(|m| {
+        let key = m.public_multibase.as_deref();
+        key.is_some_and(|p| revocation::same_multikey(p, public))
+    })
 }
 
 /// The held keys that are `active` here: the pair in the pair slots and the
@@ -3422,7 +3525,8 @@ fn omitted_keys(
 
 /// A release that lacks a key the service still needs ([`missing_keys`]).
 struct Incomplete {
-    /// Which keys, and what the operator can do.
+    /// Which keys, and what the operator can do. Also for a release that lacks
+    /// none, but replaces a key the service cannot sign without.
     reason: String,
     /// The notes of the install, when the release brought new `active` keys.
     installed: Option<Vec<String>>,
@@ -3776,6 +3880,25 @@ fn incomplete_reason(version: u64, carried: usize, missing: &[MethodRef], unread
          keys, finish that change. If such a key is no longer this service's, stop the service and \
          confirm that with `identity-confirm-withdrawn`",
         names.join(" or ")
+    )
+}
+
+/// Why the service keeps `needed` though the VTA replaces it, for the operator.
+fn needed_reason(version: u64, needed: &[MethodRef]) -> String {
+    let names: Vec<&str> = needed.iter().map(|m| m.kid.as_str()).collect();
+    format!(
+        "the VTA replaces {} (bundleVersion {version}) by keys of other algorithms, and this \
+         service cannot sign without a key of the old one: it needs an Ed25519 key, and an \
+         ML-DSA-65 key as long as its DID document lists one. It goes on with the old keys, and \
+         the VTA gets no answer to the change. Leaving the change open causes no outage, but the \
+         old keys stay in use, which matters if one of them was the reason for the change, and no \
+         other planned change of that role's keys can start. To end it, plan an outage: have an \
+         administrator confirm the change at the VTA (`pnm did-mgmt key-changes advance`), and \
+         then add a key of the old algorithm again (`pnm did-mgmt role-keys add`), which the VTA \
+         refuses before. From the moment the DID document drops the old key until the service has \
+         the next one, it refuses requests, because it cannot sign its replies. See \"A key \
+         replaced by another algorithm\" in docs/identity-rotation-runbook.md",
+        names.join(" and ")
     )
 }
 
@@ -4190,7 +4313,17 @@ async fn install_release(
     // never an earlier release, never a `changed` notice. A higher
     // `bundleVersion` with the same keys is normal for a non-holder (it
     // counts the DID's whole set).
-    let mut replaced = replaced_keys(&identity.did, &held_now, &document, &entries, &switched);
+    let Replaced {
+        keys: mut replaced,
+        needed,
+    } = replaced_keys(
+        &identity.did,
+        &held_now,
+        &document,
+        &entries,
+        &revoked,
+        &switched,
+    );
     let mut dropped = RevokedSet::default();
     if let (Some(held), Some(installed)) = (&existing, installed)
         && version > installed
@@ -4224,8 +4357,15 @@ async fn install_release(
         }
         Err(reason) => return Ok(PullOutcome::Failed { reason }),
     };
-    let incomplete =
-        (!missing.is_empty()).then(|| incomplete_reason(version, carried, &missing, false));
+    // A key the service cannot sign without is kept like a missing one. It is
+    // not one the operator can confirm as withdrawn.
+    let incomplete = if !missing.is_empty() {
+        Some(incomplete_reason(version, carried, &missing, false))
+    } else if !needed.is_empty() {
+        Some(needed_reason(version, &needed))
+    } else {
+        None
+    };
     let publics = |active: bool| -> Vec<String> {
         entries
             .iter()
@@ -4369,7 +4509,7 @@ async fn install_release(
             let lacking = held_now.iter().filter(|k| {
                 let kid = &k.key.kid;
                 (*kid == pair.signing_kid || *kid == pair.ka_kid)
-                    && missing.iter().any(|m| m.kid == *kid)
+                    && missing.iter().chain(&needed).any(|m| m.kid == *kid)
             });
             bundle.0.secrets.extend(lacking.map(|k| entry_of(&k.key)));
         }
