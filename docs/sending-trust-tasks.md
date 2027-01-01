@@ -210,8 +210,11 @@ sends the whole log with `did/register/0.1`, like any other change.
 
 Before you publish an earlier document:
 
-- **Look at its keys.** It lists the keys of its time. Take out every key that
-  was replaced because it was lost or exposed, and keep the keys in use now.
+- **Keep the keys in use now.** The earlier document lists the keys of its time.
+  Copy `verificationMethod` and the relationships (`authentication`,
+  `assertionMethod`, `keyAgreement` and so on) from the current document into
+  it. Never publish a replaced key again, least of all one that was lost or
+  exposed.
 - **Look at its services.** An endpoint may have moved since then.
 - **Look at its agent names** (`alsoKnownAs`). A name that another DID has taken
   in the meantime is refused.

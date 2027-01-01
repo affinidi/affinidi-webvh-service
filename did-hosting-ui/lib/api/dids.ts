@@ -1,4 +1,4 @@
-/** DIDs: list, read, create, publish, transfer, roll back, delete. */
+/** DIDs: list, read, create, publish, transfer, delete. */
 
 import type * as DidList from "../trust-tasks/did-management/did/list/0.2/payload";
 import type * as DidInfo from "../trust-tasks/did-management/did/info/0.1/payload";
