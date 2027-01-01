@@ -520,7 +520,10 @@ impl StaleKeyRefresh for CacheRefresher {
             tokio::time::timeout(FORCED_REFRESH_TIMEOUT, reading)
                 .await
                 .unwrap_or_else(|_| {
-                    tracing::debug!(did, "reading the DID document again took too long");
+                    tracing::debug!(
+                        did = %crate::log_safe(&did),
+                        "reading the DID document again took too long"
+                    );
                     false
                 })
         })
