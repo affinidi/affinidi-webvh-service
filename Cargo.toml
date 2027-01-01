@@ -63,7 +63,7 @@ affinidi-secrets-resolver = "0.7.5"
 affinidi-crypto = { version = "0.5.2", default-features = false, features = ["ed25519", "ml-dsa"] }
 # Multikey multicodec constants and decoding: telling an Ed25519 update key
 # from an ML-DSA one (`did_ops::verify`) and an `id_token` key's type.
-affinidi-encoding = "0.2.4"
+affinidi-encoding = "0.2.6"
 
 
 # Cancellation token for DIDComm service
@@ -214,7 +214,7 @@ maxminddb = { version = "0.32", default-features = false }
 # generation; 0.11.1 is the first on `affinidi-did-webs` ^0.17 (below), so
 # the resolver and this workspace share one did:webs copy. 0.11.8 is the first
 # with `DIDCacheClient::refresh`.
-affinidi-did-resolver-cache-sdk = { version = "0.11.8", features = ["did-webs"] }
+affinidi-did-resolver-cache-sdk = { version = "0.11.9", features = ["did-webs"] }
 
 # HTTP client
 reqwest = { version = "0.13", features = ["json"] }
@@ -244,7 +244,7 @@ didwebvh-rs = "0.11"
 # DID URL helpers, including the `src` locator of a did:scid (`scid`). 0.6.2
 # with `ml-dsa` (named where it is used): ML-DSA `did:key`s and AKP
 # `publicKeyJwk` verification methods.
-affinidi-did-common = "0.6.5"
+affinidi-did-common = "0.6.12"
 
 # DID webs — `did:web` discovery with KERI-verified key state.
 #
@@ -765,7 +765,7 @@ trust-tasks-build = "0.5.0"
 # protocol-agnostic `affinidi-messaging-core` traits shared with DIDComm.
 # `pq`: `MLKEM768-X25519` sealing and ML-DSA signatures on TSP, named rather
 # than inherited from the messaging SDK's `post-quantum`.
-affinidi-tsp = { version = "0.7.5", features = ["messaging-core", "pq"] }
+affinidi-tsp = { version = "0.7.8", features = ["messaging-core", "pq"] }
 # Affinidi Messaging SDK — named directly only for the durable TSP relationship
 # store types (`RelationshipKv`, `PersistentRelationshipStore`,
 # `RelationshipStore`) that back `server::tsp_relationship_store`. Not a new
@@ -789,7 +789,7 @@ affinidi-messaging-sdk = { version = "0.60.1", default-features = false, feature
 # Used directly by `did-hosting-common`'s `TransportBoundVerifier` for the
 # signature-only-when-issuer-absent path.
 # 0.10.1: `mldsa65-jcs-2024`, `mldsa65-rdfc-2024` and `mldsa87-jcs-2024`.
-affinidi-data-integrity = "0.11.1"
+affinidi-data-integrity = "0.11.2"
 
 # Global allocator of the service binaries (did-hosting-server, -control,
 # -daemon, webvh-witness, webvh-watcher); see any of their Cargo.toml.
