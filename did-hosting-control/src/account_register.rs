@@ -531,7 +531,8 @@ async fn check_voucher(
 /// Verify the voucher's own Data Integrity proof: by a key of `issuer`, for
 /// and under `assertionMethod`, over the voucher without its proof. The
 /// issuer is a DID the operator configured, resolved through the service's
-/// shared cache.
+/// shared cache. The proof is held to the size its cryptosuite reads before
+/// anything of it is resolved or decoded.
 async fn verify_voucher_proof(
     state: &AppState,
     raw: &Value,
@@ -558,6 +559,7 @@ async fn verify_voucher_proof(
         .ok_or_else(|| invalid("no proof".into()))?;
     let proof: DataIntegrityProof =
         serde_json::from_value(proof_value).map_err(|e| invalid(e.to_string()))?;
+    trust_tasks_proof::affinidi::check_proof_bounds(&proof).map_err(|e| invalid(e.to_string()))?;
     let vm = proof.verification_method.clone();
     if !did_hosting_common::scid::same_reference(
         did_hosting_common::server::trust_tasks::verifier::controller_did(&vm),

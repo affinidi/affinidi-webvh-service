@@ -315,11 +315,16 @@ async fn store_session_with_refresh(
 /// bytes) would bind a key whose every later proof is refused, on a login its
 /// producer was told succeeded. Every route that accepts a session key checks
 /// it here, before the login spends anything.
+///
+/// A value longer than any Ed25519 multikey (48 characters) is refused before
+/// it is decoded: base58 decoding costs the square of the input's length.
 pub fn is_ed25519_multikey(multikey: &str) -> bool {
-    matches!(
-        multibase::decode(multikey),
-        Ok((multibase::Base::Base58Btc, bytes)) if bytes.len() == 34 && bytes[..2] == [0xed, 0x01]
-    )
+    const MAX_ED25519_MULTIKEY_CHARS: usize = 64;
+    multikey.len() <= MAX_ED25519_MULTIKEY_CHARS
+        && matches!(
+            multibase::decode(multikey),
+            Ok((multibase::Base::Base58Btc, bytes)) if bytes.len() == 34 && bytes[..2] == [0xed, 0x01]
+        )
 }
 
 /// The Ed25519 public key, as a base58btc multikey, that a key-only DID
@@ -2282,9 +2287,21 @@ mod session_key_tests {
         let truncated = &pk[..pk.len() - 4];
         let over_long = format!("{pk}zz");
         let not_base58 = format!("z6Mk{}", "0OIl".repeat(10));
-        for bad in [truncated, over_long.as_str(), not_base58.as_str(), "z6Mk"] {
-            assert!(bad.starts_with("z6Mk"), "{bad}");
-            assert!(!is_ed25519_multikey(bad), "{bad}");
+        // At the length that is still decoded, one above it, and a document's
+        // worth.
+        let long = |length: usize| format!("z6Mk{}", "2".repeat(length - 4));
+        let (at_limit, above, document) = (long(64), long(65), long(1024 * 1024));
+        for bad in [
+            truncated,
+            over_long.as_str(),
+            not_base58.as_str(),
+            "z6Mk",
+            at_limit.as_str(),
+            above.as_str(),
+            document.as_str(),
+        ] {
+            assert!(bad.starts_with("z6Mk"), "{} characters", bad.len());
+            assert!(!is_ed25519_multikey(bad), "{} characters", bad.len());
         }
     }
 
