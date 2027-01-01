@@ -491,10 +491,10 @@ impl Store {
         }
     }
 
-    /// For tests: keep `guard` until this store, every keyspace opened from it
-    /// after this call and the database have gone. A test hands over its
-    /// temporary directory, so that it is removed, and only once nothing can
-    /// write to it.
+    /// For tests: keep `guard` until this store and every keyspace opened from
+    /// it after this call have gone. A test hands over its temporary directory,
+    /// so that it is removed once they can no longer write to it. A batch that
+    /// outlives them does not keep it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn holding(self, guard: impl Send + Sync + 'static) -> Self {
         Self {
