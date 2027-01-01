@@ -199,7 +199,33 @@ suspended or post-quantum keys.
 ### What is different on 0.14
 
 0.14 is in development on `main`. So far it changes neither the store format nor
-the settings. Two things need an order:
+the settings. Two breaking changes concern signing in:
+
+| Change | What to do |
+|---|---|
+| **Breaking:** the console works only at the address in `public_url`, because its session is now in cookies. At any other address nobody can sign in. | Before the upgrade, check that the control plane's (or daemon's) `public_url` is exactly what operators type into the browser: scheme, host and port. It must be `https`, or `http` on the same machine (such as `http://localhost`). A proxy must pass `Origin`, `Cookie` and `Set-Cookie` through unchanged. After the upgrade, the log names the console's address at start, or says why nobody can sign in. More in [deployment](deployment.md#the-consoles-address). |
+| Everybody signs in to the console once more. | Nothing. The console deletes the tokens it had stored in the browser. |
+| **Breaking:** a wallet sign-in (`auth/oob/redeem`) no longer returns tokens in its answer, only as cookies, and is accepted only from the address in `public_url`. | The console needs nothing. Look for programs of your own that took their tokens from that answer, and change them as below. |
+| The console's build-time setting `EXPO_PUBLIC_API_BASE` is gone. | If you build the console yourself and serve it from another origin than its API, serve it from the control plane instead. |
+
+**A program that took its tokens from a wallet sign-in** signs in with a DID of
+its own instead. 0.13 already accepts this, so change the program before the
+upgrade:
+
+1. Give the program its own key and DID, and [an ACL
+   entry](sending-trust-tasks.md#1-a-key-and-its-place-in-the-acl) with the
+   lowest role that is enough.
+2. If it only sends Trust Tasks, it needs no session: signing each one with that
+   key [is enough](sending-trust-tasks.md).
+3. If it needs a session, have it ask for a challenge (`auth/challenge/0.1`) and
+   answer it with `auth/authenticate/0.3`, both signed with that key. The answer
+   holds the tokens. It sends the access token in `Authorization: Bearer …`, and
+   renews with `auth/refresh/0.2`. It must not send `X-Console-Session`, which is
+   for browsers.
+
+Programs that already work in one of these ways need no change.
+
+Two things need an order:
 
 - **Trust Tasks signed with two keys.** Nothing changes while no node's DID
   document lists an ML-DSA key. Before one does, upgrade every node, the control
