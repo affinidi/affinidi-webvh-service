@@ -413,6 +413,12 @@ fn mandate_validity(mandate: &TrustTask<Value>, now: std::time::SystemTime) -> R
         .map_err(|_| "credential expiresAt is out of range".into())
 }
 
+/// Whether a mandate is addressed to this service. One without a recipient is
+/// not, nor is any where this service has no DID.
+fn names_this_service(recipient: Option<&str>, server_did: Option<&str>) -> bool {
+    recipient.is_some() && recipient == server_did
+}
+
 /// `payload.delegate` on a `mandateCredential`: the delegate the principal is
 /// entitling, which MUST equal the authenticate document's own signer.
 #[derive(serde::Deserialize)]
@@ -515,7 +521,10 @@ async fn verify_delegation_evidence(
             {
                 return Err("credential.issuer does not name the principal".into());
             }
-            if mandate.recipient.as_deref() != state.config.server_did.as_deref() {
+            if !names_this_service(
+                mandate.recipient.as_deref(),
+                state.config.server_did.as_deref(),
+            ) {
                 return Err("credential.recipient does not name this service".into());
             }
             let expires_at = mandate_validity(&mandate, affinidi_time::now())?;

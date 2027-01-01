@@ -185,3 +185,14 @@ async fn a_mandate_is_checked_as_the_principals_decision() {
         .await
         .expect_err("an authentication-only key made a decision");
 }
+
+/// A missing recipient does not match a missing `server_did`.
+#[test]
+fn a_mandate_must_name_this_service() {
+    let this = Some("did:web:control.example");
+    assert!(names_this_service(this, this));
+    assert!(!names_this_service(Some("did:web:other.example"), this));
+    assert!(!names_this_service(None, this));
+    assert!(!names_this_service(this, None));
+    assert!(!names_this_service(None, None));
+}
