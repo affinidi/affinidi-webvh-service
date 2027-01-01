@@ -86,7 +86,7 @@ pub fn log_safe(raw: &str) -> String {
 /// soft hyphen, Arabic letter mark, Mongolian vowel separator, zero-width
 /// space/joiners and LRM/RLM, bidi embeddings/overrides/isolates, invisible
 /// operators, BOM, and interlinear annotation marks.
-fn is_format_char(c: char) -> bool {
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'

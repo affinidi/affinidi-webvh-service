@@ -28,16 +28,23 @@ impl CapturedLog {
     /// none, would turn the line off for this one too. A second subscriber
     /// that is always there has it ask all of them.
     pub fn start(level: tracing::Level) -> (Self, DefaultGuard) {
+        Self::with(|log| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(level)
+                .with_writer(move || log.clone())
+                .with_ansi(false)
+                .fmt_fields(crate::server::config::OneLineFields);
+            Dispatch::new(subscriber.finish())
+        })
+    }
+
+    /// [`Self::start`] with the subscriber `make` gives for the log.
+    pub(crate) fn with(make: impl FnOnce(Self) -> Dispatch) -> (Self, DefaultGuard) {
         static SECOND: OnceLock<Dispatch> = OnceLock::new();
         SECOND.get_or_init(|| Dispatch::new(NoSubscriber::new()));
         let log = Self::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(level)
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        (log, tracing::subscriber::set_default(subscriber))
+        let guard = tracing::dispatcher::set_default(&make(log.clone()));
+        (log, guard)
     }
 
     pub fn text(&self) -> String {
