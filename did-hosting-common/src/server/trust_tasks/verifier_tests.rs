@@ -1098,6 +1098,70 @@ async fn a_cached_document_is_kept_until_the_new_one_is_read() {
     assert!(client.resolve(did).await.unwrap().cache_hit);
 }
 
+/// At the limit a DID gets no forced refresh, and keeps its allowance for when
+/// a slot is free. A reading holds its slot although nobody waits for it, and
+/// replies have slots of their own.
+#[tokio::test]
+async fn forced_refreshes_are_limited_across_dids() {
+    let late = "did:web:late.example";
+    let (host, client) = cache_with_old_document(late).await;
+    *host.serves.lock().unwrap() = Ok(document_saying(late, "new"));
+    let closed = host.gate.write().await;
+    let v = TransportBoundVerifier::with_did_cache(client.clone());
+    let inbound = v.refresher.clone().unwrap();
+    for i in 0..FORCED_REFRESH_CONCURRENCY {
+        let inbound = inbound.clone();
+        let asked =
+            tokio::spawn(
+                async move { inbound.refresh(&format!("did:web:host-{i}.example")).await },
+            );
+        // Until the reading has started, then the request gives up.
+        tokio::task::yield_now().await;
+        asked.abort();
+        let _ = asked.await;
+    }
+    let at_once = Duration::from_secs(5);
+    let refused = tokio::time::timeout(at_once, inbound.refresh(late));
+    assert!(!refused.await.expect("refused without waiting"));
+    assert!(holds(&client, late, "old").await);
+
+    let reply = v.reply_refresher.clone().unwrap();
+    let mut reply = tokio::spawn(async move { reply.refresh(late).await });
+    let waits = tokio::time::timeout(Duration::from_millis(50), &mut reply).await;
+    assert!(waits.is_err(), "a reply is not refused");
+
+    drop(closed);
+    assert!(reply.await.unwrap());
+    let refreshed = tokio::time::timeout(at_once, async {
+        while !inbound.refresh(late).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    refreshed.await.expect("its allowance was not spent");
+    assert!(holds(&client, late, "new").await);
+}
+
+/// A host that does not answer holds a slot only for so long, and the cached
+/// document stays.
+#[tokio::test(start_paused = true)]
+async fn a_forced_refresh_ends_at_its_time_limit() {
+    let did = "did:web:signer.example";
+    let (host, client) = cache_with_old_document(did).await;
+    let _closed = host.gate.write().await;
+    let refresher = CacheRefresher::new(client.clone(), Arc::default());
+    let started = tokio::time::Instant::now();
+    assert!(!refresher.refresh(did).await);
+    assert_eq!(
+        started.elapsed().as_secs(),
+        FORCED_REFRESH_TIMEOUT.as_secs()
+    );
+    assert_eq!(
+        refresher.slots.available_permits(),
+        FORCED_REFRESH_CONCURRENCY
+    );
+    assert!(holds(&client, did, "old").await);
+}
+
 /// A deactivated DID loses its cached document.
 #[tokio::test]
 async fn a_deactivated_did_loses_its_cached_document() {
