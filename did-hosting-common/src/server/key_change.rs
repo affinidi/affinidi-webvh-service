@@ -16,7 +16,10 @@
 //!    (`note_release`).
 //! 3. [`KeyPull::follow_change`], after the reload, reads the secret store
 //!    back, checks that the new key-agreement keys decrypt, proves every key
-//!    the notice challenges, and answers.
+//!    the notice challenges, and answers. It does not answer when the service
+//!    could not go on without the keys the change replaces, whichever they are
+//!    (`KeyPull::objects`): the change can still be ended then, and no more
+//!    once the new keys are published.
 //!
 //! **The other phases** go the same way: the keys are fetched, their states
 //! say what to do with each (`key_order`), and the answer is sent
@@ -56,13 +59,14 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use vta_sdk::credentials::CredentialBundle;
+use vta_sdk::keys::KeyType;
 use vta_sdk::sealed_transfer::hpke::{MlKem1024Secret, XWingSecret};
 use vta_sdk::sealed_transfer::possession::{self, OpeningKey};
 use zeroize::Zeroizing;
 
 use super::identity::{
     PostQuantumSigningKey, ServiceIdentity, enforce_revocations, listed_in_order,
-    own_document_as_published,
+    own_document_as_published, signing_set,
 };
 use super::key_pull::{AnswerRequest, KeyPull, MAX_REPLY_SKEW_SECS, PullContext, read_credential};
 use super::log_limit::{DEFAULT_INTERVAL_SECS, WarnLimit};
@@ -112,6 +116,9 @@ const ASK_SERVED_SPREAD_SECS: u64 = 7_200;
 /// The first wait before an answer is tried again, and the longest.
 const RETRY_SECS: u64 = 30;
 const RETRY_MAX_SECS: u64 = 3600;
+/// How long after an objection to a change the keys are fetched again, to see
+/// whether it still stands.
+const OBJECT_AGAIN_SECS: u64 = 3600;
 
 /// Where a change stands, in the order the phases come. `Revoke` is no step
 /// of a planned change: it is a change of its own.
@@ -221,6 +228,15 @@ struct OpenChange {
     /// Answers that failed, and no further one before this Unix second.
     attempts: u32,
     not_before: u64,
+    /// When (Unix seconds) the operator was last told that the service could not
+    /// go on without the keys this change replaces, so that it does not say
+    /// `loaded`.
+    #[serde(default)]
+    objected_at: Option<u64>,
+    /// While the service objects: when (Unix seconds) the keys are fetched again
+    /// to see whether that still stands, if no release has come by then.
+    #[serde(default)]
+    look_again_at: Option<u64>,
 }
 
 impl OpenChange {
@@ -269,6 +285,42 @@ impl OpenChange {
     /// What a node has done when it says so: this step, on `release`.
     fn step(&self, release: &LoadedRelease) -> String {
         format!("{} {}", self.phase.answer(), release.digest)
+    }
+
+    /// Whether it may replace keys without saying which: a raise replaces none,
+    /// and the later notices come after the new keys are published.
+    fn takes_keys_unnamed(&self) -> bool {
+        self.phase == Phase::Deliver && self.carried.is_none()
+    }
+
+    /// What it would leave the service at `did` to sign with, beside the new
+    /// `keys`. Nothing speaks against it while the DID document cannot be read.
+    fn leaves(
+        &self,
+        did: &str,
+        document: Option<&Value>,
+        keys: &BTreeMap<String, Secret>,
+    ) -> Outlook {
+        let Some(document) = document.filter(|_| self.takes_keys_unnamed()) else {
+            return Outlook::Good;
+        };
+        let listed: Vec<_> = signing_set(did, document)
+            .into_iter()
+            .filter(|m| !self.add.contains(&m.kid))
+            .map(|m| KeyType::from_public_multibase(m.public_multibase.as_deref()?))
+            .collect();
+        let new: Vec<_> = keys
+            .values()
+            .filter(|key| is_signing(key))
+            .map(|key| KeyType::from_public_multibase(&key.get_public_keymultibase().ok()?))
+            .collect();
+        outlook(&listed, &new)
+    }
+
+    /// Whether the operator was told of an objection, and not long ago.
+    fn objected_lately(&self, now: u64) -> bool {
+        let again = |at: u64| at.saturating_add(OBJECT_AGAIN_SECS);
+        self.objected_at.is_some_and(|at| now < again(at))
     }
 
     /// Put the next attempt off, longer each time.
@@ -354,6 +406,9 @@ pub(super) struct Changes {
     said_done: Mutex<Option<String>>,
     /// The revocation whose keys it has destroyed ([`destroyed`]).
     destroyed: Mutex<Option<String>>,
+    /// The notice and release it last said of that it is not known whether the
+    /// service can go on after the change.
+    unclear_for: Mutex<Option<String>>,
     /// When it last warned that its answer waits for another node; 0 before.
     warned_at: AtomicU64,
     /// Whose notices it believes: the VTA's DID and the DID of the credential,
@@ -374,6 +429,7 @@ impl Default for Changes {
             reported_at: AtomicU64::new(0),
             said_done: Mutex::default(),
             destroyed: Mutex::default(),
+            unclear_for: Mutex::default(),
             warned_at: AtomicU64::new(0),
             parties: Mutex::default(),
         }
@@ -944,6 +1000,8 @@ impl KeyPull {
             settled: false,
             attempts: 0,
             not_before: 0,
+            objected_at: same.and_then(|c| c.objected_at),
+            look_again_at: same.and_then(|c| c.look_again_at),
         })))
     }
 
@@ -991,6 +1049,14 @@ impl KeyPull {
         let Some(release) = change.release.clone() else {
             // The listening node's fetch is on its way.
             self.report(ctx.store, Some(&change), None, now).await?;
+            if leads && change.look_again_at.is_some_and(|at| now >= at) {
+                // Noted first, so that a fetch that fails is not the last one.
+                update(ctx.store, did, &change.change_id, |c| {
+                    c.look_again_at = Some(now.saturating_add(OBJECT_AGAIN_SECS));
+                })
+                .await?;
+                self.fetch_soon();
+            }
             return Ok(Follow::Done);
         };
         // Said before the secret store is read: while that fails or hangs, this
@@ -1033,7 +1099,12 @@ impl KeyPull {
                     "the keys the VTA gave do not fit its change, so it gets no answer; waiting \
                      for its next notice"
                 );
-                update(ctx.store, did, &change.change_id, |c| c.release = None).await?;
+                update(ctx.store, did, &change.change_id, |c| {
+                    c.release = None;
+                    c.objected_at = None;
+                    c.look_again_at = None;
+                })
+                .await?;
                 return Ok(Follow::Done);
             }
         };
@@ -1088,8 +1159,81 @@ impl KeyPull {
             }
             return Ok(Follow::Done);
         }
+        if self.objects(ctx, &change, &release, &keys, now).await? {
+            return Ok(Follow::Done);
+        }
         self.answer(ctx, &change, &release, &keys, now).await?;
         Ok(Follow::Done)
+    }
+
+    /// Whether the service holds back `loaded`, because it could not go on
+    /// without the signing keys `change` replaces. Nothing is published yet, so
+    /// an administrator can still end the change. The release is let go of: the
+    /// next one shows whether the objection still stands.
+    async fn objects(
+        &self,
+        ctx: &PullContext<'_>,
+        change: &OpenChange,
+        release: &LoadedRelease,
+        keys: &BTreeMap<String, Secret>,
+        now: u64,
+    ) -> Result<bool, String> {
+        if !change.takes_keys_unnamed() {
+            return Ok(false);
+        }
+        let did = ctx.identity.did.as_str();
+        let resolver = &ctx.identity.did_resolver;
+        let document = own_document_as_published(ctx.store, did, resolver).await;
+        let document = document.map(|(document, _)| document);
+        match change.leaves(did, document.as_ref(), keys) {
+            Outlook::Good => Ok(false),
+            Outlook::Unclear { lost, ordinary } => {
+                if is_news(&self.changes().unclear_for, &asked(change, release)) {
+                    let lost = lost.join(" or ");
+                    if ordinary {
+                        info!(
+                            change = %change.change_id,
+                            "the VTA does not say which signing key its change replaces. This \
+                             service could not go on without its last {lost} key"
+                        );
+                    } else {
+                        warn!(
+                            change = %change.change_id,
+                            "the VTA does not say which signing key its change replaces. This \
+                             service could not go on without its last {lost} key. If that is the \
+                             one, have an administrator end the change at the VTA now, before the \
+                             new keys are published (`pnm did-mgmt key-changes abort`)"
+                        );
+                    }
+                }
+                Ok(false)
+            }
+            Outlook::Bad { lost } => {
+                let lately = change.objected_lately(now);
+                if !lately {
+                    warn!(
+                        did = %did,
+                        change = %change.change_id,
+                        "this service could not go on after the VTA's key change: it would lose its \
+                         last {} key, and the new keys bring none. The VTA gets no answer, so \
+                         nothing is published, and the service goes on with the keys it has. Have \
+                         an administrator end the change at the VTA (`pnm did-mgmt key-changes \
+                         abort`). See \"A key replaced by another algorithm\" in \
+                         docs/identity-rotation-runbook.md",
+                        lost.join(" or ")
+                    );
+                }
+                update(ctx.store, did, &change.change_id, |c| {
+                    c.release = None;
+                    if !lately {
+                        c.objected_at = Some(now);
+                        c.look_again_at = Some(now.saturating_add(OBJECT_AGAIN_SECS));
+                    }
+                })
+                .await?;
+                Ok(true)
+            }
+        }
     }
 
     /// Whether this node has done what `change` asks: what its answer says, no
@@ -1405,6 +1549,78 @@ impl KeyPull {
             }
         }
         Ok(None)
+    }
+}
+
+/// What a change of signing keys would leave the service with.
+#[derive(Debug, PartialEq, Eq)]
+enum Outlook {
+    /// It can go on, whichever keys go.
+    Good,
+    /// It cannot if the last key of one of the algorithms `lost` goes. That is
+    /// unlikely in an `ordinary` change, whose new keys are each of the
+    /// algorithm of one that is there.
+    Unclear {
+        lost: Vec<&'static str>,
+        ordinary: bool,
+    },
+    /// It cannot, whichever keys go.
+    Bad { lost: Vec<&'static str> },
+}
+
+/// What is left to sign with once the keys `new` have taken the place of as many
+/// of those `listed`, by their algorithms (`None` for one not known here). The
+/// notice that delivers keys does not say which ones go, so this looks at every
+/// choice. That is the rule of `vta/contexts/secrets/changed/0.4`, "Agents that
+/// do not implement 0.4", with one difference: the rule allows for fewer keys
+/// going than come. Here as many go, because the VTA makes one new key for each
+/// it replaces. The service needs an Ed25519 key, and an ML-DSA-65 key where the
+/// document lists one; a choice that takes the last of them, and brings none,
+/// stops it.
+fn outlook(listed: &[Option<KeyType>], new: &[Option<KeyType>]) -> Outlook {
+    let count = |keys: &[Option<KeyType>], of: &KeyType| {
+        keys.iter().filter(|k| k.as_ref() == Some(of)).count()
+    };
+    let needed = [
+        (KeyType::Ed25519, "Ed25519"),
+        (KeyType::MlDsa65, "ML-DSA-65"),
+    ];
+    let [ed25519, ml_dsa_65] = needed.each_ref().map(|(of, _)| count(listed, of));
+    let others = listed.len() - ed25519 - ml_dsa_65;
+    let going = new.len().min(listed.len());
+    let (mut lost, mut can_go_on, mut choices) = ([false; 2], false, 0);
+    for first in 0..=ed25519.min(going) {
+        for second in 0..=ml_dsa_65.min(going - first) {
+            if going - first - second > others {
+                continue;
+            }
+            choices += 1;
+            let stops = [(first, ed25519), (second, ml_dsa_65)];
+            let mut fine = true;
+            for (i, (gone, had)) in stops.into_iter().enumerate() {
+                if had > 0 && gone == had && count(new, &needed[i].0) == 0 {
+                    lost[i] = true;
+                    fine = false;
+                }
+            }
+            can_go_on |= fine;
+        }
+    }
+    let lost: Vec<_> = needed
+        .iter()
+        .zip(lost)
+        .filter_map(|((_, name), lost)| lost.then_some(*name))
+        .collect();
+    if choices == 0 || lost.is_empty() {
+        Outlook::Good
+    } else if can_go_on {
+        let ordinary = new.iter().all(|k| {
+            k.as_ref()
+                .is_some_and(|k| count(new, k) <= count(listed, k))
+        });
+        Outlook::Unclear { lost, ordinary }
+    } else {
+        Outlook::Bad { lost }
     }
 }
 
@@ -1893,7 +2109,84 @@ mod tests {
             settled: false,
             attempts: 0,
             not_before: 0,
+            objected_at: None,
+            look_again_at: None,
         }
+    }
+
+    /// Only keys being delivered, and not in a raise, are weighed against the
+    /// document, and only where it can be read.
+    #[test]
+    fn a_raise_or_an_unread_document_is_nothing_to_object_to() {
+        let did = "did:web:svc.example";
+        let old = Secret::generate_ed25519(None, None);
+        let document = serde_json::json!({
+            "id": did,
+            "authentication": [{
+                "id": format!("{did}#key-0"), "type": "Multikey", "controller": did,
+                "publicKeyMultibase": old.get_public_keymultibase().unwrap(),
+            }],
+        });
+        let new = Secret::generate_ml_dsa_87(None, None);
+        let keys = BTreeMap::from([(kid("new"), new)]);
+        let leaves = |change: &OpenChange, document| change.leaves(did, document, &keys);
+
+        let mut delivered = change(&["new"], None, Vec::new());
+        let bad = Outlook::Bad {
+            lost: vec!["Ed25519"],
+        };
+        assert_eq!(leaves(&delivered, Some(&document)), bad);
+        assert_eq!(leaves(&delivered, None), Outlook::Good);
+        let raise = change(&["new"], Some(&["key-0"]), Vec::new());
+        assert_eq!(leaves(&raise, Some(&document)), Outlook::Good);
+        delivered.phase = Phase::Switch;
+        assert_eq!(leaves(&delivered, Some(&document)), Outlook::Good);
+    }
+
+    /// What is left to sign with, by the number of keys of each algorithm that
+    /// the document lists and that are new. Beside the cases of
+    /// `key_change_tests`.
+    #[test]
+    fn every_choice_of_replaced_keys_is_looked_at() {
+        let (ed, pq, other) = (KeyType::Ed25519, KeyType::MlDsa65, KeyType::MlDsa87);
+        let bad = |lost: &[&'static str]| Outlook::Bad { lost: lost.into() };
+        let unclear = |lost: &[&'static str], ordinary| Outlook::Unclear {
+            lost: lost.into(),
+            ordinary,
+        };
+        for (listed, new, expected) in [
+            // Only key-agreement keys are new.
+            (vec![&ed, &pq], vec![], Outlook::Good),
+            (vec![&ed], vec![&ed], Outlook::Good),
+            (vec![&ed, &pq], vec![&ed, &pq], Outlook::Good),
+            (vec![&ed, &pq, &pq], vec![&ed], Outlook::Good),
+            // One more than there are to replace: every one goes.
+            (vec![&ed], vec![&other, &other], bad(&["Ed25519"])),
+            (
+                vec![&ed, &pq],
+                vec![&other, &other],
+                bad(&["Ed25519", "ML-DSA-65"]),
+            ),
+            (vec![&ed, &other], vec![&other], unclear(&["Ed25519"], true)),
+            (vec![&ed, &other], vec![&pq], unclear(&["Ed25519"], false)),
+            (
+                vec![&ed, &ed, &pq],
+                vec![&other],
+                unclear(&["ML-DSA-65"], false),
+            ),
+            // Nothing is known to be lost where nothing is listed.
+            (vec![], vec![&other], Outlook::Good),
+        ] {
+            let of =
+                |keys: &[&KeyType]| keys.iter().map(|k| Some((*k).clone())).collect::<Vec<_>>();
+            assert_eq!(
+                outlook(&of(&listed), &of(&new)),
+                expected,
+                "{listed:?} {new:?}"
+            );
+        }
+        // An algorithm not known here does not do for one that is needed.
+        assert_eq!(outlook(&[Some(ed)], &[None]), bad(&["Ed25519"]));
     }
 
     /// Only a document whose history can be verified says which key to destroy,
