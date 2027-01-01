@@ -964,6 +964,9 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     // No unsigned mode: a control plane that cannot sign refuses to start.
     crate::signing::require_signing_identity(identity.as_deref(), config.server_did.as_deref())?;
 
+    // Before the port opens: from then on a signal stops the service in order.
+    let signal = init::shutdown_signal();
+
     // Bind TCP listener on the main thread
     let std_listener = if config.features.http_listener {
         let addr = format!("{}:{}", config.server.host, config.server.port);
@@ -1011,7 +1014,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     }
 
     let mut sup = Supervisor::new("did-hosting-control");
-    let mut signal = std::pin::pin!(init::shutdown_signal());
+    let mut signal = std::pin::pin!(signal);
 
     // Sweep idle clients out of the rate limiters on this runtime, not the
     // HTTP thread's: invite redemption is charged over DIDComm and TSP too,

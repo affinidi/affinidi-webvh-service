@@ -43,27 +43,36 @@ pub fn init_jwt_keys(secrets: &ServerSecrets) -> Option<Arc<JwtKeys>> {
     }
 }
 
-/// Wait for a shutdown signal (Ctrl-C / SIGTERM).
-pub async fn shutdown_signal() {
-    let ctrl_c = async {
+/// Listen for a shutdown signal (Ctrl-C / SIGTERM) from now on, and wait for it in
+/// the future returned.
+///
+/// Until this is called a signal ends the process at once, without the orderly
+/// shutdown. So a service calls it before it opens its port: from there on it
+/// looks started. A signal that comes before the future is polled is not lost.
+///
+/// # Panics
+///
+/// Outside a Tokio runtime, or when the handlers cannot be installed.
+pub fn shutdown_signal() -> impl Future<Output = ()> + Send {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt =
+            signal(SignalKind::interrupt()).expect("failed to install Ctrl+C handler");
+        let mut terminate =
+            signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => info!("received SIGINT"),
+                _ = terminate.recv() => info!("received SIGTERM"),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    async {
         tokio::signal::ctrl_c()
             .await
             .expect("failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => info!("received SIGINT"),
-        () = terminate => info!("received SIGTERM"),
+        info!("received SIGINT");
     }
 }

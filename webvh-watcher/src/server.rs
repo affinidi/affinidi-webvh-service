@@ -153,6 +153,9 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         .await;
     }
 
+    // Before the port opens: from then on a signal stops the service in order.
+    let signal = init::shutdown_signal();
+
     let std_listener = if config.features.http_listener {
         let addr = format!("{}:{}", config.server.host, config.server.port);
         let listener = std::net::TcpListener::bind(&addr).map_err(AppError::Io)?;
@@ -241,7 +244,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
 
     // TSP and DIDComm on the mediator connection. A shutdown requested
     // meanwhile is taken at once.
-    let mut signal = std::pin::pin!(init::shutdown_signal());
+    let mut signal = std::pin::pin!(signal);
     let mut interrupted = false;
     let messaging_shutdown = CancellationToken::new();
     tokio::select! {

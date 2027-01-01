@@ -554,6 +554,9 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     ) {
         keeper.authorise(control_did);
     }
+    // Before the port opens: from then on a signal stops the service in order.
+    let signal = init::shutdown_signal();
+
     // Bind TCP before anything else: public resolution and the Trust Task
     // listener's HTTPS binding are served from it.
     let addr = format!("{}:{}", config.server.host, config.server.port);
@@ -621,7 +624,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     }
 
     let mut sup = Supervisor::new("did-hosting-server");
-    let mut signal = std::pin::pin!(init::shutdown_signal());
+    let mut signal = std::pin::pin!(signal);
 
     // REST ready signal — DIDComm waits for this before starting
     let (rest_ready_tx, rest_ready_rx) = oneshot::channel::<()>();
