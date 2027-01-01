@@ -91,7 +91,9 @@ since then are missing or at their older version.
 
 0.14 (in development on `main`) changes neither the store format nor the
 settings. 0.13 ignores what 0.14 adds to the identity store, and a backup of
-either release can be restored by the other. Two things need care.
+either release can be restored by the other. Everybody signs in to the console
+again after the rollback, because 0.13 does not read the session cookies of
+0.14. Two things need care.
 
 ### A key change by the VTA
 
