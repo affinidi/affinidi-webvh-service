@@ -1221,9 +1221,10 @@ ML-DSA-65 by ML-DSA-87, the log says that the service cannot sign without the
 old key. The service goes on with that key and does not answer the change, so
 the VTA does not go on either.
 
-**Leaving the change open costs nothing.** The service works with the old key and
-only repeats the message in its log. Ending the change costs an outage, so plan a
-time for it.
+**Leaving the change open causes no outage.** The service works with the old key
+and repeats the message in its log. But the old key stays in use, which matters
+if that key was the reason for the change, and no other planned change of that
+role's keys can start. Ending the change costs an outage, so plan a time for it.
 
 The new key is published by then, so the change can no longer be ended with
 `pnm did-mgmt key-changes abort`, and the VTA refuses every other change of the

@@ -3890,13 +3890,14 @@ fn needed_reason(version: u64, needed: &[MethodRef]) -> String {
         "the VTA replaces {} (bundleVersion {version}) by keys of other algorithms, and this \
          service cannot sign without a key of the old one: it needs an Ed25519 key, and an \
          ML-DSA-65 key as long as its DID document lists one. It goes on with the old keys, and \
-         the VTA gets no answer to the change. Leaving the change open costs nothing. To end it, \
-         plan an outage: have an administrator confirm the \
-         change at the VTA (`pnm did-mgmt key-changes advance`), and then add a key of the old \
-         algorithm again (`pnm did-mgmt role-keys add`), which the VTA refuses before. From the moment the DID \
-         document drops the old key until the service has the next one, it refuses requests, \
-         because it cannot sign its replies. See \"A key replaced by another algorithm\" in \
-         docs/identity-rotation-runbook.md",
+         the VTA gets no answer to the change. Leaving the change open causes no outage, but the \
+         old keys stay in use, which matters if one of them was the reason for the change, and no \
+         other planned change of that role's keys can start. To end it, plan an outage: have an \
+         administrator confirm the change at the VTA (`pnm did-mgmt key-changes advance`), and \
+         then add a key of the old algorithm again (`pnm did-mgmt role-keys add`), which the VTA \
+         refuses before. From the moment the DID document drops the old key until the service has \
+         the next one, it refuses requests, because it cannot sign its replies. See \"A key \
+         replaced by another algorithm\" in docs/identity-rotation-runbook.md",
         names.join(" and ")
     )
 }

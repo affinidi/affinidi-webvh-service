@@ -2594,6 +2594,40 @@ fn gives_up_signing_with(c: &Change, fragment: &str, key: &Secret) {
     }
 }
 
+/// A release can come before the notice that explains it. The old signing key is
+/// kept until the notice says that it is replaced, also over a restart between
+/// the two, and then the change goes on.
+#[tokio::test]
+async fn a_release_before_its_notice_is_taken_over_once_the_notice_comes() {
+    for kind in ["Ed25519", "ML-DSA-65"] {
+        for restarted in [false, true] {
+            let why = format!("{kind}, restarted: {restarted}");
+            let mut c = Change::new().await;
+            let t = c.now;
+            let swap = Swap::of(&c, kind).await;
+            swap.list(&c, &swap.new, None).await;
+            c.vta.releases(3, swap.with(&c, &[&swap.new]));
+            c.pull.fetch_soon();
+            c.tick(t + 1).await;
+            assert!(c.fx.holds(&swap.old.1) && c.fx.holds(&swap.new.1), "{why}");
+            assert_eq!(lacked(&c).await, [c.kid(swap.old.0)], "{why}");
+            assert!(c.vta.answers().is_empty(), "{why}");
+            if restarted {
+                c.restart().await;
+                assert!(c.fx.holds(&swap.old.1), "{why}");
+            }
+
+            c.hears(c.later("switch", &[swap.new.0], &[], t + 600).await)
+                .await;
+            c.tick(t + 600).await;
+            assert!(lacked(&c).await.is_empty(), "{why}");
+            assert!(swap.uses(&c.fx, swap.new.0), "{why}");
+            gives_up_signing_with(&c, swap.old.0, &swap.old.1);
+            assert_eq!(c.said().await, ["switched"], "{why}");
+        }
+    }
+}
+
 /// The same for a key replaced by one of its own algorithm.
 #[tokio::test]
 async fn a_signing_key_replaced_by_one_of_its_algorithm_is_given_up() {
