@@ -8,4 +8,5 @@
 - The JSON format already escaped line breaks. It now writes the other control
   and invisible characters as JSON escapes too (`\u202e`). A parser reads the
   same text as before.
-- A message of the service itself that had several lines is now one line too.
+- **Visible change, if you read or parse text logs:** a message of the service
+  itself that had several lines is now one line, with `\n` in it.
