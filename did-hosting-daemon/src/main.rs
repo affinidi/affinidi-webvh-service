@@ -1351,6 +1351,7 @@ async fn run_health(
     health::check_secrets(&mut report, &config.secrets, &config.config_path).await;
 
     // ── Per-service Stores ─────────────────────────────────────────
+    let mut own_did = health::OwnDidStored::No;
     if config.enable.server {
         health::section("Store (server)");
         let store = health::check_store(&mut report, &config.store).await;
@@ -1358,6 +1359,9 @@ async fn run_health(
         if let Some(ref store) = store
             && let Ok(dids_ks) = store.keyspace(KS_DIDS)
         {
+            if let Some(did) = &config.server_did {
+                own_did = health::own_did_stored(&dids_ks, did).await;
+            }
             health::section("Root DID (.well-known)");
             match did_hosting_server::bootstrap::root_did_exists(&dids_ks).await {
                 Ok(true) => {
@@ -1402,15 +1406,17 @@ async fn run_health(
     // ── DID Resolution ─────────────────────────────────────────────
     if let Some(ref did) = config.server_did {
         health::section("DID Resolution");
-        health::check_did_resolution(&mut report, "Server DID resolves", did).await;
-        did_hosting_common::server::own_messaging::check_health(
+        health::check_own_did(
             &mut report,
             did,
+            own_did,
+            (&config.server.host, config.server.port),
             &config.features,
             config.mediator_did.as_deref(),
         )
         .await;
     }
+    health::check_key_pull(&mut report, &config.identity, &config.vta);
 
     Ok(report)
 }

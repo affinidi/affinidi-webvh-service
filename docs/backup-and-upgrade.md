@@ -129,6 +129,9 @@ changes the store format, a minor release may. Before a minor upgrade:
    `<new-binary> --config config.toml health`. Configs are parsed strictly — an
    unknown key stops the service — and `health` names the offending key; it
    exits non-zero on a failed check (`--strict` also fails on warnings).
+   While the service is stopped, a DID that it serves itself can't be resolved:
+   `health` then checks the stored one and names the rest as not checked. Run it
+   again in step 5.
    A setting that an edge, control plane or daemon has retired does not stop it:
    a harmless one is commented out of the file at startup (`<new-binary> --config
    config.toml config-migrate --dry-run` shows which), and one that cannot be
