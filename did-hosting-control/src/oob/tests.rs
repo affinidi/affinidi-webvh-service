@@ -1389,6 +1389,8 @@ fn context_digest_encodings_compare_by_bytes() {
         &context_digest(&json!({"b": 2}))
     ));
     assert!(!context_digests_equal(&z, "nonsense"));
+    let long = format!("z{}", "2".repeat(1024 * 1024));
+    assert!(!context_digests_equal(&z, &long));
     // Key order does not matter: JCS.
     assert_eq!(z, context_digest(&json!({"a": [true, null], "b": 1})));
 }
