@@ -24,7 +24,7 @@ use did_hosting_common::server::auth::console_session::{
 };
 use did_hosting_common::server::auth::extractor::AuthState;
 use did_hosting_common::server::auth::session::{
-    HeldToken, end_session_holding, get_session_by_refresh, now_epoch,
+    Cause, HeldToken, end_session_holding, get_session_by_refresh, now_epoch,
 };
 use did_hosting_common::server::error::AppError;
 
@@ -199,7 +199,8 @@ fn set_cookies(response: &mut Response, cookies: Vec<HeaderValue>) {
 }
 
 async fn end_undelivered(state: &AppState, session_id: &str, token_id: &str) {
-    if let Err(e) = end_session(state, session_id, HeldToken::Access(token_id)).await {
+    let cause = Cause::service("its tokens could not be delivered");
+    if let Err(e) = end_session(state, session_id, HeldToken::Access(token_id), cause).await {
         error!(error = %e, "could not end a console session that was not delivered");
     }
 }
@@ -210,8 +211,9 @@ async fn end_session(
     state: &AppState,
     session_id: &str,
     held: HeldToken<'_>,
+    cause: Cause<'_>,
 ) -> Result<bool, AppError> {
-    let ended = end_session_holding(&state.sessions_ks, session_id, held).await?;
+    let ended = end_session_holding(&state.sessions_ks, session_id, held, cause).await?;
     if ended {
         crate::trust_tasks_auth::delete_auth_proxy_meta(state, session_id).await?;
     }
@@ -252,6 +254,7 @@ async fn end_cookie_sessions(
     console: &ConsoleOrigin,
     headers: &HeaderMap,
 ) -> Result<(), AppError> {
+    let signed_out = Cause::subject("signed out of the console");
     // A cookie that cannot be read, or a token that does not verify, names no
     // session; the cookies are cleared all the same.
     let access = console.access_token(headers).ok().flatten();
@@ -260,16 +263,14 @@ async fn end_cookie_sessions(
         .as_deref()
         .zip(access)
         .and_then(|(keys, token)| keys.decode(&token).ok());
-    if let Some(claims) = claims
-        && end_session(state, &claims.session_id, HeldToken::Access(&claims.jti)).await?
-    {
-        info!(session_id = %claims.session_id, "console signed out");
+    if let Some(claims) = claims {
+        let held = HeldToken::Access(&claims.jti);
+        end_session(state, &claims.session_id, held, signed_out).await?;
     }
     if let Some(token) = console.refresh_token(headers).ok().flatten()
         && let Some(session_id) = get_session_by_refresh(&state.sessions_ks, &token).await?
-        && end_session(state, &session_id, HeldToken::Refresh(&token)).await?
     {
-        info!(%session_id, "console signed out");
+        end_session(state, &session_id, HeldToken::Refresh(&token), signed_out).await?;
     }
     Ok(())
 }

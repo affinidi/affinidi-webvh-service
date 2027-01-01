@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use did_hosting_common::server::auth::session::{
-    Session, SessionState, SessionUpdate, create_authenticated_session, delete_session,
+    Cause, Session, SessionState, SessionUpdate, create_authenticated_session, delete_session,
     get_session, now_epoch, update_session_with,
 };
 use did_hosting_common::server::didcomm_profile::ObservedTransport;
@@ -212,7 +212,8 @@ pub(crate) async fn revoke_session(
     if session.did != caller {
         return revoked(0);
     }
-    delete_session(&cx.state.sessions_ks, &session_id).await?;
+    let cause = Cause::did(&caller, "revoked by its subject");
+    delete_session(&cx.state.sessions_ks, &session_id, cause).await?;
     // The row a proxied `auth/authenticate/0.3` login left (its `actor` and
     // absolute-lifetime cap) outlives neither the session nor its refresh
     // token: a direct 0.2 login never wrote one, so this is a no-op there.

@@ -6,18 +6,20 @@
 //! withdraws those invites, so neither a live session nor a later redemption
 //! carries on as the member it no longer is.
 
-use crate::server::auth::session::{self, SessionFate, SettledSessions};
+use crate::server::auth::session::{self, Cause, SessionFate, SettledSessions};
 use crate::server::error::AppError;
 use crate::server::store::KeyspaceHandle;
 
-/// End every session of `subject` and withdraw the enrolment invites issued
+/// For `cause`, end every session of `subject` and withdraw the enrolment invites issued
 /// for it or by it, from the sessions keyspace `sessions`. Returns the
 /// sessions ended and how many invites were withdrawn.
 pub async fn withdraw_removed_member(
     sessions: &KeyspaceHandle,
     subject: &str,
+    cause: Cause<'_>,
 ) -> Result<(SettledSessions, usize), AppError> {
-    let settled = session::settle_subject_sessions(sessions, subject, |_| SessionFate::End).await?;
+    let settled =
+        session::settle_subject_sessions(sessions, subject, cause, |_| SessionFate::End).await?;
     let withdrawn = withdraw_invites_for(sessions, subject).await?;
     Ok((settled, withdrawn))
 }

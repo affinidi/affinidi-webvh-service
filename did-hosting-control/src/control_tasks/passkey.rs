@@ -23,7 +23,7 @@ use tracing::{info, warn};
 use webauthn_rs::prelude::{CredentialID, Passkey, PublicKeyCredential};
 
 use did_hosting_common::server::acl::{Role, get_acl_entry};
-use did_hosting_common::server::auth::session::{SessionFate, now_epoch};
+use did_hosting_common::server::auth::session::{Cause, SessionFate, now_epoch};
 use did_hosting_common::server::passkey::invite::Purpose;
 use did_hosting_common::server::passkey::store::{self as pk, PasskeyUser, cred_id_hex};
 
@@ -452,6 +452,7 @@ pub(crate) async fn revoke_finish(
     let settled = crate::trust_tasks_auth::settle_subject_sessions(
         state,
         &ceremony.target_subject,
+        Cause::did(&auth.did, "passkey revoked"),
         |session| passkey_revocation_fate(session, login_passkey, keep.as_deref()),
     )
     .await

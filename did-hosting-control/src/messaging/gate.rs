@@ -1166,7 +1166,7 @@ impl Gate<'_, '_> {
         if let Some(subject) = removes_entry
             && matches!(outcome, DispatchOutcome::Handled(_))
         {
-            withdraw_removed_member(state, &subject).await;
+            withdraw_removed_member(state, &subject, principal).await;
         }
         Ok(RoutedReply::Framework(Box::new(outcome)))
     }
@@ -1233,17 +1233,18 @@ pub(super) async fn may_remove_entry(state: &AppState, issuer: &str, subject: &s
         )
 }
 
-/// End what a removed ACL entry authorised: every session of its subject,
+/// End what an ACL entry removed by `actor` authorised: every session of its subject,
 /// and every enrolment invite issued for it or by it, so neither a live session nor a
 /// later redemption carries on as the member it no longer is.
 ///
 /// Runs once the removal has committed. A failure here does not undo the
 /// removal, which already refuses the subject's next Trust Task; it is logged
 /// for the operator, and the sessions it missed end at their own expiry.
-pub(crate) async fn withdraw_removed_member(state: &AppState, subject: &str) {
+pub(crate) async fn withdraw_removed_member(state: &AppState, subject: &str, actor: &str) {
     match did_hosting_common::server::acl_removal::withdraw_removed_member(
         &state.sessions_ks,
         subject,
+        did_hosting_common::server::auth::session::Cause::did(actor, "access entry removed"),
     )
     .await
     {
@@ -1258,6 +1259,7 @@ pub(crate) async fn withdraw_removed_member(state: &AppState, subject: &str) {
             if !settled.ended.is_empty() || withdrawn > 0 {
                 info!(
                     subject = %subject,
+                    removed_by = %actor,
                     sessions_ended = settled.ended.len(),
                     invites_withdrawn = withdrawn,
                     "ACL entry removed: the subject's sessions ended and its invites withdrawn"

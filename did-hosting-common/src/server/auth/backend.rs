@@ -81,7 +81,10 @@ impl SessionStore for DidHostingSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> Result<(), Self::Error> {
-        session::delete_session(&self.inner, session_id).await
+        // The shared handlers end a session only when a refresh token comes back
+        // that was redeemed before; otherwise they drop unanswered challenges.
+        let cause = session::Cause::service("a used refresh token was presented again");
+        session::delete_session(&self.inner, session_id, cause).await
     }
 
     /// The atomic claim, overriding the trait's get-then-delete default: the
