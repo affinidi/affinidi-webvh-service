@@ -3095,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "did-hosting-common"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -3168,7 +3168,7 @@ dependencies = [
 
 [[package]]
 name = "did-hosting-control"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -3237,7 +3237,7 @@ dependencies = [
 
 [[package]]
 name = "did-hosting-daemon"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
@@ -3279,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "did-hosting-server"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
@@ -9763,7 +9763,7 @@ dependencies = [
 
 [[package]]
 name = "webvh-watcher"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
@@ -9803,7 +9803,7 @@ dependencies = [
 
 [[package]]
 name = "webvh-witness"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
