@@ -5,6 +5,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 
+use did_hosting_common::did_ops;
 use did_hosting_common::server::mnemonic::validate_mnemonic;
 use tracing::debug;
 
@@ -71,7 +72,15 @@ async fn serve_content(
         return Err(not_found());
     }
 
-    let content = state.dids_ks.get_raw(key).await?.ok_or_else(not_found)?;
+    let content = match state.dids_ks.get_raw(key).await? {
+        Some(content) => content,
+        None if key == watcher_ops::content_witness_key(mnemonic)
+            && names_witnesses(state, mnemonic).await? =>
+        {
+            did_ops::NO_WITNESS_PROOFS.to_vec()
+        }
+        None => return Err(not_found()),
+    };
 
     debug!(mnemonic = %mnemonic, size = content.len(), content_type, "content resolved");
 
@@ -102,6 +111,20 @@ async fn serve_content(
         content,
     )
         .into_response())
+}
+
+/// Whether the log held for `mnemonic` names witnesses, read on a blocking
+/// thread: a log may be long.
+async fn names_witnesses(state: &AppState, mnemonic: &str) -> Result<bool, AppError> {
+    let log_key = watcher_ops::content_log_key(mnemonic);
+    let Some(log) = state.dids_ks.get_raw(log_key).await? else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || {
+        std::str::from_utf8(&log).is_ok_and(did_ops::log_names_witnesses)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("reading the log panicked: {e}")))
 }
 
 /// GET /.well-known/did.jsonl — serve the root DID log
@@ -188,6 +211,9 @@ pub async fn serve_public(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -269,5 +295,75 @@ mod tests {
             get(&state, "/.well-known/did-witness.json").await,
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// A signed log of `entries` versions, one of which names a witness for the
+    /// first time. No proof exists for any of them.
+    async fn log_naming_a_witness_at(version: usize, entries: usize) -> String {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use didwebvh_rs::parameters::Parameters;
+        use didwebvh_rs::witness::{Witness, Witnesses};
+        use didwebvh_rs::{DIDWebVHState, Multibase};
+
+        let mut key = Secret::generate_ed25519(None, None);
+        let public = key.get_public_keymultibase().unwrap();
+        key.id = format!("did:key:{public}#{public}");
+        let mut state = DIDWebVHState::default();
+        for n in 1..=entries {
+            let document = state.log_entries().last().map_or_else(
+                || serde_json::json!({ "@context": ["https://www.w3.org/ns/did/v1"], "id": "did:webvh:{SCID}:example.com" }),
+                |e| e.get_state().clone(),
+            );
+            let parameters = Parameters {
+                update_keys: (n == 1).then(|| Arc::new(vec![Multibase::new(public.clone())])),
+                witness: (n == version).then(|| {
+                    let id = Multibase::new(format!("did:key:{public}"));
+                    Arc::new(Witnesses::Value {
+                        threshold: 1,
+                        witnesses: vec![Witness { id }],
+                    })
+                }),
+                ..Default::default()
+            };
+            let at = affinidi_time::now() - Duration::from_secs(100 - n as u64);
+            state
+                .create_log_entry(Some(at), &document, &parameters, &key)
+                .await
+                .expect("an entry");
+        }
+        let lines = state.log_entries().iter().map(|e| &e.log_entry);
+        lines
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A DID with witnesses has a witness file before the first proof.
+    #[tokio::test]
+    async fn the_witness_file_is_empty_before_the_first_proof() {
+        let (state, _dir) = state().await;
+        let log = log_naming_a_witness_at(2, 2).await;
+        let first = log.lines().next().unwrap().to_string();
+        for (mnemonic, log) in [(".well-known", &log), ("alice", &log), ("bob", &first)] {
+            let key = watcher_ops::content_log_key(mnemonic);
+            let record = did_record(mnemonic, serde_json::json!({}));
+            let ks = &state.dids_ks;
+            ks.insert(watcher_ops::did_key(mnemonic), &record)
+                .await
+                .unwrap();
+            ks.insert_raw(key, log.clone().into_bytes()).await.unwrap();
+        }
+        for path in ["/.well-known/did-witness.json", "/alice/did-witness.json"] {
+            let response = crate::routes::router_public_only()
+                .with_state(state.clone())
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), 64).await;
+            assert_eq!(&body.unwrap()[..], b"[]", "{path}");
+        }
+        let bob = get(&state, "/bob/did-witness.json").await;
+        assert_eq!(bob, StatusCode::NOT_FOUND);
     }
 }
