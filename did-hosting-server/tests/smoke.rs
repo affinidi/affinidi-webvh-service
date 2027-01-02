@@ -187,15 +187,21 @@ async fn the_witness_file_is_empty_before_the_first_proof() {
         let request = Request::builder().uri(path).body(Body::empty()).unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         let status = response.status();
-        let kind = response.headers().get("content-type").cloned();
+        let header = |name: &str| {
+            let value = response.headers().get(name)?;
+            Some(value.to_str().unwrap().to_string())
+        };
+        let (kind, cache) = (header("content-type"), header("cache-control"));
         let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
         let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
-        (status, kind.map(|k| k.to_str().unwrap().to_string()), body)
+        (status, kind, body, cache)
     };
     let empty = (
         StatusCode::OK,
         Some("application/json".to_string()),
         "[]".to_string(),
+        // Not past the first proof.
+        Some("no-cache".to_string()),
     );
     let did = "did:webvh:Q1:example.com";
 
@@ -229,7 +235,9 @@ async fn the_witness_file_is_empty_before_the_first_proof() {
             .await
             .unwrap();
         state.did_cache.invalidate_did(name);
-        assert_eq!(get(&file_path).await.2, "[ ]");
+        let stored = get(&file_path).await;
+        assert_eq!(stored.2, "[ ]");
+        assert!(stored.3.unwrap().contains("max-age"));
     }
 
     // A first entry that names witnesses needs their proofs: without them
