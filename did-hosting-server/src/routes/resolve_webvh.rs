@@ -110,14 +110,25 @@ async fn content(
                     Err(AppError::NotFound(_)) => false,
                     Err(e) => return Err(e),
                 };
-                if !wanted {
-                    // Kept as an empty file, so that the log is not read again
-                    // for the next request.
+                let file = if wanted {
+                    did_ops::NO_WITNESS_PROOFS.to_vec()
+                } else {
+                    Vec::new()
+                };
+                // Kept, so that the log is not read again for the next
+                // request, where the first proof clears it in-process. Where
+                // another process may store that proof, it shows at once.
+                let file = if state.gate_cache.is_some() {
                     let cache = &state.did_cache;
-                    cache.insert(generation, key.to_string(), Vec::new());
-                    return Err(AppError::NotFound(format!("content not found: {mnemonic}")));
-                }
-                did_ops::NO_WITNESS_PROOFS.to_vec()
+                    cache.insert(generation, key.to_string(), file)
+                } else {
+                    CachedContent::new(file)
+                };
+                return if wanted {
+                    Ok(file)
+                } else {
+                    Err(AppError::NotFound(format!("content not found: {mnemonic}")))
+                };
             }
             None => return Err(AppError::NotFound(format!("content not found: {mnemonic}"))),
         };

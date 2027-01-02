@@ -251,6 +251,46 @@ async fn the_witness_file_is_empty_before_the_first_proof() {
     assert_eq!(get("/bob/did-witness.json").await.0, StatusCode::NOT_FOUND);
 }
 
+/// The answer for a witness file that is not stored is kept only behind a gate
+/// cache: elsewhere another process may store the first proof, and nothing
+/// clears the cache in this one.
+#[tokio::test]
+async fn a_missing_witness_file_is_kept_only_behind_a_gate_cache() {
+    let log = log_naming_a_witness_at(2, 2).await;
+    let first = log.lines().next().unwrap();
+    for with_gate in [false, true] {
+        let (mut state, _dir) = make_state().await;
+        if with_gate {
+            let gate = GateCache::new(&state.store, Duration::from_secs(60)).unwrap();
+            state.gate_cache = Some(Arc::new(gate));
+        }
+        seed_did(&state, "alice", "did:webvh:Q1:example.com", &log).await;
+        seed_did(&state, "bob", "did:webvh:Q2:example.com", first).await;
+        let app = did_hosting_server::routes::router(1024 * 1024).with_state(state.clone());
+        let get = async |name: &str| {
+            let request = Request::builder().uri(format!("/{name}/did-witness.json"));
+            let request = request.body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+        };
+        assert_eq!(get("alice").await, (StatusCode::OK, "[]".to_string()));
+        assert_eq!(get("bob").await.0, StatusCode::NOT_FOUND);
+
+        // Both files go into the store without anyone telling the caches.
+        let stored = (StatusCode::OK, "[ ]".to_string());
+        for name in ["alice", "bob"] {
+            let key = content_witness_key(name);
+            let file = b"[ ]".to_vec();
+            state.dids_ks.insert_raw(key, file).await.unwrap();
+            assert_eq!(get(name).await == stored, !with_gate, "{name}");
+            state.did_cache.invalidate_did(name);
+            assert_eq!(get(name).await, stored, "{name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn public_did_resolution_round_trip() {
     let (state, _dir) = make_state().await;
