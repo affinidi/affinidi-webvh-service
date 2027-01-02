@@ -25,10 +25,10 @@ async fn acl_with(did: &str) -> crate::server::store::KeyspaceHandle {
         data_dir: dir.path().to_path_buf(),
         ..Default::default()
     };
-    std::mem::forget(dir);
     let store = crate::server::store::Store::open(&cfg)
         .await
-        .expect("open store");
+        .expect("open store")
+        .holding(dir);
     let acl = store
         .keyspace(crate::server::store::KS_ACL)
         .expect("acl keyspace");

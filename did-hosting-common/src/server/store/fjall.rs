@@ -522,6 +522,25 @@ mod tests {
         (store, dir)
     }
 
+    /// The directory a store holds stays while a keyspace of it is in use, and
+    /// goes with the last one.
+    #[tokio::test]
+    async fn a_held_directory_goes_with_the_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_path_buf();
+        let config = StoreConfig {
+            data_dir: path.clone(),
+            ..StoreConfig::default()
+        };
+        let store = Store::open(&config).await.expect("open").holding(dir);
+        let ks = store.keyspace("held").expect("keyspace");
+        drop(store);
+        ks.insert_raw("k", "v").await.expect("insert");
+        assert!(path.exists());
+        drop(ks);
+        assert!(!path.exists());
+    }
+
     /// The shared `KeyspaceOps` contract every backend runs
     /// ([`super::super::conformance`]); the tests below are fjall's own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

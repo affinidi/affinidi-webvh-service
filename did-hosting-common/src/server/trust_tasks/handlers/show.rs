@@ -141,8 +141,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..StoreConfig::default()
         };
-        std::mem::forget(dir);
-        let store = Store::open(&cfg).await.expect("open fjall");
+        let store = Store::open(&cfg).await.expect("open fjall").holding(dir);
         let acl_ks = store.keyspace(KS_ACL).expect("acl keyspace");
         acl::store_acl_entry(
             &acl_ks,

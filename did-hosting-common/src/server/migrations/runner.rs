@@ -109,11 +109,10 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..StoreConfig::default()
         };
-        // Leak the tempdir so the path stays valid for the duration of
-        // the test process. Acceptable in tests; fjall holds an internal
-        // file handle anyway.
-        std::mem::forget(dir);
-        Store::open(&cfg).await.expect("open fjall store")
+        Store::open(&cfg)
+            .await
+            .expect("open fjall store")
+            .holding(dir)
     }
 
     struct CountingMigration {

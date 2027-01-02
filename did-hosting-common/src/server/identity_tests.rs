@@ -19,8 +19,7 @@ async fn fjall_store() -> Store {
         data_dir: dir.path().to_path_buf(),
         ..StoreConfig::default()
     };
-    std::mem::forget(dir);
-    Store::open(&cfg).await.expect("open fjall")
+    Store::open(&cfg).await.expect("open fjall").holding(dir)
 }
 
 /// In-memory `SecretStore`. Mirrors the real backends' whole-blob `set`

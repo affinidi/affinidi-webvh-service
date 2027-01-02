@@ -390,8 +390,7 @@ async fn fjall_store() -> Store {
         data_dir: dir.path().to_path_buf(),
         ..StoreConfig::default()
     };
-    std::mem::forget(dir);
-    Store::open(&cfg).await.expect("open fjall")
+    Store::open(&cfg).await.expect("open fjall").holding(dir)
 }
 
 /// A bare identity with only a credential held, for the tests that never
