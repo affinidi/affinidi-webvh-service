@@ -1216,10 +1216,30 @@ follows that if it can sign with what it then has. It needs:
 - an ML-DSA-65 key, as long as its DID document lists one. It does not sign with
   ML-DSA-44 or ML-DSA-87.
 
-If the VTA replaces the last such key by one of another algorithm, for example
-ML-DSA-65 by ML-DSA-87, the log says that the service cannot sign without the
-old key. The service goes on with that key and does not answer the change, so
-the VTA does not go on either.
+**Before anything is published**, when the VTA delivers the new keys, the service
+looks at what it would have afterwards. The notice does not say which keys go, so
+it goes through every choice:
+
+- **It could not go on, whichever keys go.** It does not tell the VTA that it has
+  loaded the new keys, so the VTA publishes nothing. The log says "this service
+  could not go on after the VTA's key change" and names the algorithm. At the VTA,
+  the change waits for the service, without a reason. Have an administrator end it
+  with `pnm did-mgmt key-changes abort`; the service then goes on with the keys it
+  has. Do not use `key-changes advance`: it publishes the new keys all the same.
+  The service fetches its keys again once an hour. It is quiet once the VTA no
+  longer gives the new ones, and answers by itself if it could go on by then.
+- **It could not go on for some choices only.** It answers, and the log says which
+  key it cannot do without. That is a warning where a new key is of an algorithm
+  that no key in use has, and otherwise a line at level `info`, because most such
+  changes replace each key by one of its own algorithm. If the key named in a
+  warning is the one to be replaced, end the change at once, before the VTA
+  publishes the new keys.
+
+The rest of this section is about a change that was published nevertheless, for
+example because an administrator confirmed it. If it replaces the last such key by
+one of another algorithm, for example ML-DSA-65 by ML-DSA-87, the log says that
+the service cannot sign without the old key. The service goes on with that key
+and does not answer the change, so the VTA does not go on either.
 
 **Leaving the change open causes no outage.** The service works with the old key
 and repeats the message in its log. But the old key stays in use, which matters

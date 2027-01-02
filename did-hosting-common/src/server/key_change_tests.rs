@@ -28,6 +28,8 @@ struct Vta {
     upgraded: AtomicBool,
     asked: AtomicUsize,
     did: String,
+    /// It cannot be asked for keys.
+    unreachable: AtomicBool,
     bundle: StdMutex<(u64, Vec<Value>)>,
     fetches: AtomicUsize,
     listens: AtomicUsize,
@@ -46,6 +48,7 @@ impl Vta {
             upgraded: AtomicBool::new(false),
             asked: AtomicUsize::new(0),
             did: did.into(),
+            unreachable: AtomicBool::new(false),
             bundle: StdMutex::default(),
             fetches: AtomicUsize::new(0),
             listens: AtomicUsize::new(0),
@@ -77,6 +80,9 @@ impl KeyFetcher for Vta {
     async fn fetch(&self, request: &FetchRequest) -> Result<Fetched, String> {
         request.sealed.record().await?;
         self.fetches.fetch_add(1, Ordering::SeqCst);
+        if self.unreachable.load(Ordering::SeqCst) {
+            return Err("the VTA is not reachable".into());
+        }
         let (version, entries) = self.bundle.lock().unwrap().clone();
         Ok(Fetched::Sealed(Box::new(Ok(release(
             &self.did, version, entries,
@@ -1675,8 +1681,9 @@ impl Change {
         payload["add"] = kids(new);
         match phase {
             "deliver" => {
-                let nonce = possession::fresh_nonce();
-                payload["challenges"] = json!([{ "keyId": self.kid(new[0]), "nonce": nonce }]);
+                let challenge =
+                    |k: &&str| json!({ "keyId": self.kid(k), "nonce": possession::fresh_nonce() });
+                payload["challenges"] = new.iter().map(challenge).collect();
             }
             "switch" => payload["switch"] = kids(new),
             "retire" => {
@@ -2748,4 +2755,202 @@ async fn every_new_signing_key_must_have_come() {
     ];
     assert_eq!(replaced(&all, &staged), 0, "one is not for use yet");
     assert_eq!(replaced(&all[..3], &both), 0, "one is not listed");
+}
+
+/// A change of signing keys delivered to a service whose DID document lists
+/// `#key-0` (Ed25519) and `#old-0`, `#old-1` and so on.
+struct Delivered {
+    c: Change,
+    /// The release as it is without the change.
+    before: Vec<Value>,
+    new: Vec<&'static str>,
+}
+
+const OLD: [&str; 2] = ["old-0", "old-1"];
+const NEW: [&str; 2] = ["new-0", "new-1"];
+
+impl Delivered {
+    async fn of(listed: Vec<Secret>, new: Vec<Secret>) -> Self {
+        let c = Change::new().await;
+        let mut before = active(&c.fx);
+        for (fragment, key) in OLD.into_iter().zip(listed) {
+            c.list(fragment, &key).await;
+            before.push(c.fx.entry(fragment, &key, "active"));
+        }
+        c.vta.releases(2, before.clone());
+        c.pull.fetch_soon();
+        c.tick(c.now).await;
+        assert!(lacked(&c).await.is_empty() && c.fx.signs());
+
+        let mut entries = before.clone();
+        let staged = NEW.iter().zip(&new);
+        entries.extend(staged.map(|(fragment, key)| c.fx.entry(fragment, key, "staged")));
+        c.vta.releases(3, entries);
+        let new = NEW[..new.len()].to_vec();
+        let this = Self { c, before, new };
+        this.notice(0).await;
+        this.c.tick(this.c.now).await;
+        this
+    }
+
+    async fn notice(&self, after: u64) {
+        let at = self.c.now + after;
+        self.c
+            .hears(self.c.later("deliver", &self.new, &[], at).await)
+            .await;
+    }
+
+    /// Two looks at it, `after` so many seconds: one may have the keys fetched
+    /// that the next one reads.
+    async fn look(&self, after: u64) {
+        self.c.tick(self.c.now + after).await;
+        self.c.tick(self.c.now + after + 1).await;
+    }
+
+    async fn objects(&self) -> bool {
+        let row = self.c.row().await.unwrap();
+        assert_eq!(row["settled"], !self.c.vta.answers().is_empty());
+        row["objected_at"].is_u64()
+    }
+}
+
+impl Change {
+    /// The document lists `key` behind those it has, to sign with.
+    async fn list(&self, fragment: &str, key: &Secret) {
+        let (kid, public) = (self.kid(fragment), public_of(key));
+        self.fx
+            .publish(|doc, did| {
+                let method = json!({ "id": kid, "type": "Multikey", "controller": did,
+                                     "publicKeyMultibase": public });
+                let mut add = |list: &str, entry| doc[list].as_array_mut().unwrap().push(entry);
+                add("verificationMethod", method);
+                add("authentication", json!(kid));
+            })
+            .await;
+    }
+}
+
+fn ed25519() -> Secret {
+    Secret::generate_ed25519(None, None)
+}
+
+fn ml_dsa_65() -> Secret {
+    Secret::generate_ml_dsa_65(None, None)
+}
+
+fn ml_dsa_87() -> Secret {
+    Secret::generate_ml_dsa_87(None, None)
+}
+
+/// Ed25519 listed, ML-DSA-87 new.
+#[tokio::test]
+async fn the_loss_of_the_only_ed25519_key_is_objected_to() {
+    let d = Delivered::of(vec![], vec![ml_dsa_87()]).await;
+    assert!(d.objects().await);
+    assert!(d.c.vta.answers().is_empty());
+    assert_eq!(d.c.uses()[0], d.c.kid("key-0"));
+}
+
+/// Ed25519 and ML-DSA-65 listed, one ML-DSA-87 new: whichever goes is needed.
+#[tokio::test]
+async fn a_change_that_takes_either_needed_key_is_objected_to() {
+    let d = Delivered::of(vec![ml_dsa_65()], vec![ml_dsa_87()]).await;
+    assert!(d.objects().await);
+    assert!(d.c.vta.answers().is_empty());
+}
+
+/// Ed25519 and ML-DSA-65 listed, two Ed25519 new: ML-DSA-65 goes.
+#[tokio::test]
+async fn the_loss_of_the_only_ml_dsa_65_key_is_objected_to() {
+    let d = Delivered::of(vec![ml_dsa_65()], vec![ed25519(), ed25519()]).await;
+    assert!(d.objects().await);
+    assert!(d.c.vta.answers().is_empty());
+}
+
+/// Two Ed25519 listed, one ML-DSA-87 new: one is left.
+#[tokio::test]
+async fn a_change_that_leaves_an_ed25519_key_is_answered() {
+    let d = Delivered::of(vec![ed25519()], vec![ml_dsa_87()]).await;
+    assert!(!d.objects().await);
+    assert_eq!(d.c.said().await, ["loaded"]);
+}
+
+/// Ed25519 and ML-DSA-65 listed, one Ed25519 new: most likely it replaces the
+/// Ed25519 key.
+#[tokio::test]
+async fn a_change_that_may_leave_enough_is_answered() {
+    let d = Delivered::of(vec![ml_dsa_65()], vec![ed25519()]).await;
+    assert!(!d.objects().await);
+    assert_eq!(d.c.said().await, ["loaded"]);
+}
+
+/// The keys are fetched again once an hour. When an administrator has ended the
+/// change, the VTA no longer gives them, and the service is quiet from then on.
+#[tokio::test]
+async fn an_objection_ends_with_the_change() {
+    let d = Delivered::of(vec![], vec![ml_dsa_87()]).await;
+    let fetched = d.c.vta.fetches();
+    d.look(1800).await;
+    assert_eq!(d.c.vta.fetches(), fetched, "not yet");
+    d.look(3600).await;
+    assert_eq!(d.c.vta.fetches(), fetched + 1);
+    assert!(d.objects().await, "it still stands");
+
+    d.c.vta.releases(4, d.before.clone());
+    d.look(7300).await;
+    assert_eq!(d.c.vta.fetches(), fetched + 2);
+    assert!(!d.objects().await);
+    for hours in [3, 4, 30] {
+        d.look(hours * 3600 + 200).await;
+    }
+    assert_eq!(d.c.vta.fetches(), fetched + 2);
+    assert!(d.c.vta.answers().is_empty());
+    assert_eq!(d.c.uses()[0], d.c.kid("key-0"));
+}
+
+/// A VTA that is not reachable for a while does not end the looks: the service
+/// stops trying after a few attempts and begins again an hour later.
+#[tokio::test]
+async fn an_objection_outlasts_fetches_that_fail() {
+    let d = Delivered::of(vec![], vec![ml_dsa_87()]).await;
+    d.c.vta.unreachable.store(true, Ordering::SeqCst);
+    for minutes in (60..115).step_by(5) {
+        d.look(minutes * 60).await;
+    }
+    let tried = d.c.vta.fetches();
+    d.look(118 * 60).await;
+    assert_eq!(d.c.vta.fetches(), tried, "given up for now");
+
+    d.c.vta.unreachable.store(false, Ordering::SeqCst);
+    d.c.vta.releases(4, d.before.clone());
+    d.look(121 * 60).await;
+    assert_eq!(d.c.vta.fetches(), tried + 1);
+    assert!(!d.objects().await);
+}
+
+/// The service looks at the change anew each time, also after a restart, and
+/// answers by itself once it could go on. A notice repeated by the VTA is no
+/// reason to tell the operator again within the hour.
+#[tokio::test]
+async fn an_objection_that_no_longer_holds_is_dropped() {
+    let mut d = Delivered::of(vec![], vec![ml_dsa_87()]).await;
+    let told = d.c.row().await.unwrap()["objected_at"].clone();
+    assert!(told.is_u64());
+    d.notice(600).await;
+    d.look(600).await;
+    assert!(d.c.vta.answers().is_empty());
+    assert_eq!(d.c.row().await.unwrap()["objected_at"], told);
+
+    d.c.restart().await;
+    d.look(900).await;
+    assert!(d.c.vta.answers().is_empty());
+
+    let spare = ed25519();
+    d.c.list("old-0", &spare).await;
+    let (version, mut entries) = d.c.vta.bundle.lock().unwrap().clone();
+    entries.push(d.c.fx.entry("old-0", &spare, "active"));
+    d.c.vta.releases(version + 1, entries);
+    d.look(3600).await;
+    d.look(3700).await;
+    assert_eq!(d.c.said().await, ["loaded"]);
 }

@@ -2168,6 +2168,12 @@ pub(crate) fn ed25519_signing_set(did: &str, document: &serde_json::Value) -> Ve
     })
 }
 
+/// Every method the document lists to sign operational messages with, whatever
+/// its algorithm.
+pub(crate) fn signing_set(did: &str, document: &serde_json::Value) -> Vec<MethodRef> {
+    operational_set(did, document, |_| true)
+}
+
 /// The methods of a kind `document` lists under `authentication`, only those
 /// bound to `operational` where it has key roles.
 fn operational_set(
