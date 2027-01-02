@@ -660,6 +660,7 @@ mod own_did_served_locally_tests {
     use crate::did_ops::{DidRecord, content_log_key, did_key};
     use crate::server::config::StoreConfig;
     use crate::server::store::{KS_DIDS, Store};
+    use crate::server::test_port::ReservedPort;
 
     async fn dids_ks() -> (tempfile::TempDir, crate::server::store::KeyspaceHandle) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -771,12 +772,6 @@ mod own_did_served_locally_tests {
     // `.invalid` never resolves (RFC 6761).
     const OWN: &str = "did:webvh:abc:host.invalid";
 
-    /// An address nothing answers on.
-    fn free_port() -> u16 {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    }
-
     async fn checked(stored: OwnDidStored, port: u16) -> HealthReport {
         let mut report = HealthReport::new();
         let features = crate::server::config::FeaturesConfig::default();
@@ -802,22 +797,29 @@ mod own_did_served_locally_tests {
         let other = own_did_stored(&ks, "did:webvh:abd:host.invalid").await;
         assert_eq!(other, OwnDidStored::No);
 
-        assert!(checked(stored, free_port()).await.is_healthy(true));
+        // Nothing answers on a reserved port.
+        let stopped = ReservedPort::new().unwrap();
+        assert!(checked(stored, stopped.port()).await.is_healthy(true));
     }
 
     /// A DID that is served elsewhere, a record that can't be served, and a
     /// service that runs and still can't be read stay failures.
     #[tokio::test]
     async fn an_own_did_that_does_not_resolve_is_still_a_failure() {
+        let stopped = ReservedPort::new().unwrap();
         for stored in [OwnDidStored::No, OwnDidStored::Broken] {
-            assert_eq!(checked(stored, free_port()).await.failed, 1, "{stored:?}");
+            assert_eq!(
+                checked(stored, stopped.port()).await.failed,
+                1,
+                "{stored:?}"
+            );
         }
         let running = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = running.local_addr().unwrap().port();
         assert_eq!(checked(OwnDidStored::Servable, port).await.failed, 1);
         // Not known to be stopped: the address can't be reached at all.
         assert!(!is_stopped("host.invalid", port).await);
-        assert!(is_stopped("0.0.0.0", free_port()).await);
+        assert!(is_stopped("0.0.0.0", stopped.port()).await);
     }
 
     #[test]

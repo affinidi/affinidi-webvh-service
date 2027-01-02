@@ -44,6 +44,7 @@ use vta_sdk::provision_client::EphemeralSetupKey;
 
 use did_hosting_common::WitnessClient;
 use did_hosting_common::did_ops::extract_did_id;
+use did_hosting_common::server::test_port::ReservedPort;
 use did_hosting_common::server::trust_tasks::TransportBoundVerifier;
 use did_hosting_common::server::trust_tasks::send::{
     build_signed_request, post_trust_task_https_verified,
@@ -54,15 +55,6 @@ mod support;
 use support::{build_did_log, did_key_signer, ok, wait_until};
 
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
-
-async fn reserve_port() -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-    port
-}
 
 /// Everything needed to talk to a running daemon over HTTPS: its base URL,
 /// its own DID (shared by the control plane, the embedded server and the
@@ -77,6 +69,7 @@ struct Daemon {
     /// the `fetch-metrics` subcommand reads to find the daemon.
     config_path: std::path::PathBuf,
     _dir: tempfile::TempDir,
+    _port: ReservedPort,
     child: tokio::process::Child,
 }
 
@@ -106,7 +99,8 @@ impl Daemon {
         watcher: bool,
     ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
-        let port = reserve_port().await;
+        let reserved_port = ReservedPort::new().expect("reserve a port");
+        let port = reserved_port.port();
         // `localhost`, not `127.0.0.1`: first-boot domain seeding refuses an
         // IP-literal host ("domain names must be DNS hostnames"), and
         // `localhost` resolves to the loopback interface the server binds to
@@ -286,6 +280,7 @@ enable_watcher = {watcher}
             did_resolver,
             config_path,
             _dir: dir,
+            _port: reserved_port,
             child,
         }
     }
