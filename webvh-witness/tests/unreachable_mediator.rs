@@ -34,6 +34,14 @@ fn until<T>(within: Duration, what: &str, mut ready: impl FnMut() -> Option<T>) 
 
 #[tokio::test]
 async fn it_starts_and_stops_while_its_mediator_cannot_be_reached() {
+    let goes_on = "the service starts without a messaging connection and goes on trying";
+    starts_and_stops("", None, &[goes_on]).await;
+}
+
+/// It stops in order from the moment its port is open, also when it has not
+/// finished starting.
+#[tokio::test]
+async fn it_stops_in_order_as_soon_as_its_port_is_open() {
     starts_and_stops("", None, &[]).await;
 }
 
@@ -59,7 +67,7 @@ async fn it_asks_its_vta_for_its_keys_and_stops_while_none_answers() {
 }
 
 /// Run the process with `extra` in its config and `vta_credential` held,
-/// until its log says each of `logged`, then stop it.
+/// until its port is open and its log says each of `logged`, then stop it.
 async fn starts_and_stops(extra: &str, vta_credential: Option<String>, logged: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let reserved_port = ReservedPort::new().unwrap();
@@ -117,9 +125,6 @@ confirm_plaintext = true
     until(Duration::from_secs(60), "the HTTP listener", || {
         TcpStream::connect(("127.0.0.1", port)).ok()
     });
-    // It is now waiting for the mediator, or has gone on without it.
-    std::thread::sleep(Duration::from_secs(3));
-    assert!(process.0.try_wait().unwrap().is_none(), "still running");
     for line in logged {
         until(Duration::from_secs(40), line, || {
             std::fs::read_to_string(&log)
@@ -128,6 +133,7 @@ confirm_plaintext = true
                 .then_some(())
         });
     }
+    assert!(process.0.try_wait().unwrap().is_none(), "still running");
 
     let asked = Command::new("kill")
         .args(["-TERM", &process.0.id().to_string()])

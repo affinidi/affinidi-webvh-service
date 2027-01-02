@@ -172,6 +172,9 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
         .await;
     }
 
+    // Before the port opens: from then on a signal stops the service in order.
+    let signal = init::shutdown_signal();
+
     // Bind TCP listener on the main thread for early port validation
     let std_listener = if config.features.http_listener {
         let addr = format!("{}:{}", config.server.host, config.server.port);
@@ -267,7 +270,7 @@ pub async fn run(config: AppConfig, store: Store, secrets: ServerSecrets) -> Res
     // 3b. The mediator messaging service, when *either* transport is enabled —
     // a TSP-only witness (didcomm off, tsp on) still needs its listener. A
     // shutdown requested meanwhile is taken at once.
-    let mut signal = std::pin::pin!(init::shutdown_signal());
+    let mut signal = std::pin::pin!(signal);
     let mut interrupted = false;
     let didcomm_shutdown = CancellationToken::new();
     if state.config.features.may_message() {
