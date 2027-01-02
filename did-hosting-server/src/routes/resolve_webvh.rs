@@ -91,6 +91,9 @@ async fn content(
     if let Some(cached) = state.did_cache.get(key) {
         #[cfg(feature = "metrics")]
         did_hosting_common::server::metrics::inc_cache_hit();
+        if cached.bytes.is_empty() && content_type == WITNESS {
+            return Err(AppError::NotFound(format!("content not found: {mnemonic}")));
+        }
         Ok(cached)
     } else {
         #[cfg(feature = "metrics")]
@@ -102,8 +105,16 @@ async fn content(
             // than the stored one.
             None if content_type == WITNESS => {
                 let log_key = did_ops::content_log_key(mnemonic);
-                let log = Box::pin(content(state, mnemonic, &log_key, LOG)).await?;
-                if !names_witnesses(log).await? {
+                let wanted = match Box::pin(content(state, mnemonic, &log_key, LOG)).await {
+                    Ok(log) => names_witnesses(log).await?,
+                    Err(AppError::NotFound(_)) => false,
+                    Err(e) => return Err(e),
+                };
+                if !wanted {
+                    // Kept as an empty file, so that the log is not read again
+                    // for the next request.
+                    let cache = &state.did_cache;
+                    cache.insert(generation, key.to_string(), Vec::new());
                     return Err(AppError::NotFound(format!("content not found: {mnemonic}")));
                 }
                 did_ops::NO_WITNESS_PROOFS.to_vec()

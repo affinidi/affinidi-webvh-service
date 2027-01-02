@@ -665,7 +665,18 @@ async fn a_log_that_names_witnesses_needs_no_proof_of_that_entry() {
     verify_did_log_and_witness_proofs(&to_jsonl(&state), Some(empty))
         .expect_err("the next entry needs one");
 
-    for other in ["", "{}", "\"witness\"", "not a log"] {
+    // The same answer as the library's, which the resolver goes by.
+    let parsed = parse_log(&log).unwrap();
+    assert!(DIDWebVHState::needs_witness_proofs(parsed.log_entries()));
+    for other in [
+        "",
+        "{}",
+        "\"witness\"",
+        "not a log",
+        r#"{"parameters":{},"state":{"witness":{"threshold":1,"witnesses":[{"id":"x"}]}}}"#,
+        r#"{"parameters":{"witness":{}}}"#,
+        r#"{"parameters":{"witness":null}}"#,
+    ] {
         assert!(!log_names_witnesses(other), "{other}");
     }
 }
