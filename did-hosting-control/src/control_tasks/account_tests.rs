@@ -23,6 +23,7 @@ use did_hosting_common::tasks::did_management::{
         policy::{list as policy_list, set as policy_set},
         register, renew, status,
     },
+    agent_name::check as name_check,
     domain::create as domain_create,
     server::info,
 };
@@ -701,6 +702,61 @@ async fn a_self_registered_account_holds_no_agent_names() {
             .unwrap()
             .is_none()
     );
+}
+
+/// A free name is not free to an account that may hold none: the check says so,
+/// as binding does, until an administrator exempts the account.
+#[tokio::test]
+async fn a_self_registered_account_is_told_that_it_may_hold_no_agent_name() {
+    let (vtc, _) = crate::signing::test_util::did_key_signer(&[9; 32]);
+    let (state, _dir, admin) = guest_state(&vtc).await;
+    let r = registrant("agents/asks").await;
+    let (_, token, claim) = invite(&state, &admin).await;
+    let reply = call(
+        &state,
+        Via::Https,
+        &r.caller(),
+        REGISTER,
+        register_payload(&r, invite_admission(&token, &claim)),
+    )
+    .await;
+    ok(&reply, REGISTER);
+
+    let check = name_check::v0_1::Payload::TYPE_URI;
+    for name in ["free", "admin"] {
+        let reply = call(
+            &state,
+            Via::Https,
+            &r.caller(),
+            check,
+            json!({ "name": name, "domain": DOMAIN }),
+        )
+        .await;
+        assert_eq!(code(&reply), "permissionDenied", "{name}: {reply}");
+        assert_eq!(
+            reply["payload"]["message"],
+            "a self-registered account may not hold agent names"
+        );
+    }
+
+    let reply = call(
+        &state,
+        Via::Https,
+        &admin,
+        exempt::v0_1::Payload::TYPE_URI,
+        json!({ "subject": r.did, "exempt": true }),
+    )
+    .await;
+    ok(&reply, exempt::v0_1::Payload::TYPE_URI);
+    let reply = call(
+        &state,
+        Via::Https,
+        &r.caller(),
+        check,
+        json!({ "name": "free", "domain": DOMAIN }),
+    )
+    .await;
+    assert_eq!(ok(&reply, check)["available"], true);
 }
 
 #[tokio::test]

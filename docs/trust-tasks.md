@@ -38,7 +38,7 @@ The rows of the control plane's Trust Task table (`did-hosting-control/src/contr
 | `did-management/agent-name/update` | 0.1 | `Authentication` | owner of the DID, or admin (with a new signed log) |
 | `did-management/agent-name/remove` | 0.1 | `Authentication` | owner of the DID holding the name, or admin (with a new signed log) |
 | `did-management/agent-name/list` | 0.1 | `Authentication` | member |
-| `did-management/agent-name/check` | 0.1 | `Authentication` | member |
+| `did-management/agent-name/check` | 0.1 | `Authentication` | member that may hold agent names (not a self-registered account held to its domain's terms) |
 | `did-management/agent-name/resolve` | 0.1 | `Authentication` | member |
 | `did-management/account/register` | 0.1 | `Authentication` | a party with no ACL entry, on a domain whose stored terms are open, admitted by an invite or a trusted voucher and verified against the `did:webvh` log it submits; becomes an owner held to the domain's terms |
 | `did-management/account/renew` | 0.1 | `Authentication` | any account holder (its own account) |

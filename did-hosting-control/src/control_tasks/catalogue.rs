@@ -64,7 +64,10 @@ const STANDING: &[(&str, &str)] = &[
         "owner of the DID holding the name, or admin (with a new signed log)",
     ),
     ("did-management/agent-name/list/0.1", "member"),
-    ("did-management/agent-name/check/0.1", "member"),
+    (
+        "did-management/agent-name/check/0.1",
+        "member that may hold agent names (not a self-registered account held to its domain's terms)",
+    ),
     ("did-management/agent-name/resolve/0.1", "member"),
     // Self-registered accounts.
     (
