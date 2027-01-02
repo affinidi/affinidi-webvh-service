@@ -619,3 +619,53 @@ async fn a_witness_proof_for_a_version_is_held_to_the_length_limit() {
         assert_eq!(error.contains("characters long"), too_long, "{error}");
     }
 }
+
+/// A log names witnesses from the entry that lists them on, and verifies with
+/// an empty witness file until an entry needs a proof.
+#[tokio::test]
+async fn a_log_that_names_witnesses_needs_no_proof_of_that_entry() {
+    use super::{NO_WITNESS_PROOFS, log_names_witnesses, verify_did_log_and_witness_proofs};
+
+    let key = signing_key();
+    let (_, witness) = witness_identity();
+    let doc = doc_with_key("did:webvh:{SCID}:example.com", &key);
+    let mut state = DIDWebVHState::default();
+    let first = Parameters {
+        update_keys: Some(Arc::new(vec![Multibase::new(
+            key.get_public_keymultibase().unwrap(),
+        )])),
+        ..Default::default()
+    };
+    state
+        .create_log_entry(Some(base_time()), &doc, &first, &key)
+        .await
+        .unwrap();
+    assert!(!log_names_witnesses(&to_jsonl(&state)));
+
+    let doc = state.log_entries()[0].get_state().clone();
+    let second = Parameters {
+        witness: witnessed_genesis_params(&key, &witness, 1).witness,
+        ..Default::default()
+    };
+    let at = base_time() + Duration::from_secs(1);
+    state
+        .create_log_entry(Some(at), &doc, &second, &key)
+        .await
+        .unwrap();
+    let log = to_jsonl(&state);
+    assert!(log_names_witnesses(&log));
+    let empty = std::str::from_utf8(NO_WITNESS_PROOFS).unwrap();
+    verify_did_log_and_witness_proofs(&log, Some(empty)).expect("no proof is needed yet");
+
+    let at = base_time() + Duration::from_secs(2);
+    state
+        .create_log_entry(Some(at), &doc, &Parameters::default(), &key)
+        .await
+        .unwrap();
+    verify_did_log_and_witness_proofs(&to_jsonl(&state), Some(empty))
+        .expect_err("the next entry needs one");
+
+    for other in ["", "{}", "\"witness\"", "not a log"] {
+        assert!(!log_names_witnesses(other), "{other}");
+    }
+}

@@ -14,9 +14,9 @@ use tracing::warn;
 // Re-export shared types and helpers from did-hosting-common so existing code
 // that imports from `crate::did_ops::*` continues to work.
 pub use did_hosting_common::did_ops::{
-    DidRecord, LogEntryInfo, LogMetadata, content_log_key, content_witness_key, did_key,
-    extract_did_id, extract_did_web_document, extract_log_metadata, extract_service_types,
-    owner_key, parse_log_entries, servable_did_log, watcher_sync_key,
+    DidRecord, LogEntryInfo, LogMetadata, NO_WITNESS_PROOFS, content_log_key, content_witness_key,
+    did_key, extract_did_id, extract_did_web_document, extract_log_metadata, extract_service_types,
+    log_names_witnesses, owner_key, parse_log_entries, servable_did_log, watcher_sync_key,
 };
 
 /// Validate that every line in the JSONL body is a well-formed did:webvh log entry.
