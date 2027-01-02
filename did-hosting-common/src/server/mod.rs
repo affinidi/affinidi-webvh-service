@@ -79,6 +79,9 @@ pub mod supervise;
 #[cfg(all(feature = "server-core", any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub mod test_log;
+#[cfg(all(feature = "server-core", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub mod test_port;
 pub mod time;
 // The Trust Tasks framework integration: dispatch, proof verification,
 // the sender-bound gate and outbound sends.

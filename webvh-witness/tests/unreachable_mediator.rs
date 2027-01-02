@@ -2,11 +2,12 @@
 //! starts, serves HTTP, and stops when asked to.
 #![cfg(unix)]
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use did_hosting_common::server::secret_store::ServerSecrets;
+use did_hosting_common::server::test_port::ReservedPort;
 use webvh_witness::config::AppConfig;
 use webvh_witness::secret_store::create_secret_store;
 
@@ -61,10 +62,8 @@ async fn it_asks_its_vta_for_its_keys_and_stops_while_none_answers() {
 /// until its log says each of `logged`, then stop it.
 async fn starts_and_stops(extra: &str, vta_credential: Option<String>, logged: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
+    let reserved_port = ReservedPort::new().unwrap();
+    let port = reserved_port.port();
     let path = dir.path().join("config.toml");
     let config = format!(
         r#"
