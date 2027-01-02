@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use did_hosting_common::did_ops::{DidRecord, content_log_key, did_key};
+use did_hosting_common::did_ops::{DidRecord, content_log_key, content_witness_key, did_key};
 use did_hosting_common::server::config::{
     AuthConfig, FeaturesConfig, LogConfig, SecretsConfig, ServerConfig, StoreConfig, VtaConfig,
 };
@@ -133,6 +133,162 @@ async fn seed_did(state: &AppState, mnemonic: &str, did_id: &str, body: &str) {
         )
         .await
         .expect("seed DidRecord");
+}
+
+/// A signed log of `entries` versions, one of which names a witness for the
+/// first time. No proof exists for any of them.
+async fn log_naming_a_witness_at(version: usize, entries: usize) -> String {
+    use affinidi_secrets_resolver::secrets::Secret;
+    use didwebvh_rs::parameters::Parameters;
+    use didwebvh_rs::witness::{Witness, Witnesses};
+    use didwebvh_rs::{DIDWebVHState, Multibase};
+
+    let mut key = Secret::generate_ed25519(None, None);
+    let public = key.get_public_keymultibase().unwrap();
+    key.id = format!("did:key:{public}#{public}");
+    let mut state = DIDWebVHState::default();
+    for n in 1..=entries {
+        let document = state.log_entries().last().map_or_else(
+            || serde_json::json!({ "@context": ["https://www.w3.org/ns/did/v1"], "id": "did:webvh:{SCID}:example.com" }),
+            |e| e.get_state().clone(),
+        );
+        let parameters = Parameters {
+            update_keys: (n == 1).then(|| Arc::new(vec![Multibase::new(public.clone())])),
+            witness: (n == version).then(|| {
+                let id = Multibase::new(format!("did:key:{public}"));
+                Arc::new(Witnesses::Value {
+                    threshold: 1,
+                    witnesses: vec![Witness { id }],
+                })
+            }),
+            ..Default::default()
+        };
+        let at = affinidi_time::now() - Duration::from_secs(100 - n as u64);
+        state
+            .create_log_entry(Some(at), &document, &parameters, &key)
+            .await
+            .expect("an entry");
+    }
+    let lines = state.log_entries().iter().map(|e| &e.log_entry);
+    lines
+        .map(|e| serde_json::to_string(e).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// did:webvh has a `did-witness.json` beside the log of every DID with
+/// witnesses, and a list of witnesses needs no proof of the entry that sets
+/// it: until the first proof the file is `[]`.
+#[tokio::test]
+async fn the_witness_file_is_empty_before_the_first_proof() {
+    let (state, _dir) = make_state().await;
+    let app = did_hosting_server::routes::router(1024 * 1024).with_state(state.clone());
+    let get = async |path: &str| {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let header = |name: &str| {
+            let value = response.headers().get(name)?;
+            Some(value.to_str().unwrap().to_string())
+        };
+        let (kind, cache) = (header("content-type"), header("cache-control"));
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+        let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        (status, kind, body, cache)
+    };
+    let empty = (
+        StatusCode::OK,
+        Some("application/json".to_string()),
+        "[]".to_string(),
+        // Not past the first proof.
+        Some("no-cache".to_string()),
+    );
+    let did = "did:webvh:Q1:example.com";
+
+    let log = log_naming_a_witness_at(2, 3).await;
+    let through = |n| log.lines().take(n).collect::<Vec<_>>().join("\n");
+    for (name, path) in [("alice", "/alice"), (".well-known", "/.well-known")] {
+        let (log_path, file_path) = (
+            format!("{path}/did.jsonl"),
+            format!("{path}/did-witness.json"),
+        );
+        // No witnesses yet: no file.
+        seed_did(&state, name, did, &through(1)).await;
+        assert_eq!(get(&file_path).await.0, StatusCode::NOT_FOUND);
+        let again = get(&file_path).await;
+        assert_eq!(again.0, StatusCode::NOT_FOUND, "{name}, from the cache");
+
+        // With the entry that names them, at once.
+        seed_did(&state, name, did, &through(2)).await;
+        state.did_cache.invalidate_did(name);
+        assert_eq!(get(&file_path).await, empty, "{name}");
+        assert_eq!(get(&file_path).await, empty, "{name}, from the cache");
+
+        // The third entry waits for its proof, and is not served.
+        seed_did(&state, name, did, &through(3)).await;
+        state.did_cache.invalidate_did(name);
+        assert_eq!(get(&file_path).await, empty, "{name}");
+        assert_eq!(get(&log_path).await.2, through(2));
+
+        // A stored file is served as it is.
+        state
+            .dids_ks
+            .insert_raw(content_witness_key(name), b"[ ]".to_vec())
+            .await
+            .unwrap();
+        state.did_cache.invalidate_did(name);
+        let stored = get(&file_path).await;
+        assert_eq!(stored.2, "[ ]");
+        assert!(stored.3.unwrap().contains("max-age"));
+    }
+
+    // A first entry that names witnesses needs their proofs: without them
+    // nothing of the DID is served.
+    let log = log_naming_a_witness_at(1, 1).await;
+    seed_did(&state, "bob", did, &log).await;
+    assert_eq!(get("/bob/did.jsonl").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get("/bob/did-witness.json").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get("/bob/did-witness.json").await.0, StatusCode::NOT_FOUND);
+}
+
+/// The answer for a witness file that is not stored is kept only behind a gate
+/// cache: elsewhere another process may store the first proof, and nothing
+/// clears the cache in this one.
+#[tokio::test]
+async fn a_missing_witness_file_is_kept_only_behind_a_gate_cache() {
+    let log = log_naming_a_witness_at(2, 2).await;
+    let first = log.lines().next().unwrap();
+    for with_gate in [false, true] {
+        let (mut state, _dir) = make_state().await;
+        if with_gate {
+            let gate = GateCache::new(&state.store, Duration::from_secs(60)).unwrap();
+            state.gate_cache = Some(Arc::new(gate));
+        }
+        seed_did(&state, "alice", "did:webvh:Q1:example.com", &log).await;
+        seed_did(&state, "bob", "did:webvh:Q2:example.com", first).await;
+        let app = did_hosting_server::routes::router(1024 * 1024).with_state(state.clone());
+        let get = async |name: &str| {
+            let request = Request::builder().uri(format!("/{name}/did-witness.json"));
+            let request = request.body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+        };
+        assert_eq!(get("alice").await, (StatusCode::OK, "[]".to_string()));
+        assert_eq!(get("bob").await.0, StatusCode::NOT_FOUND);
+
+        // Both files go into the store without anyone telling the caches.
+        let stored = (StatusCode::OK, "[ ]".to_string());
+        for name in ["alice", "bob"] {
+            let key = content_witness_key(name);
+            let file = b"[ ]".to_vec();
+            state.dids_ks.insert_raw(key, file).await.unwrap();
+            assert_eq!(get(name).await == stored, !with_gate, "{name}");
+            state.did_cache.invalidate_did(name);
+            assert_eq!(get(name).await, stored, "{name}");
+        }
+    }
 }
 
 #[tokio::test]
