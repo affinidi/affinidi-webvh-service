@@ -89,7 +89,12 @@ async fn serve_content(
     // middleware so CDNs / browsers can serve mirrored DIDs without
     // hitting the watcher origin every time. The policy is
     // `[server.resolve_cache]`.
-    let cache_control = state.config.server.resolve_cache.header_value();
+    let cache_control = if content == did_ops::NO_WITNESS_PROOFS {
+        // The next version comes with the first proof, and needs it.
+        "no-cache".to_string()
+    } else {
+        state.config.server.resolve_cache.header_value()
+    };
     let etag = entity_tag(&content);
     if none_match(headers, &etag) {
         return Ok((
@@ -360,6 +365,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()["cache-control"], "no-cache", "{path}");
             let body = axum::body::to_bytes(response.into_body(), 64).await;
             assert_eq!(&body.unwrap()[..], b"[]", "{path}");
         }

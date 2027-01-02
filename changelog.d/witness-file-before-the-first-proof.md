@@ -5,4 +5,5 @@
   file as soon as a DID has witnesses, and resolvers refused the DID until its
   next change. The daemon, the edge server and the watcher now answer `[]` while
   the log they serve names witnesses and no proof is stored. Other DIDs keep
-  the `404`.
+  the `404`. The `[]` goes out with `Cache-Control: no-cache`, so that no cache
+  holds it past the first proof.
