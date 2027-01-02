@@ -164,7 +164,12 @@ pub(super) fn content_response(
     content_type: &str,
     content: &CachedContent,
 ) -> Response {
-    let cache_control = lookup.state.config.server.resolve_cache.header_value();
+    let cache_control = if content.bytes[..] == *did_ops::NO_WITNESS_PROOFS {
+        // The next version comes with the first proof, and needs it.
+        "no-cache".to_string()
+    } else {
+        lookup.state.config.server.resolve_cache.header_value()
+    };
     let not_modified = lookup
         .if_none_match
         .as_deref()

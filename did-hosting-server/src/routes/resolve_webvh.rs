@@ -4,7 +4,8 @@
 //! origin:
 //!
 //! - `GET /{*mnemonic}/did.jsonl` — the canonical did:webvh log.
-//! - `GET /{*mnemonic}/did-witness.json` — the witness file (optional).
+//! - `GET /{*mnemonic}/did-witness.json` — the witness file, `[]` while the
+//!   served log names witnesses and no proof is stored.
 //! - `GET /.well-known/did.jsonl` / `/.well-known/did-witness.json` —
 //!   the root-DID variants (mnemonic = `.well-known`).
 //!
@@ -24,10 +25,16 @@ use axum::response::{IntoResponse, Response};
 use tracing::debug;
 
 use super::resolve_shared::{Lookup, assert_gate_allows, content_ks, content_response};
+use crate::cache::CachedContent;
 use crate::did_ops;
 use crate::error::AppError;
 use crate::mnemonic::validate_mnemonic;
 use crate::server::AppState;
+
+/// The media type of a did:webvh log.
+const LOG: &str = "application/jsonl+json";
+/// The media type of a witness file.
+const WITNESS: &str = "application/json";
 
 /// Serve stored content for a mnemonic, optionally incrementing
 /// resolve stats. Runs the disabled/deleted check and the T21
@@ -58,18 +65,73 @@ async fn serve_content(
         }
     }
 
-    let content = if let Some(cached) = state.did_cache.get(key) {
+    let content = content(state, mnemonic, key, content_type).await?;
+
+    if track_stats && let Some(ref collector) = state.stats_collector {
+        collector.record_resolve(mnemonic);
+        #[cfg(feature = "metrics")]
+        did_hosting_common::server::metrics::inc_resolve();
+    }
+
+    debug!(mnemonic = %mnemonic, size = content.bytes.len(), content_type, "content resolved");
+
+    // DID logs are content-addressed (the SCID prevents content drift) and
+    // safe to cache; the policy is `[server.resolve_cache]`.
+    Ok(content_response(lookup, content_type, &content))
+}
+
+/// What is served under `key`, one of `mnemonic`'s content keys, from the cache
+/// or else the store.
+async fn content(
+    state: &AppState,
+    mnemonic: &str,
+    key: &str,
+    content_type: &str,
+) -> Result<CachedContent, AppError> {
+    if let Some(cached) = state.did_cache.get(key) {
         #[cfg(feature = "metrics")]
         did_hosting_common::server::metrics::inc_cache_hit();
-        cached
+        if cached.bytes.is_empty() && content_type == WITNESS {
+            return Err(AppError::NotFound(format!("content not found: {mnemonic}")));
+        }
+        Ok(cached)
     } else {
         #[cfg(feature = "metrics")]
         did_hosting_common::server::metrics::inc_cache_miss();
         let generation = state.did_cache.generation();
-        let data = content_ks(state)
-            .get_raw(key)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("content not found: {mnemonic}")))?;
+        let data = match content_ks(state).get_raw(key).await? {
+            Some(data) => data,
+            // No proof stored: by the log that is served, which may be shorter
+            // than the stored one.
+            None if content_type == WITNESS => {
+                let log_key = did_ops::content_log_key(mnemonic);
+                let wanted = match Box::pin(content(state, mnemonic, &log_key, LOG)).await {
+                    Ok(log) => names_witnesses(log).await?,
+                    Err(AppError::NotFound(_)) => false,
+                    Err(e) => return Err(e),
+                };
+                let file = if wanted {
+                    did_ops::NO_WITNESS_PROOFS.to_vec()
+                } else {
+                    Vec::new()
+                };
+                // Kept, so that the log is not read again for the next
+                // request, where the first proof clears it in-process. Where
+                // another process may store that proof, it shows at once.
+                let file = if state.gate_cache.is_some() {
+                    let cache = &state.did_cache;
+                    cache.insert(generation, key.to_string(), file)
+                } else {
+                    CachedContent::new(file)
+                };
+                return if wanted {
+                    Ok(file)
+                } else {
+                    Err(AppError::NotFound(format!("content not found: {mnemonic}")))
+                };
+            }
+            None => return Err(AppError::NotFound(format!("content not found: {mnemonic}"))),
+        };
         // The did:webvh log itself (not its witness-proof sidecar): serve
         // only up to the last version that verifies and — for an entry that
         // configures one — meets its witness threshold. A resolver must not
@@ -80,7 +142,7 @@ async fn serve_content(
         //
         // Up to `MAX_LOG_ENTRIES` signature checks: on a blocking thread, so
         // a cold resolve of a long log does not stall the resolution workers.
-        let data = if content_type == "application/jsonl+json" {
+        let data = if content_type == LOG {
             let log_text = String::from_utf8(data)
                 .map_err(|e| AppError::Internal(format!("invalid log bytes: {e}")))?;
             let witness_text = content_ks(state)
@@ -97,20 +159,17 @@ async fn serve_content(
         } else {
             data
         };
-        state.did_cache.insert(generation, key.to_string(), data)
-    };
-
-    if track_stats && let Some(ref collector) = state.stats_collector {
-        collector.record_resolve(mnemonic);
-        #[cfg(feature = "metrics")]
-        did_hosting_common::server::metrics::inc_resolve();
+        Ok(state.did_cache.insert(generation, key.to_string(), data))
     }
+}
 
-    debug!(mnemonic = %mnemonic, size = content.bytes.len(), content_type, "content resolved");
-
-    // DID logs are content-addressed (the SCID prevents content drift) and
-    // safe to cache; the policy is `[server.resolve_cache]`.
-    Ok(content_response(lookup, content_type, &content))
+/// [`did_ops::log_names_witnesses`], on a blocking thread: a log may be long.
+async fn names_witnesses(log: CachedContent) -> Result<bool, AppError> {
+    tokio::task::spawn_blocking(move || {
+        std::str::from_utf8(&log.bytes).is_ok_and(did_ops::log_names_witnesses)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("reading the log panicked: {e}")))
 }
 
 /// `GET /.well-known/did.jsonl` — root-DID webvh log.
@@ -131,14 +190,7 @@ pub async fn serve_root_did_log(
 ) -> Result<Response, AppError> {
     let (parts, _) = request.into_parts();
     let lookup = Lookup::new(&state, &parts);
-    serve_content(
-        &lookup,
-        ".well-known",
-        "content:.well-known:log",
-        "application/jsonl+json",
-        true,
-    )
-    .await
+    serve_content(&lookup, ".well-known", "content:.well-known:log", LOG, true).await
 }
 
 /// `GET /.well-known/did-witness.json` — root-DID witness.
@@ -162,7 +214,7 @@ pub async fn serve_root_witness(
         &lookup,
         ".well-known",
         "content:.well-known:witness",
-        "application/json",
+        WITNESS,
         false,
     )
     .await
@@ -187,7 +239,7 @@ pub async fn dispatch(lookup: &Lookup<'_>, parts: &Parts) -> Option<Response> {
         }
         let key = format!("content:{mnemonic}:log");
         return Some(
-            serve_content(lookup, mnemonic, &key, "application/jsonl+json", true)
+            serve_content(lookup, mnemonic, &key, LOG, true)
                 .await
                 .unwrap_or_else(|e| e.into_response()),
         );
@@ -201,7 +253,7 @@ pub async fn dispatch(lookup: &Lookup<'_>, parts: &Parts) -> Option<Response> {
         }
         let key = format!("content:{mnemonic}:witness");
         return Some(
-            serve_content(lookup, mnemonic, &key, "application/json", false)
+            serve_content(lookup, mnemonic, &key, WITNESS, false)
                 .await
                 .unwrap_or_else(|e| e.into_response()),
         );
