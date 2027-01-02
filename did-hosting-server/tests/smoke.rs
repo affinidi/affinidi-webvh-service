@@ -215,6 +215,8 @@ async fn the_witness_file_is_empty_before_the_first_proof() {
         // No witnesses yet: no file.
         seed_did(&state, name, did, &through(1)).await;
         assert_eq!(get(&file_path).await.0, StatusCode::NOT_FOUND);
+        let again = get(&file_path).await;
+        assert_eq!(again.0, StatusCode::NOT_FOUND, "{name}, from the cache");
 
         // With the entry that names them, at once.
         seed_did(&state, name, did, &through(2)).await;
@@ -245,6 +247,7 @@ async fn the_witness_file_is_empty_before_the_first_proof() {
     let log = log_naming_a_witness_at(1, 1).await;
     seed_did(&state, "bob", did, &log).await;
     assert_eq!(get("/bob/did.jsonl").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get("/bob/did-witness.json").await.0, StatusCode::NOT_FOUND);
     assert_eq!(get("/bob/did-witness.json").await.0, StatusCode::NOT_FOUND);
 }
 

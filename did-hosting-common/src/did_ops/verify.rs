@@ -78,10 +78,24 @@ pub const NO_WITNESS_PROOFS: &[u8] = b"[]";
 /// Whether an entry of the did:webvh log `content` names witnesses, which is
 /// when a resolver asks for `did-witness.json`. `false` for anything that is
 /// not such a log.
+///
+/// Reads that one parameter of each entry and nothing else: a request for a
+/// file that is not there gets here, and the log may be long.
 pub fn log_names_witnesses(content: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        parameters: Parameters,
+    }
+    #[derive(serde::Deserialize)]
+    struct Parameters {
+        witness: Option<didwebvh_rs::witness::Witnesses>,
+    }
     content.contains("\"witness\"")
-        && parse_log(content)
-            .is_ok_and(|state| DIDWebVHState::needs_witness_proofs(state.log_entries()))
+        && content.lines().any(|line| {
+            line.contains("\"witness\"")
+                && serde_json::from_str::<Entry>(line)
+                    .is_ok_and(|e| e.parameters.witness.is_some_and(|w| !w.is_empty()))
+        })
 }
 
 /// Validate that every line in the JSONL body is a well-formed did:webvh log entry.
