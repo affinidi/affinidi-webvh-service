@@ -1138,10 +1138,9 @@ fn completed_sign_in(status: u16, body: &mut Value) -> Option<&mut serde_json::M
 
 /// End a console session a wallet sign-in created but could not hand over.
 async fn end_session(state: &AppState, session_id: &str) {
-    if let Err(e) =
-        did_hosting_common::server::auth::session::delete_session(&state.sessions_ks, session_id)
-            .await
-    {
+    use did_hosting_common::server::auth::session::{Cause, delete_session};
+    let cause = Cause::service("its tokens could not be delivered");
+    if let Err(e) = delete_session(&state.sessions_ks, session_id, cause).await {
         tracing::error!(error = %e, "auth/oob: could not end an undelivered session");
     }
     if let Err(e) = crate::trust_tasks_auth::delete_auth_proxy_meta(state, session_id).await {

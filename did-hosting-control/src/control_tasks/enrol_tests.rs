@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use did_hosting_common::server::acl::{Role, get_acl_entry};
 use did_hosting_common::server::passkey::{invite, store as pk};
 use did_hosting_common::server::store::KS_PASSKEY_STEP_UP;
+use did_hosting_common::server::test_log::CapturedLog;
 
 use super::harness::{
     Caller, VIAS, Via, code, conforms, member, ok, request, session_for, signed, state, stranger,
@@ -2652,6 +2653,7 @@ async fn session_row(
 /// is left alone.
 #[tokio::test]
 async fn revoking_a_login_passkey_ends_the_sessions_it_vouched_for() {
+    let (log, _guard) = CapturedLog::start(tracing::Level::INFO);
     let (state, _dir) = state().await;
     let admin = member(&state, 190, Role::Admin).await;
     let dana = member(&state, 191, Role::Owner).await;
@@ -2729,6 +2731,28 @@ async fn revoking_a_login_passkey_ends_the_sessions_it_vouched_for() {
         session_row(&state, &erins_session).await.is_some(),
         "another subject's session was ended"
     );
+    for (event, id) in [
+        ("session.ended", &by_passkey),
+        ("session.demoted", &elevated),
+    ] {
+        assert_audited(&log, event, id, &dana.did, "passkey revoked");
+    }
+}
+
+/// One audit line says who did `event` to the session `id`, and why.
+fn assert_audited(log: &CapturedLog, event: &str, id: &str, actor: &str, reason: &str) {
+    let text = log.text();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(&format!("event=\"{event}\" session_id={id} ")))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(
+        lines[0].contains(" audit: ")
+            && lines[0].contains(&format!("actor={actor} reason=\"{reason}\"")),
+        "{}",
+        lines[0]
+    );
 }
 
 /// Removing a subject's ACL entry ends every one of its sessions and
@@ -2736,6 +2760,7 @@ async fn revoking_a_login_passkey_ends_the_sessions_it_vouched_for() {
 /// does neither.
 #[tokio::test]
 async fn removing_an_acl_entry_ends_its_sessions_and_invites() {
+    let (log, _guard) = CapturedLog::start(tracing::Level::INFO);
     let (state, _dir) = state().await;
     let admin = member(&state, 194, Role::Admin).await;
     let dana = member(&state, 195, Role::Owner).await;
@@ -2790,6 +2815,13 @@ async fn removing_an_acl_entry_ends_its_sessions_and_invites() {
         assert!(
             session_row(&state, id).await.is_none(),
             "a session outlived its subject's ACL entry"
+        );
+        assert_audited(
+            &log,
+            "session.ended",
+            id,
+            &admin.did,
+            "access entry removed",
         );
     }
     assert!(session_row(&state, &erins).await.is_some());
@@ -3263,12 +3295,12 @@ async fn a_redemption_racing_an_acl_removal_does_not_recreate_the_entry() {
 /// Sign `session_id` out as another request would, if it is signed in.
 /// Whether it was.
 async fn sign_out(state: AppState, session_id: String) -> bool {
-    use did_hosting_common::server::auth::session::{delete_session, get_session};
+    use did_hosting_common::server::auth::session::{Cause, delete_session, get_session};
     let live = get_session(&state.sessions_ks, &session_id)
         .await
         .unwrap()
         .is_some();
-    delete_session(&state.sessions_ks, &session_id)
+    delete_session(&state.sessions_ks, &session_id, Cause::service("test"))
         .await
         .unwrap();
     live

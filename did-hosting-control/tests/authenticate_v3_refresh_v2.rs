@@ -1304,13 +1304,15 @@ async fn sign_out_once_issued(
     session_id: String,
     before: Option<String>,
 ) -> bool {
-    use did_hosting_common::server::auth::session::{SessionState, delete_session, get_session};
+    use did_hosting_common::server::auth::session::{
+        Cause, SessionState, delete_session, get_session,
+    };
     let issued = get_session(&state.sessions_ks, &session_id)
         .await
         .unwrap()
         .is_some_and(|s| s.state == SessionState::Authenticated && s.token_id != before);
     if issued {
-        delete_session(&state.sessions_ks, &session_id)
+        delete_session(&state.sessions_ks, &session_id, Cause::service("test"))
             .await
             .unwrap();
     }

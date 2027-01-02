@@ -1,6 +1,7 @@
 //! `[log]`: level and format, and the global tracing subscriber.
 
 use serde::{Deserialize, Serialize};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -41,11 +42,22 @@ impl Default for LogConfig {
 /// and continue. Most production callers run as the daemon binary and are
 /// the first installer; the no-op path is for embedded use cases.
 pub fn init_tracing(log: &LogConfig) {
+    init_tracing_to(log, BoxMakeWriter::new(std::io::stdout));
+}
+
+/// [`init_tracing`] for a command with output of its own: to standard error.
+pub fn init_command_tracing() {
+    init_tracing_to(&LogConfig::default(), BoxMakeWriter::new(std::io::stderr));
+}
+
+fn init_tracing_to(log: &LogConfig, writer: BoxMakeWriter) {
     use tracing_subscriber::EnvFilter;
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&log.level));
 
-    let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer);
 
     let result = match log.format {
         LogFormat::Json => subscriber.json().try_init(),

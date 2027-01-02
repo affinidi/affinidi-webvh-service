@@ -735,6 +735,7 @@ pub(crate) async fn delete_auth_proxy_meta(
 pub(crate) async fn settle_subject_sessions(
     state: &AppState,
     subject: &str,
+    cause: did_hosting_common::server::auth::session::Cause<'_>,
     fate: impl Fn(&did_hosting_common::server::auth::session::Session) -> SessionFate,
 ) -> Result<
     did_hosting_common::server::auth::session::SettledSessions,
@@ -743,6 +744,7 @@ pub(crate) async fn settle_subject_sessions(
     let settled = did_hosting_common::server::auth::session::settle_subject_sessions(
         &state.sessions_ks,
         subject,
+        cause,
         fate,
     )
     .await?;

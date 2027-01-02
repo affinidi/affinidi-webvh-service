@@ -133,6 +133,8 @@ pub async fn run_remove_acl(
     did: String,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // What it ends is logged: subcommands do not set tracing up otherwise.
+    super::config::init_command_tracing();
     let store = Store::open(store_config).await?;
     let acl_ks = store.keyspace(KS_ACL)?;
 
@@ -179,8 +181,9 @@ pub async fn run_remove_acl(
     // control plane's in-process removal lock: on a store a running control
     // plane shares (DynamoDB, Redis, ...), prefer `acl/revoke`.
     let sessions_ks = store.keyspace(crate::server::store::KS_SESSIONS)?;
+    let cause = super::auth::session::Cause::operator("access entry removed");
     let (ended, withdrawn) =
-        match super::acl_removal::withdraw_removed_member(&sessions_ks, &did).await {
+        match super::acl_removal::withdraw_removed_member(&sessions_ks, &did, cause).await {
             Ok((settled, withdrawn)) => {
                 store.persist().await?;
                 (settled.ended.len(), withdrawn)

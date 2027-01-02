@@ -30,7 +30,7 @@ use trust_tasks_rs::Payload as _;
 use did_hosting_common::DidStats;
 use did_hosting_common::server::account::{self as account, AccountRecord, AccountState, voucher};
 use did_hosting_common::server::acl::{self as acl, AclEntry, Role};
-use did_hosting_common::server::auth::session::now_epoch;
+use did_hosting_common::server::auth::session::{Cause, now_epoch};
 use did_hosting_common::server::error::AppError;
 use did_hosting_common::tasks::did_management::account::expiry_notice::v0_1 as expiry_notice;
 
@@ -284,6 +284,7 @@ async fn purge(state: &AppState, record: &AccountRecord, slots: &[String]) -> Re
     if let Err(e) = did_hosting_common::server::acl_removal::withdraw_removed_member(
         &state.sessions_ks,
         &record.subject,
+        Cause::service("account purged after its grace period"),
     )
     .await
     {

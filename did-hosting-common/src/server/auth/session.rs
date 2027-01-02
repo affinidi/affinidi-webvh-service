@@ -9,7 +9,7 @@ use crate::server::error::AppError;
 use crate::server::store::{KeyspaceHandle, WriteBatch};
 use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 // Canonical Session + SessionState now live in vti-common
 // (`vti_common::auth::session`). Re-exported here so existing
@@ -702,13 +702,101 @@ pub async fn rotate_session(
     Ok(written)
 }
 
+/// Who ends or demotes a session, and why, for the `audit` log target. A
+/// session that expires, or that the subject's next sign-in replaces, leaves
+/// no line.
+#[derive(Debug, Clone, Copy)]
+pub struct Cause<'a> {
+    actor: Actor<'a>,
+    reason: &'a str,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Actor<'a> {
+    /// Whoever the session belongs to.
+    Subject,
+    Did(&'a str),
+    Operator,
+    Service,
+}
+
+impl<'a> Cause<'a> {
+    /// The session's own subject.
+    pub fn subject(reason: &'a str) -> Self {
+        Self {
+            actor: Actor::Subject,
+            reason,
+        }
+    }
+
+    /// Whoever proved control of `did`.
+    pub fn did(did: &'a str, reason: &'a str) -> Self {
+        Self {
+            actor: Actor::Did(did),
+            reason,
+        }
+    }
+
+    /// An operator, with a command on the host.
+    pub fn operator(reason: &'a str) -> Self {
+        Self {
+            actor: Actor::Operator,
+            reason,
+        }
+    }
+
+    /// The service, of its own accord.
+    pub fn service(reason: &'a str) -> Self {
+        Self {
+            actor: Actor::Service,
+            reason,
+        }
+    }
+
+    /// The actor as the log names it, for a session of `subject`.
+    fn actor<'b>(&'b self, subject: &'b str) -> &'b str {
+        match self.actor {
+            Actor::Subject => subject,
+            Actor::Did(did) => did,
+            Actor::Operator => "operator",
+            Actor::Service => "service",
+        }
+    }
+
+    fn log_ended(&self, session: &Session) {
+        // A challenge nobody has answered is no session yet.
+        if session.state != SessionState::Authenticated {
+            return;
+        }
+        info!(
+            target: "audit", event = "session.ended",
+            session_id = %session.session_id, subject = %session.did,
+            actor = %self.actor(&session.did), reason = self.reason, "session ended"
+        );
+    }
+
+    fn log_demoted(&self, session: &Session) {
+        info!(
+            target: "audit", event = "session.demoted",
+            session_id = %session.session_id, subject = %session.did,
+            actor = %self.actor(&session.did), reason = self.reason, "session demoted"
+        );
+    }
+}
+
 /// End a session: remove its row, then the indexes the removed row names.
 ///
 /// Through [`take_session`], so a refresh or step-up in another process that
 /// lands just before leaves no index of its new refresh token behind, and one
 /// that lands after finds no row to replace.
-pub async fn delete_session(sessions: &KeyspaceHandle, session_id: &str) -> Result<(), AppError> {
-    take_session(sessions, session_id).await.map(|_| ())
+pub async fn delete_session(
+    sessions: &KeyspaceHandle,
+    session_id: &str,
+    cause: Cause<'_>,
+) -> Result<(), AppError> {
+    claim_session(sessions, session_id, |session| cause.log_ended(session))
+        .await
+        .map(|_| ())
 }
 
 /// A token of a session, as the browser that is signing out holds it.
@@ -728,6 +816,7 @@ pub async fn end_session_holding(
     sessions: &KeyspaceHandle,
     session_id: &str,
     held: HeldToken<'_>,
+    cause: Cause<'_>,
 ) -> Result<bool, AppError> {
     for _ in 0..SESSION_UPDATE_ATTEMPTS {
         let Some(raw) = sessions.get_raw(session_key(session_id)).await? else {
@@ -745,7 +834,7 @@ pub async fn end_session_holding(
             return Ok(false);
         }
         if remove_session_as_read(sessions, &session, raw).await? {
-            debug!(session_id, "session ended");
+            cause.log_ended(&session);
             return Ok(true);
         }
     }
@@ -844,9 +933,20 @@ pub async fn take_session(
     sessions: &KeyspaceHandle,
     session_id: &str,
 ) -> Result<Option<Session>, AppError> {
+    claim_session(sessions, session_id, |_| ()).await
+}
+
+/// [`take_session`]; `taken` is told as soon as the row is gone, also when the
+/// indexes then cannot be dropped.
+async fn claim_session(
+    sessions: &KeyspaceHandle,
+    session_id: &str,
+    taken: impl FnOnce(&Session),
+) -> Result<Option<Session>, AppError> {
     let _row = lock_session(session_id).await;
     let session: Option<Session> = sessions.take(session_key(session_id)).await?;
     if let Some(ref session) = session {
+        taken(session);
         // The claim must stay the store's atomic take (it is what makes one
         // caller the winner across replicas), so the indexes follow it in a
         // single batch rather than one remove each.
@@ -908,7 +1008,8 @@ pub async fn demote_non_passkey_step_up_sessions(
             true
         })
         .await?;
-        if matches!(update, SessionUpdate::Updated(_)) {
+        if let SessionUpdate::Updated(session) = update {
+            Cause::subject("a step-up passkey was enrolled").log_demoted(&session);
             demoted += 1;
         }
     }
@@ -967,6 +1068,11 @@ fn row_settled_marker_key(stored: &str) -> String {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SettledMarker {
     fate: String,
+    /// The [`Cause`], for the log. Empty in a marker of an older release.
+    #[serde(default)]
+    actor: String,
+    #[serde(default)]
+    reason: String,
     /// When the refresh token it is keyed by stops redeeming; swept after.
     expires_at: u64,
 }
@@ -985,6 +1091,7 @@ struct SettledMarker {
 pub async fn settle_subject_sessions(
     sessions: &KeyspaceHandle,
     subject: &str,
+    cause: Cause<'_>,
     fate: impl Fn(&Session) -> SessionFate,
 ) -> Result<SettledSessions, AppError> {
     // No trailing colon: a `did:scid` session may be indexed with its `?src=`.
@@ -1008,7 +1115,7 @@ pub async fn settle_subject_sessions(
         let still = |s: &Session| {
             crate::scid::same_reference(&s.did, subject) && fate(s) == SessionFate::Demote
         };
-        if apply_fate(sessions, session, chosen, true, still).await? {
+        if apply_fate(sessions, session, chosen, cause, true, still).await? {
             match chosen {
                 SessionFate::End => settled.ended.push(session_id),
                 SessionFate::Demote => settled.demoted += 1,
@@ -1027,6 +1134,7 @@ async fn apply_fate(
     sessions: &KeyspaceHandle,
     session: Session,
     fate: SessionFate,
+    cause: Cause<'_>,
     mark: bool,
     still: impl Fn(&Session) -> bool,
 ) -> Result<bool, AppError> {
@@ -1039,6 +1147,8 @@ async fn apply_fate(
     if mark && let Some(ref token) = session.refresh_token {
         let marker = SettledMarker {
             fate: label.to_string(),
+            actor: cause.actor(&session.did).to_string(),
+            reason: cause.reason.to_string(),
             expires_at: session
                 .refresh_expires_at
                 .unwrap_or_else(|| now_epoch() + 86_400),
@@ -1056,7 +1166,13 @@ async fn apply_fate(
                 accepted
             })
             .await?;
-            return Ok(matches!(update, SessionUpdate::Updated(_)));
+            return Ok(match update {
+                SessionUpdate::Updated(session) => {
+                    cause.log_demoted(&session);
+                    true
+                }
+                _ => false,
+            });
         }
         SessionFate::End => {
             if let Some(ref token) = session.refresh_token {
@@ -1071,6 +1187,7 @@ async fn apply_fate(
         SessionFate::Keep => {}
     }
     batch.commit().await?;
+    cause.log_ended(&session);
     Ok(true)
 }
 
@@ -1116,7 +1233,8 @@ pub async fn settle_after_refresh(
     if !rotated(&session) {
         return Ok(None);
     }
-    apply_fate(sessions, session, fate, false, rotated).await?;
+    let cause = Cause::did(&marker.actor, &marker.reason);
+    apply_fate(sessions, session, fate, cause, false, rotated).await?;
     Ok(Some(fate))
 }
 
@@ -2131,7 +2249,9 @@ mod demotion_index_tests {
                 .unwrap(),
             "store_session must write the index"
         );
-        delete_session(&ks, &deleted.session_id).await.unwrap();
+        delete_session(&ks, &deleted.session_id, Cause::service("test"))
+            .await
+            .unwrap();
         assert!(
             !ks.contains_key(session_did_key(&deleted.did, &deleted.session_id))
                 .await
@@ -2365,6 +2485,94 @@ mod settlement_tests {
         }
     }
 
+    /// Each way to end or demote a session before its time leaves one line on
+    /// the audit log; a challenge that is dropped leaves none.
+    #[tokio::test]
+    async fn an_ended_or_demoted_session_is_audited() {
+        use crate::server::test_log::CapturedLog;
+        const SUBJECT: &str = "did:example:alice";
+        let (ks, _dir) = make_ks().await;
+        let seed = async |id: &str, amr: &[&str], acr: &str| {
+            let token = format!("{id}-r1");
+            let s = session(SUBJECT, id, &token, amr, acr);
+            store_session_with_refresh(&ks, &s, &token, None)
+                .await
+                .unwrap();
+            s
+        };
+        let (log, _guard) = CapturedLog::start(tracing::Level::INFO);
+        let lines = || -> Vec<String> {
+            let text = log.text();
+            let audit = text.lines().filter(|line| line.contains(" audit: "));
+            audit.map(str::to_string).collect()
+        };
+        let expect = |n: usize, event: &str, id: &str, actor: &str, reason: &str| {
+            let lines = lines();
+            assert_eq!(lines.len(), n, "{lines:#?}");
+            let wanted = format!(
+                "event=\"{event}\" session_id={id} subject={SUBJECT} actor={actor} reason=\"{reason}\""
+            );
+            assert!(lines[n - 1].contains(&wanted), "{}", lines[n - 1]);
+        };
+
+        seed("s1", &["did"], "aal1").await;
+        delete_session(&ks, "s1", Cause::operator("one"))
+            .await
+            .unwrap();
+        expect(1, "session.ended", "s1", "operator", "one");
+        delete_session(&ks, "s1", Cause::operator("again"))
+            .await
+            .unwrap();
+
+        seed("s2", &["did"], "aal1").await;
+        let held = |jti| HeldToken::Access(jti);
+        let signed_out = Cause::subject("two");
+        for (token, ended) in [("another", false), ("jti-1", true)] {
+            let done = end_session_holding(&ks, "s2", held(token), signed_out).await;
+            assert_eq!(done.unwrap(), ended);
+        }
+        expect(2, "session.ended", "s2", SUBJECT, "two");
+
+        seed("s3", &["did"], "aal2").await;
+        demote_non_passkey_step_up_sessions(&ks, SUBJECT)
+            .await
+            .unwrap();
+        expect(
+            3,
+            "session.demoted",
+            "s3",
+            SUBJECT,
+            "a step-up passkey was enrolled",
+        );
+
+        // Settled while a refresh is under way, and again once it has written.
+        let old = get_session(&ks, "s3").await.unwrap().unwrap();
+        let admin = Cause::did("did:example:admin", "four");
+        settle_subject_sessions(&ks, SUBJECT, admin, |_| SessionFate::End)
+            .await
+            .unwrap();
+        expect(4, "session.ended", "s3", "did:example:admin", "four");
+        let mut rotated = old.clone();
+        rotated.refresh_token = Some("s3-r2".into());
+        rotated.token_id = Some("jti-2".into());
+        store_session_with_refresh(&ks, &rotated, "s3-r2", None)
+            .await
+            .unwrap();
+        settle_after_refresh(&ks, "s3-r1", "s3", "s3-r2", "jti-2")
+            .await
+            .unwrap()
+            .expect("settled");
+        expect(5, "session.ended", "s3", "did:example:admin", "four");
+
+        let mut challenge = session(SUBJECT, "s5", "r", &["did"], "aal1");
+        challenge.state = SessionState::ChallengeSent;
+        store_session(&ks, &challenge).await.unwrap();
+        delete_session(&ks, "s5", Cause::service("five"))
+            .await
+            .unwrap();
+        assert_eq!(lines().len(), 5);
+    }
+
     /// A session recorded under a `did:scid` with its `src` locator is found
     /// when the subject is named without it, and the reverse; a DID that only
     /// shares a prefix is not.
@@ -2383,9 +2591,10 @@ mod settlement_tests {
                 .unwrap();
         }
 
-        let settled = settle_subject_sessions(&ks, bare, |_| SessionFate::End)
-            .await
-            .unwrap();
+        let settled =
+            settle_subject_sessions(&ks, bare, Cause::service("test"), |_| SessionFate::End)
+                .await
+                .unwrap();
         let mut ended = settled.ended.clone();
         ended.sort();
         assert_eq!(ended, vec!["s-bare".to_string(), "s-located".to_string()]);
@@ -2402,9 +2611,10 @@ mod settlement_tests {
         store_session_with_refresh(&ks, &again, "r-2", None)
             .await
             .unwrap();
-        let settled = settle_subject_sessions(&ks, located, |_| SessionFate::End)
-            .await
-            .unwrap();
+        let settled =
+            settle_subject_sessions(&ks, located, Cause::service("test"), |_| SessionFate::End)
+                .await
+                .unwrap();
         assert_eq!(settled.ended, vec!["s-located-2".to_string()]);
     }
 
@@ -2437,7 +2647,7 @@ mod settlement_tests {
             let read = get_session(&ks, id).await.unwrap().unwrap();
 
             // The settlement lands.
-            settle_subject_sessions(&ks, "did:example:alice", |s| {
+            settle_subject_sessions(&ks, "did:example:alice", Cause::service("test"), |s| {
                 if s.session_id == id {
                     fate
                 } else {
@@ -2502,9 +2712,11 @@ mod settlement_tests {
             .unwrap()
             .unwrap();
         let read = get_session(&ks, id).await.unwrap().unwrap();
-        settle_subject_sessions(&ks, "did:example:alice", |_| SessionFate::Demote)
-            .await
-            .unwrap();
+        settle_subject_sessions(&ks, "did:example:alice", Cause::service("test"), |_| {
+            SessionFate::Demote
+        })
+        .await
+        .unwrap();
         let mut rotated = read.clone();
         rotated.refresh_token = Some("r2".into());
         rotated.token_id = Some("jti-2".into());
@@ -2610,7 +2822,9 @@ mod settlement_tests {
         cleanup_expired_sessions(&ks, 300).await.unwrap();
         assert!(get_session_by_refresh(&ks, &token).await.unwrap().is_some());
 
-        delete_session(&ks, "s-legacy").await.unwrap();
+        delete_session(&ks, "s-legacy", Cause::service("test"))
+            .await
+            .unwrap();
         assert!(get_session_by_refresh(&ks, &token).await.unwrap().is_none());
     }
 
@@ -2751,7 +2965,9 @@ mod session_key_index_tests {
                 .await
                 .unwrap()
         );
-        delete_session(&ks, "s-own").await.unwrap();
+        delete_session(&ks, "s-own", Cause::service("test"))
+            .await
+            .unwrap();
         assert!(
             !ks.contains_key(session_pubkey_key(KEY, &approver, "s-own"))
                 .await
@@ -2989,7 +3205,9 @@ mod update_tests {
             get_session_by_refresh(&ks, "refresh-1").await.unwrap(),
             Some(ID.into())
         );
-        delete_session(&ks, ID).await.unwrap();
+        delete_session(&ks, ID, Cause::service("test"))
+            .await
+            .unwrap();
         assert_eq!(
             get_session_by_refresh(&ks, "refresh-1").await.unwrap(),
             None
@@ -3000,7 +3218,9 @@ mod update_tests {
     #[tokio::test]
     async fn an_ended_session_is_gone_and_no_row_is_made() {
         let (ks, _dir) = seeded().await;
-        delete_session(&ks, ID).await.unwrap();
+        delete_session(&ks, ID, Cause::service("test"))
+            .await
+            .unwrap();
         let updated = update_session_with(&ks, ID, elevate).await.unwrap();
         assert!(matches!(updated, SessionUpdate::Gone));
         assert!(get_session(&ks, ID).await.unwrap().is_none());
@@ -3370,7 +3590,7 @@ mod update_tests {
             login.refresh_token = Some("refresh-login".into());
 
             // Step the sign-out until the row is gone, and hold it there.
-            let mut signing_out = Turns::new(delete_session(&ks, ID));
+            let mut signing_out = Turns::new(delete_session(&ks, ID, Cause::service("test")));
             while get_session(&ks, ID).await.unwrap().is_some() {
                 let done = signing_out.turn().await;
                 assert!(done.is_none(), "the sign-out was not caught in between");
@@ -3380,9 +3600,11 @@ mod update_tests {
                 .unwrap();
             signing_out.finish().await.unwrap();
 
-            let settled = settle_subject_sessions(&ks, &login.did, |_| SessionFate::End)
-                .await
-                .unwrap();
+            let settled = settle_subject_sessions(&ks, &login.did, Cause::service("test"), |_| {
+                SessionFate::End
+            })
+            .await
+            .unwrap();
             assert_eq!(settled.ended, [ID]);
             assert!(get_session(&ks, ID).await.unwrap().is_none());
         }
@@ -3413,7 +3635,12 @@ mod update_tests {
                     ks.remove(refresh_key("refresh-2")).await.unwrap();
                 }
             };
-            let (deleted, met) = with_other_at(pause, delete_session(&ks, ID), other).await;
+            let (deleted, met) = with_other_at(
+                pause,
+                delete_session(&ks, ID, Cause::service("test")),
+                other,
+            )
+            .await;
             deleted.unwrap();
             assert!(get_session(&ks, ID).await.unwrap().is_none());
             if !met {
@@ -3447,9 +3674,11 @@ mod update_tests {
                                 .unwrap();
                         }
                         "settle" => {
-                            settle_subject_sessions(&ks, &read.did, |_| SessionFate::Demote)
-                                .await
-                                .unwrap();
+                            settle_subject_sessions(&ks, &read.did, Cause::service("test"), |_| {
+                                SessionFate::Demote
+                            })
+                            .await
+                            .unwrap();
                         }
                         _ => {
                             rotate_session(&ks, &read, &rotated, "refresh-2")
@@ -3510,7 +3739,9 @@ mod update_tests {
         for replaced in [false, true] {
             let (ks, _dir) = seeded().await;
             let read = get_session(&ks, ID).await.unwrap().unwrap();
-            delete_session(&ks, ID).await.unwrap();
+            delete_session(&ks, ID, Cause::service("test"))
+                .await
+                .unwrap();
             if replaced {
                 let mut login = read.clone();
                 login.refresh_token = Some("refresh-login".into());
@@ -3651,10 +3882,14 @@ mod update_tests {
                                 .unwrap();
                         }
                         "settle" => {
-                            let _ =
-                                settle_subject_sessions(&ks, &read.did, |_| SessionFate::Demote)
-                                    .await
-                                    .unwrap();
+                            let _ = settle_subject_sessions(
+                                &ks,
+                                &read.did,
+                                Cause::service("test"),
+                                |_| SessionFate::Demote,
+                            )
+                            .await
+                            .unwrap();
                         }
                         _ => {
                             let _ = rotate_session(&ks, &read, &rotated, "refresh-2")
